@@ -169,11 +169,17 @@ def save_sharded_modelopt_state(
     dist_checkpointing.save(modelopt_state, modelopt_checkpoint_name, sharded_strategy)
 
 
-def _load_extra_state(model: torch.nn.Module, checkpoint_name: str | Path, prefix: str):
+def _load_extra_state(
+    model: torch.nn.Module,
+    checkpoint_name: str | Path,
+    prefix: str,
+    *,
+    metadata: dict[str, Any] | None = None,
+):
     """``model``'s extra state from the checkpoint, and its sharded objects, by state-dict name."""
     # Planning is local: a rank whose plan fails must not leave its peers in the load.
     with dist.fail_together("ModelOpt's extra-state plan"):
-        sharded_state_dict = model.sharded_state_dict(prefix=prefix)
+        sharded_state_dict = model.sharded_state_dict(prefix=prefix, metadata=metadata)
         # Tell each module that asks whether Megatron shards its weight through a factory (e.g.
         # by component), which its own sharded_state_dict() can't see.
         for name, module in model.named_modules():
@@ -222,7 +228,12 @@ def _load_extra_state_from_sharded_checkpoint(
     """
     modules = [m for m in model.modules() if hasattr(m, "modelopt_set_extra_state_callbacks")]
     try:
-        shards, extra_state_dict_no_prefix = _load_extra_state(model, checkpoint_name, prefix)
+        shards, extra_state_dict_no_prefix = _load_extra_state(
+            model,
+            checkpoint_name,
+            prefix,
+            metadata=metadata,
+        )
 
         # Tells the modules whose plan differs (grouped experts' _extra_state<i>) it's this pass.
         for module in modules:
@@ -461,10 +472,22 @@ def _decoded_extra_state(state) -> dict | None:
 
 
 def _read_checkpoint_layout(
-    models: list[torch.nn.Module], checkpoint_name: str | Path, prefix: str
+    models: list[torch.nn.Module],
+    checkpoint_name: str | Path,
+    prefix: str,
+    *,
+    metadata: dict[str, Any] | None = None,
 ):
     """Have converted ``models``' modules (e.g. model chunks) read the checkpoint's layout only."""
-    loaded = [_load_extra_state(model, checkpoint_name, prefix) for model in models]
+    loaded = [
+        _load_extra_state(
+            model,
+            checkpoint_name,
+            prefix,
+            metadata=metadata,
+        )
+        for model in models
+    ]
     readers = []
     # Every rank decodes and checks every model first, so a failure on any rank (or peers that read
     # a module's layout differently) leaves every module's layout as it was, and no rank enters the
@@ -621,7 +644,12 @@ def restore_sharded_modelopt_state(
         combine=alike,
     ):
         if converted:
-            _read_checkpoint_layout([model[0]], checkpoint_name, prefix)
+            _read_checkpoint_layout(
+                [model[0]],
+                checkpoint_name,
+                prefix,
+                metadata=metadata,
+            )
         return
 
     # Loading the common modelopt_state (replicated on all ranks).
@@ -652,7 +680,12 @@ def restore_sharded_modelopt_state(
                         model[0],
                         state["metadata"].get("moe_router_weight_after_fc2", False),
                     )
-        _read_checkpoint_layout([model[0]], checkpoint_name, prefix)
+        _read_checkpoint_layout(
+            [model[0]],
+            checkpoint_name,
+            prefix,
+            metadata=metadata,
+        )
         return
 
     print(f"nvidia-modelopt ckpt/inst version: {modelopt_load_version}/{modelopt.__version__}")

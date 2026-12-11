@@ -35,7 +35,8 @@ Example usage to export an FP8 checkpoint produced by quantize.py:
         --export_unified_hf_path /tmp/Qwen3-8B-FP8-hf
 
 With --vllm_fakequant_export, weight quantizers are folded into floating-point weights and
-Megatron-Bridge saves through a matching floating-point HF reference (any TP / EP / PP, LLMs and VLMs).
+Megatron-Bridge saves them for evaluation (any TP / EP / PP, LLMs and VLMs).
+Encoded HF references require Bridge's dtype-preserving plain-export API.
 The enabled activation and KV-cache quantizers go to quantizer_state.pth and quant_recipe.yaml sidecars, which
 examples/vllm_serve/vllm_serve_fakequant.py loads to evaluate the checkpoint with vLLM. Formats
 without them (e.g. weight-only GGML IQ2) need no sidecars and serve with stock vLLM:
@@ -61,6 +62,7 @@ import re
 import warnings
 from functools import partial
 from importlib import import_module
+from inspect import signature
 from pathlib import Path
 
 import torch
@@ -87,10 +89,13 @@ from modelopt.torch.utils.mlflow import Tool, masked_args
 
 
 def _mbridge_call(name, *args, **kwargs):
-    # Keep --help and metadata preflight usable without importing Megatron or initializing CUDA.
-    from modelopt.torch.utils.plugins import mbridge
+    # Native dependencies are optional until an export path is selected.
+    backend = import_module("modelopt.torch.utils.plugins.mbridge")
+    return getattr(backend, name)(*args, **kwargs)
 
-    return getattr(mbridge, name)(*args, **kwargs)
+
+def _bridge_module_name(name: str) -> str:
+    return _mbridge_call("bridge_module_name", name)
 
 
 get_language_model = partial(_mbridge_call, "get_language_model")
@@ -105,9 +110,7 @@ use_moe_grouped_gemm = partial(_mbridge_call, "use_moe_grouped_gemm")
 
 def is_safe_repo(*args, **kwargs):
     # Optional native dependencies are needed only after metadata preflight.
-    from megatron.bridge.models.hf_pretrained.utils import is_safe_repo as check
-
-    return check(*args, **kwargs)
+    return import_module(_bridge_module_name("hf_pretrained.utils")).is_safe_repo(*args, **kwargs)
 
 
 def unwrap_model(model):
@@ -140,7 +143,7 @@ def get_args() -> argparse.Namespace:
         required=True,
         help=(
             "HuggingFace reference for model structure, tokenizer, config and export layout. "
-            "Fake-quantized export requires a matching floating-point HF reference."
+            "Encoded references need Bridge's dtype-preserving fake-export API."
         ),
     )
     parser.add_argument(
@@ -174,7 +177,7 @@ def get_args() -> argparse.Namespace:
         "--vllm_fakequant_export",
         action="store_true",
         help=(
-            "Fold weight quantizers and save through Megatron-Bridge with a floating-point HF reference, for "
+            "Fold weight quantizers and save floating-point weights through Megatron-Bridge, for "
             "accuracy evaluation in vLLM of formats it has no kernels for (e.g. NVFP4 QAD on "
             "Hopper, GGML IQ2). Enabled activation and KV-cache quantizers go to "
             "quantizer_state.pth and quant_recipe.yaml sidecars for vllm_serve_fakequant.py. "
@@ -268,20 +271,17 @@ def validate_export_request(
         raise ValueError("--ep_size must be positive.")
     text_config = source_config.get("text_config") or source_config
     if args.vllm_fakequant_export:
-        encoded_dtypes = ("fp4", "fp8", "float8", "nvfp4", "mxfp4", "int", "uint", "iq", "q4", "q8")
-        for config in (source_config, text_config):
-            quantization = config.get("quantization_config") or {}
-            weight_format = quantization.get("quant_algo", quantization.get("quant_method"))
-            if (weight_format and str(weight_format).lower() != "none") or any(
-                str(config.get(name, "")).lower().removeprefix("torch.").startswith(encoded_dtypes)
-                for name in ("dtype", "torch_dtype", "expert_dtype")
-            ):
-                raise ValueError(
-                    "--vllm_fakequant_export requires a matching floating-point HF reference "
-                    "in --hf_model_name_or_path, not a reference declaring encoded weights. "
-                    "The reference supplies HF layout, not GPTQ parent state; trained weights "
-                    "and ModelOpt state still come from --megatron_path."
-                )
+        source = args.local_checkpoint_path
+        destination = args.export_unified_hf_path
+        if source is not None and destination is not None:
+            if Path(source).resolve() == Path(destination).resolve():
+                raise ValueError("Fake export destination must differ from its HF reference.")
+        if _encoded_hf_reference(source_config) and not _bridge_preserves_parameter_dtype():
+            raise RuntimeError(
+                "Fake export from an encoded HF reference needs Megatron-Bridge's "
+                "preserve_parameter_dtype API (Megatron-LM #10249). Upgrade Bridge or use "
+                "a matching floating-point HF reference; see examples/megatron_bridge/README.md."
+            )
     num_experts = next(
         (
             text_config[key]
@@ -370,31 +370,73 @@ def preflight_export(args: argparse.Namespace, *, native: bool = False) -> dict:
     return dist.all_reduce("Export metadata preflight", inspect, combine=agree)
 
 
+def _encoded_hf_reference(config: dict) -> bool:
+    for scope in (config, config.get("text_config") or {}):
+        quantization = scope.get("quantization_config") or {}
+        if any(
+            value and str(value).lower() != "none"
+            for value in (quantization.get("quant_method"), quantization.get("quant_algo"))
+        ):
+            return True
+        for name in ("dtype", "torch_dtype", "expert_dtype"):
+            dtype = str(scope.get(name, "")).lower().removeprefix("torch.")
+            if dtype.startswith(
+                ("fp4", "fp8", "float8", "nvfp4", "mxfp4", "int", "uint", "iq", "q4", "q8")
+            ):
+                return True
+    return False
+
+
+def _bridge_preserves_parameter_dtype(bridge=None) -> bool:
+    if bridge is None:
+        # Bridge is optional until export is selected; --help needs no native dependencies.
+        from megatron.bridge import AutoBridge
+
+        bridge = AutoBridge
+    save = getattr(bridge, "save_hf_pretrained", None)
+    return callable(save) and "preserve_parameter_dtype" in signature(save).parameters
+
+
 def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
-    """Fold weight quantizers and save through Bridge with a floating-point HF reference.
+    """Fold weight quantizers and save floating-point values through stock Bridge.
 
     Megatron-Bridge writes the enabled quantizers' ranges and settings under HF names to
     ``quantizer_state.pth`` and ``quant_recipe.yaml``, the sidecars ``vllm_serve_fakequant.py``
     loads; it writes none when no quantizer is left enabled (e.g. weight-only formats).
     """
+
     if not callable(getattr(bridge._model_bridge, "build_modelopt_quantizer_recipe", None)):
         raise RuntimeError(
             "--vllm_fakequant_export needs a Megatron-Bridge that writes the quantizer sidecars "
             "(quantizer_state.pth and quant_recipe.yaml); see the Pre-Requisites in "
             "examples/megatron_bridge/README.md."
         )
+    if _bridge_preserves_parameter_dtype(bridge):
+        save_options = {"preserve_parameter_dtype": True}
+    else:
+        config = bridge.hf_pretrained.config
+        config = config if isinstance(config, dict) else config.to_dict()
+        if _encoded_hf_reference(config):
+            raise RuntimeError(
+                "Encoded HF references need Bridge's preserve_parameter_dtype API "
+                "(Megatron-LM #10249); upgrade Bridge or use a floating-point HF reference."
+            )
+        save_options = {}
     for chunk in model:
         check_mcore_vllm_fakequant_quantizers(unwrap_model(chunk))
+    for chunk in model:
         mtq.fold_weight(unwrap_model(chunk))
-    bridge.save_hf_pretrained(model, export_dir)
-    if dist.is_master():
+    bridge.save_hf_pretrained(model, export_dir, **save_options)
+
+    def clean_config():
         # Folded weights must not retain the source checkpoint's packed quantization config.
         config_path = Path(export_dir) / "config.json"
         config = json.loads(config_path.read_text())
         if config.pop("quantization_config", None) is not None:
             config_path.write_text(json.dumps(config, indent=2))
         (Path(export_dir) / "hf_quant_config.json").unlink(missing_ok=True)
-    dist.barrier()
+
+    dist.broadcast_from("Fake-quantized export configuration", clean_config)
 
 
 def unexportable_weight(model: list) -> str | None:
@@ -427,13 +469,15 @@ def bridge_rejected_by_quantized_export(bridge) -> str | None:
     # TODO: drop the post-processing check once Megatron-Bridge supports quantization-safe export
     # post-processing (OMNIML-6311).
     # Native Bridge is optional until this export path is selected.
-    from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+    model_bridge_class = import_module(
+        _bridge_module_name("conversion.model_bridge")
+    ).MegatronModelBridge
 
     try:
         model_bridge_type = type(bridge._model_bridge)
     except (AttributeError, ValueError, NotImplementedError):  # no resolvable model bridge
         return None
-    base = MegatronModelBridge.postprocess_hf_export_weights
+    base = model_bridge_class.postprocess_hf_export_weights
     if (
         not getattr(model_bridge_type, "SUPPORTS_HF_PRETRAINED_EXPORT", True)
         or getattr(model_bridge_type, "postprocess_hf_export_weights", base) is not base
@@ -455,10 +499,15 @@ def bridge_export_unsupported(
     would split its blocks. Older Megatron-Bridge versions also reject some quantizers (e.g.
     KV-cache ones).
     """
+    module_name = _bridge_module_name("conversion.modelopt_utils")
     try:
-        from megatron.bridge.models.conversion.modelopt_utils import check_exportable_quantizers
-    except ImportError:  # a Megatron-Bridge without the quantized export
+        utilities = import_module(module_name)
+    except ModuleNotFoundError as error:
+        if error.name != module_name:
+            raise
         check_exportable_quantizers = None
+    else:
+        check_exportable_quantizers = getattr(utilities, "check_exportable_quantizers", None)
     # Every rank's facts, agreed in one collective before any rank decides (pipeline stages hold
     # different layers, and ranks may differ in what they import).
     flags = torch.tensor(
@@ -495,6 +544,7 @@ def bridge_export_unsupported(
     if unexportable:
         detail = f": {weight}" if weight is not None else " on another rank"
         return f"Megatron-Bridge can't pack some quantized weights{detail}", ggml
+    assert check_exportable_quantizers is not None
     try:
         # Collective: raises on every rank if any rank holds a quantizer it can't export.
         check_exportable_quantizers(model)

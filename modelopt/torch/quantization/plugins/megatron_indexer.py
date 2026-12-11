@@ -70,6 +70,10 @@ class _QuantMegatronIndexer(QuantModule):
             )
         )
 
+    def modelopt_extra_state_is_optional(self):
+        """Legacy checkpoints omit indexer state; active quantizers still require it."""
+        return not (self.indexer_q_quantizer.is_enabled or self.indexer_k_quantizer.is_enabled)
+
     def forward(self, *args, **kwargs):
         # The registry matches subclasses that share ``forward``; overriding it keeps the converted
         # class from matching again, so an indexer reachable from two parents is not converted a

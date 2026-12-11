@@ -14,6 +14,7 @@
 # limitations under the License.
 """vLLM fake-quant export through Megatron-Bridge matches ModelOpt's Megatron exporter."""
 
+import inspect
 import os
 from functools import partial
 from pathlib import Path
@@ -73,7 +74,12 @@ def _test_matches_megatron_exporter(source, quant_cfg_name, tmp_path, rank, size
     for chunk in model:
         check_mcore_vllm_fakequant_quantizers(unwrap_model(chunk))
         mtq.fold_weight(unwrap_model(chunk))
-    bridge.save_hf_pretrained(model, str(export_dir))
+    kwargs = (
+        {"preserve_parameter_dtype": True}
+        if "preserve_parameter_dtype" in inspect.signature(bridge.save_hf_pretrained).parameters
+        else {}
+    )
+    bridge.save_hf_pretrained(model, str(export_dir), **kwargs)
     if rank != 0:
         return
 
@@ -81,6 +87,7 @@ def _test_matches_megatron_exporter(source, quant_cfg_name, tmp_path, rank, size
     weights, state, quantizers = _load_export(export_dir)
     assert weights.keys() == ref_weights.keys()
     for name, weight in weights.items():
+        assert weight.dtype == ref_weights[name].dtype
         torch.testing.assert_close(weight, ref_weights[name], rtol=0, atol=0, msg=name)
 
     enabled = {name for name, entry in ref_recipe.items() if not entry["_disabled"]}

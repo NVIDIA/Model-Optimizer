@@ -65,7 +65,7 @@ Changelog
 - Megatron MoE PTQ and AutoQuantize now calibrate unweighted expert FC2 activations by default where compatible; models using input-probability weighting or the TE operation fuser retain native placement. QAD restores the saved placement, including the original behavior of legacy checkpoints.
 - ``export_mcore_gpt_to_hf(..., export_mtp=False)`` now omits auxiliary MTP layers and clears their Hugging Face configuration metadata. The default continues to include MTP.
 - New ``modelopt.torch.opt.plugins.megatron_hooks``: a small, stable API (``restore_sharded``, ``forget_checkpoint_layout``, ``strip_per_module_state``) for Megatron-LM to restore and save ModelOpt state in its distributed checkpoints with ModelOpt's own logic, e.g. restoring quantizer state at another tensor-parallel size.
-- Add ``--exclude_mtp`` for main-model HF export while preferring Megatron-Bridge's packed deployment writer. Fake-quantized evaluation uses stock Megatron-Bridge with a matching floating-point HF reference; explicitly encoded reference formats are rejected before loading weights. The native writer remains a packed-export fallback only.
+- Add ``--exclude_mtp`` and consolidated Bridge model construction/native checkpoint loading to the HF export CLI. Fake-quantized evaluation preserves per-tensor dtypes through Bridge's optional ``preserve_parameter_dtype`` API; older standalone Bridge versions retain floating-reference export, and the native writer remains a packed-export fallback only.
 
 *Misc*
 
