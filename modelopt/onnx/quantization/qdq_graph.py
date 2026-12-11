@@ -540,6 +540,72 @@ def remove_partial_input_qdq(
     graph.toposort()
 
 
+# Ops that only move data, followed back from a residual Add's skip input (Swin window partition).
+_RESIDUAL_STREAM_COPY_OPS = {
+    "Reshape", "Transpose", "Squeeze", "Unsqueeze", "Flatten", "Pad", "Slice", "Concat"
+}  # fmt: skip
+
+
+def find_residual_stream_tensors(graph: Graph) -> set[str]:
+    """Return the names of the tensors that carry a residual stream, in the unquantized graph.
+
+    A residual Add sums a branch with a skip input whose path from the two inputs' lowest common
+    ancestor is shorter. The skip input, followed back through data-movement ops, is the residual
+    stream. Adds that TensorRT fuses into the epilogue of the Conv producing their other input
+    (see :func:`build_non_residual_input_map`) are left out: their INT8 skip input is part of the
+    fusion.
+    """
+    conv_fused_adds = {name for name, nr in build_non_residual_input_map(graph)[0].items() if nr}
+    stream: set[str] = set()
+    for node in graph.nodes:
+        if node.op != "Add" or node.name in conv_fused_adds or len(node.inputs) != 2:
+            continue
+        if any(isinstance(t, gs.Constant) or not t.inputs for t in node.inputs):
+            continue
+        lca, dist0, dist1 = find_lowest_common_ancestor(node.i(0), node.i(1))
+        if lca is None or dist0 == dist1:
+            continue
+        tensor = node.inputs[0 if dist0 < dist1 else 1]
+        while tensor.name not in stream:
+            stream.add(tensor.name)
+            if not tensor.inputs or tensor.inputs[0].op not in _RESIDUAL_STREAM_COPY_OPS:
+                break
+            tensor = tensor.inputs[0].inputs[0]
+    return stream
+
+
+def remove_residual_stream_qdq(graph: Graph, residual_stream: set[str]) -> None:
+    """Make non-GEMM consumers of the residual stream read it unquantized (TensorRT Safety runtime).
+
+    On the Safety runtime, Q/DQ on the residual stream (the LayerNorm and residual Add inputs of a
+    transformer) costs accuracy and gives no speedup. Conv, ConvTranspose, MatMul and Gemm
+    consumers keep their INT8 input. Q/DQ pairs left without consumers are removed.
+
+    Args:
+        graph: Quantized onnx model graph.
+        residual_stream: Tensor names from :func:`find_residual_stream_tensors` on the unquantized graph.
+    """
+    num_bypassed = 0
+    for q_node in [n for n in graph.nodes if n.op == "QuantizeLinear"]:
+        source = q_node.inputs[0]
+        if source.name not in residual_stream:
+            continue
+        for dq_node in list(q_node.outputs[0].outputs):
+            if dq_node.op != "DequantizeLinear":
+                continue
+            dq_output = dq_node.outputs[0]
+            for consumer in list(dq_output.outputs):
+                if is_linear_op(consumer.op):
+                    continue
+                for idx, inp in enumerate(consumer.inputs):
+                    if inp is dq_output:
+                        consumer.inputs[idx] = source
+                        num_bypassed += 1
+    logger.info(f"Residual stream: {num_bypassed} non-GEMM inputs now read it unquantized")
+    graph.cleanup()
+    graph.toposort()
+
+
 def _find_int4_quantizable_weights(
     graph: onnx.GraphProto,
     nodes_to_exclude: list[str],

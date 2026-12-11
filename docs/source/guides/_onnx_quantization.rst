@@ -110,7 +110,7 @@ Deploy Quantized ONNX Model
 Deploy on DLA
 -------------
 
-Use the boolean flag ``--target_dla`` (Python: ``target_dla=True``) when
+Use ``--trt_runtime dla`` (Python: ``trt_runtime="dla"``) when
 quantizing a floating-point ONNX model for DLA. It exports an explicit INT8 Q/DQ
 model with expanded activation coverage, preserving scalar multiplication/division
 operands and padding fill values as constants. Choose the deployment route below;
@@ -161,13 +161,13 @@ leave ``dq_only=False`` (the default):
         --quantize_mode=int8 \
         --high_precision_dtype=fp32 \
         --calibration_data_path=calib.npy \
-        --target_dla
+        --trt_runtime dla
 
 Pass the exported model through
 `NVIDIA's Q/DQ Translator <https://github.com/NVIDIA/Deep-Learning-Accelerator-SW/blob/main/tools/qdq-translator/README.md>`_.
 It produces an ONNX model without Q/DQ nodes, a calibration cache, and layer
 precision settings for the legacy implicit-quantization DLA build. Translation
-remains a separate step; ``--target_dla`` itself always exports Q/DQ.
+remains a separate step; ``--trt_runtime dla`` itself always exports Q/DQ.
 Set the translator's ``--trt_calib_version`` to the deployment TensorRT version
 (for example, ``--trt_calib_version 100700`` for TensorRT 10.7), then use the
 generated model, cache, and precision settings to build the engine.
@@ -186,7 +186,7 @@ high-precision tensors:
         --quantize_mode=int8 \
         --high_precision_dtype=fp16 \
         --calibration_data_path=calib.npy \
-        --target_dla
+        --trt_runtime dla
 
 Deploy the explicit Q/DQ model directly with the compatible DLA-enabled build;
 no Q/DQ Translator is needed:
@@ -199,12 +199,36 @@ no Q/DQ Translator is needed:
 Migration from the mode selector
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Replace ``--target_dla iq`` or ``--target_dla eq`` with bare ``--target_dla``,
-and Python ``target_dla="iq"`` or ``target_dla="eq"`` with ``target_dla=True``.
-The boolean flag uses the constant-preserving DLA placement rules for both
-deployment routes. Omitting it, or using ``target_dla=False`` in Python, keeps
-the default GPU-oriented quantization. Python ``None`` and string selectors
-are not accepted. Check accuracy after changing Q/DQ placement.
+Replace ``--target_dla iq`` or ``--target_dla eq`` with ``--trt_runtime dla``,
+and Python ``target_dla="iq"`` or ``target_dla="eq"`` with ``trt_runtime="dla"``.
+``--target_dla`` (Python: ``target_dla=True``) remains as a deprecated alias.
+The DLA runtime uses the constant-preserving DLA placement rules for both
+deployment routes. The default ``--trt_runtime general`` keeps the
+GPU-oriented quantization. Check accuracy after changing Q/DQ placement.
+
+Deploy on the Safety runtime
+----------------------------
+
+Use ``--trt_runtime safety`` (Python: ``trt_runtime="safety"``) to export an
+INT8 Q/DQ model for the TensorRT Safety runtime. Convs whose stride exceeds the
+Safety limit of 8 and equals their kernel, such as ViT patch embeddings, are
+rewritten into an equivalent MatMul, and the transformer residual stream stays
+unquantized. Build the engine with the Safety runtime package:
+
+.. code-block:: bash
+
+    python -m modelopt.onnx.quantization \
+        --onnx_path=model.onnx \
+        --output_path=model.int8.safety.onnx \
+        --quantize_mode=int8 \
+        --trt_runtime safety \
+        --calibration_data_path=calib.npy
+
+    trtexec --onnx=model.int8.safety.onnx --safe --stronglyTyped \
+        --saveEngine=model.int8.safety.engine
+
+See the `ONNX PTQ example <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/onnx_ptq#int8-quantization-for-the-tensorrt-safety-runtime>`_
+for the measured speedups.
 
 Compare the performance
 =======================

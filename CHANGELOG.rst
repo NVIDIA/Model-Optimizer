@@ -10,6 +10,7 @@ Changelog
 
 - The Windows ONNX LLM quantization example supports text calibration for hybrid decoder inputs, including embedding-only exports and linear-attention states, and keeps small constants inline when exporting external weights. Install the example requirements with Transformers ``>=5.5,<5.19`` (previously ``<5.0.0``).
 - Add opt-in ``awqlite_reuse_activations`` (default: False) to share calibration activations across adjacent weights with the same input in per-node ONNX AWQ Lite/Full. For stochastic graphs, enabling reuse shares captured samples across those weights.
+- Add ``--trt_runtime {general,safety,dla}`` (Python: ``trt_runtime=``) to ONNX quantization to tune the INT8 model for one TensorRT runtime. ``safety`` targets the TensorRT Safety runtime: it rewrites ViT-style patch-embedding Convs (stride above 8) into an equivalent MatMul and keeps the transformer residual stream unquantized. See `INT8 quantization for the TensorRT Safety runtime <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/onnx_ptq#int8-quantization-for-the-tensorrt-safety-runtime>`_.
 
 *Quantization - Algorithms*
 
@@ -91,6 +92,7 @@ Changelog
 
 **Deprecations**
 
+- ``--target_dla`` / ``target_dla=True`` in ONNX quantization is deprecated; use ``--trt_runtime dla`` / ``trt_runtime="dla"``. ``target_dla=True`` now emits a ``DeprecationWarning``.
 - ``modelopt.torch.export.export_mcore_gpt_to_hf`` is deprecated and planned for removal in 0.51.0; it now emits a ``DeprecationWarning``. Where it supports the checkpoint, export with Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` instead, as ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` does (set up as in `examples/megatron_bridge/README.md <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge#pre-requisites>`_); the function's docstring lists what Megatron-Bridge doesn't export yet.
 - ``export_mcore_gpt_to_hf`` doesn't support Megatron-Bridge 0.8's hybrid Qwen3.5 models and now refuses them; export them with Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt``, which doesn't cover EAGLE modules.
 - ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` now warns when it falls back to the deprecated ``export_mcore_gpt_to_hf`` (e.g. for EAGLE modules or formats Megatron-Bridge can't pack), and its ``--modelopt_megatron_exporter`` flag is deprecated; both are planned for removal in 0.51.0.

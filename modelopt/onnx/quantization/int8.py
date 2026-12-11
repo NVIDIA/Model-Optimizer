@@ -51,8 +51,10 @@ from modelopt.onnx.quantization.qdq_graph import (
     classify_partition_nodes,
     filter_quantizable_kgen_heads,
     find_conv_to_layernorm_nodes,
+    find_residual_stream_tensors,
     get_concat_eliminated_tensors,
     remove_partial_input_qdq,
+    remove_residual_stream_qdq,
     remove_scalar_input_qdq,
 )
 from modelopt.onnx.quantization.qdq_utils import has_qdq_nodes, replace_scale_values
@@ -172,6 +174,11 @@ def quantize(
     if has_qdq_nodes(onnx_model):
         logger.info("Model already has QDQ nodes, skipping quantization")
         return onnx_model
+
+    # Safety runtime: found on the unquantized graph, applied after ORT quantization
+    residual_stream = (
+        find_residual_stream_tensors(graph) if kwargs.get("trt_runtime") == "safety" else set()
+    )
 
     enable_gemv_detection_for_trt = kwargs.get("enable_gemv_detection_for_trt", True)
     if enable_gemv_detection_for_trt and not (autotune or kwargs.get("target_dla", False)):
@@ -307,6 +314,8 @@ def quantize(
         graph = gs.import_onnx(onnx_model)
         remove_partial_input_qdq(graph, no_quantize_inputs)
         remove_scalar_input_qdq(graph, target_dla=kwargs.get("target_dla", False))
+        if residual_stream:
+            remove_residual_stream_qdq(graph, residual_stream)
         onnx_model = export_onnx(graph)
 
         if calibration_cache_path:

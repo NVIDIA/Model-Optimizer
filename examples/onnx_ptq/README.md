@@ -178,7 +178,7 @@ The [PETR example](./petr/) exports and quantizes the PETRv1 and PETRv2 ONNX bac
 
 ### INT8 quantization for DLA
 
-Use the boolean flag `--target_dla` (Python: `target_dla=True`) to export an INT8 Q/DQ model for DLA. It expands Q/DQ coverage while preserving scalar multiplication/division operands and padding fill values as constants.
+Use `--trt_runtime dla` (Python: `trt_runtime="dla"`) to export an INT8 Q/DQ model for DLA. It expands Q/DQ coverage while preserving scalar multiplication/division operands and padding fill values as constants.
 
 Choose the deployment route for your TensorRT version and platform package:
 
@@ -190,9 +190,36 @@ Choose the deployment route for your TensorRT version and platform package:
 
 The legacy route was validated with TensorRT 10.7; direct deployment used a pre-release 11.4.1.22 build. Earlier releases and other platform packages are not covered by those checks. These are deployment requirements, not a TensorRT version requirement for ModelOpt export.
 
-**Migration:** replace `--target_dla iq` or `--target_dla eq` with bare `--target_dla`, and Python string selectors with `target_dla=True`. The flag now uses the constant-preserving DLA placement rules for both deployment routes. Omitting the flag or using `target_dla=False` keeps the default GPU-oriented quantization; Python `None` and string selectors are not accepted.
+**Migration:** `--target_dla` (Python: `target_dla=True`) is a deprecated alias for `--trt_runtime dla`; replace `--target_dla iq` or `--target_dla eq` with `--trt_runtime dla`. The DLA runtime uses the constant-preserving DLA placement rules for both deployment routes. The default `--trt_runtime general` keeps the GPU-oriented quantization.
 
 See the [DLA deployment guide](https://nvidia.github.io/Model-Optimizer/guides/_onnx_quantization.html#deploy-on-dla) for export commands and deployment steps.
+
+### INT8 quantization for the TensorRT Safety runtime
+
+Use `--trt_runtime safety` (Python: `trt_runtime="safety"`) to export an INT8 Q/DQ model for the TensorRT Safety runtime (`kSAFETY` engine capability). Safety mode is INT8-only. It changes two things:
+
+- **Convs outside the Safety stride limit:** the Safety runtime accepts Conv strides of 1 to 8 only. A Conv with a larger stride whose kernel equals its stride, with no padding, such as the stride-16 ViT patch embedding, is rewritten into an equivalent Reshape → Transpose → Reshape → MatMul before calibration. Any other Conv with a stride above 8 is rejected with an error.
+- **Residual stream:** in transformer blocks, the LayerNorm and residual-Add inputs on the residual stream stay unquantized. On the Safety runtime, quantizing them costs accuracy without a speedup. Residual Adds that TensorRT fuses into a Conv, as in ResNets, keep their INT8 input.
+
+```bash
+python -m modelopt.onnx.quantization \
+    --onnx_path=vit_base_patch16_224.onnx \
+    --quantize_mode=int8 \
+    --trt_runtime=safety \
+    --calibration_data_path=calib.npy \
+    --output_path=vit_base_patch16_224.quant.onnx
+
+trtexec --onnx=vit_base_patch16_224.quant.onnx --safe --stronglyTyped --saveEngine=vit.safety.engine
+```
+
+Building and running Safety engines needs the TensorRT Safety runtime package (`libnvinfer_safe`, `trtexec_safe`). With TensorRT 10.16 on an RTX 6000 Ada GPU at batch size 1, the INT8 Safety engines ran faster than the FP16 Safety engines of the same models:
+
+| Model | Safety INT8 speedup over FP16 |
+| --- | --- |
+| `resnet50.tv_in1k` | 1.4× |
+| `vit_base_patch16_224` | 1.1× |
+
+Top-1 accuracy stayed within 1 point of FP16. The FP16 ViT baseline uses the same patch-embedding MatMul, since the stride-16 Conv does not build for the Safety runtime.
 
 ### Per node calibration of ONNX models
 
