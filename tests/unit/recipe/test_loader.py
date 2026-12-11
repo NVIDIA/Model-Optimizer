@@ -38,6 +38,7 @@ from modelopt.recipe.config import (
     ModelOptDFlashRecipe,
     ModelOptEagleRecipe,
     ModelOptPTQRecipe,
+    ModelOptSoloSpecRecipe,
     RecipeMetadataConfig,
     RecipeType,
 )
@@ -861,6 +862,7 @@ _MINIMAL_BODIES: dict[RecipeType, dict] = {
     RecipeType.SPECULATIVE_DFLASH: {},
     RecipeType.SPECULATIVE_MEDUSA: {},
     RecipeType.SPECULATIVE_EXTERNAL: {},
+    RecipeType.SPECULATIVE_SOLOSPEC: {},
 }
 
 
@@ -1065,6 +1067,34 @@ def test_load_recipe_dflash_missing_section_raises(tmp_path):
     bad.write_text("metadata:\n  recipe_type: speculative_dflash\n")
     with pytest.raises(ValueError, match="dflash"):
         load_recipe(bad)
+
+
+# ---------------------------------------------------------------------------
+# load_recipe — SoloSpec speculative decoding
+# ---------------------------------------------------------------------------
+
+
+def test_load_recipe_solospec_missing_section_raises(tmp_path):
+    bad = tmp_path / "bad.yml"
+    bad.write_text(
+        "# modelopt-schema: modelopt.recipe.config.ModelOptSoloSpecRecipe\n"
+        "metadata:\n  description: no solospec section\n"
+    )
+    with pytest.raises(ValueError, match="must contain 'solospec'"):
+        load_recipe(bad)
+
+
+@pytest.mark.parametrize(
+    ("body", "match"),
+    [
+        ({"data": {"offline_data_path": "dumps"}}, r"does not use data\.offline_data_path"),
+        ({"training": {"training_seq_len": 4096}}, r"does not use training\.training_seq_len"),
+    ],
+)
+def test_solospec_recipe_rejects_settings_it_cannot_honour(body, match):
+    """Fields only the draft-head recipes read would otherwise be ignored silently."""
+    with pytest.raises(ValidationError, match=match):
+        ModelOptSoloSpecRecipe.model_validate({"metadata": {"description": "d"}, **body})
 
 
 def test_load_recipe_eagle_with_training_sections(tmp_path):

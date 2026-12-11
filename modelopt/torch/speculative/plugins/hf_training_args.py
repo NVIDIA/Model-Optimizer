@@ -29,9 +29,9 @@ The module is pure Pydantic schema with no runtime dependencies on ``transformer
 
 from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-__all__ = ["DataArguments", "ModelArguments", "TrainingArguments"]
+__all__ = ["DataArguments", "ModelArguments", "SoloSpecDataArguments", "TrainingArguments"]
 
 
 class ModelArguments(BaseModel):
@@ -121,6 +121,28 @@ class DataArguments(BaseModel):
             raise ValueError(
                 "data.mode='streaming' requires data.streaming_server_url and "
                 "data.streaming_model_name"
+            )
+        return self
+
+
+class SoloSpecDataArguments(DataArguments):
+    """Arguments for SoloSpec's corpus of the verifier's own completions."""
+
+    # Completion tokens a record trains on at most; None trains on whole completions.
+    max_completion_tokens: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _reject_unused_fields(self) -> Self:
+        used = ("data_path", "mode", "chat_template", "sample_size")
+        unused = [
+            name
+            for name, field in DataArguments.model_fields.items()
+            if name not in used and getattr(self, name) != field.default
+        ]
+        if unused:
+            raise ValueError(
+                f"SoloSpec does not use data.{', data.'.join(unused)}: it trains with the base "
+                "model in the loop, on JSONL chat or pre-tokenized records."
             )
         return self
 

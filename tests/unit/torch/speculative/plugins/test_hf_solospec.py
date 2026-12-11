@@ -40,6 +40,7 @@ from transformers.models.nemotron_h import modeling_nemotron_h
 
 import modelopt.torch.opt as mto
 import modelopt.torch.speculative as mtsp
+from modelopt.recipe.loader import load_recipe
 from modelopt.torch.speculative.config import SoloSpecConfig
 from modelopt.torch.speculative.plugins import hf_solospec, solospec_draft
 from modelopt.torch.speculative.plugins.hf_solospec import metric_names, metrics_row
@@ -661,6 +662,22 @@ def test_solospec_mode_convert_export_and_restore(model, tmp_path):
                 get_tiny_hybrid_nemotron_h(), **{name: value}, solospec_init_adapter=str(tmp_path)
             )
         assert (replaced.solospec_lora_rank, replaced.solospec_lora_alpha) == (4, 8.0)
+
+
+@pytest.mark.parametrize(
+    ("recipe", "family", "tiny_config", "lora_layers"),
+    [
+        # LoRA layers on the authors' targets (lora_target_modules in each family's specs.py).
+        ("nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", "nemotron_h", {}, 12),
+    ],
+)
+def test_recipes_convert_a_model_of_their_family(recipe, family, tiny_config, lora_layers):
+    """A shipped recipe's solospec section, at rank 4, converts a tiny model of its family, with the
+    LoRA on the authors' targets."""
+    section = load_recipe(f"models/{recipe}/speculative_decoding/solospec").solospec.model_dump()
+    model = TINY_FAMILY_MODELS[family](**tiny_config)
+    mtsp.convert(model, [("solospec", {**section, **CONFIG})])
+    assert len(_lora_layers(model)) == lora_layers
 
 
 class _RemoteCodeNemotronH(NemotronHForCausalLM):

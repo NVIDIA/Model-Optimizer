@@ -25,7 +25,7 @@ Checks performed:
    ``quantizer_name`` keys (legacy dict format is rejected). PTQ recipes only.
 2. PTQ recipes must use ``quantize`` as the top-level key
    (not ``ptq_cfg`` or other variants).
-3. Each recipe (PTQ, EAGLE, DFlash, Medusa) is loaded via ``load_recipe()``
+3. Each recipe (PTQ, EAGLE, DFlash, Medusa, SoloSpec) is loaded via ``load_recipe()``
    to catch structural and Pydantic-validation errors (skipped if modelopt is
    not installed).
 """
@@ -47,7 +47,7 @@ _YAML_PARSE_ERROR = object()
 # literal set so the hook can run without importing modelopt (which is also why
 # _try_load_recipe gates on ImportError).
 _SUPPORTED_RECIPE_TYPES = frozenset(
-    {"ptq", "speculative_eagle", "speculative_dflash", "speculative_medusa"}
+    {"ptq", "speculative_eagle", "speculative_dflash", "speculative_medusa", "speculative_solospec"}
 )
 
 # A recipe usually declares its kind with a ``# modelopt-schema:`` comment naming its
