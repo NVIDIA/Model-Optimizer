@@ -260,6 +260,15 @@ def is_trainable(row):
     return has_response and (args.keep_length_limited or row["finish_reason"] != "length")
 
 
+def is_done(file_path, done_path):
+    """A shard is done once its marker holds the counts; an older or partly written one is redone."""
+    try:
+        with open(done_path) as done_file:
+            return os.path.exists(file_path) and "rows" in json.load(done_file)
+    except (OSError, ValueError):
+        return False
+
+
 # Support both HF Hub repo IDs and local file paths (.jsonl, .json, .parquet, etc.)
 if os.path.isfile(args.data):
     ext = os.path.splitext(args.data)[1].lower()
@@ -300,7 +309,7 @@ for shard_id in shard_ids:
         file_path = args.save + f"/shard_{shard_id}.jsonl"
         done_path = args.save + f"/shard_{shard_id}.done"
 
-    if os.path.exists(file_path) and os.path.exists(done_path):
+    if is_done(file_path, done_path):
         continue
 
     shard = dataset.shard(num_shards=args.num_shards, index=shard_id)

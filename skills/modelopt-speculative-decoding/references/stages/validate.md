@@ -35,8 +35,9 @@ A clean exit is not always a pass, and a failed task's own result says why:
   `rows` total match what the task was set to produce. `query.py` lowers the shard count for
   small datasets, so count from the output, not the arguments. Report the markers' `saved`,
   `no_response` and `length_limited` totals; over 10% `length_limited` fails (raise
-  `--max-tokens`). With `--thinking-switch template`, check that every saved row's
-  `chat_template_kwargs` holds the intended `enable_thinking`.
+  `--max-tokens` and rerun into a new `--save` directory). With
+  `--thinking-switch template`, check that every saved row's `chat_template_kwargs` holds
+  the intended `enable_thinking`.
 
 Check each task's expected output (*Success markers* in `../algorithms/<algorithm>.md`)
 on the filesystem, not in the log: a missing or empty artifact fails validation whatever

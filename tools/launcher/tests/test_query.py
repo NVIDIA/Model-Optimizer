@@ -195,6 +195,17 @@ def test_a_turn_the_server_rejects_is_not_saved(tmp_path, answered):
         assert [m["role"] for m in rows[0]["messages"]] == ["user", "assistant"]
 
 
+@pytest.mark.parametrize(("marker", "redone"), [("done\n", True), ('{"rows": 1}\n', False)])
+def test_a_shard_is_skipped_only_if_its_marker_has_the_counts(tmp_path, marker, redone):
+    """An older ``done`` marker, or one written only in part, does not mark its shard done."""
+    save = tmp_path / "out0"
+    save.mkdir()
+    (save / "shard_0.jsonl").write_text("")
+    (save / "shard_0.done").write_text(marker)
+    requests, _ = _query(tmp_path, 0)
+    assert bool(requests) == redone
+
+
 @pytest.mark.parametrize(
     ("args", "max_total_length"),
     [
