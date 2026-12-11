@@ -132,6 +132,21 @@ def test_load_onnx_model_keeps_pb_source(tmp_path, monkeypatch, override_shapes,
     assert source.graph.input[0].type.tensor_type.shape.dim[0].dim_param == "batch"
 
 
+@pytest.mark.parametrize("existing", ["model_static.onnx", "model_static.onnx_data"])
+def test_load_onnx_model_keeps_existing_files(tmp_path, monkeypatch, existing):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    path = _save_model(tmp_path)
+    (tmp_path / existing).write_bytes(b"user file")
+    intermediates = []
+
+    *_, loaded_path, _ = trt_utils.load_onnx_model(
+        str(path), override_shapes="x:2x4", intermediate_generated_files=intermediates
+    )
+
+    assert (tmp_path / existing).read_bytes() == b"user file"
+    assert intermediates == [loaded_path] == [str(tmp_path / "model_static_1.onnx")]
+
+
 def test_cpu_fallback_allows_simplified_layer_norm(tmp_path, unavailable_tensorrt):
     # ModelOpt registers default-domain SimplifiedLayerNormalization, which ORT runs on CPU.
     gamma = numpy_helper.from_array(np.ones((4,), dtype=np.float32), "gamma")
