@@ -20,11 +20,12 @@ The process is as follows:
   2. Load the quantized Megatron checkpoint (ModelOpt state + weights are restored automatically).
   3. Export the model to a HuggingFace (unified) checkpoint. Megatron-Bridge writes it at any
      TP / EP / PP when it provides ``AutoBridge.save_hf_pretrained_modelopt`` and can export every
-     enabled quantizer (e.g. the KV-cache ones only since Megatron-Bridge #7057). Otherwise, and for
-     what it doesn't cover (--export_extra_modules), ModelOpt's Megatron exporter writes it at
-     tensor_model_parallel_size=1: use --pp_size and/or --ep_size to shard a large model, except
-     GGML / IQ formats (TP=1 and PP=1). A VLM's language-model-only (QAD) checkpoint is loaded
-     over the HF weights, so its export carries the HF vision tower.
+     enabled quantizer (e.g. the KV-cache ones only since Megatron-Bridge #7057). Otherwise
+     ModelOpt's Megatron exporter writes it at tensor_model_parallel_size=1: use --pp_size and/or
+     --ep_size to shard a large model, except GGML / IQ formats (TP=1 and PP=1). A VLM's
+     language-model-only (QAD) checkpoint is loaded over the HF weights, so its export carries the
+     HF vision tower. --export_extra_modules writes the speculative-decoding (EAGLE-3) draft
+     instead of the model, at any parallelism.
 
 Example usage to export an FP8 checkpoint produced by quantize.py:
 
@@ -59,6 +60,7 @@ import argparse
 import json
 import re
 import warnings
+from contextlib import contextmanager
 from functools import partial
 from importlib import import_module
 from pathlib import Path
@@ -108,6 +110,13 @@ def is_safe_repo(*args, **kwargs):
     from megatron.bridge.models.hf_pretrained.utils import is_safe_repo as check
 
     return check(*args, **kwargs)
+
+
+def export_megatron_speculative_draft(*args, **kwargs):
+    # Imports Megatron, which metadata-only checks do not need.
+    from modelopt.torch.export import export_megatron_speculative_draft as export
+
+    return export(*args, **kwargs)
 
 
 def unwrap_model(model):
@@ -185,8 +194,8 @@ def get_args() -> argparse.Namespace:
         "--export_extra_modules",
         action="store_true",
         help=(
-            "Write the EAGLE draft module as a separate draft checkpoint instead of the model "
-            "(ModelOpt's Megatron exporter only, at --tp_size 1)."
+            "Write the speculative-decoding (EAGLE-3) draft module as a separate HF draft "
+            "checkpoint instead of the model; export the model in a run without this flag."
         ),
     )
     parser.add_argument(
@@ -205,7 +214,7 @@ def get_args() -> argparse.Namespace:
         default=1,
         help=(
             "Tensor parallel size. Megatron-Bridge's exports support any; ModelOpt's Megatron "
-            "exporter (e.g. --export_extra_modules) needs 1."
+            "exporter needs 1."
         ),
     )
     parser.add_argument("--pp_size", type=int, default=1, help="Pipeline parallel size")
@@ -318,8 +327,6 @@ def validate_export_request(
     if capabilities.get("main_model_only"):
         if not args.exclude_mtp:
             raise ValueError("The selected mapping requires explicit --exclude_mtp.")
-        if args.export_extra_modules:
-            raise ValueError("The selected mapping supports main-model export only.")
     if capabilities.get("unsharded_weights_only"):
         if args.tp_size != 1 or args.pp_size != 1:
             raise ValueError("The selected mapping requires --tp_size 1 --pp_size 1.")
@@ -449,11 +456,10 @@ def bridge_export_unsupported(
 
     Returns the reason (None if it can) and whether the checkpoint has GGML / IQ formats, which
     ModelOpt's Megatron exporter writes at TP=1 and PP=1 only. Megatron-Bridge's export needs
-    ``AutoBridge.save_hf_pretrained_modelopt`` and doesn't cover extra modules (EAGLE) or models
-    whose bridge it rejects (see :func:`bridge_rejected_by_quantized_export`), and packs fewer
-    weight formats (see :func:`unexportable_weight`), e.g. not a GGML / IQ weight whose TP shards
-    would split its blocks. Older Megatron-Bridge versions also reject some quantizers (e.g.
-    KV-cache ones).
+    ``AutoBridge.save_hf_pretrained_modelopt`` and doesn't cover models whose bridge it rejects
+    (see :func:`bridge_rejected_by_quantized_export`), and packs fewer weight formats (see
+    :func:`unexportable_weight`), e.g. not a GGML / IQ weight whose TP shards would split its
+    blocks. Older Megatron-Bridge versions also reject some quantizers (e.g. KV-cache ones).
     """
     try:
         from megatron.bridge.models.conversion.modelopt_utils import check_exportable_quantizers
@@ -487,8 +493,6 @@ def bridge_export_unsupported(
         return "--modelopt_megatron_exporter", ggml
     if no_writer:
         return "this Megatron-Bridge has no save_hf_pretrained_modelopt", ggml
-    if args.export_extra_modules:
-        return "--export_extra_modules", ggml
     # The same model bridge on every rank.
     if (rejected := bridge_rejected_by_quantized_export(bridge)) is not None:
         return f"Megatron-Bridge's quantized export rejects {rejected}", ggml
@@ -507,7 +511,7 @@ def use_bridge_export(bridge, model: list, args: argparse.Namespace) -> bool:
     """Whether Megatron-Bridge writes the unified export, else ModelOpt's Megatron exporter.
 
     Decided alike on every rank, which all raise if the exporter it falls to can't run at this
-    parallelism (also when --modelopt_megatron_exporter or --export_extra_modules selects it).
+    parallelism (also when --modelopt_megatron_exporter selects it).
     """
     unsupported, ggml = bridge_export_unsupported(bridge, model, args)
     if unsupported is None:
@@ -565,14 +569,27 @@ def load_quantized_checkpoint(bridge, model: list, args: argparse.Namespace) -> 
     checkpoint_path, language_model_only = resolve_modelopt_megatron_checkpoint(
         model, args.megatron_path
     )
-    # The vLLM fake-quant export loaded the HF weights already, and ModelOpt's exporter, when
-    # selected up front, copies the vision tower from the HF source itself.
+    # The vLLM fake-quant export loaded the HF weights already, ModelOpt's exporter, when selected
+    # up front, copies the vision tower from the HF source itself, and a draft export needs none.
     if language_model_only and not (
         args.vllm_fakequant_export or args.modelopt_megatron_exporter or args.export_extra_modules
     ):
         bridge.load_hf_weights(model, args.local_checkpoint_path)
     print_rank_0(f"Loading quantized Megatron checkpoint from {checkpoint_path}...")
     load_modelopt_megatron_checkpoint(model, checkpoint_path)
+
+
+@contextmanager
+def without_eagle_draft(model: list):
+    """Detach any EAGLE draft, which the main-model exporters have no mapping for."""
+    chunks = [unwrap_model(chunk) for chunk in model]
+    drafts = [chunk._modules.pop("eagle_module", None) for chunk in chunks]
+    try:
+        yield
+    finally:
+        for chunk, draft in zip(chunks, drafts):
+            if draft is not None:
+                chunk._modules["eagle_module"] = draft
 
 
 def export_bridge_hf(bridge, model: list, args: argparse.Namespace) -> None:
@@ -592,20 +609,6 @@ def export_bridge_hf(bridge, model: list, args: argparse.Namespace) -> None:
 
 def export_unified_hf(unwrapped_model, args: argparse.Namespace, trust_remote_code: bool) -> None:
     """Export the quantized model to a unified HF checkpoint with ModelOpt's Megatron exporter."""
-    # Extra modules (Medusa / EAGLE / MTP) only exist on the last pipeline stage. Use an all-reduce
-    # MAX over all ranks (rather than a broadcast from a hard-coded source rank) so the decision is
-    # correct regardless of pipeline placement / global rank ordering.
-    has_extra_modules = hasattr(unwrapped_model, "eagle_module") or hasattr(
-        unwrapped_model, "medusa_heads"
-    )
-    if torch.distributed.is_initialized():
-        flag = torch.tensor(
-            [int(has_extra_modules)], dtype=torch.int, device=torch.cuda.current_device()
-        )
-        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
-        has_extra_modules = bool(flag.item())
-    export_extra_modules = has_extra_modules and args.export_extra_modules
-
     print_rank_0(
         f"Exporting to HuggingFace (unified) checkpoint at {args.export_unified_hf_path}..."
     )
@@ -619,7 +622,6 @@ def export_unified_hf(unwrapped_model, args: argparse.Namespace, trust_remote_co
         _native_exporter().export_mcore_gpt_to_hf(
             unwrapped_model,
             args.local_checkpoint_path,
-            export_extra_modules=export_extra_modules,
             dtype=torch.bfloat16,
             export_dir=args.export_unified_hf_path,
             trust_remote_code=trust_remote_code,
@@ -639,9 +641,14 @@ def main(args: argparse.Namespace):
             "--vllm_fakequant_export uses Megatron-Bridge and cannot be combined with "
             "--modelopt_megatron_exporter."
         )
-    if args.vllm_fakequant_export and args.export_extra_modules:
-        raise ValueError("--export_extra_modules is not supported with --vllm_fakequant_export.")
-    native_requested = args.modelopt_megatron_exporter or args.export_extra_modules
+    if args.export_extra_modules and (
+        args.vllm_fakequant_export or args.modelopt_megatron_exporter
+    ):
+        raise ValueError(
+            "--export_extra_modules exports only the draft, which neither "
+            "--vllm_fakequant_export nor --modelopt_megatron_exporter applies to."
+        )
+    native_requested = args.modelopt_megatron_exporter
     preflight_export(args, native=native_requested)
     trust_remote_code = is_safe_repo(
         trust_remote_code=args.trust_remote_code, hf_path=args.local_checkpoint_path
@@ -687,12 +694,19 @@ def main(args: argparse.Namespace):
     if args.vllm_fakequant_export:
         print_rank_0(f"Exporting vLLM fake-quant checkpoint to {args.export_unified_hf_path}...")
         export_vllm_fakequant(bridge, model, args.export_unified_hf_path)
-    elif use_bridge_export(bridge, model, args):
-        export_bridge_hf(bridge, model, args)
+    elif args.export_extra_modules:
+        print_rank_0(
+            f"Exporting the speculative-decoding draft to {args.export_unified_hf_path}..."
+        )
+        export_megatron_speculative_draft(unwrapped_model, args.export_unified_hf_path)
     else:
-        if not native_requested:
-            preflight_export(args, native=True)
-        export_unified_hf(unwrapped_model, args, trust_remote_code)
+        with without_eagle_draft(model):
+            if use_bridge_export(bridge, model, args):
+                export_bridge_hf(bridge, model, args)
+            else:
+                if not native_requested:
+                    preflight_export(args, native=True)
+                export_unified_hf(unwrapped_model, args, trust_remote_code)
     args.checkpoint_exported = True
     print_rank_0(f"Exported HuggingFace checkpoint to {args.export_unified_hf_path}")
 

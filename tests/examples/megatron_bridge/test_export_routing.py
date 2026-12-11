@@ -188,18 +188,14 @@ def _hybrid_qwen3_5(source, export_dir, rank, size):
     bridge.hf_pretrained = SimpleNamespace(
         config=SimpleNamespace(architectures=["Qwen3_5MoeForConditionalGeneration"])
     )
-    forced = {"modelopt_megatron_exporter": True}
-    for overrides, refusal in [
-        (forced, "drop --modelopt_megatron_exporter"),
-        ({**forced, "export_extra_modules": True}, r"Neither .*\(--export_extra_modules\)"),
-    ]:
-        # Raised before the --tp_size 1 error, which a rerun at TP=1 would only get past to this.
-        # Megatron-Bridge's own preflight passes.
-        with (
-            patch.object(modelopt_utils, "check_exportable_quantizers"),
-            pytest.raises(NotImplementedError, match=refusal),
-        ):
-            _export_script().use_bridge_export(bridge, [model], _args(tp_size=2, **overrides))
+    # Raised before the --tp_size 1 error, which a rerun at TP=1 would only get past to this.
+    # Megatron-Bridge's own preflight passes.
+    with (
+        patch.object(modelopt_utils, "check_exportable_quantizers"),
+        pytest.raises(NotImplementedError, match="drop --modelopt_megatron_exporter"),
+    ):
+        args = _args(tp_size=2, modelopt_megatron_exporter=True)
+        _export_script().use_bridge_export(bridge, [model], args)
 
 
 def test_a_hybrid_model_without_hybrid_rules_is_refused(tmp_path):
@@ -599,7 +595,9 @@ def test_main_routes_fake_export_through_dtype_preserving_bridge(tmp_path, case)
     assert not (Path(saved[0]) / "hf_quant_config.json").exists()
 
 
-@pytest.mark.parametrize("route", ["bridge", "native-fallback", "invalid-native-fallback"])
+@pytest.mark.parametrize(
+    "route", ["bridge", "draft-only", "native-fallback", "invalid-native-fallback"]
+)
 def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_policy, route):
     export = _export_script()
     source_config = {
@@ -614,15 +612,21 @@ def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_polic
         source_config=source_config,
         tp_size=1 if route == "native-fallback" else 2,
         pp_size=1 if route == "native-fallback" else 2,
-        no_moe_grouped_gemm=not bridge_route,
+        no_moe_grouped_gemm=route != "bridge",
+        export_extra_modules=route == "draft-only",
     )
     bridge = _Bridge()
     bridge.hf_pretrained.config = SimpleNamespace(**source_config)
     model = torch.nn.Sequential(_int8_weight_only_linear())
     model.config = SimpleNamespace(num_layers=86)
+    draft = model.eagle_module = torch.nn.Linear(2, 2)
+    exported = []
 
     def packed_save(chunks, destination, *, source_path):
         assert chunks == [model]
+        # The base exporters have no mapping for the draft.
+        assert not hasattr(model, "eagle_module")
+        exported.append("base")
         assert destination == args.export_unified_hf_path
         assert source_path == args.local_checkpoint_path
         assert bridge.hf_pretrained.config.num_nextn_predict_layers == 0
@@ -642,10 +646,15 @@ def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_polic
         ) as build,
         patch.object(export, "unwrap_model", side_effect=lambda chunk: chunk),
         patch.object(export, "load_quantized_checkpoint"),
-        patch.object(export, "use_bridge_export", return_value=bridge_route),
+        patch.object(export, "use_bridge_export", return_value=bridge_route) as choose,
         patch.object(bridge, "save_hf_pretrained_modelopt", side_effect=packed_save) as packed,
         patch.object(export, "export_unified_hf") as native,
         patch.object(export, "copy_non_model_files"),
+        patch.object(
+            export,
+            "export_megatron_speculative_draft",
+            side_effect=lambda *args, **kwargs: exported.append((args, kwargs)),
+        ),
     ):
         if route == "invalid-native-fallback":
             with pytest.raises(ValueError, match="native writer"):
@@ -657,6 +666,11 @@ def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_polic
     assert packed.call_count == int(bridge_route)
     assert native.call_count == int(route == "native-fallback")
     assert args.checkpoint_exported == (route != "invalid-native-fallback")
+    assert model.eagle_module is draft
+    # The draft alone, at any parallelism.
+    assert choose.call_count == int(route != "draft-only")
+    if route == "draft-only":
+        assert exported == [((model, args.export_unified_hf_path), {})]
     assert json.loads((tmp_path / "source" / "config.json").read_text()) == source_config
 
 
