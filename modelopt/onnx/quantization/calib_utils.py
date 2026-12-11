@@ -58,7 +58,11 @@ class CalibrationDataProvider(CalibrationDataReader):
         logger.info("Setting up CalibrationDataProvider for calibration")
         # Tensor data is not required to generate the calibration data
         # So even if the model has external data, we don't need to load them here
-        onnx_model = onnx.load(onnx_path) if isinstance(onnx_path, str) else onnx_path
+        onnx_model = (
+            onnx.load(onnx_path, load_external_data=False)
+            if isinstance(onnx_path, str)
+            else onnx_path
+        )
         input_names = get_input_names(onnx_model)
         input_shapes = {} if calibration_shapes is None else parse_shapes_spec(calibration_shapes)
         inferred_input_shapes = get_input_shapes(onnx_model)
@@ -128,7 +132,7 @@ class RandomDataProvider(CalibrationDataReader):
             )
             # Tensor data is not required to generate the calibration data
             # So even if the model has external data, we don't need to load them here
-            onnx_model = onnx.load(onnx_path)
+            onnx_model = onnx.load(onnx_path, load_external_data=False)
         self.calibration_data_list: list[dict[str, np.ndarray]] = [
             gen_random_inputs(onnx_model, calibration_shapes)
         ]
