@@ -473,25 +473,13 @@ Weight-only formats leave no quantizer enabled after folding, so no sidecars are
 written and stock `vllm serve` loads the floating-point HF checkpoint. A matching
 reference keeps BF16, FP32 and integer tensors in their respective formats.
 
-When available, ModelOpt calls
-`AutoBridge.save_hf_pretrained(..., preserve_parameter_dtype=True)` to preserve
-the folded weights and each tensor's BF16, FP32 or integer dtype without
-re-encoding them into the HF reference's original format. Bridge writes matching
-floating-point metadata directly; no temporary reference directory is created.
+Encoded HF references require the dtype-preserving API in
+[Megatron-LM #10249](https://github.com/NVIDIA/Megatron-LM/pull/10249) and support
+for the model and source format. Use the
+[consolidated Bridge environment](https://github.com/NVIDIA/Megatron-LM/tree/main/examples/bridge#environment)
+with the `bridge` extra for export, separate from the standalone training
+environment. Older Bridge versions require a matching floating-point reference.
 
-Encoded references require consolidated Bridge with the API proposed in
-[Megatron-LM #10249](https://github.com/NVIDIA/Megatron-LM/pull/10249), plus
-conversion support for the model and source format. Use its
-[conversion environment](https://github.com/NVIDIA/Megatron-LM/tree/main/examples/bridge#environment)
-with the `bridge` extra, keeping it separate from the standalone Bridge environment
-used by the training examples above.
-
-The exporter selects `AutoBridge.get_model_config()` / `get_model()` when available
-and restores the native checkpoint's ModelOpt state and checked tensor layout
-before its weights. This migrates the export path only; it does not reconstruct
-optimizer state or resume training. Older standalone Bridge versions retain the
-floating-reference export path; encoded inputs are rejected before model loading
-when the dtype-preserving API is absent.
 This evaluation path does not call the deprecated native writer, which remains
 available only as a packed-export fallback.
 `--modelopt_megatron_exporter` selects the packed compatibility writer and cannot
