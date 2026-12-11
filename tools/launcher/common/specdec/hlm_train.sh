@@ -32,6 +32,8 @@ SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 source ${SCRIPT_DIR}/../service_utils.sh
 trap 'error_handler $0 $LINENO' ERR
 trap 'exit_handler' EXIT
+# Stop at the first failed stage, so export never packages a stale router.
+set -e
 
 : "${HF_MODEL_CKPT:?HF_MODEL_CKPT is not set}"
 : "${DATA_DIR:?DATA_DIR is not set}"

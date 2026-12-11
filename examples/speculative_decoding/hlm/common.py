@@ -26,8 +26,8 @@ import torch
 from safetensors import safe_open
 
 
-def load_lm_head_weight(model_dir: str | Path, key: str = "lm_head.weight") -> torch.Tensor:
-    """Read one tensor from a safetensors checkpoint without loading the rest."""
+def load_tensor(model_dir: str | Path, key: str = "lm_head.weight") -> torch.Tensor:
+    """Read one tensor from a single-file or sharded safetensors checkpoint."""
     model_dir = Path(model_dir)
     index = model_dir / "model.safetensors.index.json"
     if index.exists():

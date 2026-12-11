@@ -27,7 +27,7 @@ import random
 from pathlib import Path
 
 import torch
-from common import load_lm_head_weight, shard_paths
+from common import load_tensor, shard_paths
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
@@ -35,17 +35,27 @@ from modelopt.torch.speculative.hlm import HierarchicalRouter, hierarchical_dist
 
 
 def batches(paths, batch_rows, device, seed):
-    """Yield shuffled row batches, one shard in memory at a time."""
+    """Yield shuffled row batches, one shard in memory at a time.
+
+    Rows left over at the end of a shard carry into the next, so every full
+    batch of the epoch is used however small the shards are.
+    """
     rng = random.Random(seed)
     paths = list(paths)
     rng.shuffle(paths)
+    carry = None
     for path in paths:
         rows = load_file(path)["hidden_states"]
         order = torch.randperm(
             rows.shape[0], generator=torch.Generator().manual_seed(rng.getrandbits(63))
         )
-        for start in range(0, rows.shape[0] - batch_rows + 1, batch_rows):
-            yield rows[order[start : start + batch_rows]].to(device, non_blocking=True)
+        rows = rows[order]
+        if carry is not None:
+            rows = torch.cat([carry, rows])
+        end = rows.shape[0] - rows.shape[0] % batch_rows
+        for start in range(0, end, batch_rows):
+            yield rows[start : start + batch_rows].to(device, non_blocking=True)
+        carry = rows[end:]
 
 
 def num_rows(path):
@@ -98,7 +108,7 @@ def main():
         else tuple(max(1, args.num_clusters // d) for d in (256, 128, 64))
     )
 
-    lm_head = load_lm_head_weight(args.model, args.lm_head_key).to(device, torch.float32)
+    lm_head = load_tensor(args.model, args.lm_head_key).to(device, torch.float32)
     router = HierarchicalRouter(
         torch.load(args.token_ordering, weights_only=True), args.num_clusters, lm_head.shape[1]
     )
@@ -113,6 +123,8 @@ def main():
     train_paths = paths[args.val_shards :]
     train_rows = sum(num_rows(p) for p in train_paths)
     total_steps = args.epochs * (train_rows // args.batch_rows)
+    if total_steps == 0:
+        raise ValueError(f"{train_rows} train rows fill no batch of {args.batch_rows}")
     print(f"{train_rows} train rows in {len(train_paths)} shards, {val_rows.shape[0]} val rows")
     print(f"{total_steps} steps of {args.batch_rows} rows, top-K diagnostics {top_ks}")
 

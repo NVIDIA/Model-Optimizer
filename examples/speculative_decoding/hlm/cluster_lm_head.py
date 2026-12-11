@@ -23,7 +23,7 @@ import json
 from pathlib import Path
 
 import torch
-from common import load_lm_head_weight
+from common import load_tensor
 
 from modelopt.torch.speculative.hlm import balanced_spherical_kmeans
 
@@ -40,7 +40,7 @@ def main():
     parser.add_argument("--output", required=True, help="Path for token_ordering.pt.")
     args = parser.parse_args()
 
-    weight = load_lm_head_weight(args.model, args.lm_head_key)
+    weight = load_tensor(args.model, args.lm_head_key)
     print(f"LM head {tuple(weight.shape)} from {args.model}")
     token_ordering, history = balanced_spherical_kmeans(
         weight,
