@@ -2213,8 +2213,9 @@ def parallel_load_and_prepare_fsdp2(
             _onfly_decompress.check_compressed_sidecars(resolved_path, compressed_names)
         else:
             tensor_files = checkpoint_tensor_files(resolved_path)
+        # Remote model constructors can change their config. Keep the prepared config for rebuilds.
         model = build_meta_causal_lm(
-            resolved_path, trust_remote_code, attn_implementation, hf_config
+            resolved_path, trust_remote_code, attn_implementation, copy.deepcopy(hf_config)
         )
         decoder_layers = LayerActivationCollector.get_decoder_layers(model)
         if decoder_layers is None:
@@ -2226,6 +2227,8 @@ def parallel_load_and_prepare_fsdp2(
         conversions = hf_modeling_utils.get_model_conversion_mapping(
             model, key_mapping=legacy or None
         )
+        # Rebuilds reuse these converters and do not need the load-only decompression marker.
+        _onfly_decompress.clear_decompression_mark(hf_config)
         layer_sources, non_layer_sources, unplaced, used = _fsdp2_source_groups(
             model,
             tensor_files,
@@ -2263,7 +2266,7 @@ def parallel_load_and_prepare_fsdp2(
                 resolved_path,
                 trust_remote_code,
                 attn_implementation,
-                copy.deepcopy(template.config),
+                copy.deepcopy(hf_config),
             )
 
     decoder_prefixes = tuple(layer_prefixes)
@@ -2328,7 +2331,7 @@ def parallel_load_and_prepare_fsdp2(
                     resolved_path,
                     trust_remote_code,
                     attn_implementation,
-                    copy.deepcopy(model.config),
+                    copy.deepcopy(hf_config),
                 )
             non_layer = _read_fsdp2_weights(
                 root_template,

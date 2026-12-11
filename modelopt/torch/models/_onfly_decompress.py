@@ -316,6 +316,13 @@ def stored_names(hf_config) -> tuple[str, ...]:
     raise ValueError("The config is not marked for on-the-fly decompression: install it first.")
 
 
+def clear_decompression_mark(hf_config) -> None:
+    """Remove the load-only marker from the root and nested configs."""
+    for config in config_levels(hf_config):
+        if hasattr(config, _MARK):
+            delattr(config, _MARK)
+
+
 def clear_quantization_config(hf_config) -> None:
     """Leave the expert converters as the only decompressor for this load."""
     levels = config_levels(hf_config)
@@ -456,9 +463,7 @@ def install_onfly_decompress(hf_config):
             )
         # from_pretrained loads from a copy of the marked config; the mark must not reach the config
         # a later save writes, at any level. Cleared once the experts' converters are rewritten.
-        for c in config_levels(config):
-            if hasattr(c, _MARK):
-                delattr(c, _MARK)
+        clear_decompression_mark(config)
         return out
 
     setattr(patched, "_onfly_compression", compression)

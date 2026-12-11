@@ -53,6 +53,7 @@ from transformers import (
     DeepseekV3Config,
     LlamaConfig,
     MixtralConfig,
+    MixtralForCausalLM,
     PretrainedConfig,
 )
 from transformers.conversion_mapping import get_checkpoint_conversion_mapping
@@ -1001,15 +1002,14 @@ _FORMATS = {
 }
 
 
-def _compressed_mixtral(path, fmt, sharded=False, num_hidden_layers=1):
-    """Save a tiny Mixtral whose experts ``fmt`` compresses; return its config and dense experts.
+def _tiny_mixtral_checkpoint(path, fmt, sharded=False, num_hidden_layers=1):
+    """Save a tiny Mixtral, optionally compress its experts, and return its config and dense experts.
 
     Mixtral's checkpoint names its experts ``w1``/``w3``/``w2``, which the model fuses and the export
     names back: names a save gets wrong would show. Each expert has a scale of its own, so experts
     paired with another's scales would show too. ``sharded`` stores the experts' packed weights and
     their scales in two shards in opposite expert order.
     """
-    weights, values, scale = _FORMATS[fmt]
     config = MixtralConfig(
         vocab_size=64,
         hidden_size=64,
@@ -1022,6 +1022,10 @@ def _compressed_mixtral(path, fmt, sharded=False, num_hidden_layers=1):
         tie_word_embeddings=False,
     )
     AutoModelForCausalLM.from_config(config).to(torch.bfloat16).save_pretrained(path)
+    if fmt is None:
+        return config, {}
+
+    weights, values, scale = _FORMATS[fmt]
     quantization_config = {
         "quant_method": "compressed-tensors",
         "format": fmt,
@@ -1065,7 +1069,7 @@ def _compressed_mixtral(path, fmt, sharded=False, num_hidden_layers=1):
     return AutoConfig.from_pretrained(path), dense
 
 
-def _compare_compressed_fsdp2_job(rank, size, path):
+def _compare_fsdp2_rebuild_job(rank, size, path):
     with pytest.MonkeyPatch.context() as patch:
         patch.setitem(
             specs._SPECS,
@@ -1076,15 +1080,28 @@ def _compare_compressed_fsdp2_job(rank, size, path):
         patch.setattr(mu, "get_model_conversion_mapping", mu.get_model_conversion_mapping)
         patch.setattr(onfly, "_LOAD", {"decompressing": False})
         config = AutoConfig.from_pretrained(path)
-        model = parallel_load_and_prepare_fsdp2(
-            path, torch.device("cpu"), rank, size, hf_config=config
-        )
+        init = MixtralForCausalLM.__init__
+
+        def init_with_config_mutation(self, config):
+            init(self, config)
+            # Like Kimi-K3 remote code, force FA2 after Transformers validates the config.
+            self.config._attn_implementation = "flash_attention_2"
+
+        with pytest.MonkeyPatch.context() as constructor:
+            constructor.setattr(MixtralForCausalLM, "_supports_flash_attn", False, raising=False)
+            constructor.setattr(MixtralForCausalLM, "__init__", init_with_config_mutation)
+            model = parallel_load_and_prepare_fsdp2(
+                path, torch.device("cpu"), rank, size, hf_config=config
+            )
         assert not onfly.is_marked(model.config)
         assert getattr(model.config, "quantization_config", None) is None
 
-        onfly.install_onfly_decompress(config)
-        onfly.clear_quantization_config(config)
+        if getattr(config, "quantization_config", None) is not None:
+            onfly.install_onfly_decompress(config)
+            onfly.clear_quantization_config(config)
         reference = AutoModelForCausalLM.from_pretrained(path, config=config, dtype=torch.bfloat16)
+        # The stand-in only changes construction. Compare both loaded models with CPU attention.
+        model.config._attn_implementation = reference.config._attn_implementation
         for name, param in model.named_parameters():
             torch.testing.assert_close(
                 param.full_tensor() if hasattr(param, "full_tensor") else param,
@@ -1103,11 +1120,13 @@ def _compare_compressed_fsdp2_job(rank, size, path):
         )
 
 
-@pytest.mark.parametrize("fmt", sorted(_FORMATS))
-def test_compressed_fsdp2_matches_transformers(tmp_path, cpu_dist_workers, fmt):
-    pytest.importorskip("compressed_tensors", minversion="0.16")
-    _compressed_mixtral(tmp_path, fmt, sharded=True, num_hidden_layers=3)
-    cpu_dist_workers.run(_compare_compressed_fsdp2_job, path=str(tmp_path))
+@pytest.mark.parametrize("fmt", [None, *sorted(_FORMATS)], ids=["bf16", *sorted(_FORMATS)])
+def test_fsdp2_rebuilds_with_a_config_mutating_constructor(tmp_path, cpu_dist_workers, fmt):
+    if fmt is not None:
+        pytest.importorskip("compressed_tensors", minversion="0.16")
+    # Three layers on two ranks force the packed load to rebuild before reading weights.
+    _tiny_mixtral_checkpoint(tmp_path, fmt, sharded=fmt is not None, num_hidden_layers=3)
+    cpu_dist_workers.run(_compare_fsdp2_rebuild_job, path=str(tmp_path))
 
 
 @pytest.mark.usefixtures("restore_loader_hooks")
@@ -1127,7 +1146,7 @@ def test_a_compressed_checkpoint_loads_exactly_and_saves_under_its_own_names(
         minversion="0.16",
         reason="needs compressed-tensors (CI's unit session installs it)",
     )
-    config, dense = _compressed_mixtral(tmp_path, fmt, sharded)
+    config, dense = _tiny_mixtral_checkpoint(tmp_path, fmt, sharded)
     onfly.install_onfly_decompress(config)
     del config.quantization_config  # as the expert-parallel load does: no quantizer competes
 
