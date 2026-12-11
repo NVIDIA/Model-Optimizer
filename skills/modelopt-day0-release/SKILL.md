@@ -122,7 +122,8 @@ which deploys the source model itself. Gate every run with `gate_run.py`.
 Before submitting either side, record per-task run counts, uncertainty method,
 and stopping rule. For retry-level Welch, plan at least two fresh independent
 full-benchmark runs per side (SciCode: at least eight), increasing these fixed
-counts up front if more precision is needed. One AA-suite invocation does not
+counts up front if more precision is needed: check that the planned counts can
+resolve the margin at the expected run-to-run spread. One AA-suite invocation does not
 supply multiple full runs for GPQA or IFBench: in-run repeats are not independent
 retry scores. A task-specific method using repeat/trial data instead must justify
 its observation unit and dependence assumptions.
@@ -223,6 +224,8 @@ decision (external sanity failures and implausible scores take precedence):
 - **INDETERMINATE** — otherwise, any task's target assessment is unresolved or
   unavailable (including insufficient valid runs). Stop with `do-not-publish`;
   report the missing evidence rather than accepting the point-estimate verdict.
+  Decide this only after every requested task has been evaluated: an unresolved
+  task does not stop the others.
 - **ANOMALOUS** — external baseline sanity failed, or scores are otherwise
   implausible (e.g. baseline lower than candidate by a large margin, or a task
   score is outside its valid range) → correct the baseline or surface it.
