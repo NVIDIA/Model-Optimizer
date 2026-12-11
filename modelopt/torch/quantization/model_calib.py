@@ -1203,6 +1203,32 @@ def _refuse_packed_fused_expert_weights(name, module, method, updates):
             )
 
 
+def refuse_packed_dense_weights(model: nn.Module, method: str | None, kwargs: dict) -> None:
+    """Refuse calibrating a weight kept as the checkpoint stores it by any method but max.
+
+    Native FP8 and compressed-tensors linears keep their weight so (``weight_is_packed()``) and
+    decompress it for the forward only. Every other method reads or updates weights outside the
+    forward, so it would read the stored values or lose its update.
+    """
+    if method == "nvfp4_act_headroom":  # its weight scales take an algorithm of their own
+        weights = kwargs.get("weight_scale_algorithm") or "max"
+        method = weights.get("method", "max") if isinstance(weights, dict) else weights
+    if method in (None, "max"):
+        return
+    for name, module in model.named_modules():
+        weight_is_packed = getattr(module, "weight_is_packed", None)
+        if (
+            weight_is_packed is not None
+            and weight_is_packed()
+            and module.weight_quantizer.is_enabled
+        ):
+            raise ValueError(
+                f"{method} calibration reads or updates {name}.weight outside the forward, but it "
+                "is kept as the checkpoint stores it and decompressed only for the forward. Load "
+                "the checkpoint decompressed, or call unpack_weight() on the module first."
+            )
+
+
 def _expert_slices(offs: torch.Tensor, num_experts: int, rows: int):
     """``(expert, start, end)`` for the rows of each expert in a batch sorted by expert.
 

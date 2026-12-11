@@ -601,6 +601,28 @@ def get_original_hf_quant_method(config) -> str | None:
     return None
 
 
+# The checkpoint formats get_model loads as stored or, with keep_compressed=False, decompressed.
+COMPRESSED_FORMATS = frozenset({"mxfp4", "fp8", "compressed-tensors"})
+
+
+def _decompressing_load_kwargs(hf_config) -> dict[str, Any]:
+    """The ``from_pretrained`` kwargs that decompress an FP8 or compressed-tensors checkpoint.
+
+    Without them transformers loads either as stored (``FP8Linear`` and ``FP8Experts``,
+    ``CompressedLinear``), for quantization to decompress on use. MXFP4 has a load of its own.
+    """
+    method = get_original_hf_quant_method(hf_config)
+    if method == "fp8":
+        from transformers import FineGrainedFP8Config
+
+        return {"quantization_config": FineGrainedFP8Config(dequantize=True)}
+    if method == "compressed-tensors":
+        from transformers import CompressedTensorsConfig
+
+        return {"quantization_config": CompressedTensorsConfig(run_compressed=False)}
+    return {}
+
+
 def _resolve_init_config(hf_config, auto_model_module, ckpt_path, config_kwargs):
     """Re-derive a built-in config when a remote-code config is used with a built-in model
     class, so it matches the model definition's version; fall back to hf_config otherwise.
@@ -715,11 +737,9 @@ def get_model(
     except Exception as e:
         print(f"Error: Could not load config from {ckpt_path}: {e}")
         raise RuntimeError(f"Failed to load model configuration from {ckpt_path}") from e
-    if keep_compressed and get_original_hf_quant_method(hf_config) != "mxfp4":
-        raise ValueError(
-            f"keep_compressed keeps the experts of an MXFP4 checkpoint packed, and {ckpt_path} "
-            "is not one."
-        )
+    # Unless kept as stored, the weights of any of COMPRESSED_FORMATS load decompressed: MXFP4's by
+    # its own load below, the others' by these.
+    decompressing = {} if keep_compressed else _decompressing_load_kwargs(hf_config)
     ptq = get_ptq_spec(hf_model_type(hf_config))
     if ptq.no_auto_device_map is not None:
         print(f"Loading without an automatic device map: {ptq.no_auto_device_map}.")
@@ -801,6 +821,7 @@ def get_model(
             **routing,
             device_map=device_map,
             **model_kwargs,
+            **decompressing,
         )
     elif has_pack_quantized_config(hf_config):
         from modelopt.torch.quantization.plugins.huggingface import patch_compressed_linear_loading
@@ -815,6 +836,7 @@ def get_model(
                 trust_remote_code=trust_remote_code,
                 dtype="auto",
                 **experts_kwargs,
+                **decompressing,
             )
     elif get_original_hf_quant_method(hf_config) == "mxfp4":
         # Native MXFP4 checkpoints (e.g. openai/gpt-oss-*) must be dequantized to
@@ -951,9 +973,10 @@ def get_model(
             **routing,
             device_map=device_map,
             **model_kwargs2,
+            **decompressing,
         )
     model.eval()
-    if has_pack_quantized_config(hf_config):
+    if has_pack_quantized_config(hf_config) and keep_compressed:
         _unpack_compressed_linear_weights(model, ckpt_path)
 
     # If device_map was disabled (None), manually move model to target device

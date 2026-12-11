@@ -1433,6 +1433,17 @@ class _QuantCompressedLinear(QuantModule):
         self.input_quantizer = TensorQuantizer()
         self.weight_quantizer = TensorQuantizer()
 
+    def weight_is_packed(self) -> bool:
+        """Whether the weight is still stored packed, decompressed only for the forward."""
+        from compressed_tensors.quantization import QuantizationStatus
+
+        packed = getattr(self, "weight_packed", None)
+        return (
+            self.quantization_status == QuantizationStatus.COMPRESSED
+            and isinstance(packed, torch.Tensor)
+            and packed.dtype == torch.int32
+        )
+
     def _build_compressed_data(self):
         """Build compressed_data dict and quantization_args from module attributes.
 
@@ -1544,15 +1555,20 @@ class _QuantFP8Linear(QuantModule):
             scale_inv = self.weight_scale_inv.contiguous()
         return weight, scale_inv
 
+    def weight_is_packed(self) -> bool:
+        """Whether the weight is still the checkpoint's FP8, dequantized only for the forward."""
+        return self.weight.element_size() == 1
+
     def _dequantize_weight(self, dtype: torch.dtype) -> Tensor:
+        # In fp32 and then cast, as transformers' dequantizing load computes it.
         weight, scale_inv = self._get_weight_and_scale_inv()
         if self.block_size is None:
-            return weight.to(dtype) * scale_inv.to(dtype)
+            return (weight.float() * scale_inv.float()).to(dtype)
         assert weight_dequant is not None, "Triton is not available"
         return weight_dequant(weight, scale_inv, self.block_size, dtype=dtype)
 
     def forward(self, input: Tensor) -> Tensor:
-        if self.weight.element_size() == 1:
+        if self.weight_is_packed():
             with torch.cuda.device(self.weight.device):
                 weight = self._dequantize_weight(input.dtype)
         else:
@@ -1563,10 +1579,11 @@ class _QuantFP8Linear(QuantModule):
             self.bias,
         )
 
-    def unpack_weight(self):
+    def unpack_weight(self, dtype: torch.dtype | None = None):
+        """Dequantize the weight in place, to ``dtype`` (torch's default dtype by default)."""
         with torch.cuda.device(self.weight.device):
             self.weight = nn.Parameter(
-                self._dequantize_weight(torch.get_default_dtype()),
+                self._dequantize_weight(dtype or torch.get_default_dtype()),
                 requires_grad=False,
             )
         if hasattr(self, "weight_scale_inv"):

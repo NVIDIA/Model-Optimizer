@@ -269,19 +269,38 @@ def test_auto_quantize_refuses_layerwise_dirs_before_converting(
     search()
 
 
-def test_fp8_linear_per_tensor_dequant(monkeypatch):
-    module = FP8Linear(2, 2, block_size=(128, 128))
-    module.weight_scale_inv = nn.Parameter(torch.tensor(2.0))
+def _per_tensor_fp8_linear(scale: float) -> FP8Linear:
+    torch.manual_seed(0)
+    module = FP8Linear(64, 64, block_size=(128, 128))
+    module.weight_scale_inv = nn.Parameter(torch.tensor(scale))
     with torch.no_grad():
-        module.weight.copy_(torch.tensor([[-2.0, 1.0], [0.5, 4.0]], dtype=torch.float8_e4m3fn))
+        module.weight.copy_((torch.randn(64, 64) * 100).to(torch.float8_e4m3fn))
+    return module
 
+
+def test_fp8_linear_per_tensor_dequant(monkeypatch):
+    """In fp32 and then cast, as transformers' dequantizing load computes it: the bf16 forward then
+    reads the weights a decompressed load holds."""
+    module = _per_tensor_fp8_linear(0.0123)
     mtq.replace_quant_module(module)
     monkeypatch.setattr("modelopt.torch.quantization.plugins.huggingface.weight_dequant", None)
 
     assert module.block_size is None
-    torch.testing.assert_close(
-        module._dequantize_weight(torch.float32), module.weight.float() * 2.0
-    )
+    expected = module.weight.float() * module.weight_scale_inv.float()
+    for dtype in (torch.float32, torch.bfloat16):
+        assert torch.equal(module._dequantize_weight(dtype), expected.to(dtype))
+
+
+@pytest.mark.parametrize("algorithm", ["mse", "gptq"])
+def test_a_weight_kept_in_fp8_is_calibrated_only_by_max(algorithm):
+    """Every method but max reads or updates weights outside the forward, which dequantizes a
+    weight kept in FP8 for itself only."""
+    model = nn.Sequential(_per_tensor_fp8_linear(0.0123))
+    config = copy.deepcopy(mtq.INT8_DEFAULT_CFG)
+    config["algorithm"] = algorithm
+
+    with pytest.raises(ValueError, match="kept as the checkpoint stores it"):
+        mtq.quantize(model, config, lambda m: m(torch.randn(1, 64)))
 
 
 @pytest.mark.skipif(

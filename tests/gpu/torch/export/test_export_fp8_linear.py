@@ -91,3 +91,38 @@ def test_unquantized_fp8_linear_exported_in_export_dtype(dtype):
     assert model.mlp.weight.dtype == torch.uint8  # packed NVFP4
     assert model.attn.weight.dtype == dtype
     assert torch.equal(model.attn.weight, expected)
+
+
+def _dequantized(block: _FP8Block) -> nn.Module:
+    """``block`` as transformers' dequantizing load holds it: bf16 linears, in fp32 then cast."""
+    twin = _FP8Block()
+    for name in ("mlp", "attn"):
+        fp8 = getattr(block, name)
+        blocks = fp8.weight.float().reshape(DIM // BLOCK, BLOCK, DIM // BLOCK, BLOCK)
+        weight = (blocks * fp8.weight_scale_inv[:, None, :, None]).reshape(DIM, DIM)
+        linear = nn.Linear(DIM, DIM, bias=False, dtype=torch.bfloat16, device=weight.device)
+        linear.weight = nn.Parameter(weight.to(torch.bfloat16), requires_grad=False)
+        setattr(twin, name, linear)
+    return twin
+
+
+def test_fp8_linears_export_as_a_dequantizing_load_would():
+    """Kept in FP8 (hf_ptq.py --compressed_weights keep), the layers export as those of
+    transformers' dequantizing load (--compressed_weights decompress): calibration and the export
+    both read the weight that load holds."""
+    torch.manual_seed(0)
+    kept = _FP8Block().cuda()
+    loaded = _dequantized(kept)
+    x = torch.randn(4, DIM, dtype=torch.bfloat16, device="cuda")
+    for model in (kept, loaded):
+        mtq.quantize(model, _mlp_only_nvfp4_cfg(), lambda m: m(x))
+        _process_quantized_modules(model, dtype=torch.bfloat16)
+
+    for name in ("mlp", "attn"):
+        kept_state, loaded_state = (
+            {k: v for k, v in getattr(m, name).state_dict().items() if k.startswith("weight")}
+            for m in (kept, loaded)
+        )
+        assert kept_state.keys() == loaded_state.keys()
+        for key, value in loaded_state.items():
+            assert torch.equal(kept_state[key], value), f"{name}.{key}"
