@@ -20,7 +20,7 @@ pipeline:
       - LAUNCH_SCRIPT: torchrun --nproc_per_node 4
     inline: >-
       $LAUNCH_SCRIPT modules/Model-Optimizer/examples/megatron_bridge/prune_minitron.py
-      --hf_model_name_or_path nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+      --model_name_or_path nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
       --trust_remote_code
       --pp_size 4
       --calib_batch_size 8

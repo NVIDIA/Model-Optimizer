@@ -28,7 +28,7 @@ Both workflows below take these arguments:
 
 ```bash
 RECIPE=models/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/auto_quantize/iq1_iq2_gptq_nvfp4_fp8_experts_at_2p0625bits
-ARGS="--pyt_ckpt_path nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 --trust_remote_code --recipe $RECIPE \
+ARGS="--model_name_or_path nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 --trust_remote_code --recipe $RECIPE \
   --calib_size 16 --calib_seq 512 --batch_size 8"
 ```
 

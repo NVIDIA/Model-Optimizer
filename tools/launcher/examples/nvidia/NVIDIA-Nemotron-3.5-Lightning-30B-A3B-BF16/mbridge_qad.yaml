@@ -60,7 +60,7 @@ pipeline:
       - LAUNCH_SCRIPT: torchrun --nproc_per_node 4
     inline: >-
       $LAUNCH_SCRIPT modules/Model-Optimizer/examples/megatron_bridge/quantize.py
-      --hf_model_name_or_path <<global_vars.hf_model>>
+      --model_name_or_path <<global_vars.hf_model>>
       --trust_remote_code
       --tp_size 1
       --pp_size 1
@@ -86,8 +86,8 @@ pipeline:
       - TRITON_CACHE_DIR: /tmp/triton_cache
     inline: >-
       $LAUNCH_SCRIPT modules/Model-Optimizer/examples/megatron_bridge/distill.py
-      --teacher_hf_path <<global_vars.hf_model>>
-      --student_hf_path <<global_vars.hf_model>>
+      --teacher_model_name_or_path <<global_vars.hf_model>>
+      --student_model_name_or_path <<global_vars.hf_model>>
       --student_megatron_path <<global_vars.output_dir>>-ptq
       --trust_remote_code
       --tp_size 1
@@ -119,7 +119,7 @@ pipeline:
       - LAUNCH_SCRIPT: torchrun --nproc_per_node 4
     inline: >-
       $LAUNCH_SCRIPT modules/Model-Optimizer/examples/megatron_bridge/export_quantized_megatron_to_hf.py
-      --hf_model_name_or_path <<global_vars.hf_model>>
+      --model_name_or_path <<global_vars.hf_model>>
       --megatron_path <<global_vars.output_dir>>-qad/checkpoints
       --trust_remote_code
       --pp_size 4

@@ -152,7 +152,7 @@ def test_ptq_qwen3_moe_sharded(tmp_path, launch_args, launch_env, min_transforme
             "--nproc_per_node=2",
             f"--master_port={get_free_port()}",
             "hf_ptq.py",
-            "--pyt_ckpt_path",
+            "--model_name_or_path",
             str(model_dir),
             "--recipe",
             "general/ptq/fp8_default-kv_fp8_cast",

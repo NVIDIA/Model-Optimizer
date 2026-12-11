@@ -208,7 +208,7 @@ def test_logger_is_inert_when_disabled(monkeypatch):
 
 
 def test_logger_logs_inputs_and_outputs(fake_mlflow, tmp_path, monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["hf_ptq.py", "--pyt_ckpt_path", "/models/Qwen3-0.6B"])
+    monkeypatch.setattr(sys, "argv", ["hf_ptq.py", "--model_name_or_path", "/models/Qwen3-0.6B"])
     (tmp_path / ".quant_summary.txt").write_text("706 TensorQuantizers found in model\n")
     logger = _logger(run_name="unit-test")
 
@@ -236,7 +236,7 @@ def test_logger_logs_inputs_and_outputs(fake_mlflow, tmp_path, monkeypatch):
     assert fake_mlflow.tags["user"] == "tester"
 
     command = fake_mlflow.texts["command.txt"]
-    assert "hf_ptq.py --pyt_ckpt_path /models/Qwen3-0.6B" in command
+    assert "hf_ptq.py --model_name_or_path /models/Qwen3-0.6B" in command
     assert "torchrun" not in command
     assert "recipe_type: ptq" in fake_mlflow.texts["recipe/resolved_recipe.yaml"]
 
@@ -484,7 +484,10 @@ def test_unreachable_server_fails_before_the_work_starts(monkeypatch):
         # A secret value can itself start with "-".
         (["--hf_token", "-secret"], ["--hf_token", "***"]),
         (["--dataset", "token_data"], ["--dataset", "token_data"]),
-        (["--pyt_ckpt_path", "/models/Qwen3-0.6B"], ["--pyt_ckpt_path", "/models/Qwen3-0.6B"]),
+        (
+            ["--model_name_or_path", "/models/Qwen3-0.6B"],
+            ["--model_name_or_path", "/models/Qwen3-0.6B"],
+        ),
     ],
 )
 def test_redact_argv_masks_credentials(argv, expected):
