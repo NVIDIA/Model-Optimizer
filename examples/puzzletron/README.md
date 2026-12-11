@@ -31,7 +31,9 @@ The recommended way to run puzzletron is inside an NVIDIA NeMo container (e.g. `
 > [!NOTE]
 > NeMo containers ship `nvidia-lm-eval` which may conflict with `lm-eval` that is used for evaluation, hence we uninstall and replace it with `lm-eval` from the repo.
 
-Once inside the container with the repo available, install dependencies from the repo root:
+Once inside the container with the clone of this repository available, install dependencies from the repo root (the top-level `Model-Optimizer/` directory that contains `pyproject.toml`), not from `examples/puzzletron/`.
+
+NeMo 26.02 ships `nvidia-modelopt` 0.43.0rc1 without the `puzzletron` extras, so the pre-installed package cannot be used for this tutorial; the editable install below replaces it with the version from this checkout (the exact version may be a newer dev build such as `0.45.0.devN`). A dependency-conflict warning from `pip` is expected and non-fatal here.
 
 ```bash
 python -m pip uninstall nvidia-lm-eval -y 2>/dev/null
@@ -43,7 +45,7 @@ python -m pip install -r examples/llm_eval/requirements.txt
 To verify the install, you can run the GPU tests as a smoke check:
 
 ```bash
-python -m pytest tests/gpu/torch/puzzletron/test_puzzletron.py -k "Qwen3-8B"
+python -m pytest tests/gpu/torch/puzzletron/test_puzzletron.py -k "Qwen3-8B" -o addopts=""
 ```
 
 #### Hardware
