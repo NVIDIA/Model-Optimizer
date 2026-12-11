@@ -25,6 +25,7 @@ from .packing import (
     decode_weight,
     encode_weight,
     iter_prq_weights,
+    pack_in_background,
     pack_weight,
 )
 from .quantize import prq_encode, prq_fake_quant
@@ -38,6 +39,7 @@ __all__ = [
     "encode_weight",
     "is_prq_quantizer",
     "iter_prq_weights",
+    "pack_in_background",
     "pack_weight",
     "prq_encode",
     "prq_fake_quant",

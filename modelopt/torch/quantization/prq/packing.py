@@ -33,6 +33,8 @@ rows back to ``K``.
 
 import math
 from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 
 import torch
 import torch.nn as nn
@@ -51,6 +53,7 @@ __all__ = [
     "decode_weight",
     "encode_weight",
     "iter_prq_weights",
+    "pack_in_background",
     "pack_weight",
 ]
 
@@ -101,6 +104,19 @@ def unpack_seeds(packed: torch.Tensor, fmt: str | PRQFormat) -> torch.Tensor:
     return torch.stack([a, b], dim=-1).flatten(-2)
 
 
+def _scale_2(fmt: PRQFormat, gmax: float) -> float:
+    """The ``weight_scale_2`` of a weight anchored at ``gmax``, 0 for an all-zero weight."""
+    if not gmax > 0:
+        return 0.0
+    # The kernels pick E4M3 scales on the grid of gmax normalized to [1, 2); store them there.
+    shift = _pow2_shift(gmax)
+    # Block scales are E4M3 codes times this float32 grid scale, so they decode exactly.
+    scale_2 = math.ldexp(_grid_scale(codebook_dmax(fmt.name), gmax * 2.0**-shift), shift)
+    if not torch.finfo(torch.float32).tiny <= scale_2 <= torch.finfo(torch.float32).max:
+        raise ValueError(f"{fmt.name}: weight_scale_2 {scale_2} is out of float32 range")
+    return scale_2
+
+
 def encode_weight(
     weight: torch.Tensor,
     fmt: str | PRQFormat,
@@ -128,20 +144,14 @@ def encode_weight(
     gmax = own_amax if global_amax is None else float(global_amax)
     if not gmax >= own_amax:
         raise ValueError(f"{fmt.name}: global_amax {gmax} is below the weight's amax {own_amax}")
-    if gmax > 0:
-        # The kernels pick E4M3 scales on the grid of gmax normalized to [1, 2); store them there.
-        shift = _pow2_shift(gmax)
-        # Block scales are E4M3 codes times this float32 grid scale, so they decode exactly.
-        scale_2 = math.ldexp(_grid_scale(codebook_dmax(fmt.name), gmax * 2.0**-shift), shift)
-        if not torch.finfo(torch.float32).tiny <= scale_2 <= torch.finfo(torch.float32).max:
-            raise ValueError(f"{fmt.name}: weight_scale_2 {scale_2} is out of float32 range")
+    scale_2 = _scale_2(fmt, gmax)
     values, seeds, scales = prq_encode(
         padded, fmt, block_size=block_size, sign_scale=sign_scale, global_amax=gmax
     )
     if gmax > 0:
         e4m3 = (scales.double() / scale_2).float().to(torch.float8_e4m3fn)
     else:
-        e4m3, scale_2 = torch.zeros_like(scales).to(torch.float8_e4m3fn), 0.0
+        e4m3 = torch.zeros_like(scales).to(torch.float8_e4m3fn)
     kp = padded.shape[-1]
     packed = {
         "weight": pack_seeds(seeds.reshape(-1, kp // fmt.vector_size), fmt),
@@ -212,13 +222,107 @@ def pack_weight(
         raise RuntimeError(
             "The PRQ weight quantizer has no per-tensor amax; calibrate it with max."
         )
-    return encode_weight(
-        weight,
-        quantizer.num_bits,
-        quantizer.block_sizes[-1],
-        sign_scale=(quantizer.backend_extra_args or {}).get("sign_scale", True),
-        global_amax=float(amax),
-    )
+    args = (weight, quantizer.num_bits, quantizer.block_sizes[-1])
+    kwargs = {
+        "sign_scale": (quantizer.backend_extra_args or {}).get("sign_scale", True),
+        "global_amax": float(amax),
+    }
+    if _background is not None and weight.is_cuda:
+        return _background.submit(*args, **kwargs)
+    return encode_weight(*args, **kwargs)
+
+
+class _BackgroundPacker:
+    """Encodes on a worker thread and side stream per CUDA device, so devices search at once."""
+
+    def __init__(self):
+        self._workers: dict[torch.device, tuple[ThreadPoolExecutor, torch.cuda.Stream]] = {}
+        self._jobs: list[Future] = []
+
+    def submit(
+        self, weight, fmt, block_size, *, sign_scale, global_amax
+    ) -> dict[str, torch.Tensor]:
+        """Return :func:`encode_weight`'s tensors, empty until a worker fills them."""
+        fmt = get_format(fmt)
+        check_packable(fmt, weight.shape[-1], block_size)
+        kp, rows, device = (
+            -(-weight.shape[-1] // block_size) * block_size,
+            weight.shape[:-1],
+            weight.device,
+        )
+        out = {
+            "weight": torch.empty(
+                *rows, kp // fmt.vector_size * fmt.seed_bits // 8, dtype=torch.uint8, device=device
+            ),
+            "weight_scale": torch.empty(
+                *rows, kp // block_size, dtype=torch.float8_e4m3fn, device=device
+            ),
+            "weight_scale_2": torch.tensor(
+                _scale_2(fmt, global_amax), dtype=torch.float32, device=device
+            ),
+        }
+        # The worker's stream waits for the weight as this thread's stream has it.
+        ready = torch.cuda.Event()
+        ready.record(torch.cuda.current_stream(device))
+        if device not in self._workers:
+            self._workers[device] = (ThreadPoolExecutor(1), torch.cuda.Stream(device))
+        executor, stream = self._workers[device]
+        job = executor.submit(
+            self._encode_into, out, ready, stream, weight, fmt, block_size, sign_scale, global_amax
+        )
+        self._jobs.append(job)
+        return out
+
+    @staticmethod
+    def _encode_into(out, ready, stream, weight, fmt, block_size, sign_scale, global_amax):
+        with torch.cuda.device(stream.device), torch.cuda.stream(stream):
+            stream.wait_event(ready)
+            packed = encode_weight(
+                weight, fmt, block_size, sign_scale=sign_scale, global_amax=global_amax
+            )
+            for name in ("weight", "weight_scale"):
+                # The caller may drop the tensor before this copy runs.
+                out[name].record_stream(stream)
+                out[name].copy_(packed[name])
+
+    def join(self) -> None:
+        """Wait for every job and raise the first error."""
+        try:
+            for job in self._jobs:
+                job.result()
+        finally:
+            for executor, stream in self._workers.values():
+                executor.shutdown(cancel_futures=True)
+                stream.synchronize()
+
+
+_background: _BackgroundPacker | None = None
+
+
+@contextmanager
+def pack_in_background():
+    """Within the block, :func:`pack_weight` of a CUDA weight returns at once and encodes later.
+
+    A worker per device encodes, so a model spread over several GPUs encodes on all of them at
+    once. The returned tensors hold their values only once the block exits, which waits for the
+    workers and raises the first error; nothing in the block may read them. Source weights stay
+    alive until their encode finishes.
+    """
+    global _background
+    if _background is not None:
+        yield
+        return
+    packer = _background = _BackgroundPacker()
+    try:
+        yield
+    except BaseException:
+        _background = None
+        # The caller's error is the one to report.
+        with suppress(Exception):
+            packer.join()
+        raise
+    _background = None
+    packer.join()
 
 
 def decode_weight(

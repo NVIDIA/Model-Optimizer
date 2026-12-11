@@ -16,7 +16,14 @@
 import pytest
 import torch
 
-from modelopt.torch.quantization.prq import PRQ_FORMATS, prq_encode, prq_fake_quant
+from modelopt.torch.quantization.nn import TensorQuantizer
+from modelopt.torch.quantization.prq import (
+    PRQ_FORMATS,
+    pack_in_background,
+    pack_weight,
+    prq_encode,
+    prq_fake_quant,
+)
 from modelopt.torch.quantization.prq.reference import prq_encode_reference, prq_fake_quant_reference
 
 
@@ -83,3 +90,27 @@ def test_prq_cuda_tiny_global_amax_gives_finite_scales():
     out = prq_fake_quant(x, "prq3", block_size=16)
     assert out.isfinite().all()
     assert torch.equal(out, prq_fake_quant_reference(x, "prq3", block_size=16))
+
+
+def test_pack_in_background_matches_pack_weight_and_raises_at_exit():
+    quantizer = TensorQuantizer()
+    quantizer.set_from_attribute_config(
+        {"num_bits": "prq2", "block_sizes": {-1: 32, "type": "dynamic"}, "backend": "prq"}
+    )
+    quantizer.amax = torch.tensor(8.0)
+    torch.manual_seed(0)
+    weights = [
+        torch.randn(48, 80, device=f"cuda:{i % torch.cuda.device_count()}") for i in range(4)
+    ]
+    expected = [pack_weight(w, quantizer) for w in weights]
+
+    with pack_in_background():
+        packed = [pack_weight(w, quantizer) for w in weights]
+
+    for got, want in zip(packed, expected):
+        for k, v in want.items():
+            assert torch.equal(
+                got[k].reshape(-1).view(torch.uint8), v.reshape(-1).view(torch.uint8)
+            )
+    with pytest.raises(ValueError, match="below the weight's amax"), pack_in_background():
+        pack_weight(weights[0] * 10, quantizer)
