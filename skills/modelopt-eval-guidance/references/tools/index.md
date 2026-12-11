@@ -4,8 +4,7 @@ Use the tool the user or task names. When none is named, use the default.
 
 | Tool | Default | This guidance | Skills that run it |
 |---|---|---|---|
-| NEL | yes | not used: its runs follow their own skills | `modelopt-evaluation`, `modelopt-launching-evals` (this repository) |
-| NeMo Gym | no | used; read [gym.md](gym.md) first | `nemo-gym-run-and-babysit-eval` (it holds `add-model-eval-config`), `nemo-gym-analyzing-results` |
+| NeMo Gym | yes | used; read [gym.md](gym.md) first | `nemo-gym-run-and-babysit-eval` (it holds `add-model-eval-config`), `nemo-gym-analyzing-results` |
 
 ## Getting the Gym skills
 

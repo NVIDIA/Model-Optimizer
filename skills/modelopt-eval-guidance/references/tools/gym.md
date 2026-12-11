@@ -19,15 +19,15 @@ trials are unknown, not healthy).
 
 ## Which metric is the headline
 
-A run's headline in the tool's summary is `<agent>/mean/reward`, but for some benchmarks that is not the metric the vendor or NEL report. Compare like with like, on the metric's own scale (a signed index stays signed; do not rescale it), and say which metric you used:
+A run's headline in the tool's summary is `<agent>/mean/reward`, but for some benchmarks that is not the metric the vendor reports. Compare like with like, on the metric's own scale (a signed index stays signed; do not rescale it), and say which metric you used:
 
-| Benchmark | `mean/reward` is | The vendor and NEL headline | Gym metric to use for it |
+| Benchmark | `mean/reward` is | The vendor headline | Gym metric to use for it |
 |---|---|---|---|
-| IFBench | the strict share of each prompt's instructions followed (Gym's default `grading_mode: fraction`), neither prompt-level number | prompt-level loose | `<agent>/mean/follow_all_instructions_loose` (a full run: `mean/reward` 74.7, prompt-level strict 71.1, loose 78.9; NEL 78.7 to 80.1, vendor 79.5) |
-| SciCode | whole-problem accuracy | subtask accuracy | `<agent>/mean/subtask_accuracy` (a full run: problem 12.7 to 14.0, subtask 44.1 to 46.6, NEL subtask 44 to 49) |
-| AA-LCR | the judged accuracy of the config that ran | depends on the config: `bench.yaml` uses the same Qwen 235B judge and dataset as NEL; the v1.1 files use a corrected dataset and a different judge and give a different number | the config you ran; do not compare v1.1 with NEL's score |
+| IFBench | the strict share of each prompt's instructions followed (Gym's default `grading_mode: fraction`), neither prompt-level number | prompt-level loose | `<agent>/mean/follow_all_instructions_loose` (a full run: `mean/reward` 74.7, prompt-level strict 71.1, loose 78.9, vendor 79.5) |
+| SciCode | whole-problem accuracy | subtask accuracy | `<agent>/mean/subtask_accuracy` (a full run: problem 12.7 to 14.0, subtask 44.1 to 46.6) |
+| AA-LCR | the judged accuracy of the config that ran | depends on the config: `bench.yaml` uses the Qwen 235B judge and the original dataset; the v1.1 files use a corrected dataset and a different judge and give a different number | the config you ran; do not compare a v1.1 score with one from the original dataset |
 
-A baseline and its candidate always use the same metric, so a delta is unaffected; the choice matters when a score is compared with a vendor number or with another tool. So do the judge and user-simulator models, which two configs of the same benchmark can set differently: name them with the score.
+A baseline and its candidate always use the same metric, so a delta is unaffected; the choice matters when a score is compared with a vendor number or with another run. So do the judge and user-simulator models, which two configs of the same benchmark can set differently: name them with the score.
 
 ## Doom loops
 

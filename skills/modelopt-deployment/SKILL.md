@@ -1,6 +1,6 @@
 ---
 name: modelopt-deployment
-description: Serve a quantized or unquantized LLM checkpoint as an OpenAI-compatible API endpoint using vLLM, SGLang, or TRT-LLM. Use when user says "deploy model", "serve model", "start vLLM server", "launch SGLang", "TRT-LLM deploy", "AutoDeploy", "benchmark throughput", "serve checkpoint", or needs an inference endpoint from a HuggingFace or ModelOpt-quantized checkpoint. Also use to derive and record the serving deployment (image, parallelism, serve flags, parser, chat template) that an evaluation tool needs from its caller. Do NOT use for quantizing models (use modelopt-ptq) or evaluating accuracy (use modelopt-evaluation).
+description: Serve a quantized or unquantized LLM checkpoint as an OpenAI-compatible API endpoint using vLLM, SGLang, or TRT-LLM. Use when user says "deploy model", "serve model", "start vLLM server", "launch SGLang", "TRT-LLM deploy", "AutoDeploy", "benchmark throughput", "serve checkpoint", or needs an inference endpoint from a HuggingFace or ModelOpt-quantized checkpoint. Also use to derive and record the serving deployment (image, parallelism, serve flags, parser, chat template) that an evaluation tool needs from its caller. Do NOT use for quantizing models (use modelopt-ptq) or evaluating accuracy (use the evaluation tool's own skills).
 license: Apache-2.0
 ---
 
@@ -265,7 +265,7 @@ If a cluster config exists (`~/.config/modelopt/clusters.yaml`, `.agents/cluster
 
 5. **Report the endpoint** — include the remote hostname and port so the user can connect (e.g., `http://<node_hostname>:8000`). For SLURM, note that the port is only reachable from within the cluster network.
 
-For NEL-managed deployment (evaluation with self-deployment), use the evaluation skill instead — NEL handles SLURM container deployment, health checks, and teardown automatically.
+For an evaluation tool that deploys the model itself, use that tool's skills instead — it handles the SLURM container deployment, health checks and teardown.
 
 ## Error Handling
 

@@ -7,4 +7,4 @@
   skill (`nemo-gym-run-and-babysit-eval`, `run-and-babysit-eval` in older Gym checkouts: its inspect and
   recovery steps). This skill does not re-derive
   it; it keeps the registry and reports the Gym skill's verdict when it changes.
-- **Do not** poll a Gym run with `nel` commands, and do not cancel jobs of a run that is not yours.
+- **Do not** cancel jobs of a run that is not yours.

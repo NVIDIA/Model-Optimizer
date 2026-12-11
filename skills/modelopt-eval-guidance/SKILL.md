@@ -14,8 +14,8 @@ quantized checkpoint and to a baseline-versus-candidate comparison.
 ## Start here: the tool and its skills
 
 1. **The tool** is the one the user or task names; when none is named, take the default in
-   [references/tools/index.md](references/tools/index.md). When the index says that tool does not use this guidance,
-   load the skills it names there and stop reading here: they are self-contained.
+   [references/tools/index.md](references/tools/index.md). A tool the index does not list is not covered here: say so
+   and use that tool's own skills.
 2. **For NeMo Gym, check that Gym's evaluation skills are installed.** The index names them and where they come from.
    If they are missing, install them or ask the user to; do not improvise a run without them.
 3. **For a model with no Gym eval config yet (BF16 included) or a checkpoint that ModelOpt quantized,** the serving
