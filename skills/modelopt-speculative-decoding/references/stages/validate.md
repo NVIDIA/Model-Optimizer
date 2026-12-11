@@ -80,6 +80,12 @@ quantization task may differ), with `<<global_vars.*>>` and CLI overrides resolv
 the target model often comes from `global_vars`. Quote the `diff` in the report; any other
 setting difference voids the comparison, so fix it and re-run.
 
+Matched settings say nothing about how each drafter was trained. Compare each drafter's
+training thinking mode (from its card or training config) with the benchmark's, and report
+a mismatch with the result: it does not void the comparison, but the drafter may score
+lower, and with it any target set from its acceptance length. Also report each drafter's
+total output tokens, since greedy outputs can differ between drafters.
+
 ## Step 4 — Produce validation report
 
 ```markdown
@@ -103,7 +109,8 @@ setting difference voids the comparison, so fix it and re-run.
 
 ### Acceptance Length
 - <benchmark>: X.XX (threshold: <threshold>) — PASS/FAIL
-- Matched settings: <diff> (when comparing two drafters)
+- Matched settings: <diff>; per drafter, output tokens and training thinking mode
+  (when comparing two drafters)
 
 ### Overall: PASS / FAIL
 <one-line summary>
