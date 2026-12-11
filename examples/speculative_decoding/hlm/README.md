@@ -39,8 +39,15 @@ state the draft head scores.
 
 ```bash
 python dump_draft_hidden_states_vllm.py --model $MODEL --prompts prompts.jsonl \
-    --num-speculative-tokens 7 --output-dir data/
+    --num-speculative-tokens 7 --output-dir data/ \
+    --engine-args ../../../tools/launcher/examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/engine_args.json
 ```
+
+Run vLLM with the model card's serving settings, both here and when serving
+the result. For Nemotron-3.5-Lightning those are the Mamba settings in
+`engine_args.json` above; without them most first draft tokens are rejected,
+so the dump records states the deployed draft never sees and acceptance is
+understated. Drop `--engine-args` for models such as Gemma4 that need none.
 
 Two points matter here:
 
@@ -93,8 +100,13 @@ python export_draft.py --router router/ --source $MODEL --weight-prefix mtp. \
 
 vllm serve $MODEL --tensor-parallel-size 1 --speculative-config '{
     "method": "mtp", "model": "draft-hlm/",
-    "num_speculative_tokens": 7, "use_local_argmax_reduction": true}'
+    "num_speculative_tokens": 7, "use_local_argmax_reduction": true}' \
+    --mamba-backend flashinfer --mamba-ssm-cache-dtype float16 \
+    --enable-mamba-cache-stochastic-rounding --mamba-cache-philox-rounds 5
 ```
+
+The `--mamba-*` flags are the Nemotron-3.5-Lightning settings from
+`engine_args.json`; omit them for Gemma4.
 
 The draft checkpoint holds the MTP layers, `masked_embedding.centroids.weight`,
 `masked_embedding.token_ordering`, and a `config.json` that sets

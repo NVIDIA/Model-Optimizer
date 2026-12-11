@@ -45,6 +45,8 @@ os.environ.setdefault("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 from vllm import LLM, SamplingParams
 
 _STATE = "_hlm_dump_state"
+# Rows held on the GPU before moving to host memory: 64K x 2688 bf16 is 344 MiB.
+_SPILL_ROWS = 65536
 
 
 def _draft_model(worker):
@@ -64,7 +66,9 @@ def _install(worker, keep_fraction, verify_calls, seed):
     if getattr(model, "masked_embedding", None) is not None:
         raise RuntimeError("draft already has a hierarchical head; dump from the dense draft")
     state = {
-        "rows": [],
+        "rows": [],  # host-side bf16 chunks
+        "gpu_rows": [],  # recent rows, moved to host every _SPILL_ROWS
+        "gpu_count": 0,
         "keep_fraction": keep_fraction,
         "generator": torch.Generator(device="cuda").manual_seed(seed),
         "verify_left": verify_calls,
@@ -87,7 +91,10 @@ def _install(worker, keep_fraction, verify_calls, seed):
                 < state["keep_fraction"]
             )
             hidden_states = hidden_states[keep]
-        state["rows"].append(hidden_states.detach().to(torch.bfloat16))
+        state["gpu_rows"].append(hidden_states.detach().to(torch.bfloat16))
+        state["gpu_count"] += hidden_states.shape[0]
+        if state["gpu_count"] >= _SPILL_ROWS:
+            _spill(state)
 
     def reference(hidden_states):
         weight = model.lm_head.weight
@@ -121,15 +128,26 @@ def _install(worker, keep_fraction, verify_calls, seed):
     return {"lm_head": tuple(model.lm_head.weight.shape), "dtype": str(model.lm_head.weight.dtype)}
 
 
+def _spill(state):
+    """Move the GPU-resident rows to host memory, bounding GPU use within a batch."""
+    import torch
+
+    if state["gpu_rows"]:
+        state["rows"].append(torch.cat(state["gpu_rows"]).cpu())
+        state["gpu_rows"].clear()
+        state["gpu_count"] = 0
+
+
 def _flush(worker, path):
     """Write recorded rows to ``path`` and return how many there were."""
     import torch
     from safetensors.torch import save_file
 
     state = getattr(_draft_model(worker), _STATE)
+    _spill(state)
     if not state["rows"]:
         return 0
-    rows = torch.cat(state["rows"]).cpu().contiguous()
+    rows = torch.cat(state["rows"]).contiguous()
     state["rows"].clear()
     save_file({"hidden_states": rows}, path)
     return rows.shape[0]

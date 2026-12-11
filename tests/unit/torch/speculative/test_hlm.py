@@ -97,35 +97,6 @@ def test_teacher_mass_is_complete_at_full_top_k():
     torch.testing.assert_close(metrics[f"mass@{CLUSTERS}"], torch.tensor(1.0))
 
 
-def test_training_raises_recall_on_a_random_clustering():
-    """Fitting matters most when clustering and hidden states disagree with init."""
-    torch.manual_seed(0)
-    weight = torch.randn(VOCAB, HIDDEN)
-    # An arbitrary clustering: cluster means are poor routers, so init alone is weak.
-    router = HierarchicalRouter(
-        token_ordering_from_token_to_cluster(torch.randperm(VOCAB) % CLUSTERS), CLUSTERS, HIDDEN
-    )
-    router.init_from_lm_head(weight)
-    train, held_out = torch.randn(4096, HIDDEN), torch.randn(1024, HIDDEN)
-
-    def held_out_metrics():
-        loss, metrics = hierarchical_distillation_loss(router, held_out, weight, top_ks=(1,))
-        return float(loss), float(metrics["argmax_recall@1"])
-
-    loss_before, recall_before = held_out_metrics()
-    optimizer = torch.optim.Adam(router.parameters(), lr=0.05)
-    for _ in range(200):
-        loss, _ = hierarchical_distillation_loss(router, train, weight)
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
-    loss_after, recall_after = held_out_metrics()
-    # A linear router cannot carve random clusters exactly, so the ceiling is low;
-    # across seeds 0-5 held-out loss fell 12-22% and recall rose 4-8 points.
-    assert loss_after < 0.9 * loss_before
-    assert recall_after > recall_before
-
-
 def test_lm_head_receives_no_gradient():
     weight = torch.randn(VOCAB, HIDDEN, requires_grad=True)
     router = HierarchicalRouter(

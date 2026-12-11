@@ -24,8 +24,7 @@ import json
 from pathlib import Path
 
 import torch
-from common import load_lm_head_weight, shard_paths
-from safetensors import safe_open
+from common import load_tensor, shard_paths
 from safetensors.torch import load_file
 
 from modelopt.torch.speculative.hlm import (
@@ -38,9 +37,8 @@ from modelopt.torch.speculative.hlm import (
 
 def load_router(draft_dir: Path) -> HierarchicalRouter:
     config = validate_hlm_draft(draft_dir)
-    with safe_open(draft_dir / "model.safetensors", framework="pt") as handle:
-        centroids = handle.get_tensor(ROUTER_PREFIX + "centroids.weight")
-        ordering = handle.get_tensor(ROUTER_PREFIX + "token_ordering")
+    centroids = load_tensor(draft_dir, ROUTER_PREFIX + "centroids.weight")
+    ordering = load_tensor(draft_dir, ROUTER_PREFIX + "token_ordering")
     router = HierarchicalRouter(ordering, config["num_centroids"], centroids.shape[1])
     router.centroids.weight.data.copy_(centroids.float())
     return router
@@ -64,7 +62,7 @@ def main():
     args = parser.parse_args()
 
     top_ks = tuple(int(k) for k in args.top_ks.split(","))
-    lm_head = load_lm_head_weight(args.model, args.lm_head_key).to(args.device, torch.float32)
+    lm_head = load_tensor(args.model, args.lm_head_key).to(args.device, torch.float32)
     paths = shard_paths(args.data)[: args.shards]
     rows = torch.cat([load_file(p)["hidden_states"] for p in paths])[: args.max_rows]
 
