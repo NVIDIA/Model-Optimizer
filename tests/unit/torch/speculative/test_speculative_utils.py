@@ -35,6 +35,7 @@ from modelopt.torch.speculative.utils import (
     KIMI_K2_PACKAGE_NAME,
     _setup_kimi_k2_decoder,
     get_conversation_input_ids,
+    get_last_complete_checkpoint,
     is_speculative_config,
 )
 
@@ -164,3 +165,16 @@ def test_kimi_k2_decoder_drops_failed_module(tmp_path, monkeypatch):
 def test_is_speculative_config(architectures, expected):
     config = SimpleNamespace(model_type="llama", architectures=architectures)
     assert is_speculative_config(config) is expected
+
+
+def test_get_last_complete_checkpoint(tmp_path):
+    """The newest checkpoint by step whose save finished, i.e. whose trainer_state.json parses."""
+    assert get_last_complete_checkpoint(tmp_path / "missing") is None
+    # Killed while saving: before trainer_state.json, at its start, and in its middle.
+    states = {2: "{}", 9: "{}", 10: "{}", 12: None, 13: "", 14: '{"log_history": ['}
+    for step, state in states.items():
+        (tmp_path / f"checkpoint-{step}").mkdir()
+        if state is not None:
+            (tmp_path / f"checkpoint-{step}" / "trainer_state.json").write_text(state)
+    with pytest.warns(UserWarning):
+        assert get_last_complete_checkpoint(tmp_path) == str(tmp_path / "checkpoint-10")
