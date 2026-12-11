@@ -13,20 +13,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""How common/query.py turns thinking on or off.
+"""How common/query.py handles thinking and saves rows, and the limit vllm/query.sh passes it.
 
 The script runs at import and needs ``openai`` and ``datasets``, so it runs as a subprocess
 against minimal stand-ins for both: the fake client records every request.
 """
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-_QUERY = Path(__file__).resolve().parents[1] / "common" / "query.py"
+_COMMON = Path(__file__).resolve().parents[1] / "common"
+_QUERY = _COMMON / "query.py"
 
 _OPENAI = """
 import json, os
@@ -35,12 +38,21 @@ class _Message:
     content = "answer"
 
 class _Completion:
-    choices = [type("Choice", (), {"message": _Message})]
+    choices = [
+        type("Choice", (), {"message": _Message,
+                            "finish_reason": os.environ["FINISH_REASON"]})
+    ]
+
+class _BadRequest(Exception):
+    status_code = 400
 
 class _Completions:
     def create(self, **kwargs):
         with open(os.environ["REQUEST_LOG"], "a") as f:
             f.write(json.dumps(kwargs) + "\\n")
+        is_warmup = kwargs["messages"][-1]["content"].startswith("Hello!")
+        if os.environ["REJECT"] and not is_warmup:
+            raise _BadRequest(os.environ["REJECT"])
         return _Completion()
 
 class OpenAI:
@@ -57,13 +69,15 @@ class Dataset:
     def __len__(self):
         return len(self.rows)
     def __getitem__(self, i):
-        return self.rows[i]
+        return [row[i] for row in self.rows] if isinstance(i, str) else self.rows[i]
     def select(self, idx):
         return Dataset([self.rows[i] for i in idx])
     def shard(self, num_shards, index):
         return Dataset(self.rows[index::num_shards])
     def map(self, fn, num_proc=None):
         return Dataset([{**row, **fn(dict(row))} for row in self.rows])
+    def filter(self, fn, num_proc=None):
+        return Dataset([row for row in self.rows if fn(row)])
     def to_json(self, path):
         with open(path, "w") as f:
             f.writelines(json.dumps(row) + "\\n" for row in self.rows)
@@ -74,8 +88,12 @@ def load_dataset(fmt, data_files, split):
 """
 
 
-def _query(tmp_path, shard_id, *flags):
-    """Generate one shard of a two-row, two-shard dataset. Returns (requests, saved rows)."""
+def _query(tmp_path, shard_id, *flags, finish_reason="stop", reject="", stats=None):
+    """Generate one shard of a two-row, two-shard dataset. Returns (requests, saved rows).
+
+    A non-empty ``reject`` is the 400 message the server returns after the warm-up. ``stats``,
+    a dict, receives the shard's ``.done`` counts.
+    """
     stubs = tmp_path / "stubs"
     stubs.mkdir(exist_ok=True)
     (stubs / "openai.py").write_text(_OPENAI)
@@ -89,7 +107,8 @@ def _query(tmp_path, shard_id, *flags):
     subprocess.run(
         [sys.executable, str(_QUERY), "http://x/v1", "target", "--data", str(data),
          "--save", str(save), "--shard-id", str(shard_id), "--num-shards", "2", *flags],
-        env={"PYTHONPATH": str(stubs), "REQUEST_LOG": str(log)},
+        env={"PYTHONPATH": str(stubs), "REQUEST_LOG": str(log), "FINISH_REASON": finish_reason,
+             "REJECT": reject},
         check=True,
         capture_output=True,
     )  # fmt: skip
@@ -97,6 +116,8 @@ def _query(tmp_path, shard_id, *flags):
     rows = [
         json.loads(line) for line in (save / f"shard_{shard_id}.jsonl").read_text().splitlines()
     ]
+    if stats is not None:
+        stats.update(json.loads((save / f"shard_{shard_id}.done").read_text()))
     return requests[1:], rows  # the first request is the warm-up
 
 
@@ -131,8 +152,67 @@ def test_template_switch_leaves_the_prompt_alone_and_records_the_kwargs(tmp_path
     assert json.loads(rows[0]["chat_template_kwargs"]) == {"enable_thinking": False}
 
 
-def test_template_switch_with_thinking_on_sends_nothing_extra(tmp_path):
-    """With thinking on, no kwargs reach the server and the row saves an empty string."""
+def test_template_switch_with_thinking_on_sends_and_records_it(tmp_path):
+    """Thinking on is sent and saved too, never left to a template whose default may be off."""
     requests, rows = _query(tmp_path, 0, "--thinking", "on", "--thinking-switch", "template")
-    assert "extra_body" not in requests[0]
-    assert rows[0]["chat_template_kwargs"] == ""
+    assert requests[0]["extra_body"] == {"chat_template_kwargs": {"enable_thinking": True}}
+    assert json.loads(rows[0]["chat_template_kwargs"]) == {"enable_thinking": True}
+
+
+@pytest.mark.parametrize(
+    ("flags", "finish_reason", "reject", "saved", "counts"),
+    [
+        ((), "stop", "", 1, {"no_response": 0, "length_limited": 0}),
+        ((), "length", "", 0, {"no_response": 0, "length_limited": 1}),
+        (("--keep-length-limited",), "length", "", 1, {"no_response": 0, "length_limited": 1}),
+        # The length estimate stops the turn before it is sent.
+        (("--max-tokens", "8", "--max-total-length", "4"), "stop", "", 0,
+         {"no_response": 1, "length_limited": 0}),
+        # The estimate lets the turn through, but the server rejects it.
+        ((), "stop", "Prompt is longer than the maximum model length of 8192.", 0,
+         {"no_response": 1, "length_limited": 0}),
+    ],
+)  # fmt: skip
+def test_saves_only_rows_with_a_complete_response(
+    tmp_path, flags, finish_reason, reject, saved, counts
+):
+    """Rows cut off at --max-tokens or with no response are dropped, and counted."""
+    stats = {}
+    _, rows = _query(tmp_path, 0, *flags, finish_reason=finish_reason, reject=reject, stats=stats)
+    assert len(rows) == saved
+    assert stats == {"rows": 1, "saved": saved, **counts}
+    if saved:
+        assert rows[0]["finish_reason"] == finish_reason
+
+
+@pytest.mark.parametrize(
+    ("args", "max_total_length"),
+    [
+        (["--max-model-len", "16384", "--"], "16384"),
+        (["--max-model-len=16384", "--"], "16384"),
+        (["--max-model-len", "16384", "--", "--max-total-length", "4096"], "4096"),
+    ],
+)
+def test_query_sh_passes_the_server_limit_to_query_py(tmp_path, args, max_total_length):
+    """query.py gets the server's --max-model-len as --max-total-length unless it has its own."""
+    (tmp_path / "common" / "vllm").mkdir(parents=True)
+    for name in ("service_utils.sh", "vllm/query.sh"):
+        shutil.copy(_COMMON / name, tmp_path / "common" / name)
+    (tmp_path / "common" / "query.py").write_text(
+        f"import sys; open({str(tmp_path / 'query_args')!r}, 'w').write('\\n'.join(sys.argv))"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # exec, so query.sh's kill stops the stub server.
+    for tool, body in (("pip", "exit 0"), ("pip3", "exit 0"), ("curl", "echo 200"),
+                       ("vllm", "exec sleep 30")):  # fmt: skip
+        (bin_dir / tool).write_text(f"#!/bin/bash\n{body}\n")
+        (bin_dir / tool).chmod(0o755)
+    subprocess.run(
+        ["bash", "common/vllm/query.sh", "--model", "target", *args],
+        cwd=tmp_path, env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+        check=True, capture_output=True, timeout=20,
+    )  # fmt: skip
+    query_args = (tmp_path / "query_args").read_text().split("\n")
+    assert query_args.count("--max-total-length") == 1
+    assert query_args[query_args.index("--max-total-length") + 1] == max_total_length

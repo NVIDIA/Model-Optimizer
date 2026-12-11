@@ -31,9 +31,12 @@ A clean exit is not always a pass, and a failed task's own result says why:
   `SERVE_BLOCK_SIZE`; the script takes the same `SERVE_*` variables) and, with
   `DRAFT_MODEL` set, a missing export.
 - `common/vllm/query.sh` exits 0 even when `query.py` fails: its data is complete only
-  when every shard has a non-empty `.jsonl` and its `.done` marker, and the shard count and
-  rows match what the task was set to produce. `query.py` lowers the shard count for small
-  datasets, so count from the output, not the arguments.
+  when every shard has its `.jsonl` and `.done` marker, and the shard count and the markers'
+  `rows` total match what the task was set to produce. `query.py` lowers the shard count for
+  small datasets, so count from the output, not the arguments. Report the markers' `saved`,
+  `no_response` and `length_limited` totals; over 10% `length_limited` fails (raise
+  `--max-tokens`). With `--thinking-switch template`, check that every saved row's
+  `chat_template_kwargs` holds the intended `enable_thinking`.
 
 Check each task's expected output (*Success markers* in `../algorithms/<algorithm>.md`)
 on the filesystem, not in the log: a missing or empty artifact fails validation whatever
