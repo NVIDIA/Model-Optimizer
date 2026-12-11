@@ -14,8 +14,10 @@
 # limitations under the License.
 
 import pytest
+import torch
 import torch.nn as nn
 
+import modelopt.torch.nas as mtn
 from modelopt.torch.opt.dynamic import (
     DynamicModule,
     Hparam,
@@ -24,6 +26,40 @@ from modelopt.torch.opt.dynamic import (
     _FoldedCallback,
     _pytorch_managed,
 )
+
+
+def test_export_preserves_frozen_parameters():
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.projection = nn.Linear(4, 64)
+            self.head = nn.Linear(64, 2)
+
+        def forward(self, inputs):
+            return self.head(self.projection(inputs))
+
+    model = Model().eval()
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.fill_(1.0)
+    model.projection.requires_grad_(False)
+    model = mtn.convert(model, mode="autonas")
+    mtn.sample(model, min)
+
+    inputs = torch.ones(1, 4)
+    with torch.no_grad():
+        expected = model(inputs)
+        model = mtn.export(model)
+
+    assert model.projection.out_features == 32
+    actual = model(inputs)
+    torch.testing.assert_close(actual, expected)
+    actual.sum().backward()
+
+    assert model.head.weight.grad is not None
+    for parameter in model.projection.parameters():
+        assert parameter.grad is None
+        assert not parameter.requires_grad
 
 
 def test_force_configurable_restores_state_after_exception():
