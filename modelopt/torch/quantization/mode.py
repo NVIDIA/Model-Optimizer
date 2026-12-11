@@ -70,6 +70,7 @@ from .model_calib import (
     max_calibrate,
     mse_calibrate,
     nvfp4_act_headroom_calibrate,
+    refuse_packed_dense_weights,
     smoothquant,
     svdquant,
 )
@@ -251,6 +252,7 @@ def wrapped_calib_func(
                 module._moe_calib_experts_ratio = moe_calib_experts_ratio
 
     if func is not None:
+        refuse_packed_dense_weights(model, method, kwargs)
         reset_calib_forward_memory()
         if layerwise:
             # All currently implemented PTQ algorithms support layerwise calibration;

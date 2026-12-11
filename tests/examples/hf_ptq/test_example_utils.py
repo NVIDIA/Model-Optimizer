@@ -915,7 +915,10 @@ def test_every_load_path_keeps_the_rank_pin(monkeypatch, tmp_path, checkpoint):
 
     monkeypatch.setattr(example_utils, "load_pretrained", load_pretrained)
 
-    example_utils.get_model(str(tmp_path), device="cuda:1", distribution=DistributionPlan(4))
+    # As stored: decompressing a compressed-tensors checkpoint needs compressed-tensors installed.
+    example_utils.get_model(
+        str(tmp_path), device="cuda:1", distribution=DistributionPlan(4), keep_compressed=True
+    )
 
     assert placed == [{"": "cuda:1"}]
 

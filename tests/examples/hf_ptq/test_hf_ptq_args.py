@@ -514,28 +514,39 @@ def test_mlflow_experiment_falls_back_to_qformat_without_a_recipe(monkeypatch):
     assert args.mlflow_experiment == "tester/hf_ptq/Llama-3.3-70B-Instruct-nvfp4"
 
 
+@pytest.mark.parametrize("quant_method", ["mxfp4", "fp8", "compressed-tensors"])
 @pytest.mark.parametrize(
-    ("extra_args", "packed"),
+    ("extra_args", "kept"),
     [
-        (("--qformat", "nvfp4"), True),  # max calibration reads the experts' weights only
+        (("--qformat", "nvfp4"), True),  # max calibration reads the weights in the forward only
         (("--qformat", "int4_awq"), False),  # an algorithm that may rewrite them
-        (("--qformat", "nvfp4", "--no-keep_compressed_experts"), False),
-        (("--qformat", "int4_awq", "--keep_compressed_experts"), True),
+        (("--qformat", "nvfp4", "--compressed_weights", "decompress"), False),
+        (("--qformat", "int4_awq", "--compressed_weights", "keep"), True),
     ],
 )
-def test_mxfp4_experts_stay_packed_unless_calibration_may_rewrite_them(
-    monkeypatch, extra_args, packed
+def test_compressed_weights_stay_as_stored_unless_calibration_may_rewrite_them(
+    monkeypatch, quant_method, extra_args, kept
 ):
     hf_ptq, args = _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/m", *extra_args)
-    mxfp4 = SimpleNamespace(quantization_config={"quant_method": "mxfp4"})
+    compressed = SimpleNamespace(quantization_config={"quant_method": quant_method})
     whole = DistributionPlan()
 
-    assert hf_ptq._keeps_compressed_experts(args, mxfp4, whole) is packed
-    # Nothing to keep packed in an unquantized checkpoint, loaded whole or expert-parallel.
+    assert hf_ptq._keeps_compressed_weights(args, compressed, whole) is kept
+    # Nothing to keep in an unquantized checkpoint, loaded whole or expert-parallel.
     for plan in (whole, DistributionPlan(world_size=2, ep_size=2)):
-        assert hf_ptq._keeps_compressed_experts(args, SimpleNamespace(), plan) is (
-            "--keep_compressed_experts" in extra_args
+        assert hf_ptq._keeps_compressed_weights(args, SimpleNamespace(), plan) is (
+            "keep" in extra_args
         )
+
+
+def test_decompressing_a_format_the_load_cannot_decompress_is_refused(monkeypatch):
+    hf_ptq, args = _parse_hf_ptq_args(
+        monkeypatch, "--pyt_ckpt_path", "/m", "--compressed_weights", "decompress"
+    )
+    gptq = SimpleNamespace(quantization_config={"quant_method": "gptq"})
+
+    with pytest.raises(ValueError, match="this one is gptq"):
+        hf_ptq._keeps_compressed_weights(args, gptq, DistributionPlan())
 
 
 def test_mlflow_is_off_by_default(monkeypatch):
