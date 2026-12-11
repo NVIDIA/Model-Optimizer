@@ -5,8 +5,8 @@
 # on one 4-GPU node.
 #
 # DFLASH reads --block_size, not --draft_length. vLLM takes it as num_speculative_tokens:
-# pass the draft's block size minus 1 (7 for block 8). run.py's wrapper default does not
-# apply when the flag is omitted.
+# pass the draft's block size minus 1 (7 for block 8). Add it below: without it, run.py
+# passes None and the vLLM wrapper fails before the engine starts.
 # To override sampling/engine args, add `- --runtime_params <yaml>` (see
 # examples/specdec_bench/README.md).
 #
