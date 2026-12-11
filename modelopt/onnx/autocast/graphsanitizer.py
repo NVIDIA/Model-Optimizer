@@ -67,6 +67,7 @@ class GraphSanitizer:
         self.custom_ops = None
         self.trt_plugin_ops: set[str] = set()
         self.custom_ops_low_precision_nodes = []
+        self.custom_ops_to_cast_fp32: dict[str, dict[str, list[int]]] = {}
         self.trt_plugins = [] if trt_plugins is None else trt_plugins
         self.trt_plugins_precision = trt_plugins_precision or []
         self.onnx_path = os.path.abspath(onnx_path) if onnx_path is not None else None
@@ -117,6 +118,8 @@ class GraphSanitizer:
             self.model,
             self.trt_plugins_precision,
         )
+        # Passed to PrecisionConverter as tensor_block_dict, which keeps the listed inputs and outputs in FP32.
+        self.custom_ops_to_cast_fp32 = custom_ops_to_cast.get("fp32", {})
         if custom_ops_to_cast.get("fp16", {}):
             self.model = cast_custom_ops(self.model, custom_ops_to_cast["fp16"])
             self.custom_ops_low_precision_nodes = [
