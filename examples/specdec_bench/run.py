@@ -362,8 +362,10 @@ if __name__ == "__main__":
         required=False,
         default=None,
         help=(
-            "DFlash block size (num_speculative_tokens). Use instead of --draft_length "
-            "for DFLASH: block_size = draft_length + 1."
+            "DFLASH draft size, used instead of --draft_length. vLLM takes it as "
+            "num_speculative_tokens: pass the drafter's block size minus 1 (7 for a "
+            "block-8 drafter). SGLang takes it as speculative_num_draft_tokens, the "
+            "block size itself."
         ),
     )
     parser.add_argument(

@@ -73,7 +73,9 @@ streaming EAGLE3, splitting nodes into serve replicas plus DDP trainers. See
 `common/eagle3/train_eagle_streaming.sh` for dispatch and sharding.
 
 **Benchmark** (`specdec_bench_dflash_vllm.yaml`) — `common/specdec_bench/run.sh` with
-`--speculative_algorithm DFLASH` and `--block_size`.
+`--speculative_algorithm DFLASH` and `--block_size`. On vLLM that flag is
+`num_speculative_tokens`, the drafter's block size minus 1 as in `NUM_SPEC_TOKENS`
+(7 for block 8); on SGLang it is the block size.
 
 ## Recipe and training knobs
 

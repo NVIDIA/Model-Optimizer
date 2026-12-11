@@ -25,14 +25,18 @@
 # null the throughput_32k AL fields. See OMNIML-5060 Notes for the
 # 2026-06-15 correction documenting this.
 #
+# `--block_size` is vLLM's num_speculative_tokens, so a block-8 drafter takes 7
+# (vLLM serves a block of 1 + num_speculative_tokens).
+#
 # Slurm run on cw_dfw (per-cell invocation example, t0_d7):
 #   uv run slurm.py \
 #     --yaml modules/Model-Optimizer/tools/launcher/examples/Qwen/Qwen3-8B/specdec_bench_dflash_vllm.yaml \
 #     --yes detach=true \
-#     pipeline.task_0.args+=["--temperature 0","--block_size 8","--save_dir /scratchspace/<sweep>/qualitative"] \
-#     pipeline.task_1.args+=["--temperature 0","--block_size 8","--save_dir /scratchspace/<sweep>/throughput_32k","--num_requests 80","--max_seq_len 40960"]
+#     pipeline.task_0.args+=["--temperature 0","--block_size 7","--save_dir /scratchspace/<sweep>/qualitative"] \
+#     pipeline.task_1.args+=["--temperature 0","--block_size 7","--save_dir /scratchspace/<sweep>/throughput_32k","--num_requests 80","--max_seq_len 40960"]
 #
-# Reference run: cicd_1781655951 (OMNIML-5060, cw_dfw) produced
+# Reference run: cicd_1781655951 (OMNIML-5060, cw_dfw), with the earlier
+# `--block_size 8` (a block of 9), produced
 #   qualitative   Average_AL = 3.4849
 #   throughput_32k Average_AL = null (Shape (2), overlong-prompt rows skipped)
 # See OMNIML-5060 INTERN-ARTIFACTS worklog for the full payload.
@@ -56,7 +60,7 @@ pipeline:
       - --engine VLLM
       - --speculative_algorithm DFLASH
       - --draft_model_dir <<global_vars.draft_model>>
-      - --block_size 8
+      - --block_size 7
       - --tp_size 2
       - --ep_size 1
       - --concurrency 32
@@ -87,7 +91,7 @@ pipeline:
       - --engine VLLM
       - --speculative_algorithm DFLASH
       - --draft_model_dir <<global_vars.draft_model>>
-      - --block_size 8
+      - --block_size 7
       - --tp_size 2
       - --ep_size 1
       - --concurrency 8
