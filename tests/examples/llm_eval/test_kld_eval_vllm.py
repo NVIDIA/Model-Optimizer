@@ -29,11 +29,10 @@ from _test_utils.torch.transformers_models import create_tiny_qwen3_dir
 from packaging.version import Version
 from transformers import AutoTokenizer
 
-_HF_PTQ_DIR = Path(__file__).resolve().parents[3] / "examples" / "hf_ptq"
-if str(_HF_PTQ_DIR) not in sys.path:
-    sys.path.insert(0, str(_HF_PTQ_DIR))
+_LLM_EVAL_DIR = Path(__file__).resolve().parents[3] / "examples" / "llm_eval"
+if str(_LLM_EVAL_DIR) not in sys.path:
+    sys.path.insert(0, str(_LLM_EVAL_DIR))
 
-import kld_eval
 import kld_eval_vllm
 
 
@@ -89,15 +88,6 @@ def test_prompts_refuse_another_tokenizer_and_a_context_without_room_to_score(tm
     (quantized / "tokenizer.json").write_text(json.dumps(spec))
     with pytest.raises(ValueError, match="tokenizer differs"):
         kld_eval_vllm.load_prompts(_args(base, quantized, dataset))
-
-
-def test_conditional_kl_ignores_probability_moved_outside_the_top_k():
-    log_p = torch.log_softmax(torch.tensor([[2.0, 1.0, 0.0]]), dim=-1)
-    # vLLM's full-vocabulary log-probabilities, with most of the mass moved to a fourth token.
-    log_q = torch.log_softmax(torch.tensor([[2.0, 1.0, 0.0, 5.0]]), dim=-1)[:, :3]
-
-    assert kld_eval.conditional_kl(log_p, log_q).item() == pytest.approx(0.0, abs=1e-6)
-    assert kld_eval.conditional_kl(log_p, log_q.flip(-1)).item() > 0.1
 
 
 def test_top_k_rows_skip_the_prompt_token_vllm_puts_first():
@@ -159,12 +149,11 @@ def _score(base, quantized, dataset):
     command = [sys.executable, "kld_eval_vllm.py", "--base_ckpt_path", str(base)]
     command += ["--quantized_ckpt_path", str(quantized), "--kld_dataset", dataset]
     command += ["--kld_num_examples", "4", "--kld_max_new_tokens", "16", "--kld_top_k", "16"]
-    result = subprocess.run(command, cwd=_HF_PTQ_DIR, capture_output=True, text=True, check=False)
+    result = subprocess.run(command, cwd=_LLM_EVAL_DIR, capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     return float(re.search(r"Conditional top-k KL: (\S+) nats", result.stdout).group(1))
 
 
-@pytest.mark.usefixtures("exclusive_gpu")
 def test_kld_is_zero_against_itself_and_positive_against_a_changed_checkpoint(tmp_path):
     vllm = pytest.importorskip("vllm")
     if Version(vllm.__version__).release < kld_eval_vllm.MIN_VLLM_VERSION.release:
