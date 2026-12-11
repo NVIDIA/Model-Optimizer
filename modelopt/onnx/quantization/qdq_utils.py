@@ -288,31 +288,68 @@ def insert_pre_quant_scale_nodes(
         weight_tensor_name: str,
         input_tensor_name: str,
         scale: np.ndarray,
-        mul_nodes: dict[str, gs.Node],
+        mul_nodes: list[gs.Node],
     ):
         pre_quant_scale_tensor = make_gs_awq_scale(weight_tensor_name, scale)
-        # TODO: Study effects of caching Gemm/Matmul nodes on perf and mem usage.
-        gemm_nodes = [node for node in graph.nodes if node.op in ["Gemm", "MatMul"]]
-        for node in gemm_nodes:
-            input_set = {input.name for input in node.inputs}
-            input_idxs = {input.name: idx for idx, input in enumerate(node.inputs)}
-            if _dq_out_name(weight_tensor_name) in input_set and input_tensor_name in input_set:
-                pqs_in = node.inputs[input_idxs[input_tensor_name]]
+        # The weight was quantized as W * scale, so every MatMul/Gemm that reads it needs its
+        # activation divided by the scale. A shared weight can have several consumers, and they
+        # may read different activations: give each activation tensor one Mul.
+        consumers = [
+            node
+            for node in graph.nodes
+            if node.op in ["Gemm", "MatMul"]
+            and len(node.inputs) > 1
+            and node.inputs[1].name == _dq_out_name(weight_tensor_name)
+        ]
+        consumers.sort(key=lambda node: node.inputs[0].name != input_tensor_name)
+        act_to_mul: dict[tuple[str, bool], gs.Node] = {}
+        transposed_scale_tensor = None
+        for node in consumers:
+            pqs_in = node.inputs[0]
+            # A Gemm with transA=1 reads its activation as [K, M], so the scale goes on axis 0.
+            trans_a = node.op == "Gemm" and bool(node.attrs.get("transA", 0))
+            mul_node = act_to_mul.get((pqs_in.name, trans_a))
+            if mul_node is None:
+                # The first Mul keeps the usual names; extra ones are named after their input,
+                # with a counter if that name is already taken.
+                name = weight_tensor_name
+                if act_to_mul:
+                    base = name = f"{weight_tensor_name}_{pqs_in.name}"
+                    suffix = 1
+                    while _pqs_name(name) in taken_names or _pqs_out_name(name) in taken_names:
+                        name = f"{base}_{suffix}"
+                        suffix += 1
+                taken_names.update((_pqs_name(name), _pqs_out_name(name)))
                 pqs_out = make_gs_pre_quant_scale_output(
-                    weight_tensor_name, shape=pqs_in.shape, dtype=scale.dtype
+                    name, shape=pqs_in.shape, dtype=scale.dtype
                 )
+                scale_tensor = pre_quant_scale_tensor
+                if trans_a:
+                    if transposed_scale_tensor is None:
+                        transposed_name = f"{pre_quant_scale_tensor.name}_transposed"
+                        suffix = 1
+                        while transposed_name in taken_names:
+                            transposed_name = f"{pre_quant_scale_tensor.name}_transposed_{suffix}"
+                            suffix += 1
+                        taken_names.add(transposed_name)
+                        transposed_scale_tensor = gs.Constant(
+                            transposed_name, np.asarray(scale).reshape(-1, 1)
+                        )
+                    scale_tensor = transposed_scale_tensor
                 mul_node = make_gs_pre_quant_scale_node(
-                    weight_tensor_name, inputs=[pqs_in, pre_quant_scale_tensor], outputs=[pqs_out]
+                    name, inputs=[pqs_in, scale_tensor], outputs=[pqs_out]
                 )
-                node.inputs[input_idxs[input_tensor_name]] = mul_node.outputs[0]
-                mul_nodes[weight_tensor_name] = mul_node
+                act_to_mul[(pqs_in.name, trans_a)] = mul_node
+                mul_nodes.append(mul_node)
+            node.inputs[0] = mul_node.outputs[0]
 
-    mul_nodes = {}
+    taken_names = set(graph.tensors()) | {node.name for node in graph.nodes}
+    mul_nodes: list[gs.Node] = []
     for w_name, scale in pre_quant_scale.items():
         inv_scale = 1.0 / scale
         _insert_helper(w_name, input_tensors[w_name], inv_scale, mul_nodes)
 
-    graph.nodes.extend(mul_nodes.values())
+    graph.nodes.extend(mul_nodes)
 
     graph.cleanup()
     graph.toposort()

@@ -443,6 +443,131 @@ def test_column_major_shared_weight(tmp_path, calibration_method, op):
         assert np.abs(y - ref).max() / np.abs(ref).max() < 0.1
 
 
+@pytest.mark.parametrize("use_column_major", [False, True])
+@pytest.mark.parametrize("same_input", [True, False])
+@pytest.mark.parametrize("op", ["Gemm", "MatMul"])
+def test_awq_lite_shared_weight(tmp_path, op, same_input, use_column_major):
+    # A weight read by two nodes is quantized as W * scale, so both nodes need their input
+    # divided by the scale. With one input this used to crash ("node not in the graph"), and
+    # with two inputs the first node silently lost its pre-quant scale.
+    rng = np.random.default_rng(0)
+    w = (rng.standard_normal((48, 32)) * np.logspace(-1, 1, 48)[:, None]).astype(np.float32)
+    x1 = (rng.standard_normal((16, 32)) * np.logspace(-1, 1, 32)).astype(np.float32)
+    x2 = rng.standard_normal((16, 32)).astype(np.float32)
+    g1 = gs.Variable("x1", dtype=np.float32, shape=x1.shape)
+    g2 = gs.Variable("x2", dtype=np.float32, shape=x2.shape)
+    inputs = [g1, g1] if same_input else [g1, g2]
+    weight = gs.Constant("w", w if op == "Gemm" else np.ascontiguousarray(w.T))
+    attrs = {"transB": 1} if op == "Gemm" else {}
+    outputs = [gs.Variable(f"y{i}", dtype=np.float32, shape=(16, 48)) for i in range(2)]
+    nodes = [
+        gs.Node(op, f"node{i}", inputs=[inputs[i], weight], outputs=[outputs[i]], attrs=dict(attrs))
+        for i in range(2)
+    ]
+    graph_inputs = [g1] if same_input else [g1, g2]
+    onnx_path = os.path.join(tmp_path, "shared.onnx")
+    save_onnx(
+        gs.export_onnx(gs.Graph(nodes, inputs=graph_inputs, outputs=outputs, opset=21)), onnx_path
+    )
+    feed = {"x1": x1} if same_input else {"x1": x1, "x2": x2}
+
+    model = quantize_int4(
+        onnx_path,
+        "awq_lite",
+        [feed],
+        block_size=8,
+        use_external_data_format=False,
+        use_column_major=use_column_major,
+    )
+    onnx.checker.check_model(model)
+    session = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
+    refs = [x1 @ w.T, (x1 if same_input else x2) @ w.T]
+    for y, ref in zip(session.run(None, feed), refs):
+        assert np.abs(y - ref).max() / np.abs(ref).max() < 0.1
+
+
+def test_pre_quant_scale_names_stay_unique_for_shared_weight():
+    # The extra Mul for a second activation must not reuse a name already in the graph.
+    x1 = gs.Variable("x1", dtype=np.float32, shape=(4, 8))
+    x2 = gs.Variable("x2", dtype=np.float32, shape=(4, 8))
+    w_dq_out = gs.Variable(qdq_utils._dq_out_name("w"), dtype=np.float32, shape=(8, 8))
+    dq = gs.Node(
+        "DequantizeLinear",
+        "dq",
+        inputs=[
+            gs.Constant("wq", np.eye(8, dtype=np.int8)),
+            gs.Constant("ws", np.array(1, np.float32)),
+        ],
+        outputs=[w_dq_out],
+    )
+    taken = gs.Variable(qdq_utils._pqs_out_name("w_x2"), dtype=np.float32, shape=(4, 8))
+    ident = gs.Node("Identity", qdq_utils._pqs_name("w_x2"), inputs=[x2], outputs=[taken])
+    outs = [gs.Variable(f"y{i}", dtype=np.float32, shape=(4, 8)) for i in range(3)]
+    nodes = [
+        dq,
+        ident,
+        gs.Node("MatMul", "mm0", inputs=[x1, w_dq_out], outputs=[outs[0]]),
+        gs.Node("MatMul", "mm1", inputs=[x2, w_dq_out], outputs=[outs[1]]),
+        gs.Node("Relu", "relu", inputs=[taken], outputs=[outs[2]]),
+    ]
+    graph = gs.Graph(nodes, inputs=[x1, x2], outputs=outs, opset=21)
+
+    qdq_utils.insert_pre_quant_scale_nodes(
+        graph, {"w": "x1"}, {"w": np.full((1, 8), 2.0, np.float32)}
+    )
+
+    model = gs.export_onnx(graph)
+    onnx.checker.check_model(model, full_check=True)
+    names = [node.name for node in model.graph.node]
+    assert len(names) == len(set(names))
+    x1v = np.ones((4, 8), np.float32)
+    x2v = np.full((4, 8), 3.0, np.float32)
+    y0, y1, y2 = ort.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, {"x1": x1v, "x2": x2v})
+    np.testing.assert_allclose(y0, x1v / 2)
+    np.testing.assert_allclose(y1, x2v / 2)
+    np.testing.assert_allclose(y2, x2v)
+
+
+def test_pre_quant_scale_on_shared_weight_trans_a_gemm():
+    # A Gemm with transA=1 that shares the weight reads its activation as [K, M], so its
+    # inverse scale must go on axis 0.
+    k, m, n = 8, 4, 6
+    x1 = gs.Variable("x1", dtype=np.float32, shape=(m, k))
+    x2 = gs.Variable("x2", dtype=np.float32, shape=(k, m))
+    w = np.random.default_rng(0).integers(-8, 8, (k, n)).astype(np.int8)
+    w_dq_out = gs.Variable(qdq_utils._dq_out_name("w"), dtype=np.float32, shape=(k, n))
+    dq = gs.Node(
+        "DequantizeLinear",
+        "dq",
+        inputs=[gs.Constant("wq", w), gs.Constant("ws", np.array(1, np.float32))],
+        outputs=[w_dq_out],
+    )
+    outs = [gs.Variable(f"y{i}", dtype=np.float32, shape=(m, n)) for i in range(2)]
+    nodes = [
+        dq,
+        gs.Node("MatMul", "mm", inputs=[x1, w_dq_out], outputs=[outs[0]]),
+        gs.Node("Gemm", "gemm", inputs=[x2, w_dq_out], outputs=[outs[1]], attrs={"transA": 1}),
+    ]
+    graph = gs.Graph(nodes, inputs=[x1, x2], outputs=outs, opset=21)
+    scale = np.arange(1, k + 1, dtype=np.float32).reshape(1, k)
+
+    qdq_utils.insert_pre_quant_scale_nodes(graph, {"w": "x1"}, {"w": scale})
+
+    model = gs.export_onnx(graph)
+    onnx.checker.check_model(model, full_check=True)
+    rng = np.random.default_rng(1)
+    x1v = rng.standard_normal((m, k)).astype(np.float32)
+    x2v = rng.standard_normal((k, m)).astype(np.float32)
+    y0, y1 = ort.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, {"x1": x1v, "x2": x2v})
+    wf = w.astype(np.float32)
+    np.testing.assert_allclose(y0, (x1v / scale) @ wf, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(y1, (x2v.T / scale) @ wf, rtol=1e-5, atol=1e-5)
+
+
 @pytest.mark.parametrize("calibration_method", ["awq_lite", "awq_full"])
 @pytest.mark.parametrize(
     ("reuse_activations", "random_activation"),
