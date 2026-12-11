@@ -635,3 +635,64 @@ def test_simplified_layer_norm_schema_keeps_custom_op_classification(monkeypatch
 
     assert sanitizer.custom_ops == {"SimplifiedLayerNormalization"}
     assert sanitizer.model.graph.node[0].domain == "com.microsoft"
+
+
+@pytest.mark.parametrize(
+    ("op_type", "opset", "attrs", "expected_domain"),
+    [
+        ("Gelu", 20, {}, ""),
+        ("Trilu", 14, {"upper": 0}, ""),
+        # The ONNX op was added after the model's opset.
+        ("Gelu", 14, {}, "com.microsoft"),
+        # Same-named ONNX ops with different inputs or outputs.
+        ("RotaryEmbedding", 23, {"num_heads": 2}, "com.microsoft"),
+        ("Attention", 23, {"num_heads": 2}, "com.microsoft"),
+        ("Unique", 21, {}, "com.microsoft"),
+        # The ONNX op has no such attribute.
+        ("QLinearConv", 21, {"channels_last": 1}, "com.microsoft"),
+    ],
+)
+def test_replace_custom_domain_nodes(op_type, opset, attrs, expected_domain):
+    """Only contrib nodes that the same-named ONNX op can run move to the ONNX domain."""
+    node = helper.make_node(op_type, ["X"], ["Y"], name="node", domain="com.microsoft", **attrs)
+    graph = helper.make_graph(
+        [node],
+        "contrib_graph",
+        [helper.make_tensor_value_info("X", TensorProto.FLOAT, None)],
+        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, None)],
+    )
+    model = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", opset), helper.make_opsetid("com.microsoft", 1)],
+    )
+
+    sanitizer = GraphSanitizer(model, min_opset=opset)
+    sanitizer.replace_custom_domain_nodes()
+
+    assert sanitizer.model.graph.node[0].domain == expected_domain
+    # A node that stays in its contrib domain is handled as a custom op.
+    assert (op_type in (sanitizer.custom_ops or set())) == (expected_domain == "com.microsoft")
+
+
+def test_replace_custom_domain_nodes_uses_default_domain_opset():
+    """The opset gate reads the default ONNX domain, not an earlier custom-domain import."""
+    node = helper.make_node("Gelu", ["X"], ["Y"], name="node", domain="com.microsoft")
+    graph = helper.make_graph(
+        [node],
+        "contrib_graph",
+        [helper.make_tensor_value_info("X", TensorProto.FLOAT, None)],
+        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, None)],
+    )
+    model = helper.make_model(
+        graph,
+        opset_imports=[
+            helper.make_opsetid("trt.plugins", 1),
+            helper.make_opsetid("", 20),
+            helper.make_opsetid("com.microsoft", 1),
+        ],
+    )
+
+    sanitizer = GraphSanitizer(model, min_opset=20)
+    sanitizer.replace_custom_domain_nodes()
+
+    assert sanitizer.model.graph.node[0].domain == ""
