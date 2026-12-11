@@ -16,6 +16,7 @@
 """Kimi-K3's expert-parallel adapter on a stand-in of its remote code, on tiny CPU tensors."""
 
 import copy
+import shutil
 import sys
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -35,11 +36,13 @@ if Version(transformers.__version__) < Version("5.8"):
 import transformers.conversion_mapping as cm
 import transformers.dynamic_module_utils as dmu
 import transformers.utils.generic as hf_generic
+from _test_utils.torch import kimi_k3_tiny_modeling
 
 from modelopt.torch.export.quant_aware_conversion import build_reverse_name_mapper
 from modelopt.torch.models import _onfly_decompress, _remote_code, get_spec
 from modelopt.torch.models.kimi_k3 import ep as kimi_k3
 from modelopt.torch.utils.moe import apply_distributed_support, prepare_sharded_model
+from modelopt.torch.utils.plugins.model_load_utils import build_meta_causal_lm
 
 
 def _restore(monkeypatch, owner, name):
@@ -288,6 +291,21 @@ def test_sharded_preparation_registers_fusion_and_selects_the_experts_backend(
     assert any("block_sparse_moe.experts.*.w1.weight" in c.source_patterns for c in registered)
     assert seen == [(quant, quant)]
     assert _onfly_decompress.is_marked(config)
+
+
+@pytest.mark.usefixtures("private_conversion_registry")
+def test_whole_model_sharded_preparation_builds_grouped_experts(monkeypatch, tmp_path):
+    monkeypatch.setattr(dmu, "get_cached_module_file", dmu.get_cached_module_file)
+    _restore(monkeypatch, hf_generic, "OutputRecorder")
+    shutil.copyfile(kimi_k3_tiny_modeling.__file__, tmp_path / "modeling_kimi_k3.py")
+    config = kimi_k3_tiny_modeling.KimiK3Config(auto_map=_AUTO_MAP, name_or_path=str(tmp_path))
+
+    prepare_sharded_model("kimi_k3", config, ckpt_path=str(tmp_path), trust_remote_code=True)
+    model = build_meta_causal_lm(str(tmp_path), True, None, hf_config=config)
+
+    assert model.language_model.config._experts_implementation == "grouped_mm"
+    experts = model.language_model.model.layers[1].block_sparse_moe.experts
+    assert experts.gate_up_proj.shape == (8, 64, 32)
 
 
 @pytest.mark.usefixtures("private_conversion_registry")

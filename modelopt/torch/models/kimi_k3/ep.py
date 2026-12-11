@@ -161,14 +161,15 @@ def _patch_remote_module(module) -> bool:
             tie_weights, "_kimi_k3_kwargs_shim", False
         )
         _shim_tie_weights_kwargs(module.__name__.rpartition(".")[0])
-    # Transformers detects @use_experts_implementation in the source, which our runtime patch adds.
+    # Transformers 5.13 checks the remote source for the experts decorator. The fused experts
+    # install it at runtime, so override the capability check on the patched remote classes.
     for cls in vars(module).values():
         if (
             isinstance(cls, type)
             and cls.__module__ == module.__name__
             and issubclass(cls, PreTrainedModel)
         ):
-            cls._can_set_experts_implementation_cached_value = True  # type: ignore[attr-defined]
+            cls._can_set_experts_implementation = classmethod(lambda _cls: True)  # type: ignore[attr-defined]
     return changed
 
 
