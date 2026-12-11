@@ -105,7 +105,7 @@ def test_prune_minitron(
 
     pruned_path = tmp_path / "pruned"
     options = {
-        "hf_model_name_or_path": teacher_arg,
+        "model_name_or_path": teacher_arg,
         "output_hf_path": pruned_path,
         "pp_size": num_gpus,
         "calib_dataset_name": "cnn_dailymail",

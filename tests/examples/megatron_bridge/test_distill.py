@@ -71,8 +71,8 @@ def test_distill_llm_hf_export(tmp_path, num_gpus, fake_hub_checkpoint):
             "nproc_per_node": num_gpus,
             "tp_size": num_gpus,
             "pp_size": 1,
-            "teacher_hf_path": teacher_hf_path,
-            "student_hf_path": teacher_hf_path,
+            "teacher_model_name_or_path": teacher_hf_path,
+            "student_model_name_or_path": teacher_hf_path,
             "output_dir": distill_output_dir,
             # Preserve this test's THD/document-boundary coverage.
             "seq_length": 2048,
@@ -103,7 +103,7 @@ def test_distill_llm_hf_export(tmp_path, num_gpus, fake_hub_checkpoint):
         "export_distilled_megatron_to_hf.py",
         overrides={
             "nproc_per_node": 1,
-            "student_hf_path": student_export_arg,
+            "student_model_name_or_path": student_export_arg,
             "megatron_path": checkpoint_root,
             "hf_export_path": all_exports,
         },
@@ -130,7 +130,7 @@ def test_document_eod_id(tmp_path, append_eod):
         append_eod=append_eod,
     )
     args = argparse.Namespace(
-        student_hf_path=str(tmp_path / "tokenizer"),
+        student_model_name_or_path=str(tmp_path / "tokenizer"),
         trust_remote_code=False,
         data_paths=["1.0", prefix],
     )

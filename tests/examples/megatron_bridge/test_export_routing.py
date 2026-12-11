@@ -335,7 +335,7 @@ def _export_args(tmp_path, source_config=None, **overrides):
     )
     return _args(
         **{
-            "hf_model_name_or_path": str(source),
+            "model_name_or_path": str(source),
             "local_checkpoint_path": str(source),
             "megatron_path": "trained/iter_0000500",
             "export_unified_hf_path": str(tmp_path / "export"),
@@ -778,7 +778,7 @@ def test_fake_export_works_without_native_export_modules(tmp_path):
 
         bridge = Bridge()
         args = SimpleNamespace(
-            hf_model_name_or_path=str(source), local_checkpoint_path=str(source),
+            model_name_or_path=str(source), local_checkpoint_path=str(source),
             megatron_path="trained", export_unified_hf_path=str(output),
             modelopt_megatron_exporter=False, export_extra_modules=False,
             vllm_fakequant_export=True, exclude_mtp=True, trust_remote_code=False,
