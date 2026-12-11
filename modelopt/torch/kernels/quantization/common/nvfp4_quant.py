@@ -28,6 +28,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from .fp8_quant import fp8_e4m3_round
+
 
 @triton.jit
 def fp4_normalize_magnitude(x_abs, scale):
@@ -138,7 +140,7 @@ def fp8_quantize_scale(block_amax, global_scale):
     # different FP8 block scale.
     scale_in_fp8_range = libdevice.div_rn(block_amax, 6.0 * global_scale)
     scale_saturated = tl.minimum(scale_in_fp8_range, FP8_E4M3_MAX)
-    return scale_saturated.to(tl.float8e4nv).to(tl.float32) * global_scale
+    return fp8_e4m3_round(scale_saturated) * global_scale
 
 
 @triton.jit
@@ -159,7 +161,7 @@ def nvfp4_fp8_upcast_qdq(x, block_amax, k_scale):
     """
     global_scale = libdevice.div_rn(tl.full(k_scale.shape, 1.0, tl.float32), k_scale)
     block_scale = global_scale * (block_amax * _rcp_approx_ftz(tl.full((), 6.0, tl.float32)))
-    block_scale = tl.minimum(block_scale, 448.0).to(tl.float8e4nv).to(tl.float32)
+    block_scale = fp8_e4m3_round(tl.minimum(block_scale, 448.0))
     out_scale = tl.where(
         block_scale != 0.0, _rcp_approx_ftz(block_scale * _rcp_approx_ftz(global_scale)), 0.0
     )
@@ -167,7 +169,7 @@ def nvfp4_fp8_upcast_qdq(x, block_amax, k_scale):
     q = tl.where(x >= 0, q, -q)
     # E2M1 x E4M3 products are exact in float32; the saturating E4M3 cast models the FP8 upcast.
     q = tl.minimum(tl.maximum(q * block_scale, -448.0), 448.0)
-    return q.to(tl.float8e4nv).to(tl.float32) * k_scale
+    return fp8_e4m3_round(q) * k_scale
 
 
 @triton.jit
