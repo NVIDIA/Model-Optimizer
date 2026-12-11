@@ -45,7 +45,13 @@ from modelopt.torch.quantization.conversion import (
     set_quantizer_attributes_partial,
     set_quantizer_by_cfg,
 )
-from modelopt.torch.utils import atomic_print, restore_training_modes, safe_load, safe_save
+from modelopt.torch.utils import (
+    atomic_print,
+    restore_training_modes,
+    safe_load,
+    safe_save,
+    warn_rank_0,
+)
 from modelopt.torch.utils.moe import expert_parallel_mesh
 
 from . import model_calib
@@ -668,6 +674,74 @@ def _check_plugin_quantization_took_effect(model: nn.Module, config: QuantizeCon
             )
 
 
+# Endings of the quantizer names the attention plugins insert into recognized attention
+# classes. A config pattern (``*[qkv]_bmm_quantizer``, ``*mtp.*[kv]_bmm_quantizer``) or a
+# module name counts when it contains one; for module names this includes SequentialQuantizer
+# members (``k_bmm_quantizer.1``), since the container's ``is_enabled`` reflects only its first
+# member. Plain ``*output_quantizer`` and catch-alls do not count.
+_ATTENTION_QUANTIZER_MARKERS = ("_bmm_quantizer", "softmax_quantizer", "bmm2_output_quantizer")
+
+
+def _check_attention_quantization_took_effect(model: nn.Module, config: QuantizeConfig) -> None:
+    """Warn when a config asks for attention quantization but the model has none.
+
+    Attention quantizers only exist on attention classes a plugin rewrote (for example
+    Diffusers, Hugging Face, Megatron-Core and vLLM attention), including classes registered
+    through :func:`register_attention_for_kv_quant`, which must call ``matmul``/``bmm``/
+    ``scaled_dot_product_attention`` in their own ``forward``. A custom attention class
+    that dispatches to an external attention function never gets quantizers, so its
+    attention matmuls silently stay in the compute dtype. Intent is read like in
+    :func:`_check_weight_quantization_took_effect`, except a pattern only counts when it
+    contains one of ``_ATTENTION_QUANTIZER_MARKERS``, and entries are keyed by
+    ``(quantizer_name, parent_class)`` so a class-scoped ``enable=False`` cannot mask an
+    unscoped ``enable=True``. A model may legitimately lack attention, so this warns rather
+    than raises. Under ``torch.distributed`` the verdict is gathered across ranks, like in
+    :func:`_check_plugin_quantization_took_effect`: a pipeline stage without attention must
+    not warn when another stage holds the enabled attention quantizers.
+    """
+    last_entry_per_pattern = {
+        (entry.quantizer_name, entry.parent_class): entry for entry in config.quant_cfg
+    }
+    attention_patterns = [
+        pattern
+        for (pattern, _), entry in last_entry_per_pattern.items()
+        if entry.enable and any(marker in pattern for marker in _ATTENTION_QUANTIZER_MARKERS)
+    ]
+    if not attention_patterns:
+        return
+
+    attention_quantizers = [
+        module
+        for name, module in model.named_modules()
+        if isinstance(module, (TensorQuantizer, SequentialQuantizer))
+        and any(marker in name for marker in _ATTENTION_QUANTIZER_MARKERS)
+    ]
+    local = (bool(attention_quantizers), any(module.is_enabled for module in attention_quantizers))
+    per_rank = dist.allgather(local)  # every rank calls quantize() with the same patterns
+    has = any(has_quantizer for has_quantizer, _ in per_rank)
+    enabled = any(is_enabled for _, is_enabled in per_rank)
+    if not has:
+        patterns = "\n  ".join(sorted(attention_patterns))
+        warn_rank_0(
+            "The quantization config enables attention quantizers, but no attention module "
+            "of this model has them, so attention stays unquantized. ModelOpt inserts attention "
+            "quantizers only into attention classes its plugins recognize (for example Diffusers, "
+            "Hugging Face, Megatron-Core and vLLM attention). For a custom attention class, "
+            "register it with register_attention_for_kv_quant before quantizing -- note this only "
+            "works when the class itself calls matmul/bmm/scaled_dot_product_attention. These "
+            f"patterns asked for attention quantizers:\n  {patterns}",
+            stacklevel=3,
+        )
+        return
+    if not enabled:
+        warn_rank_0(
+            "The quantization config enables attention quantizers, but every attention "
+            "quantizer on this model is disabled: the patterns naming them match none of "
+            "them, or a later config entry disabled them.",
+            stacklevel=3,
+        )
+
+
 def quantize(
     model: nn.Module,
     config: dict[str, Any | QuantizeConfig],
@@ -780,6 +854,7 @@ def quantize(
     # Fail before calibration rather than after exporting an unquantized checkpoint.
     _check_weight_quantization_took_effect(model, quantize_config)
     _check_plugin_quantization_took_effect(model, quantize_config)
+    _check_attention_quantization_took_effect(model, quantize_config)
     return calibrate(model, config.get("algorithm"), forward_loop=forward_loop)
 
 
