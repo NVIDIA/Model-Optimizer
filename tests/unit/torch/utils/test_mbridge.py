@@ -19,7 +19,7 @@ import json
 import shutil
 import sys
 from contextlib import nullcontext
-from functools import partial
+from functools import cache, partial
 from importlib import import_module, util
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -34,17 +34,37 @@ def _adapter():
     return import_module("modelopt.torch.utils.plugins.mbridge")
 
 
+@cache
+def _indexer_linear_type():
+    # Optional Core type: retain its identity across cases in the shared worker pool.
+    from megatron.core import parallel_state
+    from megatron.core.tensor_parallel.layers import ColumnParallelLinear
+
+    class IndexerLinear(ColumnParallelLinear):
+        def __init__(self, *args, parallel_mode, **kwargs):
+            assert parallel_mode == "duplicated"
+            super().__init__(
+                *args, tp_group=parallel_state.get_tensor_model_parallel_group(), **kwargs
+            )
+
+    return IndexerLinear
+
+
 def _native_restore(directory, case, rank, size):
     from megatron.core import dist_checkpointing, parallel_state
+    from megatron.core.dist_checkpointing.core import CheckpointingException
     from megatron.core.post_training.modelopt.checkpointing import save_sharded_modelopt_state
     from megatron.core.tensor_parallel.layers import ColumnParallelLinear
     from megatron.core.transformer.module import MegatronModule
-    from megatron.core.transformer.transformer_config import TransformerConfig
+    from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
 
     import modelopt.torch.opt as mto
     import modelopt.torch.quantization as mtq
 
     adapter = _adapter()
+    builder = not callable(getattr(adapter.AutoBridge, "to_megatron_provider", None))
+    indexer_case = case.startswith("indexer-")
+    saved_layout = False if builder else None
     owns_groups = not parallel_state.model_parallel_is_initialized()
     if owns_groups:
         parallel_state.initialize_model_parallel(
@@ -56,13 +76,17 @@ def _native_restore(directory, case, rank, size):
 
     class Tiny(MegatronModule):
         def __init__(self, require_restored=False):
-            config = TransformerConfig(
+            config_class = MLATransformerConfig if indexer_case else TransformerConfig
+            config = config_class(
                 num_layers=1,
                 hidden_size=256,
                 num_attention_heads=1,
                 use_cpu_initialization=True,
                 params_dtype=torch.bfloat16,
                 gradient_accumulation_fusion=False,
+                dsa_indexer_n_heads=1,
+                dsa_indexer_head_dim=64,
+                dsa_indexer_topk=1,
             )
             super().__init__(config)
             self.require_restored = require_restored
@@ -77,6 +101,26 @@ def _native_restore(directory, case, rank, size):
                 gather_output=False,
                 tp_group=parallel_state.get_tensor_model_parallel_group(),
             )
+            if indexer_case:
+                from megatron.core.process_groups_config import ProcessGroupCollection
+                from megatron.core.transformer.experimental_attention_variant.csa import (
+                    CSAIndexer,
+                    CSAIndexerSubmodules,
+                )
+
+                self.indexer = CSAIndexer(
+                    config=config,
+                    submodules=CSAIndexerSubmodules(
+                        linear_wq_b=_indexer_linear_type(),
+                        linear_weights_proj=_indexer_linear_type(),
+                        # Checkpoint-only test: no compressor/attention kernel is executed.
+                        compressor=lambda **kwargs: torch.nn.Identity(),
+                    ),
+                    compress_ratio=4,
+                    pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                        required_pgs=["tp", "cp"]
+                    ),
+                )
 
         def forward(self, inputs):
             return self.linear(inputs)[0]
@@ -84,9 +128,9 @@ def _native_restore(directory, case, rank, size):
         def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
             self.layouts.append((metadata or {}).get("singleton_local_shards"))
             if self.require_restored:
-                assert (metadata or {}).get("singleton_local_shards") is False
-            return self.linear.sharded_state_dict(
-                prefix=prefix + "linear.", sharded_offsets=sharded_offsets, metadata=metadata
+                assert (metadata or {}).get("singleton_local_shards") is saved_layout
+            return super().sharded_state_dict(
+                prefix=prefix, sharded_offsets=sharded_offsets, metadata=metadata
             )
 
         def load_state_dict(self, state_dict, strict=True, **kwargs):
@@ -105,15 +149,32 @@ def _native_restore(directory, case, rank, size):
                 "quant_cfg": [
                     {"quantizer_name": "*", "enable": False},
                     {
-                        "quantizer_name": "*weight_quantizer",
+                        "quantizer_name": "linear.weight_quantizer",
                         "cfg": {"num_bits": "iq2_xxs", "backend": "ggml"},
                         "enable": True,
+                    },
+                    {
+                        "quantizer_name": "indexer.indexer_q_quantizer",
+                        "cfg": {"num_bits": 8, "axis": None},
+                        "enable": case == "indexer-active-state",
                     },
                 ],
                 "algorithm": "max",
             },
-            lambda module: module(torch.ones(1, 256, dtype=torch.bfloat16)),
+            lambda module: (
+                module(torch.ones(1, 256, dtype=torch.bfloat16)),
+                module.indexer.indexer_q_quantizer(torch.ones(1, 64, dtype=torch.bfloat16))
+                if case == "indexer-active-state"
+                else None,
+            ),
         )
+        if indexer_case:
+            from modelopt.torch.quantization.plugins.megatron_indexer import _QuantMegatronIndexer
+
+            assert isinstance(original.indexer, _QuantMegatronIndexer)
+            assert original.indexer.modelopt_extra_state_is_optional() is (
+                case != "indexer-active-state"
+            )
         expected = {
             name: value.detach().clone()
             for name, value in original.state_dict().items()
@@ -123,9 +184,21 @@ def _native_restore(directory, case, rank, size):
         if rank == 0:
             checkpoint.mkdir(parents=True)
         torch.distributed.barrier()
-        metadata = {"singleton_local_shards": False}
+        metadata = {"singleton_local_shards": False} if builder else None
+        saved = original.sharded_state_dict(metadata=metadata)
+        missing_key = None
+        if indexer_case:
+            saved.pop("indexer._extra_state")
+            if case == "indexer-missing-weight":
+                missing_key = "linear.weight"
+            elif case == "indexer-missing-quantizer":
+                missing_key = "linear.weight_quantizer._amax"
+            elif case == "indexer-active-state":
+                missing_key = "indexer._extra_state"
+            if missing_key not in (None, "indexer._extra_state"):
+                saved.pop(missing_key)
         dist_checkpointing.save(
-            {"model": original.sharded_state_dict(metadata=metadata), "iteration": 500},
+            {"model": saved, "iteration": 500},
             str(checkpoint),
             content_metadata=metadata,
         )
@@ -139,21 +212,28 @@ def _native_restore(directory, case, rank, size):
         torch.distributed.barrier()
         fresh = Tiny(require_restored=True)
         initial = fresh.linear.weight.detach().clone()
-        if case != "restored":
+        if case in ("missing-state", "stale-tracker"):
             with pytest.raises((RuntimeError, ValueError)):
                 adapter.load_modelopt_megatron_checkpoint([fresh], str(directory))
             assert not fresh.applied
             assert not mto.ModeloptStateManager.is_converted(fresh)
             torch.testing.assert_close(fresh.linear.weight, initial, rtol=0, atol=0)
             return
+        if missing_key is not None:
+            with pytest.raises((CheckpointingException, RuntimeError, ValueError)) as error:
+                adapter.load_modelopt_megatron_checkpoint([fresh], str(directory))
+            assert missing_key in str(error.value)
+            assert not any("linear.weight" in keys for keys in fresh.applied)
+            torch.testing.assert_close(fresh.linear.weight, initial, rtol=0, atol=0)
+            return
         exact, language_only = adapter.resolve_modelopt_megatron_checkpoint([fresh], str(directory))
         assert exact == str(checkpoint.resolve()) and not language_only
         assert adapter.load_modelopt_megatron_checkpoint([fresh], exact) == [fresh]
-        assert fresh.applied and all(layout is False for layout in fresh.layouts)
+        assert fresh.applied and all(layout is saved_layout for layout in fresh.layouts)
         assert fresh.linear.weight_quantizer.num_bits == "iq2_xxs"
         # The separate pre-load planner must use the saved non-default Core layout too.
         adapter.read_megatron_checkpoint_layout([fresh], str(directory), ckpt_step=500)
-        assert all(layout is False for layout in fresh.layouts)
+        assert all(layout is saved_layout for layout in fresh.layouts)
         adapter.forget_megatron_checkpoint_layout([fresh])
         restored = fresh.state_dict()
         for name, value in expected.items():
@@ -167,9 +247,24 @@ def _native_restore(directory, case, rank, size):
             parallel_state.destroy_model_parallel()
 
 
-@pytest.mark.parametrize("case", ["restored", "missing-state", "stale-tracker"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "restored",
+        "missing-state",
+        "stale-tracker",
+        "indexer-legacy",
+        "indexer-missing-weight",
+        "indexer-missing-quantizer",
+        "indexer-active-state",
+    ],
+)
 def test_native_checkpoint_restores_modes_before_tensors(request, tmp_path, case):
-    _adapter()  # Optional dependency check precedes creation of the shared worker pool.
+    adapter = _adapter()  # Optional dependency check precedes creation of the shared worker pool.
+    if case.startswith("indexer-"):
+        if callable(getattr(adapter.AutoBridge, "to_megatron_provider", None)):
+            pytest.skip("Strict optional indexer planning uses the consolidated Core loader")
+        pytest.importorskip("megatron.core.transformer.experimental_attention_variant.csa")
     workers = request.getfixturevalue("cpu_dist_workers")
     workers.run(partial(_native_restore, tmp_path, case))
 
@@ -391,6 +486,7 @@ def bridge_api(request, monkeypatch, tmp_path):
     module("megatron.core.transformer.module", MegatronModule=Tiny)
     module("megatron.core.transformer.spec_utils", ModuleSpec=type("ModuleSpec", (), {}))
     module("megatron.core.utils", unwrap_model=lambda value: value)
+    module("megatron.core.dist_checkpointing.mapping", ShardedObject=type("ShardedObject", (), {}))
     module("megatron.core.dist_checkpointing.strategies.common", COMMON_STATE_FNAME="common.pt")
     module(
         "megatron.core.dist_checkpointing.validation",

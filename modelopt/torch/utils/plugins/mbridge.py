@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 from megatron.bridge import AutoBridge
 from megatron.core import dist_checkpointing, parallel_state
+from megatron.core.dist_checkpointing.mapping import ShardedObject
 from megatron.core.dist_checkpointing.strategies.common import COMMON_STATE_FNAME
 from megatron.core.dist_checkpointing.validation import StrictHandling
 from megatron.core.models.gpt import GPTModel
@@ -563,12 +564,21 @@ def load_modelopt_megatron_checkpoint(
                 metadata["dp_cp_group"] = parallel_state.get_data_parallel_group(
                     with_context_parallel=True
                 )
-                template = {
-                    "model" if len(chunks) == 1 else f"model{index}": chunk.sharded_state_dict(
-                        metadata=metadata
-                    )
-                    for index, chunk in enumerate(chunks)
-                }
+                template = {}
+                saved = None
+                for index, chunk in enumerate(chunks):
+                    state = chunk.sharded_state_dict(metadata=metadata)
+                    for name, module in chunk.named_modules():
+                        optional = getattr(module, "modelopt_extra_state_is_optional", None)
+                        key = f"{name}._extra_state" if name else "_extra_state"
+                        shard = state.get(key)
+                        if isinstance(shard, ShardedObject) and callable(optional) and optional():
+                            if saved is None:
+                                saved = set(_checkpoint_keys(checkpoint_path))
+                            if shard.unique_key not in saved:
+                                # The module's load pre-hook supplies its legacy default.
+                                state.pop(key)
+                    template["model" if len(chunks) == 1 else f"model{index}"] = state
             loaded = dist_checkpointing.load(
                 template, checkpoint_path, strict=StrictHandling.RAISE_UNEXPECTED
             )
