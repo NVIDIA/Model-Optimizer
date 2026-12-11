@@ -935,6 +935,20 @@ def process_layer_quant_config(
     return per_layer_config
 
 
+def _to_fp8_in_row_chunks(
+    weight: torch.Tensor, scale: torch.Tensor, max_chunk_numel: int = 1 << 26
+) -> torch.Tensor:
+    """Return ``(weight / scale).to(torch.float8_e4m3fn)`` for a 2-D weight and a one-element scale.
+
+    The float32 quotient exists for one block of rows at a time, not for the whole weight.
+    """
+    out = torch.empty(weight.shape, dtype=torch.float8_e4m3fn, device=weight.device)
+    rows = max(1, max_chunk_numel // max(1, weight.shape[1]))
+    for start in range(0, weight.shape[0], rows):
+        out[start : start + rows] = (weight[start : start + rows] / scale).to(torch.float8_e4m3fn)
+    return out
+
+
 def _validate_int4_block_size(in_dim, block_size):
     if not isinstance(block_size, int) or block_size <= 0:
         raise ValueError(f"Block size must be a positive integer, got {block_size}.")
@@ -1026,6 +1040,8 @@ def to_quantized_weight(
         # float32 like fake quantization. A 1-d scale promotes in-kernel, without a float32 copy.
         if weights_scaling_factor.dim() == 0:
             weights_scaling_factor = weights_scaling_factor.reshape(1)
+        if weight.dim() == 2 and weights_scaling_factor.numel() == 1:
+            return _to_fp8_in_row_chunks(weight, weights_scaling_factor)
         return (weight / weights_scaling_factor).to(torch.float8_e4m3fn)
 
     if quantization in [QUANTIZATION_INT8_SQ, QUANTIZATION_INT8_WO]:
