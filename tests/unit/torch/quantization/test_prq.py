@@ -17,7 +17,13 @@ import pytest
 import torch
 
 from modelopt.torch.quantization.nn import TensorQuantizer
-from modelopt.torch.quantization.prq import PRQ_FORMATS, codebook, prq_fake_quant
+from modelopt.torch.quantization.prq import (
+    PRQ_FORMATS,
+    codebook,
+    decode_weight,
+    encode_weight,
+    prq_fake_quant,
+)
 
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _LCG = {
@@ -44,12 +50,12 @@ def test_prq1_codebook_matches_the_dual32_kernel_codebook():
     assert torch.equal(codebook("prq1")[1].view(torch.int32), torch.tensor(row).view(torch.int32))
 
 
-def _quantizer(fmt, block_size, extra):
+def _quantizer(fmt, block_size, extra, block_type="static"):
     quantizer = TensorQuantizer()
     quantizer.set_from_attribute_config(
         {
             "num_bits": fmt,
-            "block_sizes": {-1: block_size},
+            "block_sizes": {-1: block_size, "type": block_type},
             "backend": "prq",
             "backend_extra_args": extra,
         }
@@ -57,11 +63,14 @@ def _quantizer(fmt, block_size, extra):
     return quantizer
 
 
+@pytest.mark.parametrize("block_type", ["static", "dynamic"])
 @pytest.mark.parametrize(("fmt", "extra"), [("prq3", {}), ("prq2", {"sign_scale": False})])
-def test_backend_fake_quantizes_padded_blocks_with_straight_through_gradient(fmt, extra):
+def test_backend_fake_quantizes_padded_blocks_with_straight_through_gradient(
+    fmt, extra, block_type
+):
     torch.manual_seed(0)
     weight = torch.randn(3, 40, requires_grad=True)  # pads to 3 blocks of 16 per row
-    out = _quantizer(fmt, 16, extra)(weight)
+    out = _quantizer(fmt, 16, extra, block_type)(weight)
     out.sum().backward()
 
     padded = torch.nn.functional.pad(weight.detach(), (0, 8))
@@ -107,3 +116,34 @@ def test_prq_tiny_global_amax_gives_finite_scales():
     # A float32 two-level scale 448 * dmax / 1e-38 overflows, and 0 * inf gives NaN.
     x = torch.cat([torch.full((16,), 1e-38), torch.full((16,), 1.4e-45)])
     assert prq_fake_quant(x, "prq3", block_size=16).isfinite().all()
+
+
+@pytest.mark.parametrize(("fmt", "packed_cols"), [("prq3", 24), ("prq2", 16)])
+@pytest.mark.parametrize("magnitude", [1.0, 2.0**-100])
+def test_packed_weight_decodes_to_fake_quant(fmt, packed_cols, magnitude):
+    torch.manual_seed(0)
+    # K=54, no multiple of either vector size, pads to 64 with block size 16. The decode matches
+    # in bf16; float32 can be an ulp off.
+    weight = (torch.randn(2, 3, 54) * magnitude).bfloat16()
+    packed = encode_weight(weight, fmt, 16)
+
+    assert packed["weight"].dtype == torch.uint8
+    assert packed["weight"].shape == (2, 3, packed_cols)
+    assert packed["weight_scale"].shape == (2, 3, 4)
+    expected = prq_fake_quant(torch.nn.functional.pad(weight, (0, 10)), fmt, block_size=16)
+    decoded = decode_weight(**packed, fmt=fmt, in_features=54)
+    assert torch.equal(decoded.bfloat16(), expected[..., :54])
+
+
+@pytest.mark.parametrize(
+    ("weight", "global_amax", "match"),
+    [
+        (torch.tensor([[float("inf")] + [0.0] * 15]), None, "not finite"),
+        (torch.full((1, 16), 1e-42), None, "out of float32 range"),
+        (torch.ones(1, 16), 0.5, "below the weight's amax"),
+    ],
+    ids=["non-finite", "scale-2-underflow", "anchor-below-amax"],
+)
+def test_encode_weight_refuses_weights_it_cannot_store(weight, global_amax, match):
+    with pytest.raises(ValueError, match=match):
+        encode_weight(weight, "prq3", 16, global_amax=global_amax)

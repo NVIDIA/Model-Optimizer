@@ -20,6 +20,7 @@ constants, for example, are in :mod:`modelopt.torch.export.trtllm.model_config`.
 """
 
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY, IQ_FORMAT_REGISTRY
+from modelopt.torch.quantization.prq import PRQ_FORMATS as _PRQ_FORMAT_REGISTRY
 
 QUANTIZATION_NONE = None
 QUANTIZATION_FP8 = "fp8"
@@ -56,6 +57,8 @@ QUANTIZATION_Q8_0 = "q8_0"
 # packer and block geometry that are all export reads.
 IQ_FORMATS = frozenset(IQ_FORMAT_REGISTRY)
 GGML_FORMATS = frozenset(GGML_FORMAT_REGISTRY)
+# PRQ shares weight_scale_2 across a fusion group, like NVFP4, so it is not fusion-free.
+PRQ_FORMATS = frozenset(_PRQ_FORMAT_REGISTRY)
 
 
 # Formats whose scales are purely per-module, so export never merges them across the q/k/v

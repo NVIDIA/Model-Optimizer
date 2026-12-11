@@ -22,7 +22,7 @@ from typing import Any
 
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 
-from .quant_format import GGML_FORMATS
+from .quant_format import GGML_FORMATS, PRQ_FORMATS
 
 
 def exclude_mtp_from_hf_config(config) -> None:
@@ -227,6 +227,8 @@ def _quant_algo_to_group_config(quant_algo: str, group_size: int | None = None) 
             "packing": "ggml",
             "block_payload_bytes": payload_bytes,
         }
+    elif quant_algo.lower() in PRQ_FORMATS:
+        return {"quant_algo": quant_algo, "group_size": group_size}
     else:
         warnings.warn(
             f"Unsupported quantization algorithm '{quant_algo}' in "
@@ -332,6 +334,14 @@ def convert_hf_quant_config_format(
             quant_algo_value, original_quantization_details.get("group_size")
         )
         new_config.update(ggml_metadata)
+    elif str(quant_algo_value).lower() in PRQ_FORMATS:
+        # PRQ weights are packed seeds with E4M3 block scales, not compressed-tensors groups:
+        # keep the format marker outside a ``weights`` scheme, as GGML does.
+        new_config.update(
+            _quant_algo_to_group_config(
+                quant_algo_value, original_quantization_details.get("group_size")
+            )
+        )
     elif quant_algo_value == "NVFP4_SVD":
         # NVFP4 + SVDQuant: NVFP4 weights/activations plus an AWQ-style
         # pre_quant_scale and a low-rank residual (svdquant_lora_a/b) stored as

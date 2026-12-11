@@ -247,9 +247,9 @@ def test_prq_experts_only_recipe_quantizes_the_routed_experts(qformat, effective
     assert set(weight_cfgs) == {"*.experts.*weight_quantizer", "*block_sparse_moe*weight_quantizer"}
     for weight_cfg in weight_cfgs.values():
         assert weight_cfg["backend"] == "prq"
-        assert weight_cfg["block_sizes"][-1] == 128
+        assert weight_cfg["block_sizes"] == {-1: 128, "type": "dynamic"}
         assert weight_cfg["effective_bits"] == effective_bits
-    assert quantize["algorithm"] is None
+    assert quantize["algorithm"] == "max"
 
 
 # --- RecipeSupersededAction: the flags --recipe replaces ----------------------------------------

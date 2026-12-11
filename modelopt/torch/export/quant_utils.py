@@ -36,6 +36,11 @@ from modelopt.torch.quantization.model_calib import (
     svd,
 )
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
+from modelopt.torch.quantization.prq import (
+    check_weight_packable,
+    is_prq_quantizer,
+    iter_prq_weights,
+)
 from modelopt.torch.quantization.qtensor import (
     FP8QTensor,
     MXFP4QTensor,
@@ -53,6 +58,7 @@ from modelopt.torch.quantization.utils.core_utils import _weight_quantizer_conta
 from modelopt.torch.utils import clear_cuda_cache, warn_rank_0
 
 from ..quantization.nn import NVFP4StaticQuantizer, SequentialQuantizer, TensorQuantizer
+from .layer_utils import is_quantlinear
 from .model_utils import TiedWeightMap, get_language_model_from_vl
 from .quant_format import (
     GGML_FORMATS,
@@ -61,6 +67,7 @@ from .quant_format import (
     KV_CACHE_INT8,
     KV_CACHE_NVFP4,
     KV_CACHE_NVFP4_AFFINE,
+    PRQ_FORMATS,
     QUANTIZATION_FP8,
     QUANTIZATION_FP8_PB_REAL,
     QUANTIZATION_FP8_PB_WO,
@@ -510,7 +517,8 @@ def uses_iq_quantization(module) -> bool:
 
 
 PRQ_EXPORT_UNSUPPORTED = (
-    "Packed PRQ checkpoint export is not supported yet; export a fake-quant checkpoint instead "
+    "This exporter does not pack PRQ weights; only export_hf_checkpoint of a transformers model "
+    "that is neither offloaded nor FSDP2-streamed does. Export a fake-quant checkpoint instead "
     "(hf_ptq.py --vllm_fakequant_export)."
 )
 
@@ -518,13 +526,81 @@ PRQ_EXPORT_UNSUPPORTED = (
 def uses_prq_quantization(module: nn.Module) -> bool:
     """Whether any enabled quantizer in ``module`` uses the PRQ backend.
 
-    ``get_quantization_format`` maps PRQ layers to ``QUANTIZATION_NONE``, so the packed exporters
-    check this to refuse a PRQ model instead of exporting its layers unquantized.
+    Only the in-memory Hugging Face export packs PRQ weights; the other exporters check this to
+    refuse a PRQ model.
     """
-    return any(
-        isinstance(m, TensorQuantizer) and m.is_enabled and getattr(m, "backend", None) == "prq"
-        for m in module.modules()
-    )
+    return any(is_prq_quantizer(m) for m in module.modules())
+
+
+def assert_prq_exportable(model: nn.Module, keep_fused_experts: bool = False) -> None:
+    """Refuse, before export changes anything, PRQ layers that the packed export cannot write.
+
+    ``prq.pack_weight`` repeats the per-weight checks, but by then earlier layers are packed.
+    ``keep_fused_experts`` is the no-gather export's, whose fused experts PRQ cannot pack.
+    """
+    packed: set[int] = set()
+    for name, module in model.named_modules():
+        where = name or type(module).__name__
+        has_prq_experts = False
+        for weight_name, quantizers, per_expert in iter_prq_weights(module):
+            if not (per_expert or (weight_name == "weight" and is_quantlinear(module))):
+                # e.g. convolutions, or Llama4 and GPT-OSS 3-D experts that store K first.
+                raise NotImplementedError(
+                    f"{where}.{weight_name}: PRQ export packs only linear weights."
+                )
+            if per_expert and keep_fused_experts:
+                raise NotImplementedError(
+                    f"{where}.{weight_name}: PRQ packs each expert's weight, which the no-gather "
+                    "export, keeping experts fused, cannot write."
+                )
+            has_prq_experts |= per_expert
+            packed.update(map(id, quantizers))
+            # Fused experts are packed from a dequantized copy, so check what the module stores.
+            weight = getattr(module, weight_name, None)
+            if not (
+                isinstance(weight, torch.Tensor)
+                and weight.dtype in (torch.float32, torch.float16, torch.bfloat16)
+            ):
+                raise NotImplementedError(
+                    f"{where}.{weight_name}: PRQ export needs a float weight, not a packed or FP8 "
+                    "one."
+                )
+            # Fusion shares only a per-tensor amax; an uncalibrated expert gets its weight's.
+            if any(
+                is_prq_quantizer(q)
+                and not (per_expert and q.amax is None)
+                and (q.amax is None or q.amax.numel() != 1)
+                for q in quantizers
+            ):
+                raise NotImplementedError(
+                    f"{where}.{weight_name}: PRQ export needs the per-tensor amax that max "
+                    "calibration records for block_sizes of type 'dynamic'."
+                )
+            attrs = quantizer_attr_names(weight_name)
+            for q in quantizers:
+                if is_prq_quantizer(q):
+                    check_weight_packable(
+                        weight.shape[-1],
+                        q,
+                        getattr(module, attrs.input_quantizer, None),
+                        getattr(module, attrs.output_quantizer, None),
+                    )
+        if has_prq_experts:
+            experts = [
+                q
+                for attr, child in module.named_children()
+                if attr.endswith("weight_quantizers")
+                for q in child
+            ]
+            recipes = [(q.is_enabled, q.num_bits, q.block_sizes) for q in experts]
+            if any(recipe != recipes[0] for recipe in recipes):
+                raise NotImplementedError(
+                    f"{where}: PRQ export needs one format and block size for every expert "
+                    "projection, as the quant config lists one recipe per experts module."
+                )
+    for name, quantizer in model.named_modules():
+        if is_prq_quantizer(quantizer) and id(quantizer) not in packed:
+            raise NotImplementedError(f"{name}: PRQ export packs only weight quantizers.")
 
 
 def _get_quantization_from_quantizers(
@@ -559,10 +635,6 @@ def _get_quantization_from_quantizers(
         ), "Invalid block_sizes for SequentialQuantizer"
         return QUANTIZATION_W4A8_AWQ
 
-    if getattr(weight_quantizer, "backend", None) == "prq":
-        # No packed PRQ format yet: the packed exporters refuse PRQ via uses_prq_quantization.
-        return QUANTIZATION_NONE
-
     if weight_quantizer.num_bits in GGML_FORMATS:
         if weight_quantizer.backend != "ggml":
             raise ValueError("GGML formats require the built-in 'ggml' quantization backend")
@@ -577,6 +649,12 @@ def _get_quantization_from_quantizers(
             )
         if input_quantizer is not None and hasattr(input_quantizer, "_pre_quant_scale"):
             raise NotImplementedError("GGML export does not support an AWQ-style pre_quant_scale.")
+        return weight_quantizer.num_bits
+
+    if weight_quantizer.num_bits in PRQ_FORMATS:
+        if weight_quantizer.backend != "prq":
+            raise ValueError("PRQ formats require the built-in 'prq' quantization backend")
+        # The packed export refuses what it cannot write in assert_prq_exportable.
         return weight_quantizer.num_bits
 
     if weight_quantizer.num_bits == 4:
@@ -876,7 +954,7 @@ def process_layer_quant_config(
                 "quant_algo": "MXFP8",
                 "group_size": block_size_value,
             }
-        elif v in ["mxfp4", "w4a16_mxfp4"]:
+        elif v in ["mxfp4", "w4a16_mxfp4"] or v in PRQ_FORMATS:
             layer_config = {
                 "quant_algo": v.upper(),
                 "group_size": block_size_value,

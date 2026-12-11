@@ -29,7 +29,13 @@ import torch
 
 from .codebook import PRQFormat, codebook, get_format
 
-__all__ = ["codebook_dmax", "prq_fake_quant_reference", "validate_args"]
+__all__ = [
+    "check_block_size",
+    "codebook_dmax",
+    "prq_encode_reference",
+    "prq_fake_quant_reference",
+    "validate_args",
+]
 
 _E4M3_MAX = 448.0
 _DTYPES = (torch.float32, torch.float16, torch.bfloat16)
@@ -38,14 +44,21 @@ _CTA_SIZE = 256
 _SEARCH_CHUNK_ELEMENTS = 1 << 24
 
 
+def check_block_size(fmt: str | PRQFormat, block_size: int) -> PRQFormat:
+    """Raise unless ``block_size`` is a multiple of the vector size that divides the CTA size."""
+    fmt = get_format(fmt)
+    vs = fmt.vector_size
+    if block_size < vs or block_size % vs or _CTA_SIZE % block_size:
+        raise ValueError(f"block_size must be a multiple of {vs} that divides {_CTA_SIZE}")
+    return fmt
+
+
 def validate_args(x: torch.Tensor, fmt: str | PRQFormat, block_size: int) -> PRQFormat:
     """Check PRQ fake-quant arguments and return the format."""
     fmt = get_format(fmt)
     if x.dtype not in _DTYPES:
         raise ValueError(f"x must be float32, float16 or bfloat16, got {x.dtype}")
-    vs = fmt.vector_size
-    if block_size < vs or block_size % vs or _CTA_SIZE % block_size:
-        raise ValueError(f"block_size must be a multiple of {vs} that divides {_CTA_SIZE}")
+    check_block_size(fmt, block_size)
     if x.numel() % block_size:
         raise ValueError(f"x has {x.numel()} elements, not a multiple of block_size {block_size}")
     return fmt
@@ -73,6 +86,16 @@ def _two_level(dmax: float, global_amax: float) -> float:
     return _f32(_E4M3_MAX * _f32(dmax / global_amax))
 
 
+def _grid_scale(dmax: float, global_amax: float) -> float:
+    """``grid_scale`` in the kernels: the float32 scale that an E4M3 code is multiplied by."""
+    return _f32(1.0 / _two_level(dmax, global_amax))
+
+
+def _mul(t: torch.Tensor, v: float) -> torch.Tensor:
+    # Multiply by a float32 one-element tensor, which rounds the product once as the kernels do.
+    return t * torch.full((), v, dtype=t.dtype, device=t.device)
+
+
 def _div(t: torch.Tensor, v: float) -> torch.Tensor:
     # On CUDA, dividing by a Python scalar multiplies by its rounded reciprocal; divide by a
     # one-element tensor instead, which rounds the quotient once as the kernels do.
@@ -97,8 +120,9 @@ def _e4m3_block_scales(amax: torch.Tensor, dmax: float, global_amax: float) -> t
         return torch.where(amax == 0, 0.0, 1.0)
     two_level = _two_level(dmax, global_amax)
     scale = _div(amax, dmax).double() * two_level
-    scale = _div(scale.float().clamp(max=_E4M3_MAX).to(torch.float8_e4m3fn).double(), two_level)
-    return torch.where(amax == 0, 0.0, torch.where(amax.isfinite(), scale.float(), 1.0))
+    scale = scale.float().clamp(max=_E4M3_MAX).to(torch.float8_e4m3fn).float()
+    scale = _mul(scale, _grid_scale(dmax, global_amax))
+    return torch.where(amax == 0, 0.0, torch.where(amax.isfinite(), scale, 1.0))
 
 
 def _refit_amax(
@@ -114,7 +138,7 @@ def _refit_amax(
     keep |= ~((fitted > 0) & fitted.isfinite())
     if not (_valid(global_amax) and global_amax > 0):
         return scale
-    candidates = _div(_e4m3_positive_grid().double(), _two_level(dmax, global_amax)).float()
+    candidates = _mul(_e4m3_positive_grid(), _grid_scale(dmax, global_amax))
     candidates = candidates.to(fitted.device)
     # Index of the largest candidate <= fitted, clamped to the smallest one.
     idx = (torch.searchsorted(candidates, fitted.contiguous(), right=True) - 1).clamp(min=0)
@@ -165,12 +189,44 @@ def prq_fake_quant_reference(
     fmt = validate_args(x, fmt, block_size)
     if x.numel() == 0:
         return x.detach().clone()
+    return _quantize(x, fmt, block_size, sign_scale)[0]
+
+
+def prq_encode_reference(
+    x: torch.Tensor,
+    fmt: str | PRQFormat,
+    *,
+    block_size: int,
+    sign_scale: bool = True,
+    global_amax: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PRQ quantization of ``x`` as values, seeds and signed block scales.
+
+    Returns :func:`prq_fake_quant_reference`'s output, the int32 seed chosen for each vector, and
+    each block's float32 signed decode scale, so that the output is ``codebook[seed] * scale``.
+    The scale grid is anchored at ``global_amax``, by default ``x``'s amax.
+    """
+    fmt = validate_args(x, fmt, block_size)
+    if x.numel() == 0:
+        empty = torch.empty(0, device=x.device)
+        return x.detach().clone(), empty.int(), empty
+    return _quantize(x, fmt, block_size, sign_scale, global_amax)
+
+
+def _quantize(
+    x: torch.Tensor,
+    fmt: PRQFormat,
+    block_size: int,
+    sign_scale: bool,
+    global_amax: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The values, chosen codebook rows and signed block scales of validated arguments."""
     vs = fmt.vector_size
     blocks = x.detach().reshape(-1, block_size).float()
     nblocks = blocks.shape[0]
     values = codebook(fmt, x.device)
     dmax = codebook_dmax(fmt.name)
-    gmax = float(blocks.abs().max())
+    gmax = float(blocks.abs().max()) if global_amax is None else _f32(global_amax)
     if not math.isfinite(gmax):
         raise ValueError("PRQ fake quantization requires finite inputs")
     # Search on x scaled by the power of two that brings gmax to [1, 2), as the kernels do. The
@@ -193,16 +249,20 @@ def prq_fake_quant_reference(
         best_pos.append(pos)
         best_neg.append(neg)
 
-    q_pos = values[torch.cat(best_pos)].reshape(nblocks, block_size)
+    rows = torch.cat(best_pos)
+    q_pos = values[rows].reshape(nblocks, block_size)
     q = q_pos
     out_scale = scales
     if sign_scale:
-        q_neg = -values[torch.cat(best_neg)].reshape(nblocks, block_size)
+        rows_neg = torch.cat(best_neg)
+        q_neg = -values[rows_neg].reshape(nblocks, block_size)
         err_pos = _block_sum((q_pos * scales[:, None] - blocks) ** 2)
         err_neg = _block_sum((q_neg * scales[:, None] - blocks) ** 2)
         use_neg = err_neg < err_pos
         q = torch.where(use_neg[:, None], q_neg, q_pos)
         out_scale = torch.where(use_neg, -scales, scales)
+        rows = torch.where(use_neg.repeat_interleave(block_size // vs), rows_neg, rows)
 
     out_scale = _refit_amax(amax, q.abs().amax(dim=1), out_scale, dmax, gmax)
-    return ((q * out_scale.abs()[:, None]) * 2.0**shift).to(x.dtype).reshape(x.shape)
+    out = ((q * out_scale.abs()[:, None]) * 2.0**shift).to(x.dtype).reshape(x.shape)
+    return out, rows.int(), (out_scale.double() * 2.0**shift).float()

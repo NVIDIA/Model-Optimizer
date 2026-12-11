@@ -636,6 +636,10 @@ def _export_fsdp2_checkpoint_streaming(
     export_dir = Path(export_dir)
     my_rank, world = _dist.rank(), _dist.size()
 
+    # Only a layer's owner packs it, so a PRQ encode failure there would strand the other ranks in
+    # the next gather.
+    if uses_prq_quantization(model):
+        raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
     # Setup only -- no global packing pass. Each layer is packed below once it has been gathered,
     # so the packer always sees a whole weight exactly as a single-process export would.
     dtype, tied_map, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)

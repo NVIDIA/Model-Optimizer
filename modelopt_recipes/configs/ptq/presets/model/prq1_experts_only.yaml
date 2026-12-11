@@ -21,8 +21,9 @@ imports:
   default_disabled_quantizers: configs/ptq/units/default_disabled_quantizers
   prq1: configs/numerics/prq1
 
-# Weight-only with each weight's own amax: no calibration pass is needed.
-algorithm:
+# Max calibration records each weight's amax, which the packed export shares across fused
+# weights.
+algorithm: max
 quant_cfg:
   - $import: base_disable_all
   - quantizer_name: '*.experts.*weight_quantizer'
