@@ -36,6 +36,7 @@ from onnxruntime.capi._pybind_state import get_all_operator_schema
 
 import modelopt.onnx.trt_utils as trt_utils
 import modelopt.onnx.utils as onnx_utils
+from modelopt.onnx.quantization import quantize
 from modelopt.onnx.quantization.gs_patching import _export_tensor_proto, _export_value_info_proto
 from modelopt.onnx.trt_utils import load_onnx_model
 from modelopt.onnx.utils import (
@@ -731,14 +732,161 @@ def _make_matmul_relu_model(ir_version=12):
     return model_inferred
 
 
-def test_ir_version_support(tmp_path):
-    model = _make_matmul_relu_model(ir_version=12)
+@pytest.mark.parametrize(("input_ir", "expected_ir"), [(9, 9), (12, 10)])
+def test_ir_version_support(tmp_path, input_ir, expected_ir):
+    model = _make_matmul_relu_model(ir_version=input_ir)
     model_path = os.path.join(tmp_path, "test_matmul_relu.onnx")
     onnx.save(model, model_path)
-    model_reload, _, _, _, _ = load_onnx_model(model_path, intermediate_generated_files=[])
-    assert model_reload.ir_version == 10, (
-        f"The maximum supported IR version is 10, but version {model_reload.ir_version} was detected."
+    model_reload, _, _, checked_path, _ = load_onnx_model(
+        model_path, intermediate_generated_files=[]
     )
+    assert model_reload.ir_version == expected_ir
+    if input_ir == expected_ir:
+        assert checked_path == model_path
+
+
+@pytest.mark.parametrize("external", [False, True])
+@pytest.mark.parametrize("input_ir", [10, 11, 12])
+def test_load_onnx_model_repairs_fp4_ir(tmp_path, external, input_ir):
+    dtype = onnx.TensorProto.FLOAT4E2M1
+    weight = onnx.TensorProto(name="w", data_type=dtype, dims=[4096], raw_data=b"\x21" * 2048)
+    graph = make_graph([], "weights", [], [make_tensor_value_info("w", dtype, [4096])], [weight])
+    model = make_model(graph, opset_imports=[make_opsetid("", 23)], ir_version=input_ir)
+    path = str(tmp_path / "fp4.onnx")
+    onnx.save(model, path, save_as_external_data=external, location="weights.bin", size_threshold=0)
+
+    prior_model = tmp_path / "fp4_ir11.onnx"
+    prior_data = tmp_path / "fp4_ir11.onnx_data"
+    prior_model.write_bytes(b"previous model")
+    prior_data.write_bytes(b"previous weights")
+    intermediate = []
+    for _ in range(2):
+        loaded, _, _, checked_path, use_external = load_onnx_model(
+            path, use_external_data_format=external, intermediate_generated_files=intermediate
+        )
+        assert loaded.ir_version == 11
+        assert use_external == external
+        if input_ir == 11:
+            assert checked_path == path
+            assert not intermediate
+        else:
+            assert intermediate[-1] == checked_path
+            assert os.path.exists(checked_path + "_data") == external
+    assert len(set(intermediate)) == (0 if input_ir == 11 else 2)
+    for checked_path in intermediate:
+        saved = onnx.load(checked_path)
+        assert saved.ir_version == 11
+        assert saved.graph.initializer[0].raw_data == weight.raw_data
+    assert prior_model.read_bytes() == b"previous model"
+    assert prior_data.read_bytes() == b"previous weights"
+
+    invalid = onnx.load(path)
+    invalid.graph.node.append(make_node("InvalidOperator", ["w"], ["invalid"]))
+    invalid.graph.output[0].name = "invalid"
+    invalid_path = str(tmp_path / "invalid.onnx")
+    onnx.save(invalid, invalid_path)
+    before_failure = set(tmp_path.iterdir())
+    with pytest.raises(onnx.checker.ValidationError):
+        load_onnx_model(
+            invalid_path,
+            use_external_data_format=external,
+            intermediate_generated_files=intermediate,
+        )
+    assert set(tmp_path.iterdir()) == before_failure
+    assert len(intermediate) == (0 if input_ir == 11 else 2)
+
+
+@pytest.mark.parametrize("keep", [False, True])
+@pytest.mark.parametrize("external", [False, True])
+def test_quantize_owns_repaired_fp4_intermediates(tmp_path, keep, external):
+    weight = onnx.TensorProto(
+        name="w", data_type=onnx.TensorProto.FLOAT4E2M1, dims=[4096], raw_data=b"\x21" * 2048
+    )
+    scale = make_tensor("scale", onnx.TensorProto.FLOAT, [], [1.0])
+    graph = make_graph(
+        [make_node("DequantizeLinear", ["w", "scale"], ["y"])],
+        "weights",
+        [],
+        [make_tensor_value_info("y", onnx.TensorProto.FLOAT, [4096])],
+        [weight, scale],
+    )
+    path = tmp_path / "model.onnx"
+    onnx.save(
+        make_model(graph, opset_imports=[make_opsetid("", 23)], ir_version=10),
+        path,
+        save_as_external_data=external,
+        location="weights.bin",
+        size_threshold=1024,
+    )
+    # Naming this node would replace a previous intermediate before AutoTune rejects it.
+    (tmp_path / "model_named.onnx").write_bytes(b"previous model")
+    (tmp_path / "model_named.onnx_data").write_bytes(b"previous weights")
+    originals = {file: file.read_bytes() for file in tmp_path.iterdir()}
+    with pytest.raises(ValueError, match="Autotune requires an unquantized source model"):
+        quantize(
+            str(path),
+            quantize_mode="int8",
+            autotune=True,
+            use_external_data_format=external,
+            keep_intermediate_files=keep,
+            calibration_eps=["cpu"],
+        )
+
+    repairs = list(tmp_path.glob("*_ir11.onnx"))
+    assert len(repairs) == int(keep)
+    assert len(list(tmp_path.glob("*_ir11.onnx_data"))) == int(keep and external)
+    if keep:
+        assert onnx.load(repairs[0]).graph.initializer[0].raw_data == weight.raw_data
+    assert all(file.read_bytes() == content for file, content in originals.items())
+
+
+@pytest.mark.parametrize(
+    "layout", ["subgraph", "function_default", "function_value_info", "nested_type"]
+)
+def test_save_onnx_preserves_nested_dtype_ir(tmp_path, layout):
+    graph = make_graph([], "root", [], [])
+    model = make_model(graph, opset_imports=[make_opsetid("", 23)], ir_version=10)
+    fp4 = onnx.TensorProto.FLOAT4E2M1
+    if layout == "nested_type":
+        value = model.graph.input.add(name="values").type.optional_type.elem_type
+        value.sequence_type.elem_type.CopyFrom(onnx.helper.make_tensor_type_proto(fp4, [1]))
+    elif layout == "subgraph":
+        float_type = onnx.TensorProto.FLOAT
+        child = make_graph(
+            [make_node("Cast", ["w"], ["out"], to=float_type)],
+            "branch",
+            [],
+            [make_tensor_value_info("out", float_type, [2])],
+            [make_tensor("w", fp4, [2], [0, 1])],
+        )
+        model.graph.input.append(make_tensor_value_info("condition", onnx.TensorProto.BOOL, []))
+        model.graph.output.append(make_tensor_value_info("result", float_type, [2]))
+        model.graph.node.append(
+            make_node("If", ["condition"], ["result"], then_branch=child, else_branch=child)
+        )
+    else:
+        function = onnx.helper.make_function(
+            "custom",
+            "F",
+            ["x"],
+            ["y"],
+            [make_node("Identity", ["x"], ["y"])],
+            [make_opsetid("", 23)],
+        )
+        function.attribute_proto.append(
+            onnx.helper.make_attribute("w", make_tensor("w", fp4, [2], [0, 1]))
+        )
+        if layout == "function_value_info":
+            function.value_info.append(
+                make_tensor_value_info("y", onnx.TensorProto.FLOAT8E8M0, [1])
+            )
+        model.functions.append(function)
+        model.opset_import.append(make_opsetid("custom", 1))
+
+    path = str(tmp_path / "nested.onnx")
+    onnx_utils.save_onnx(model, path)
+    onnx.checker.check_model(path)
+    assert onnx.load(path).ir_version == (12 if layout == "function_value_info" else 11)
 
 
 def _make_cast_model(cast_to, output_elem_type, with_value_info=False):
