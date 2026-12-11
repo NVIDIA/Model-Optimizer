@@ -14,3 +14,6 @@
 # limitations under the License.
 
 """SoloSpec self-speculative decoding."""
+
+from .conversion import *
+from .solospec_model import *
