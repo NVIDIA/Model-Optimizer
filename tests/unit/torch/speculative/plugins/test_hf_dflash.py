@@ -1878,3 +1878,58 @@ class TestTeacherLogits:
         ).loss.backward()
         assert len(seen) == 2, seen  # the draft's logits, then the KD teacher rows
         assert (bsz, SEQ_LEN, hidden) not in seen, seen
+
+
+def test_frozen_base_forward_builds_no_graph():
+    """The default frozen base stays cheap: no autograd graph through it."""
+    model = get_tiny_llama(num_hidden_layers=4)
+    config = get_dflash_config()
+    config["dflash_freeze_base_model"] = True
+    mtsp.convert(model, [("dflash", config)])
+
+    out = model(input_ids=torch.ones(1, SEQ_LEN, dtype=torch.long))
+
+    assert out.logits.grad_fn is None
+
+
+_BASE_FORWARD_HEADS = {
+    "dflash": {},
+    "dspark": {"projector_type": "dspark", "markov_rank": 4},
+    "domino": {"projector_type": "domino", "emb_dim": 8, "gru_hidden_dim": 8},
+}
+
+
+@pytest.mark.parametrize("freeze", [True, False], ids=["frozen", "trainable"])
+@pytest.mark.parametrize("head", list(_BASE_FORWARD_HEADS))
+def test_base_layers_train_only_when_unfrozen(head, freeze):
+    """dflash_freeze_base_model=False must let the draft loss reach the base layers.
+
+    The base forward used to run under an unconditional no_grad, so the flag left the base
+    at its initial weights while its parameters still reported requires_grad=True.
+    """
+    model = get_tiny_llama(num_hidden_layers=4)
+    config = get_dflash_config()
+    config["dflash_architecture_config"].update(_BASE_FORWARD_HEADS[head])
+    config["dflash_freeze_base_model"] = freeze
+    mtsp.convert(model, [("dflash", config)])
+    model.train()
+
+    input_ids = torch.randint(1, model.config.vocab_size, (2, SEQ_LEN))
+    out = model(
+        input_ids=input_ids,
+        attention_mask=torch.ones_like(input_ids),
+        loss_mask=torch.ones(2, SEQ_LEN),
+    )
+    out.loss.backward()
+
+    # Decoder layers only: the embeddings are shared with the draft, so they receive
+    # gradient through the draft even when the base forward builds no graph.
+    layer_params = [
+        p for n, p in model.named_parameters() if "dflash_module" not in n and ".layers." in n
+    ]
+    assert layer_params
+    graded = [p for p in layer_params if p.grad is not None and p.grad.abs().sum() > 0]
+    if freeze:
+        assert not graded
+    else:
+        assert graded, "no gradient reached the base layers with dflash_freeze_base_model=False"
