@@ -48,7 +48,12 @@ def parse_args() -> argparse.Namespace:
         default=2048,
         help="Longest prompt plus response. Keep it <= training.training_seq_len.",
     )
-    parser.add_argument("--max-new-tokens", type=int, default=2048)
+    parser.add_argument(
+        "--max-new-tokens",
+        type=int,
+        default=2048,
+        help="Responses cut at this length or at --max-seq-len are kept, truncated.",
+    )
     parser.add_argument(
         "--top-k",
         type=int,
@@ -137,7 +142,7 @@ def main(args: argparse.Namespace) -> None:
     tokenizer = load_tokenizer(args)
     dataset = load_conversations(args.input_data, args.dp_rank, args.dp_world_size)
 
-    num_invalid = num_skipped = 0
+    num_invalid = num_skipped = num_empty = 0
     # Refuse to overwrite an earlier dump before spending the generation on it.
     with PolicyShardWriter(args.output_dir, args.dp_rank, args.shard_size) as writer:
         llm = LLM(
@@ -188,20 +193,24 @@ def main(args: argparse.Namespace) -> None:
                 )
             for entry, output in zip(entries, outputs):
                 completion = output.outputs[0]
-                if completion.token_ids:
-                    record = policy_record(
-                        entry.get("conversation_id", entry.get("uuid")),
-                        output.prompt_token_ids,
-                        completion,
-                        args.top_k,
-                        entry.get("source"),
-                    )
-                    writer.write([record])
+                if not completion.token_ids:
+                    num_empty += 1
+                    continue
+                record = policy_record(
+                    entry.get("conversation_id", entry.get("uuid")),
+                    output.prompt_token_ids,
+                    completion,
+                    args.top_k,
+                    entry.get("source"),
+                )
+                writer.write([record])
 
     if num_skipped:
         print(f"Skipped {num_skipped} prompts of --max-seq-len tokens or more.")
     if num_invalid:
         print(f"Skipped {num_invalid} conversations with no prompt to answer.")
+    if num_empty:
+        print(f"Skipped {num_empty} prompts the model answered with no tokens.")
     print(f"Wrote {writer.num_conversations} conversations to {args.output_dir}")
 
 

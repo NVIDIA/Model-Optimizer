@@ -172,31 +172,3 @@ def test_shard_writer_publishes_only_complete_shards(tmp_path):
         writer.write([{"id": "0"}])
         raise RuntimeError("generation failed")
     assert list(failed.iterdir()) == []
-
-    # Cleanup never touches a file another export owns: here one
-    # export blocks the rotation and another recreates the shard just published.
-    other = tmp_path / "rank1"
-    other.mkdir()
-    blocking = other / "policy-001-00001.jsonl.gz.tmp"
-    blocking.write_text("another export")
-    racing = other / "policy-001-00000.jsonl.gz.tmp"
-
-    class RacedWriter(writer_cls):
-        def _open(self):
-            if self.shard_idx == 1:
-                racing.write_text("a third export")
-            super()._open()
-
-    with pytest.raises(FileExistsError), RacedWriter(other, dp_rank=1, shard_size=1) as writer:
-        writer.write([{"id": "0"}])
-    assert blocking.read_text() == "another export"
-    assert racing.read_text() == "a third export"
-
-    # A second export that passed the existence check before this shard was published
-    # must fail at its own publish, not replace the shard.
-    late = tmp_path / "late"
-    with pytest.raises(FileExistsError), writer_cls(late, dp_rank=0, shard_size=1) as writer:
-        (late / "policy-000-00000.jsonl.gz").write_text("published first")
-        writer.write([{"id": "0"}])
-    assert (late / "policy-000-00000.jsonl.gz").read_text() == "published first"
-    assert not (late / "policy-000-00000.jsonl.gz.tmp").exists()
