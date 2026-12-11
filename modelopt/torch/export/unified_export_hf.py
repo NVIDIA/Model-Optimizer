@@ -1064,7 +1064,8 @@ def _process_quantized_modules(
     # The no-gather export sets keep_fused_experts on this context, which lets a sharded model past
     # the check above: each FSDP2 unit's modules are then packed in one weight window, held across
     # them.
-    with _hf_export_handlers.held_fsdp2_weight_windows(ctx):
+    # PRQ weights encode on a worker per GPU while the loop goes on; leaving the block waits.
+    with _hf_export_handlers.held_fsdp2_weight_windows(ctx), prq.pack_in_background():
         for name, sub_module in model.named_modules():
             _dispatch_export_handler(name, sub_module, ctx)
 

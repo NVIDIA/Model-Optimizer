@@ -17,8 +17,10 @@
 
 // PRQ fake quantization: nearest-codeword search over a PRQ codebook with per-block E4M3 scales.
 //
-// One thread per element; the VS lanes of a vector reduce its squared error with warp shuffles
-// and the threads of a block reduce block statistics through shared memory. Each block's scale
+// TPV threads per vector, each holding VS / TPV of its elements at stride TPV: a thread sums its
+// squared errors in the order the upper levels of a warp-shuffle butterfly over VS lanes would,
+// and the last log2(TPV) levels are shuffles, so every sum matches the reference's. The threads
+// of a block reduce block statistics through shared memory in element order. Each block's scale
 // comes from its amax and is refit to the chosen codewords afterwards. With SIGN, each block also
 // tries the negated scale and keeps the lower-error sign. With ENCODE, each vector's chosen
 // codebook row and each block's signed decode scale are also written out, so an exporter can
@@ -51,29 +53,36 @@ __device__ __forceinline__ void fromfloat(__nv_bfloat16 *out, float x) {
   *out = __float2bfloat16_rn(x);
 }
 
-// Absolute maximum of the block_size consecutive threads that hold this thread's block.
-__device__ __forceinline__ float block_amax(const float x, const int n, float *smem) {
-  const float xabs = fabsf(x);
-  smem[threadIdx.x] = xabs;
+// Absolute maximum of the block holding this thread's elements: the n consecutive threads that
+// hold the block, each with the amax of its own elements.
+__device__ __forceinline__ float block_amax(const float thread_amax, const int n, float *smem) {
+  smem[threadIdx.x] = thread_amax;
   __syncthreads();
-  float max = xabs;
-  const int stride = n * (threadIdx.x / n);
+  float max = thread_amax;
+  const int first = n * (threadIdx.x / n);
   for (int i = 0; i < n; i++) {
-    const float y = smem[stride + i];
+    const float y = smem[first + i];
     max = max > y ? max : y;
   }
   __syncthreads();
   return max;
 }
 
-// Squared error of the block, summed left to right.
-__device__ __forceinline__ float block_sse(const float x, const float y, const int n, float *smem) {
-  smem[threadIdx.x] = (y - x) * (y - x);
+// Squared error of the block holding this thread's elements, summed left to right over its
+// block_size elements. The thread holds elements lane + TPV * j of its vector.
+template <int EPT, int TPV>
+__device__ __forceinline__ float block_sse(const float (&x)[EPT], const float (&y)[EPT],
+                                           const int block_size, float *smem) {
+  constexpr int VS = EPT * TPV;
+  const int vector_start = (threadIdx.x / TPV) * VS, lane = threadIdx.x % TPV;
+#pragma unroll
+  for (int j = 0; j < EPT; j++)
+    smem[vector_start + lane + TPV * j] = (y[j] - x[j]) * (y[j] - x[j]);
   __syncthreads();
   float sum = 0;
-  const int stride = n * (threadIdx.x / n);
-  for (int i = 0; i < n; i++)
-    sum += smem[stride + i];
+  const int first = block_size * (vector_start / block_size);
+  for (int i = 0; i < block_size; i++)
+    sum += smem[first + i];
   __syncthreads();
   return sum;
 }
@@ -146,32 +155,36 @@ __device__ __forceinline__ int pow2_shift(const float amax) {
   return max(-126, min(126, ilogbf(amax)));
 }
 
-template <int VS> __device__ __forceinline__ float lane_sum(float v) {
+// The sum a shuffle-xor butterfly over VS = EPT * TPV lanes leaves in every lane: at each level,
+// element i adds element i ^ off. Levels off >= TPV pair elements this thread holds (lane + TPV *
+// j); the rest are shuffles across the TPV threads of the vector. Floating-point addition
+// commutes, so every lane, and every thread of the vector, ends with the same value.
+template <int EPT, int TPV> __device__ __forceinline__ float butterfly_sum(float (&v)[EPT]) {
 #pragma unroll
-  for (int off = VS / 2; off > 0; off >>= 1)
-    v += __shfl_xor_sync(0xffffffff, v, off);
-  return v;
+  for (int off = EPT / 2; off > 0; off >>= 1) {
+#pragma unroll
+    for (int j = 0; j < off; j++)
+      v[j] = v[j] + v[j + off];
+  }
+  float sum = v[0];
+#pragma unroll
+  for (int off = TPV / 2; off > 0; off >>= 1)
+    sum += __shfl_xor_sync(0xffffffff, sum, off);
+  return sum;
 }
 
-// Write the vector's chosen codebook row (once per vector) and its block's signed decode scale
-// (once per block).
-template <int VS>
-__device__ __forceinline__ void write_encoding(int32_t *rows_out, float *scales_out,
-                                               const int64_t idx, const int block_size,
-                                               const int row, const float scale) {
-  if (idx % VS == 0)
-    rows_out[idx / VS] = row;
-  if (idx % block_size == 0)
-    scales_out[idx / block_size] = scale;
-}
+// Threads per vector: enough elements per thread to skip most shuffles, few enough to stay in
+// registers.
+__host__ __device__ constexpr int threads_per_vector(const int vs) { return vs == 16 ? 2 : 1; }
 
 // Exhaustive search over all codewords, staged through shared memory in tiles.
 template <typename T, int VS, bool SIGN, bool ENCODE>
-__global__ void prq_exhaustive_kernel(T *dst, const T *src, const int64_t num_elements,
+__global__ void prq_exhaustive_kernel(T *dst, const T *src, const int64_t num_vectors,
                                       const int block_size, const int num_entries,
                                       const float *__restrict__ values,
                                       const float *__restrict__ global_amax_ptr, const float dmax,
                                       const int tile_size, int32_t *rows_out, float *scales_out) {
+  constexpr int TPV = threads_per_vector(VS), EPT = VS / TPV;
   // Read on the device so that callers need no device-to-host copy of the amax. Search on x
   // scaled by the power of two that brings the global amax to [1, 2): the scaling is exact, so
   // codeword choices are unchanged, but squared errors and the two-level scale cannot underflow
@@ -179,21 +192,25 @@ __global__ void prq_exhaustive_kernel(T *dst, const T *src, const int64_t num_el
   const float raw_global_amax = *global_amax_ptr;
   const int shift = pow2_shift(raw_global_amax);
   const float global_amax = ldexpf(raw_global_amax, -shift);
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t vec = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / TPV;
+  const int lane = threadIdx.x % TPV;
   extern __shared__ float smem[];
-  float *smem_tile = smem + blockDim.x;
+  float *smem_tile = smem + blockDim.x * EPT;
+  const int threads_per_block = block_size / EPT;
 
-  const bool active = idx < num_elements;
-  const int lane = threadIdx.x & (VS - 1);
-  const float x = active ? ldexpf(tofloat(src[idx]), -shift) : 0.0f;
+  const bool active = vec < num_vectors;
+  float x[EPT];
+  float x_amax = 0.0f;
+#pragma unroll
+  for (int j = 0; j < EPT; j++) {
+    x[j] = active ? ldexpf(tofloat(src[vec * VS + lane + TPV * j]), -shift) : 0.0f;
+    x_amax = x_amax > fabsf(x[j]) ? x_amax : fabsf(x[j]);
+  }
 
-  const float amax = block_amax(x, block_size, smem);
+  const float amax = block_amax(x_amax, threads_per_block, smem);
   const float ds_pos = e4m3_scale(global_amax, amax, dmax);
-  const float ds_neg = -ds_pos;
 
-  // Keep the unscaled codeword; the refit scale is applied on output.
-  float xb_pos = 0.0f, mm_pos = FLT_MAX;
-  float xb_neg = 0.0f, mm_neg = FLT_MAX;
+  float mm_pos = FLT_MAX, mm_neg = FLT_MAX;
   int ib_pos = 0, ib_neg = 0;
   for (int tile_start = 0; tile_start < num_entries; tile_start += tile_size) {
     const int tile_count = min(tile_size, num_entries - tile_start);
@@ -202,46 +219,71 @@ __global__ void prq_exhaustive_kernel(T *dst, const T *src, const int64_t num_el
     __syncthreads();
 
     for (int i = 0; i < tile_count; i++) {
-      const float xquant = smem_tile[i * VS + lane];
-      const float xq_pos = xquant * ds_pos;
-      const float e_pos = lane_sum<VS>((xq_pos - x) * (xq_pos - x));
-      if (e_pos < mm_pos) {
-        mm_pos = e_pos;
-        xb_pos = xquant;
-        if constexpr (ENCODE)
-          ib_pos = tile_start + i;
+      float e_pos[EPT], e_neg[EPT];
+#pragma unroll
+      for (int j = 0; j < EPT; j++) {
+        const float xq = smem_tile[i * VS + lane + TPV * j] * ds_pos;
+        e_pos[j] = (xq - x[j]) * (xq - x[j]);
+        // The negated scale's codeword is -xq exactly, and -xq - x is -(xq + x) exactly.
+        if constexpr (SIGN)
+          e_neg[j] = (xq + x[j]) * (xq + x[j]);
+      }
+      const float s_pos = butterfly_sum<EPT, TPV>(e_pos);
+      if (s_pos < mm_pos) {
+        mm_pos = s_pos;
+        ib_pos = tile_start + i;
       }
       if constexpr (SIGN) {
-        const float xq_neg = xquant * ds_neg;
-        const float e_neg = lane_sum<VS>((xq_neg - x) * (xq_neg - x));
-        if (e_neg < mm_neg) {
-          mm_neg = e_neg;
-          xb_neg = -xquant;
-          if constexpr (ENCODE)
-            ib_neg = tile_start + i;
+        const float s_neg = butterfly_sum<EPT, TPV>(e_neg);
+        if (s_neg < mm_neg) {
+          mm_neg = s_neg;
+          ib_neg = tile_start + i;
         }
       }
     }
     __syncthreads();
   }
 
-  float xbest = xb_pos;
+  // The chosen codewords, unscaled; the refit scale is applied on output.
+  float xb_pos[EPT], xb_neg[EPT], y[EPT];
+#pragma unroll
+  for (int j = 0; j < EPT; j++) {
+    xb_pos[j] = values[ib_pos * VS + lane + TPV * j];
+    xb_neg[j] = -values[ib_neg * VS + lane + TPV * j];
+  }
   bool use_neg = false;
   if constexpr (SIGN) {
-    const float mb_pos = block_sse(x, xb_pos * ds_pos, block_size, smem);
-    const float mb_neg = block_sse(x, xb_neg * ds_pos, block_size, smem);
+#pragma unroll
+    for (int j = 0; j < EPT; j++)
+      y[j] = xb_pos[j] * ds_pos;
+    const float mb_pos = block_sse<EPT, TPV>(x, y, block_size, smem);
+#pragma unroll
+    for (int j = 0; j < EPT; j++)
+      y[j] = xb_neg[j] * ds_pos;
+    const float mb_neg = block_sse<EPT, TPV>(x, y, block_size, smem);
     use_neg = mb_neg < mb_pos;
-    xbest = use_neg ? xb_neg : xb_pos;
   }
 
-  float selected = use_neg ? ds_neg : ds_pos;
-  selected =
-      refit_amax_scale(amax, block_amax(xbest, block_size, smem), selected, global_amax, dmax);
+  float best_amax = 0.0f;
+#pragma unroll
+  for (int j = 0; j < EPT; j++) {
+    y[j] = use_neg ? xb_neg[j] : xb_pos[j];
+    best_amax = best_amax > fabsf(y[j]) ? best_amax : fabsf(y[j]);
+  }
+  float selected = use_neg ? -ds_pos : ds_pos;
+  selected = refit_amax_scale(amax, block_amax(best_amax, threads_per_block, smem), selected,
+                              global_amax, dmax);
   if (active) {
-    fromfloat(&dst[idx], ldexpf(xbest * fabsf(selected), shift));
-    if constexpr (ENCODE)
-      write_encoding<VS>(rows_out, scales_out, idx, block_size, use_neg ? ib_neg : ib_pos,
-                         ldexpf(selected, shift));
+#pragma unroll
+    for (int j = 0; j < EPT; j++)
+      fromfloat(&dst[vec * VS + lane + TPV * j], ldexpf(y[j] * fabsf(selected), shift));
+    if constexpr (ENCODE) {
+      if (lane == 0) {
+        rows_out[vec] = use_neg ? ib_neg : ib_pos;
+        if ((vec * VS) % block_size == 0)
+          scales_out[vec * VS / block_size] = ldexpf(selected, shift);
+      }
+    }
   }
 }
 
@@ -272,7 +314,7 @@ Launch check_and_plan(const at::Tensor &x, int64_t block_size, const at::Tensor 
               "global_amax must be a one-element float32 tensor on x's device");
   // The caller passes the codebook's max |value| so that no launch waits on a device reduction.
   TORCH_CHECK(dmax > 0.0, "dmax, the codebook's largest magnitude, must be positive");
-  return {(x.numel() + kCta - 1) / kCta, vs, static_cast<float>(dmax)};
+  return {(x.numel() / vs * threads_per_vector(vs) + kCta - 1) / kCta, vs, static_cast<float>(dmax)};
 }
 
 template <typename Fn> void dispatch_vs(int vs, Fn &&fn) {
@@ -348,8 +390,10 @@ at::Tensor prq_fake_quant_exhaustive(at::Tensor x, int64_t block_size, at::Tenso
   if (x.numel() == 0)
     return y;
   const int entries = static_cast<int>(values.size(0));
-  const int tile_size = std::min((kSmemFloats - kCta) / plan.vector_size, entries);
-  const size_t smem_bytes = (kCta + tile_size * plan.vector_size) * sizeof(float);
+  // Shared memory holds one float per element of the CTA's vectors, then a codebook tile.
+  const int scratch = kCta * plan.vector_size / threads_per_vector(plan.vector_size);
+  const int tile_size = std::min((kSmemFloats - scratch) / plan.vector_size, entries);
+  const size_t smem_bytes = (scratch + tile_size * plan.vector_size) * sizeof(float);
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   dispatch_dtype(x.scalar_type(), [&](auto tag) {
@@ -361,7 +405,7 @@ at::Tensor prq_fake_quant_exhaustive(at::Tensor x, int64_t block_size, at::Tenso
                                               decltype(encode)::value>;
           kernel<<<plan.grid, kCta, smem_bytes, stream>>>(
               reinterpret_cast<T *>(y.data_ptr()), reinterpret_cast<const T *>(x.data_ptr()),
-              x.numel(), static_cast<int>(block_size), entries, values.data_ptr<float>(),
+              x.numel() / plan.vector_size, static_cast<int>(block_size), entries, values.data_ptr<float>(),
               global_amax.data_ptr<float>(), plan.dmax, tile_size, enc.rows, enc.scales);
         });
       });
