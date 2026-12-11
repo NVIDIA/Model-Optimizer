@@ -58,7 +58,10 @@ from modelopt.torch.models import is_moe
 from modelopt.torch.opt.conversion import ApplyModeError
 from modelopt.torch.quantization.algorithms import _AutoQuantizeBaseSearcher
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
-from modelopt.torch.quantization.conversion import _normalize_fused_experts_quantizer_name
+from modelopt.torch.quantization.conversion import (
+    _normalize_fused_experts_quantizer_name,
+    replace_quant_module,
+)
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.ggml.common import pinned_packed_weight
 from modelopt.torch.quantization.model_calib import (
@@ -510,6 +513,38 @@ class TestQuantFusedExperts:
 
         with pytest.raises(NotImplementedError):
             _prepare_moe_inputs(model, torch.float16, is_modelopt_qlora=False)
+
+    @pytest.mark.parametrize("transposed_first", [False, True])
+    def test_auto_registration_checks_each_expert_bank(self, transposed_first):
+        class Experts(_SyntheticFusedExperts):
+            pass
+
+        class InheritedExperts(Experts):
+            pass
+
+        def transposed(expert_type):
+            experts = expert_type()
+            for name in ("gate_up_proj", "down_proj"):
+                weight = getattr(experts, name).detach().transpose(1, 2).contiguous()
+                setattr(experts, name, nn.Parameter(weight))
+            return experts
+
+        standard = Experts()
+        unsupported = transposed(Experts)
+        banks = [unsupported, standard] if transposed_first else [standard, unsupported]
+        try:
+            replace_quant_module(nn.ModuleList(banks))
+            assert isinstance(standard, _QuantFusedExperts)
+            assert type(unsupported) is Experts
+
+            later_model = nn.Module()
+            later_model.experts = transposed(InheritedExperts)
+            later_model.config = SimpleNamespace(_experts_implementation="batched_mm")
+            replace_quant_module(later_model)
+            assert type(later_model.experts) is InheritedExperts
+            assert later_model.config._experts_implementation == "batched_mm"
+        finally:
+            self._cleanup_registry(Experts)
 
     def test_a_state_saved_with_transposed_experts_quantized_no_longer_restores(self):
         """An earlier release quantized such a container, wrongly. Restoring that state now finds its
