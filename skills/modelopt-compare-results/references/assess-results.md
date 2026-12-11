@@ -44,7 +44,9 @@ Calculate with a validated statistical library. For example,
 `ttest_ind(candidate, baseline, equal_var=False).confidence_interval(0.95)`
 returns the candidate-minus-baseline interval.
 
-Report uncertainty unavailable in degenerate cases.
+Report uncertainty unavailable in degenerate cases. Use this interval per task as
+written; do not substitute one-sided or multiplicity-corrected (e.g. Bonferroni)
+bounds unless the user asks for them.
 
 ## Assessment
 
