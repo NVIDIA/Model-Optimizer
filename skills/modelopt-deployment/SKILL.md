@@ -1,6 +1,6 @@
 ---
 name: modelopt-deployment
-description: Serve a quantized or unquantized LLM checkpoint as an OpenAI-compatible API endpoint using vLLM, SGLang, or TRT-LLM. Use when user says "deploy model", "serve model", "start vLLM server", "launch SGLang", "TRT-LLM deploy", "AutoDeploy", "benchmark throughput", "serve checkpoint", or needs an inference endpoint from a HuggingFace or ModelOpt-quantized checkpoint. Do NOT use for quantizing models (use modelopt-ptq) or evaluating accuracy (use modelopt-evaluation).
+description: Serve a quantized or unquantized LLM checkpoint as an OpenAI-compatible API endpoint using vLLM, SGLang, or TRT-LLM. Use when user says "deploy model", "serve model", "start vLLM server", "launch SGLang", "TRT-LLM deploy", "AutoDeploy", "benchmark throughput", "serve checkpoint", or needs an inference endpoint from a HuggingFace or ModelOpt-quantized checkpoint. Also use to derive and record the serving deployment (image, parallelism, serve flags, parser, chat template) that an evaluation tool needs from its caller. Do NOT use for quantizing models (use modelopt-ptq) or evaluating accuracy (use modelopt-evaluation).
 license: Apache-2.0
 ---
 
@@ -206,6 +206,15 @@ use **AIPerf** (Apache-2.0, OpenAI-compatible client benchmark). See
 `references/benchmarking.md` for install, the pre-benchmark coherence gate, the
 `aiperf profile` flags (notably `--extra-inputs ignore_eos:true`), suggested
 token shapes, and how to read `profile_export_aiperf.json`.
+
+### 5c. Serving record for an evaluation tool
+
+Before an accuracy evaluation of a checkpoint, derive the serving deployment explicitly and write it down.
+
+1. Take parallelism, serving image or version, reasoning and tool parsers, chat template and family-specific flags from the serving framework's vendor recipe (recipes.vllm.ai, the SGLang cookbook) and the framework's reference (`references/vllm.md`, `references/sglang.md` or `references/trtllm.md`), falling back to the model card.
+2. Serve once with those values (steps 4–5) unless the evaluation tool's canary does so before any scored run. Confirm the frontend parses the chat template and accepts every flag; if not, use the recipe's alternative frontend and update the record.
+3. Write the record: checkpoint path and revision, serving image, framework version, tensor/data parallel sizes, the full serve flags, parser and chat template, and the source of each value. When a quantizer's checkpoint validation (step 5) already served the checkpoint, write the deployment it used in this format and give it to the evaluation of that checkpoint; otherwise write the record next to the evaluation artifacts.
+4. Give the record to the evaluation tool. For a baseline and its quantized candidate, change only what the quantization requires and list each difference.
 
 ### 6. Remote deployment (SSH/SLURM)
 
