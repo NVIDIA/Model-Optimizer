@@ -58,7 +58,8 @@ prompts, and `--num-shards`/`--shard-index` to run several jobs in parallel.
 
 The prompts decide which tokens the router learns to keep, so cover every
 language and domain you serve. `--prompts` takes several files or globs, each
-optionally ending in `:N` to sample N records per file. On Nemotron-3.5-Lightning,
+optionally ending in `:N` to sample N records per file (drawn from the file's
+first 50 x N lines, so shuffle or split files whose order matters). On Nemotron-3.5-Lightning,
 adding about 400 prompts per language to 10K mostly English prompts cut the
 multilingual acceptance-length loss from 5.0% to 3.0%:
 
@@ -99,6 +100,29 @@ The draft checkpoint holds the MTP layers, `masked_embedding.centroids.weight`,
 `masked_embedding.token_ordering`, and a `config.json` that sets
 `use_ordered_embeddings`, `num_centroids` and `centroid_intermediate_top_k`.
 Change top-K by editing `centroid_intermediate_top_k`; no retraining is needed.
+
+## Running the pipeline with the ModelOpt launcher
+
+The scripts above run anywhere. To run the whole pipeline on a Slurm cluster or a
+local Docker host, the [ModelOpt launcher](../../../tools/launcher) adds three
+files:
+
+| File | What it does |
+|---|---|
+| [`tools/launcher/common/specdec/hlm_dump.sh`](../../../tools/launcher/common/specdec/hlm_dump.sh) | Step 2 on one node: runs `dump_draft_hidden_states_vllm.py` once per GPU, each on its own prompt shard, and fails early if the vLLM image cannot serve the hierarchical head |
+| [`tools/launcher/common/specdec/hlm_train.sh`](../../../tools/launcher/common/specdec/hlm_train.sh) | Steps 1, 3 and 4 on one GPU: `cluster_lm_head.py`, `train_router.py`, then `export_draft.py` |
+| [`tools/launcher/examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/hf_hlm_router.yaml`](../../../tools/launcher/examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/hf_hlm_router.yaml) | The four-task pipeline for Lightning: dump, train, then acceptance length with the dense and the hierarchical head |
+
+```bash
+cd tools/launcher
+uv run launch.py --yaml examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/hf_hlm_router.yaml --yes
+```
+
+Paths inside a launcher YAML are relative to the job's working directory, where
+the launcher places `tools/launcher/common` at `common/` and
+`tools/launcher/examples` at `examples/`. So `examples/nvidia/...` in the
+YAML means `tools/launcher/examples/nvidia/...`, not this directory; these
+example scripts are at `modules/Model-Optimizer/examples/speculative_decoding/hlm/`.
 
 ## Choosing clusters and top-K
 
