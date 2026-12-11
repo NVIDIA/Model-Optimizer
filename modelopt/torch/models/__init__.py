@@ -28,9 +28,10 @@ The per-model file is named for what it holds, not for who reads it: a model's s
 general model data, and export is only its first consumer.
 
 A package may also hold ``modeling_ptq.py`` and ``modeling_ptq_vllm.py``, the model-specific PTQ
-wrappers for transformers and vLLM, and ``modeling_mtp.py``, its MTP native drafter.
-They are not imported here; the HF and vLLM quantization plugins and
-the speculative plugins import them with ``import_model_modules`` (see ``README.md``).
+wrappers for transformers and vLLM, ``modeling_mtp.py``, its MTP native drafter, and
+``modeling_solospec.py``, its SoloSpec code. They are not imported here; the HF and vLLM
+quantization plugins and the speculative plugins import them with ``import_model_modules``
+(see ``README.md``).
 """
 
 import importlib
@@ -46,6 +47,7 @@ from .specs import (
     ModelSpec,
     MoESpec,
     PTQSpec,
+    SoloSpecSpec,
     SpecSection,
     get_ptq_spec,
     get_spec,
@@ -68,6 +70,7 @@ __all__ = [
     "MoESpec",
     "ModelSpec",
     "PTQSpec",
+    "SoloSpecSpec",
     "SpecSection",
     "get_ptq_spec",
     "get_spec",
