@@ -19,6 +19,7 @@ The placement lets other frontends (e.g. ``modelopt.torch.quantization``) apply 
 placement as the ONNX path without re-implementing its TensorRT-oriented rules.
 """
 
+import copy
 import os
 import tempfile
 from collections import defaultdict
@@ -117,7 +118,11 @@ def find_qdq_placement(
     with tempfile.TemporaryDirectory() as tmp_dir:
         onnx_path = os.path.join(tmp_dir, "model.onnx")
         output_path = os.path.join(tmp_dir, "model.quant.onnx")
-        onnx.save_model(onnx_model, onnx_path)
+        # Not save_onnx, which sets IR version 10.
+        try:
+            onnx.save_model(onnx_model, onnx_path)
+        except Exception:  # over protobuf's 2 GiB; external data rewrites the model, so a copy
+            onnx.save_model(copy.deepcopy(onnx_model), onnx_path, save_as_external_data=True)
         quantize(
             onnx_path,
             quantize_mode=quantize_mode,

@@ -152,8 +152,9 @@ class _TrainOnlyCodeBlock(torch.nn.Module):
         if self.training:  # an add of the same module ahead of the residual add
             z = z + 0.01 * torch.randn_like(z)
         y = torch.relu(z + x)
-        out = self.drop(self.conv2(y))
-        return (out, self.aux(y)) if self.training else out
+        if self.training:  # conv2 on another line than in eval mode
+            return self.drop(self.conv2(y)), self.aux(y)
+        return self.drop(self.conv2(y))
 
 
 def _quantized_readers(graph):
@@ -182,7 +183,11 @@ def test_quantize_graph_trains_train_only_code():
 
     # Each quantizer feeds the same ops in train mode, not the train-only ops ahead of them.
     graph_module.train()
-    assert _quantized_readers(graph_module.graph) == eval_readers
+    train_readers = _quantized_readers(graph_module.graph)
+    assert {reader[:2] for reader in train_readers} == {reader[:2] for reader in eval_readers}
+    assert {r for r in train_readers if "conv2" not in r[0]} == {
+        r for r in eval_readers if "conv2" not in r[0]
+    }
     out, aux = graph_module(example)
     assert (out == 0).float().mean() == pytest.approx(0.5, abs=0.1)  # in-place dropout
     aux.sum().backward()

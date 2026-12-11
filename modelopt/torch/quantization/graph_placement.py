@@ -30,7 +30,8 @@ import math
 import operator
 import types
 import warnings
-from collections import Counter
+from collections import defaultdict
+from difflib import SequenceMatcher
 from typing import TYPE_CHECKING, Any, Literal
 
 import torch
@@ -410,27 +411,45 @@ def _get_attr(module: torch.nn.Module, target: str) -> Any:
     return module
 
 
-def _node_keys(graph: fx.Graph) -> dict[fx.Node, tuple]:
-    """Key the nodes of an export so that the nodes of another export of the model match them.
+def _match_nodes(
+    graph: fx.Graph, train_graph: fx.Graph
+) -> tuple[dict[fx.Node, fx.Node | None], set[fx.Node]]:
+    """Match the nodes of the eval ``graph`` to those of ``train_graph``, another export of the model.
 
-    An op is keyed by its module, its source location and its order among the same ops there, so
-    ops that only one export traces, e.g. stochastic depth, an auxiliary head or an
-    ``if self.training:`` branch, leave the keys of others as is.
+    The calls of one op of one module are aligned by source location, so ops that only one export
+    traces, e.g. stochastic depth or an auxiliary head, leave the others matched, while a call on its
+    own line in each branch of ``if self.training:`` still matches. Returns the counterpart of each
+    eval node, ``None`` for one that runs in eval mode only, and the train-only nodes. Nodes that
+    cannot be told apart, e.g. two calls on new lines for one, are in neither.
     """
-    keys: dict[fx.Node, tuple] = {}
-    counts: Counter = Counter()
-    for node in graph.nodes:
-        if node.op in ("placeholder", "get_attr"):
-            keys[node] = (node.op, node.target)
-        elif node.op == "output":
-            keys[node] = (node.op,)
-        else:
-            stack = node.meta.get("nn_module_stack") or {}
-            owner = next(reversed(stack.values()))[0] if stack else ""
-            scope = (node.op, owner, str(node.target), node.meta.get("stack_trace"))
-            keys[node] = (*scope, counts[scope])
-            counts[scope] += 1
-    return keys
+    calls: list[defaultdict[tuple, list[fx.Node]]] = [defaultdict(list), defaultdict(list)]
+    for scopes, export in zip(calls, (graph, train_graph)):
+        for node in export.nodes:
+            scopes[_scope(node)].append(node)
+    matches: dict[fx.Node, fx.Node | None] = {}
+    train_only = {node for scope, ns in calls[1].items() if scope not in calls[0] for node in ns}
+    for scope, nodes in calls[0].items():
+        train_nodes = calls[1].get(scope, [])
+        aligner = SequenceMatcher(
+            a=[node.meta.get("stack_trace") for node in nodes],
+            b=[node.meta.get("stack_trace") for node in train_nodes],
+            autojunk=False,
+        )
+        for tag, i, i_end, j, j_end in aligner.get_opcodes():
+            if tag == "equal" or (tag == "replace" and i_end - i == j_end - j):
+                matches.update(zip(nodes[i:i_end], train_nodes[j:j_end]))
+            elif tag != "replace":  # ops that one export traces only
+                matches.update(dict.fromkeys(nodes[i:i_end]))
+                train_only.update(train_nodes[j:j_end])
+    return matches, train_only
+
+
+def _scope(node: fx.Node) -> tuple:
+    if node.op in ("placeholder", "get_attr", "output"):
+        return (node.op, node.target)
+    stack = node.meta.get("nn_module_stack") or {}
+    owner = next(reversed(stack.values()))[0] if stack else ""
+    return (node.op, owner, str(node.target))
 
 
 def _follow_insertions(
@@ -441,16 +460,16 @@ def _follow_insertions(
     A quantizer goes on the same input of the same consumer, which in train mode may read the
     tensor through a train-only op, e.g. a residual add through stochastic depth.
     """
-    keys, train_keys = _node_keys(graph), _node_keys(train_graph)
-    train_nodes = {key: node for node, key in train_keys.items()}
-    eval_keys = set(keys.values())
+    matches, train_only = _match_nodes(graph, train_graph)
     nodes = {node.name: node for node in graph.nodes}
     followed = []
     for insertion in insertions:
         source = nodes[insertion["source"]]
         consumers_of: dict[fx.Node, list[fx.Node]] = {}
         for consumer in map(nodes.__getitem__, insertion["consumers"]):
-            train_consumer = train_nodes.get(keys[consumer])
+            if consumer not in matches:
+                raise ValueError(f"Cannot tell which op of the train graph is '{consumer.name}'.")
+            train_consumer = matches[consumer]
             if train_consumer is None:  # runs in eval mode only
                 continue
             inputs, train_inputs = _node_inputs(consumer), _node_inputs(train_consumer)
@@ -458,8 +477,7 @@ def _follow_insertions(
                 train_source = train_inputs[index] if index < len(train_inputs) else None
                 # The input must be the source's counterpart or a train-only op.
                 if train_source is None or (
-                    train_source is not train_nodes.get(keys[source])
-                    and train_keys[train_source] in eval_keys
+                    train_source is not matches.get(source) and train_source not in train_only
                 ):
                     raise ValueError(
                         f"Cannot place quantizer '{insertion['name']}' on the train graph: "
