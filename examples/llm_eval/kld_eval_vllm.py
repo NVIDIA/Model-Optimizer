@@ -17,7 +17,7 @@
 
 It scores a unified checkpoint that ``examples/hf_ptq/hf_ptq.py`` exported against the checkpoint
 it was quantized from, with the prompts, ``--kld_*`` options and score of
-``modelopt.evaluate.kld``::
+``modelopt.eval.kld``::
 
     python kld_eval_vllm.py --base_ckpt_path <base> --quantized_ckpt_path <export>
     # ... Conditional top-k KL: <score> nats
@@ -43,7 +43,7 @@ from packaging.version import Version
 from transformers import AutoConfig, AutoTokenizer, GenerationConfig
 from transformers.utils import cached_file
 
-from modelopt.evaluate import kld
+from modelopt.eval import kld
 
 # 0.32 is the first release that scores caller-chosen token ids per prompt row.
 MIN_VLLM_VERSION = Version("0.32")

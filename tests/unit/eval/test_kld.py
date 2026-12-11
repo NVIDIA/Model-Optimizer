@@ -16,7 +16,7 @@
 import pytest
 import torch
 
-from modelopt.evaluate import kld
+from modelopt.eval import kld
 
 
 def test_conditional_kl_ignores_probability_moved_outside_the_top_k():

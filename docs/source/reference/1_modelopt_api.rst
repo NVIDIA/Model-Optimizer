@@ -11,6 +11,6 @@ modelopt API
 
    modelopt.deploy
    modelopt.env
-   modelopt.evaluate
+   modelopt.eval
    modelopt.onnx
    modelopt.torch

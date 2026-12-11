@@ -17,7 +17,7 @@
 
 ``collect_reference`` runs on the original model before calibration and keeps, in host memory,
 its greedy continuations and its top-k log-probabilities at the scored positions; ``score`` runs
-on the quantized model before export. ``modelopt.evaluate.kld`` defines the score and holds the
+on the quantized model before export. ``modelopt.eval.kld`` defines the score and holds the
 prompts and ``--kld_*`` options that ``examples/llm_eval/kld_eval_vllm.py`` shares.
 """
 
@@ -28,7 +28,7 @@ import torch
 import torch.nn.functional as F
 from transformers import GenerationConfig
 
-from modelopt.evaluate.kld import check_finite, conditional_kl, spaced_positions
+from modelopt.eval.kld import check_finite, conditional_kl, spaced_positions
 
 
 @dataclass
