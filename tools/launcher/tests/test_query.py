@@ -50,8 +50,7 @@ class _Completions:
     def create(self, **kwargs):
         with open(os.environ["REQUEST_LOG"], "a") as f:
             f.write(json.dumps(kwargs) + "\\n")
-        is_warmup = kwargs["messages"][-1]["content"].startswith("Hello!")
-        if os.environ["REJECT"] and not is_warmup:
+        if os.environ["REJECT"] and kwargs["messages"][-1]["content"].startswith("Too long"):
             raise _BadRequest(os.environ["REJECT"])
         return _Completion()
 
@@ -88,10 +87,11 @@ def load_dataset(fmt, data_files, split):
 """
 
 
-def _query(tmp_path, shard_id, *flags, finish_reason="stop", reject="", stats=None):
+def _query(tmp_path, shard_id, *flags, finish_reason="stop", reject="", messages=None, stats=None):
     """Generate one shard of a two-row, two-shard dataset. Returns (requests, saved rows).
 
-    A non-empty ``reject`` is the 400 message the server returns after the warm-up. ``stats``,
+    ``messages`` is each row's conversation (default: one user turn, "Hi"). A non-empty
+    ``reject`` is the 400 message the server returns for a turn starting "Too long". ``stats``,
     a dict, receives the shard's ``.done`` counts.
     """
     stubs = tmp_path / "stubs"
@@ -99,7 +99,7 @@ def _query(tmp_path, shard_id, *flags, finish_reason="stop", reject="", stats=No
     (stubs / "openai.py").write_text(_OPENAI)
     (stubs / "datasets.py").write_text(_DATASETS)
     data = tmp_path / "prompts.jsonl"
-    row = json.dumps({"messages": [{"role": "user", "content": "Hi"}]})
+    row = json.dumps({"messages": messages or [{"role": "user", "content": "Hi"}]})
     data.write_text(f"{row}\n{row}\n")  # one row per shard; an empty shard fails the script
     log = tmp_path / "requests.jsonl"
     log.unlink(missing_ok=True)
@@ -160,29 +160,39 @@ def test_template_switch_with_thinking_on_sends_and_records_it(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("flags", "finish_reason", "reject", "saved", "counts"),
+    ("flags", "finish_reason", "saved", "counts"),
     [
-        ((), "stop", "", 1, {"no_response": 0, "length_limited": 0}),
-        ((), "length", "", 0, {"no_response": 0, "length_limited": 1}),
-        (("--keep-length-limited",), "length", "", 1, {"no_response": 0, "length_limited": 1}),
+        ((), "stop", 1, {"no_response": 0, "length_limited": 0}),
+        ((), "length", 0, {"no_response": 0, "length_limited": 1}),
+        (("--keep-length-limited",), "length", 1, {"no_response": 0, "length_limited": 1}),
         # The length estimate stops the turn before it is sent.
-        (("--max-tokens", "8", "--max-total-length", "4"), "stop", "", 0,
-         {"no_response": 1, "length_limited": 0}),
-        # The estimate lets the turn through, but the server rejects it.
-        ((), "stop", "Prompt is longer than the maximum model length of 8192.", 0,
+        (("--max-tokens", "8", "--max-total-length", "4"), "stop", 0,
          {"no_response": 1, "length_limited": 0}),
     ],
 )  # fmt: skip
-def test_saves_only_rows_with_a_complete_response(
-    tmp_path, flags, finish_reason, reject, saved, counts
-):
+def test_saves_only_rows_with_a_complete_response(tmp_path, flags, finish_reason, saved, counts):
     """Rows cut off at --max-tokens or with no response are dropped, and counted."""
     stats = {}
-    _, rows = _query(tmp_path, 0, *flags, finish_reason=finish_reason, reject=reject, stats=stats)
+    _, rows = _query(tmp_path, 0, *flags, finish_reason=finish_reason, stats=stats)
     assert len(rows) == saved
     assert stats == {"rows": 1, "saved": saved, **counts}
     if saved:
         assert rows[0]["finish_reason"] == finish_reason
+
+
+@pytest.mark.parametrize("answered", [0, 1])
+def test_a_turn_the_server_rejects_is_not_saved(tmp_path, answered):
+    """A context-length 400 ends the row, which keeps only its answered turns."""
+    earlier = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "old"}]
+    messages = [*earlier * answered, {"role": "user", "content": "Too long"}]
+    stats = {}
+    _, rows = _query(
+        tmp_path, 0, reject="Prompt is longer than the maximum model length of 8192.",
+        messages=messages, stats=stats,
+    )  # fmt: skip
+    assert stats == {"rows": 1, "saved": answered, "no_response": 1 - answered, "length_limited": 0}
+    if answered:
+        assert [m["role"] for m in rows[0]["messages"]] == ["user", "assistant"]
 
 
 @pytest.mark.parametrize(

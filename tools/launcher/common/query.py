@@ -206,6 +206,7 @@ def synthesize(data):
 
             new_message, reason = llm.generate(current_messages, verbose=False, **template_kwargs)
             if new_message is None:
+                current_messages.pop()  # the server rejected this turn, as the estimate would have
                 break
             # A row with any length-limited turn stays marked "length".
             finish_reason = "length" if "length" in (finish_reason, reason) else reason
