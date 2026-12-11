@@ -287,11 +287,8 @@ def load_mbridge_model_from_hf(
     )
     if provider_overrides:
         for key, value in provider_overrides.items():
-            if _BUILDER_BRIDGE:
-                if not hasattr(provider, key):
-                    raise ValueError(f"{type(provider).__name__} has no model override {key!r}.")
-            else:
-                assert hasattr(provider, key), f"{type(provider)} does not have attribute {key}"
+            if not hasattr(provider, key):
+                raise ValueError(f"{type(provider).__name__} has no model override {key!r}.")
             setattr(provider, key, value)
 
     set_moe_expert_layout(provider, moe_grouped_gemm)

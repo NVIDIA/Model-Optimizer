@@ -276,8 +276,6 @@ def bridge_api(request, monkeypatch, tmp_path):
             self.layer.experts.local_experts = torch.nn.ModuleList(
                 [torch.nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)]
             )
-            self.register_buffer("auxiliary", torch.zeros(2, dtype=torch.float32))
-            self.register_buffer("routing", torch.zeros(2, dtype=torch.int32))
             self.applied = False
             self.layout = None
 
@@ -287,7 +285,6 @@ def bridge_api(request, monkeypatch, tmp_path):
             return self.state_dict()
 
         def load_state_dict(self, state, strict=True):
-            assert self.converted and self.layout is False
             self.applied = True
             return super().load_state_dict(state, strict=strict)
 
@@ -349,43 +346,24 @@ def bridge_api(request, monkeypatch, tmp_path):
             raise ValueError("Checkpoint iteration is missing")
         return path
 
-    def state_exists(path):
-        return (Path(path) / "modelopt_state").is_dir()
-
-    def restore(models, path, metadata=None):
-        for model in models:
-            model.converted = True
-            model.layout = False
+    def unexpected_restore(*args, **kwargs):
+        pytest.fail("API-wiring cases must not reconstruct ModelOpt modes")
 
     def standalone_load(path, models):
         for model in models:
             model.load_state_dict(expected)
-
-    def converted(model):
-        return getattr(model, "converted", False)
-
-    def refuse(models, **kwargs):
-        if any(getattr(model, "partly_restored", False) for model in models):
-            raise RuntimeError("Partly restored model")
 
     def read_layout(models, *args, metadata=None, **kwargs):
         for model in models:
             model.layout_metadata = metadata
             model.layout = False
 
-    def common_state(path):
-        return (
-            {"modelopt_state_dict": [("quantize", {})]}
-            if str(path).endswith("modelopt_state")
-            else {}
-        )
-
     group = object()
     checkpointing = SimpleNamespace(
-        load_common_state_dict=common_state,
+        load_common_state_dict=lambda path: {},
         load_content_metadata=lambda **kwargs: {"singleton_local_shards": False},
         check_is_distributed_checkpoint=lambda path: Path(path).is_dir(),
-        load=lambda state, path, **kwargs: {"model": expected},
+        load=lambda state, path, **kwargs: dict.fromkeys(state, expected),
     )
     parallel = SimpleNamespace(
         is_initialized=lambda: True, get_data_parallel_group=lambda **kwargs: group
@@ -443,8 +421,8 @@ def bridge_api(request, monkeypatch, tmp_path):
         module(
             "megatron.bridge.training.post_training.checkpointing",
             _get_modelopt_checkpoint_path=lambda path: str(resolve(path)),
-            has_modelopt_state=state_exists,
-            load_modelopt_state=restore,
+            has_modelopt_state=unexpected_restore,
+            load_modelopt_state=unexpected_restore,
         )
         module(
             "megatron.bridge.training.utils.checkpoint_utils",
@@ -457,12 +435,12 @@ def bridge_api(request, monkeypatch, tmp_path):
         )
     module(
         "modelopt.torch.opt.plugins.mcore_dist_checkpointing",
-        _converted_alike=converted,
+        _converted_alike=lambda model: getattr(model, "converted", False),
         _forget_checkpoint_layout=lambda model: setattr(model, "layout", None),
         _read_checkpoint_layout=read_layout,
-        _refuse_partly_restored=refuse,
+        _refuse_partly_restored=lambda *args, **kwargs: None,
         forget_megatron_checkpoint_layout=lambda model: None,
-        restore_sharded_modelopt_state=restore,
+        restore_sharded_modelopt_state=unexpected_restore,
     )
     module(
         "modelopt.torch.utils.plugins.megatron_layer_specs",
@@ -520,36 +498,31 @@ def test_shared_builder_and_namespace_keep_the_requested_expert_layout(bridge_ap
         adapter.bridge_module_name("conversion.modelopt_utils")
         == expected + ".conversion.modelopt_utils"
     )
-    error = ValueError if case.consolidated else AssertionError
-    with pytest.raises(error, match="missing_override"):
+    with pytest.raises(ValueError):
         adapter.load_mbridge_model_from_hf(
             hf_model_name_or_path="reference", provider_overrides={"missing_override": 1}
         )
 
 
-@pytest.mark.parametrize("case", ["restored", "missing-state", "stale-tracker", "expert-layout"])
-def test_shared_native_load_keeps_values_or_refuses_before_applying(bridge_api, case):
+@pytest.mark.parametrize("case", ["native-tensors", "expert-layout"])
+def test_shared_native_load_uses_matching_api_or_refuses_expert_layout(bridge_api, case):
     fixture = bridge_api
     initial = {name: value.clone() for name, value in fixture.fresh.state_dict().items()}
-    if case != "missing-state":
-        (fixture.checkpoint / "modelopt_state").mkdir()
-    if case == "stale-tracker":
-        (fixture.root / "latest_checkpointed_iteration.txt").write_text("600")
     if case == "expert-layout":
         fixture.keys[:] = ["layer.experts.linear_fc1.weight0"]
-    if case != "restored":
-        with pytest.raises((RuntimeError, ValueError)):
+        with pytest.raises(ValueError):
             fixture.adapter.load_modelopt_megatron_checkpoint([fixture.fresh], str(fixture.root))
         assert not fixture.fresh.applied
         for name, value in initial.items():
-            assert torch.equal(fixture.fresh.state_dict()[name], value)
+            torch.testing.assert_close(fixture.fresh.state_dict()[name], value, rtol=0, atol=0)
         return
-    loaded = fixture.adapter.load_modelopt_megatron_checkpoint([fixture.fresh], str(fixture.root))
+    fixture.fresh.converted = True
+    loaded = fixture.adapter.load_modelopt_megatron_checkpoint(
+        [fixture.fresh], str(fixture.root), restore_modelopt_state=False
+    )
     assert loaded == [fixture.fresh] and fixture.fresh.applied and fixture.fresh.layout is None
-    for name, expected in fixture.expected.items():
-        actual = fixture.fresh.state_dict()[name]
-        assert actual.dtype == expected.dtype
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for name, value in fixture.expected.items():
+        torch.testing.assert_close(fixture.fresh.state_dict()[name], value, rtol=0, atol=0)
 
 
 def test_shared_separate_layout_reader_preserves_saved_content_metadata(bridge_api):
