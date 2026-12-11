@@ -66,23 +66,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--weight-decay", type=float, default=1e-4, help="Weight decay")
     # Reproducibility
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
-    parser.add_argument(
-        "--gpu",
-        type=int,
-        default=None,
-        help="GPU id for single-GPU training, ignored if using torchrun for multi-GPU",
-    )
-    # Distributed
-    parser.add_argument(
-        "--dist-url",
-        type=str,
-        default="tcp://127.0.0.1:23456",
-        help="URL for DDP initialization, used if not using torchrun or for custom multi-node setups",
-    )
-    parser.add_argument(
-        "--dist-backend", type=str, default="nccl", help="Distributed backend (e.g., nccl, gloo)"
-    )
     parser.add_argument("--print-freq", type=int, default=100, help="Print frequency")
+    parser.add_argument(
+        "--placement",
+        choices=["module", "graph"],
+        default="module",
+        help="Quantizer placement: 'module' quantizes the inputs and weights of Conv/Linear modules; "
+        "'graph' exports the model and places quantizers where ModelOpt's ONNX path places Q/DQ "
+        "for TensorRT, including residual adds and pooling (requires nvidia-modelopt[onnx])",
+    )
     parser.add_argument(
         "--output-dir",
         type=str,
@@ -95,50 +87,36 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
 
-    # Number of GPUs
-    ngpus = torch.cuda.device_count()
-    if ngpus == 0:
+    if not torch.cuda.is_available():
         raise RuntimeError("No CUDA devices found. At least one GPU is required.")
 
-    # Detect torchrun environment
-    is_torchrun = "LOCAL_RANK" in os.environ
-    if is_torchrun:
-        args.multi_gpu = True
-        args.gpu = int(os.environ["LOCAL_RANK"])
-        args.rank = int(os.environ.get("RANK", args.gpu))
-        args.world_size = int(os.environ.get("WORLD_SIZE", ngpus))
-    else:
-        args.multi_gpu = False
-        args.gpu = args.gpu or 0
-        args.rank = 0
-        args.world_size = 1
+    # torchrun sets these; a plain `python` launch falls back to a single process on GPU 0
+    # (select another GPU with CUDA_VISIBLE_DEVICES).
+    args.gpu = int(os.environ.get("LOCAL_RANK", 0))
+    args.rank = int(os.environ.get("RANK", 0))
+    args.world_size = int(os.environ.get("WORLD_SIZE", 1))
+    args.multi_gpu = args.world_size > 1
 
     # Seed and cuDNN settings
-    random.seed(args.seed + args.gpu)
-    torch.manual_seed(args.seed + args.gpu)
+    random.seed(args.seed + args.rank)
+    torch.manual_seed(args.seed + args.rank)
     cudnn.benchmark = True
 
     # Create output directory if it doesn't exist
     if args.rank == 0 and args.output_dir and not os.path.exists(args.output_dir):
         os.makedirs(args.output_dir, exist_ok=True)
 
-    # Call worker (torchrun or single-GPU)
     main_worker(args)
 
 
 def main_worker(args: argparse.Namespace) -> None:
     # Setup device
     torch.cuda.set_device(args.gpu)
-    torch.cuda.manual_seed_all(args.seed + args.gpu)
+    torch.cuda.manual_seed_all(args.seed + args.rank)
 
     # Initialize DDP if multi-gpu
     if args.multi_gpu:
-        dist.init_process_group(
-            backend=args.dist_backend,
-            init_method=(None if "LOCAL_RANK" in os.environ else args.dist_url),
-            world_size=args.world_size,
-            rank=args.rank,
-        )
+        dist.init_process_group(backend="nccl")
 
     # Load model and initialize loss
     model = models.resnet50(weights=models.ResNet50_Weights.IMAGENET1K_V1).cuda(args.gpu)
@@ -167,13 +145,26 @@ def main_worker(args: argparse.Namespace) -> None:
                 if seen >= 512:
                     break
 
-    model = mtq.quantize(model, quant_cfg, calibrate)
+    if args.placement == "graph":
+        # The model is captured with torch.export; the batch dimension stays dynamic so that
+        # partial last batches still run.
+        example = next(iter(val_calib_loader))[0].cuda(args.gpu)
+        dynamic_shapes = ({0: torch.export.Dim.DYNAMIC},) if args.batch_size > 1 else None
+        model = mtq.quantize_graph(
+            model, quant_cfg, (example,), calibrate, dynamic_shapes=dynamic_shapes
+        )
+    else:
+        model = mtq.quantize(model, quant_cfg, calibrate)
     ptq_acc = validate(model, val_loader, criterion, args)
     print_rank_0(f"PTQ model accuracy: {ptq_acc:.2f}%")
 
     # Wrap model for QAT
     if args.multi_gpu:
         dist.barrier()
+        if args.placement == "graph":
+            model = mtq.convert_graph_sync_batchnorm(model)
+        else:
+            model = nn.SyncBatchNorm.convert_sync_batchnorm(model)
         model = nn.parallel.DistributedDataParallel(model, device_ids=[args.gpu])
         print_rank_0("DDP initialized")
 
