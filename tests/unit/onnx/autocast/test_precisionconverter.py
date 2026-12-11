@@ -2958,3 +2958,39 @@ def test_tensor_block_dict_does_not_change_default_skip_rules(simple_model):
     )
     converter = PrecisionConverter(model, value_info_map, initializer_map, node_to_init_map)
     assert "Add" not in converter.skip_inputs_map
+
+
+@pytest.mark.parametrize("graph_outputs", [["Y"], ["t", "Y"]])
+def test_tensor_block_dict_keeps_custom_op_outputs_in_fp32(graph_outputs):
+    """A custom op output listed in tensor_block_dict stays FP32 when the op runs in FP16."""
+    graph = helper.make_graph(
+        [
+            helper.make_node("Relu", ["X"], ["r"], name="relu_in"),
+            helper.make_node("MyPlugin", ["r"], ["t"], name="plugin", domain="custom.ops"),
+            helper.make_node("Relu", ["t"], ["Y"], name="relu_out"),
+        ],
+        "plugin_fp32_output",
+        [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info(n, TensorProto.FLOAT, [1, 4]) for n in graph_outputs],
+        value_info=[
+            helper.make_tensor_value_info(n, TensorProto.FLOAT, [1, 4])
+            for n in "rt"
+            if n not in graph_outputs
+        ],
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 19), helper.make_opsetid("custom.ops", 1)]
+    )
+
+    # What MyPlugin:[fp16]:[fp32] in trt_plugins_precision passes to convert_to_f16
+    converted = convert_to_f16(model, tensor_block_dict={"MyPlugin": {"inp": [], "out": [0]}})
+
+    types = {
+        vi.name: vi.type.tensor_type.elem_type
+        for vi in (*converted.graph.value_info, *converted.graph.output)
+    }
+    plugin = next(node for node in converted.graph.node if node.op_type == "MyPlugin")
+    relu_out = next(node for node in converted.graph.node if node.name == "relu_out")
+    assert types[plugin.input[0]] == TensorProto.FLOAT16
+    assert types[plugin.output[0]] == TensorProto.FLOAT
+    assert types[relu_out.input[0]] == TensorProto.FLOAT16

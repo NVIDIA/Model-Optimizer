@@ -118,7 +118,7 @@ class GraphSanitizer:
             self.model,
             self.trt_plugins_precision,
         )
-        # Passed to PrecisionConverter as tensor_block_dict, which keeps the listed inputs in FP32.
+        # Passed to PrecisionConverter as tensor_block_dict, which keeps the listed inputs and outputs in FP32.
         self.custom_ops_to_cast_fp32 = custom_ops_to_cast.get("fp32", {})
         if custom_ops_to_cast.get("fp16", {}):
             self.model = cast_custom_ops(self.model, custom_ops_to_cast["fp16"])

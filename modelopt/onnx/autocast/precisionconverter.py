@@ -174,10 +174,15 @@ class PrecisionConverter:
             )
         )
 
+        tensor_block_dict = {} if tensor_block_dict is None else tensor_block_dict
         # Custom mapping of op types to indices of inputs that should not be converted to low precision
-        self.skip_inputs_map = self._create_skip_inputs_mapping(
-            {} if tensor_block_dict is None else tensor_block_dict
-        )
+        self.skip_inputs_map = self._create_skip_inputs_mapping(tensor_block_dict)
+        # Custom mapping of custom op types to indices of outputs that should stay in FP32
+        self.fp32_outputs_map = {
+            op: set(tensor_map["out"])
+            for op, tensor_map in tensor_block_dict.items()
+            if tensor_map.get("out") and op in (custom_ops or ())
+        }
 
         # Flags to log initializer value range warnings only once
         self._warned_values_clamp_max = False
@@ -476,6 +481,13 @@ class PrecisionConverter:
 
         graph = gs.import_onnx(model)
         traversed_tensors = []
+        # Float custom op outputs listed in tensor_block_dict are FP32, whatever their input type
+        fp32_outputs = set()
+        for node in graph.nodes:
+            for i in self.fp32_outputs_map.get(node.op, ()):
+                if i < len(node.outputs) and node.outputs[i].dtype in (np.float16, np.float32):
+                    node.outputs[i].dtype = np.dtype(np.float32)
+                    fp32_outputs.add(node.outputs[i].name)
 
         def _get_np_type(node, inp, opset=onnx.defs.onnx_opset_version()):
             if node.op == "Cast":
@@ -520,6 +532,8 @@ class PrecisionConverter:
                 return
 
             out = node.outputs[0]
+            if out.name in fp32_outputs:
+                return
             # Return if there's no consumer node
             is_graph_output_tensor = any(out.name == n.name for n in graph.outputs)
             if is_graph_output_tensor or not out.outputs:
@@ -530,6 +544,8 @@ class PrecisionConverter:
             # Search children nodes
             for child_node in out.outputs:
                 for child_out in child_node.outputs:
+                    if child_out.name in fp32_outputs:
+                        continue
                     # Continue if the type is already correct
                     if child_out.dtype and child_out.dtype == np_type:
                         logger.debug(
