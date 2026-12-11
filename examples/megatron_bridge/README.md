@@ -473,7 +473,8 @@ Weight-only formats leave no quantizer enabled after folding, so no sidecars are
 written and stock `vllm serve` loads the floating-point HF checkpoint. A matching
 reference keeps BF16, FP32 and integer tensors in their respective formats.
 
-Encoded HF references require the dtype-preserving API in
+ModelOpt selects `weight_dtype="megatron"` to retain the converted tensor values
+and dtypes. Encoded HF references require this API in
 [Megatron-LM #10249](https://github.com/NVIDIA/Megatron-LM/pull/10249) and support
 for the model and source format. Use the
 [consolidated Bridge environment](https://github.com/NVIDIA/Megatron-LM/tree/main/examples/bridge#environment)

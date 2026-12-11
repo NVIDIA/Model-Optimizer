@@ -75,8 +75,9 @@ def _test_matches_megatron_exporter(source, quant_cfg_name, tmp_path, rank, size
         check_mcore_vllm_fakequant_quantizers(unwrap_model(chunk))
         mtq.fold_weight(unwrap_model(chunk))
     kwargs = (
-        {"preserve_parameter_dtype": True}
-        if "preserve_parameter_dtype" in inspect.signature(bridge.save_hf_pretrained).parameters
+        {"weight_dtype": "megatron"}
+        if "megatron" in getattr(bridge, "SUPPORTED_WEIGHT_DTYPE_MODES", ())
+        and "weight_dtype" in inspect.signature(bridge.save_hf_pretrained).parameters
         else {}
     )
     bridge.save_hf_pretrained(model, str(export_dir), **kwargs)

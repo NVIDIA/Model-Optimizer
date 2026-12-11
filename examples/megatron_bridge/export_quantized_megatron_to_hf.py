@@ -279,7 +279,7 @@ def validate_export_request(
         if _encoded_hf_reference(source_config) and not _bridge_preserves_parameter_dtype():
             raise RuntimeError(
                 "Fake export from an encoded HF reference needs Megatron-Bridge's "
-                "preserve_parameter_dtype API (Megatron-LM #10249). Upgrade Bridge or use "
+                'weight_dtype="megatron" API (Megatron-LM #10249). Upgrade Bridge or use '
                 "a matching floating-point HF reference; see examples/megatron_bridge/README.md."
             )
     num_experts = next(
@@ -394,7 +394,11 @@ def _bridge_preserves_parameter_dtype(bridge=None) -> bool:
 
         bridge = AutoBridge
     save = getattr(bridge, "save_hf_pretrained", None)
-    return callable(save) and "preserve_parameter_dtype" in signature(save).parameters
+    return (
+        callable(save)
+        and "weight_dtype" in signature(save).parameters
+        and "megatron" in getattr(bridge, "SUPPORTED_WEIGHT_DTYPE_MODES", ())
+    )
 
 
 def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
@@ -412,13 +416,13 @@ def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
             "examples/megatron_bridge/README.md."
         )
     if _bridge_preserves_parameter_dtype(bridge):
-        save_options = {"preserve_parameter_dtype": True}
+        save_options = {"weight_dtype": "megatron"}
     else:
         config = bridge.hf_pretrained.config
         config = config if isinstance(config, dict) else config.to_dict()
         if _encoded_hf_reference(config):
             raise RuntimeError(
-                "Encoded HF references need Bridge's preserve_parameter_dtype API "
+                'Encoded HF references need Bridge\'s weight_dtype="megatron" API '
                 "(Megatron-LM #10249); upgrade Bridge or use a floating-point HF reference."
             )
         save_options = {}

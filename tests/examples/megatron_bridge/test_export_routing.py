@@ -478,6 +478,12 @@ def test_fake_export_requires_quantizer_sidecar_support_before_folding(tmp_path)
 )
 def test_encoded_fake_export_requires_dtype_preserving_bridge_before_loading(tmp_path, declaration):
     export = _export_script()
+
+    class LegacyBridge:
+        # An existing cast argument does not imply support for the new string modes.
+        def save_hf_pretrained(self, chunks, path, *, weight_dtype=None):
+            pytest.fail("Bridge must be refused before model loading")
+
     args = _export_args(
         tmp_path,
         source_config={"architectures": ["ToyForCausalLM"], **declaration},
@@ -486,7 +492,11 @@ def test_encoded_fake_export_requires_dtype_preserving_bridge_before_loading(tmp
     with (
         patch.object(export, "load_mbridge_model_from_hf") as load,
         patch.object(export.mtq, "fold_weight") as fold,
-        patch.object(export, "_bridge_preserves_parameter_dtype", return_value=False),
+        patch.object(
+            export,
+            "_bridge_preserves_parameter_dtype",
+            partial(export._bridge_preserves_parameter_dtype, LegacyBridge),
+        ),
         pytest.raises(RuntimeError),
     ):
         export.main(args)
@@ -589,8 +599,8 @@ def test_main_routes_fake_export_through_dtype_preserving_bridge(tmp_path, case,
     expected = linear.weight_quantizer(linear.weight).detach().clone()
     saved = []
 
-    def save(chunks, destination, **kwargs):
-        assert kwargs == ({"preserve_parameter_dtype": True} if preserve_dtype else {})
+    def save(chunks, destination, *, weight_dtype=None):
+        assert weight_dtype == ("megatron" if preserve_dtype else None)
         assert chunks == [model]
         assert destination == args.export_unified_hf_path
         torch.testing.assert_close(linear.weight, expected, rtol=0, atol=0)
@@ -607,6 +617,8 @@ def test_main_routes_fake_export_through_dtype_preserving_bridge(tmp_path, case,
 
     bridge = _Bridge()
     bridge.save_hf_pretrained = save
+    if preserve_dtype:
+        bridge.SUPPORTED_WEIGHT_DTYPE_MODES = frozenset({"source", "megatron"})
     with (
         patch.dict(all_mcore_hf_export_mapping, {"ToyForCausalLM": capabilities}),
         patch.object(
@@ -622,7 +634,6 @@ def test_main_routes_fake_export_through_dtype_preserving_bridge(tmp_path, case,
         ) as build,
         patch.object(export, "unwrap_model", side_effect=lambda chunk: chunk),
         patch.object(export, "load_quantized_checkpoint"),
-        patch.object(export, "_bridge_preserves_parameter_dtype", return_value=preserve_dtype),
         patch.object(export, "_native_exporter") as native,
     ):
         export.main(args)
@@ -729,8 +740,8 @@ def test_weight_only_fake_export_folds_current_trained_iq_codes(tmp_path):
 
     bridge = _Bridge()
 
-    def save(chunks, destination, *, preserve_parameter_dtype=False):
-        assert preserve_parameter_dtype
+    def save(chunks, destination, *, weight_dtype=None):
+        assert weight_dtype == "megatron"
         assert chunks == [model]
         torch.testing.assert_close(linear.weight, expected, rtol=0, atol=0)
         assert not linear.weight_quantizer.is_enabled
@@ -738,6 +749,7 @@ def test_weight_only_fake_export_folds_current_trained_iq_codes(tmp_path):
         (Path(destination) / "config.json").write_text("{}")
 
     bridge.save_hf_pretrained = save
+    bridge.SUPPORTED_WEIGHT_DTYPE_MODES = frozenset({"source", "megatron"})
     with (
         patch.object(export, "unwrap_model", side_effect=lambda chunk: chunk),
         patch.object(export, "_native_exporter") as native,
@@ -808,9 +820,10 @@ def test_fake_export_works_without_native_export_modules(tmp_path):
         class Bridge:
             hf_pretrained = SimpleNamespace(config=config)
             _model_bridge = SimpleNamespace(build_modelopt_quantizer_recipe=lambda *args: {})
+            SUPPORTED_WEIGHT_DTYPE_MODES = frozenset({"source", "megatron"})
 
-            def save_hf_pretrained(self, chunks, path, *, preserve_parameter_dtype=False):
-                assert preserve_parameter_dtype
+            def save_hf_pretrained(self, chunks, path, *, weight_dtype=None):
+                assert weight_dtype == "megatron"
                 assert chunks == [model]
                 assert self.hf_pretrained.config.num_hidden_layers == 43
                 assert self.hf_pretrained.config.num_nextn_predict_layers == 0
@@ -1021,9 +1034,7 @@ def test_bridge_dtype_api_streams_trained_values_from_encoded_reference(
         def mapping_registry(self):
             return mapping_registry.MegatronMappingRegistry()
 
-        def build_conversion_tasks(
-            self, hf_pretrained, models, weight_dtype=None, *, preserve_parameter_dtype=False
-        ):
+        def build_conversion_tasks(self, hf_pretrained, models, weight_dtype=None):
             self.hf_pretrained = hf_pretrained
             self.hf_config = hf_pretrained.config
             group = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
@@ -1041,7 +1052,6 @@ def test_bridge_dtype_api_streams_trained_values_from_encoded_reference(
                         megatron_module=model,
                         param_weight=tensor,
                         weight_dtype=weight_dtype,
-                        **({"preserve_parameter_dtype": True} if preserve_parameter_dtype else {}),
                     )
                 )
             return tasks
