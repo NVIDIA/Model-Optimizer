@@ -128,6 +128,10 @@ aiperf profile --model <served-model-name> --tokenizer <target> \
 - The client fetches the tokenizer, and the GSM8K and MT-Bench prompts, from the Hub at
   run time. With `HF_HUB_OFFLINE` or `TRANSFORMERS_OFFLINE` set, give `--tokenizer` the Hub
   id and a warm `HF_HOME`: this AIPerf build rejects a local tokenizer path.
+- If the target's tokenizer runs remote code, add `--tokenizer-trust-remote-code`; if it
+  still fails to load in the client's environment (Qwen4's imports `xgrammar` and `torch`),
+  pass `--tokenizer builtin`. Nothing read here depends on it: token counts come from the
+  server (`--use-server-token-count`), as do the AL counters.
 - Smoke test: SPEED-Bench rows are grouped by category, so sample a few sessions with
   `--dataset-sampling-strategy shuffle --random-seed <s> --num-conversations <k>` and no
   `--request-count`. It checks the setup only: Step 4's plan check rejects it, and it is
@@ -184,6 +188,8 @@ the setup, the manifest that describes the run, and compatibility; follow it.
 - The publisher parses the saved server command: pass the `--speculative-config` JSON as a
   separate argument (no `=`) and name the drafter by its Hub id. To serve a local copy under
   that id, start `vllm serve` in a directory holding it at `<org>/<repo>`.
+- vLLM serves some drafters under their base method, a DFlash2 drafter as `dflash`: set the
+  manifest's `algorithm` to the variant (`DFLASH2`), or the dashboard shows the served method.
 - Pass `<run-dir>` as an absolute path: the publisher runs from its own checkout.
 - The manifest records the server and client commands verbatim, so keep credentials
   (`--api-key`, tokens) out of them.
