@@ -54,8 +54,11 @@ If any of these are missing, ask for them. Do not silently default to FP8/W8A8
 or call a checkpoint "best" before evaluation.
 
 Default success rule: maximize the chosen performance objective while keeping
-each benchmark within 1 percentage point of the matching BF16/FP16 baseline.
-Near-threshold or noisy regressions require reruns before making a decision.
+each benchmark within 1 percentage point of the matching BF16/FP16 baseline and
+its mean reasoning length, paired per question, within +10% (+20% on
+long-context benchmarks such as AA-LCR); keep a long-context benchmark in the
+set. Near-threshold or noisy regressions require reruns before
+making a decision.
 
 ## Search Space
 
@@ -100,6 +103,10 @@ Do not collapse the search to one dimension such as numeric format only. Read
      itself is the target.
    - For ModelOpt work, start from `modelopt_recipes`: model-specific recipes
      first, then general PTQ presets or recipe fragments.
+   - For NVFP4, a strong manual start is NVFP4 W4A4 on routed experts and dense
+     MLP; dynamic block FP8 (128x128 weights, per-token-group activations) on
+     attention, linear attention (GDN), and shared experts; BF16 routers,
+     norms, and embeddings; `lm_head` NVFP4 only with GPTQ.
    - Add an AutoQuant candidate in the requested primary family when AutoQuant
      is available. Expect AutoQuant to find a better trade-off than a first
      manual recipe, but validate that assumption with the same evals.
@@ -136,12 +143,15 @@ Do not collapse the search to one dimension such as numeric format only. Read
 ## Iteration Loop
 
 1. Run cheap screen evals for every candidate that passes the gates.
-2. Compare accuracy, verbosity/token usage, and active cost against baselines.
+2. Compare accuracy, reasoning length, and active cost against baselines.
+   Judge length from free-generation evals, not from KL or canaries.
 3. Rerun noisy or near-threshold results before labeling a regression.
 4. Decide the next candidate:
-   - Accuracy drop: protect or ablate sensitive module families, try MSE/GPTQ,
-     use AutoQuant sensitivity to choose overrides, or test first/last-layer
-     BF16 exclusions when evidence points to boundary sensitivity.
+   - Accuracy drop or length growth: protect or ablate sensitive module
+     families (block FP8 before BF16), try MSE/GPTQ, use AutoQuant sensitivity
+     to choose overrides, or test first/last-layer BF16 exclusions when
+     evidence points to boundary sensitivity. For attention-path groups,
+     prefer GPTQ or dynamic block FP8 over RTN NVFP4 or static per-tensor FP8.
    - Poor performance/cost: quantize the next high-cost active family, adjust
      active-cost objective, or try a more aggressive format.
    - AutoQuant underperforms manual recipes: inspect sensitivity reports,
@@ -155,25 +165,27 @@ Do not collapse the search to one dimension such as numeric format only. Read
    the candidate is comparable to the validated measured baseline, and the
    user-defined goal is met. An externally unverified baseline is non-blocking.
 
-When the user has authorized QAD, a candidate is a recipe plus the QAD settings
-from the `modelopt-qad` skill's recipe loop, which ends each recipe with a pass or a
-clear miss. A PTQ recipe that already meets the threshold counts as a pass.
-Step the layout from that outcome:
+Step the layout one group at a time. A group is one module family (MLP or
+routed experts, shared experts, linear attention (GDN), sliding-window
+attention, global attention, `lm_head`, the MTP head) or a slice of one
+(middle layers with the first and last few kept, or some projections such as
+GDN `in_proj`, attention `linear_qkv`, or `o_proj`). Add groups in order of
+savings on the success metric, preferring less sensitive ones first: routed
+experts or MLP, shared experts, linear attention, sliding-window attention,
+global q/k/v, global o_proj, then `lm_head`.
 
-- After a pass, add one module group to the passing recipe, in order of
-  savings on the success metric; the MTP head is its own group. A group can be
-  a slice: its middle layers with the first and last few kept, or some of its
-  projections (such as GDN `in_proj` only, or attention `linear_qkv` only).
-  Find and evaluate the new layout's best PTQ recipe, starting from the
-  passing recipe's calibration, before its QAD. Step one layout at a time;
-  the `modelopt-qad` recipe loop runs its knob variants in parallel.
-- After a clear miss, shrink the added group to a slice; if that misses too,
-  drop the group and try the next one on the last passing recipe. If no recipe
-  has passed yet, report no QAD pass and return to the accuracy-drop steps
-  above.
-- Stop when every group has been added or dropped, or the QAD budget is spent.
-  Return the passing recipe that best meets the success metric, with its QAD
-  checkpoint.
+1. Find and evaluate the new layout's best PTQ recipe, starting from the last
+   passing recipe's calibration. A PTQ that meets the threshold is a pass.
+2. If the PTQ fails and the user authorized QAD, hand the recipe and its
+   checkpoint to the `modelopt-qad` skill, which returns a pass or a clear miss.
+3. After a pass, keep going: add the next group.
+4. After a clear miss, retry the added group in block FP8, then as a smaller
+   slice; if those miss too, drop it and try the next group on the last passing
+   recipe. If nothing has passed yet, report no pass and return to the
+   accuracy-drop steps above.
+5. Stop when every group has been added or dropped, or the budget is spent.
+   Return the passing recipe that best meets the success metric, with its QAD
+   checkpoint if it needed one.
 
 Maintain a recipe portfolio table with recipe name, objective, active-cost
 estimate, calibration notes, checkpoint path, eval/log references, accuracy,
