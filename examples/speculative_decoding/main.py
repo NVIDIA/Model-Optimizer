@@ -55,6 +55,7 @@ from modelopt.recipe.config import (
     ModelOptEagleRecipe,
     ModelOptExternalDraftRecipe,
     ModelOptMedusaRecipe,
+    ModelOptSoloSpecRecipe,
     ModelOptSpeculativeRecipeBase,
 )
 from modelopt.torch.opt.conversion import ModeloptStateManager, modelopt_state
@@ -63,6 +64,10 @@ from modelopt.torch.speculative.external.vocab_swap import swap_draft_vocabulary
 from modelopt.torch.speculative.plugins.hf_dflash import HFDFlashModel
 from modelopt.torch.speculative.plugins.hf_domino import DominoLambdaCallback
 from modelopt.torch.speculative.plugins.hf_external import SPARSE_CAPABLE_LOSSES
+from modelopt.torch.speculative.plugins.hf_solospec_trainer import (
+    SoloSpecTrainer,
+    make_solospec_data_module,
+)
 from modelopt.torch.speculative.plugins.hf_training_args import (
     TrainingArguments as SpecTrainingArgs,
 )
@@ -113,7 +118,7 @@ def _parse_cli() -> tuple[str, bool, list[str]]:
         required=True,
         help=(
             "Path to a modelopt speculative-decoding recipe YAML "
-            "(speculative_eagle / speculative_dflash / speculative_medusa)."
+            "(speculative_eagle / speculative_dflash / speculative_medusa / speculative_solospec)."
         ),
     )
     p.add_argument(
@@ -121,7 +126,8 @@ def _parse_cli() -> tuple[str, bool, list[str]]:
         action="store_true",
         help="Skip training: load base + mtsp.convert + save_pretrained, then exit. "
         "Produces a ModelOpt HF checkpoint with untrained draft-head weights, suitable "
-        "for end-to-end plumbing tests (e.g. running scripts/export_hf_checkpoint.py).",
+        "for end-to-end plumbing tests (e.g. running scripts/export_hf_checkpoint.py). "
+        "A SoloSpec recipe saves only its untrained adapter.",
     )
     args, overrides = p.parse_known_args()
     return args.config, args.dry_run, overrides
@@ -350,7 +356,8 @@ def train():
     recipe = load_recipe(config_path, overrides=overrides)
     if not isinstance(recipe, ModelOptSpeculativeRecipeBase):
         raise ValueError(
-            f"main.py expects a speculative-decoding recipe (eagle / dflash / medusa / external); "
+            f"main.py expects a speculative-decoding recipe "
+            f"(eagle / dflash / medusa / external / solospec); "
             f"got {type(recipe).__name__} from {config_path!r}."
         )
 
@@ -358,6 +365,9 @@ def train():
     # reconstructed as an HF dataclass so it can be handed to transformers.Trainer.
     training_args = HfTrainingArguments(**recipe.training.model_dump())
     init_distributed_env(training_args)
+    if isinstance(recipe, ModelOptSoloSpecRecipe) and not dry_run:
+        # SoloSpecTrainer would refuse the same, but only after the base model has loaded.
+        SoloSpecTrainer.check_args(training_args)
 
     if not dry_run and recipe.data.mode in ("online", "streaming") and not recipe.data.data_path:
         raise ValueError(f"data.mode={recipe.data.mode!r} requires data.data_path.")
@@ -390,8 +400,8 @@ def train():
         use_offline_training = True
 
     # Resume path depends on the existing checkpoint's on-disk format: consolidated HF
-    # weights load via from_pretrained; FSDP sharded checkpoints load the base model and
-    # resume through the Trainer.
+    # weights load via from_pretrained; FSDP sharded and SoloSpec adapter checkpoints load the
+    # base model and resume through the Trainer.
     checkpoint_is_hf = _is_hf_format_checkpoint(checkpoint)
 
     if checkpoint_is_hf:
@@ -433,8 +443,8 @@ def train():
     else:
         if checkpoint:
             print_rank_0(
-                f"Checkpoint {checkpoint} is not in HF format (FSDP distributed checkpoint). "
-                f"Loading base model and resuming via Trainer."
+                f"Checkpoint {checkpoint} has no consolidated HF weights (FSDP shards or a "
+                "SoloSpec adapter). Loading base model and resuming via Trainer."
             )
         model_name_or_path = recipe.model.model_name_or_path
         if model_name_or_path is None:
@@ -451,10 +461,17 @@ def train():
             device_map="cpu",
             trust_remote_code=recipe.model.trust_remote_code,
             config_overrides=recipe.model.config_overrides,
+            # SoloSpec drafts text only; it trains the class stock PEFT loads its adapter into.
+            causal_lm=isinstance(recipe, ModelOptSoloSpecRecipe),
         )
+        # SoloSpec cuts completions at data.max_completion_tokens, not training_seq_len, which as
+        # the tokenizer's maximum would only make it warn about longer ones.
+        max_length: dict[str, int] = {}
+        if not isinstance(recipe, ModelOptSoloSpecRecipe):
+            max_length["model_max_length"] = training_args.training_seq_len
         tokenizer = transformers.AutoTokenizer.from_pretrained(
             model_name_or_path,
-            model_max_length=training_args.training_seq_len,
+            **max_length,
             trust_remote_code=recipe.model.trust_remote_code,
         )
         if isinstance(recipe, ModelOptMedusaRecipe):
@@ -486,6 +503,13 @@ def train():
                 dry_run=dry_run,
                 base_tokenizer=tokenizer,
             )
+        elif isinstance(recipe, ModelOptSoloSpecRecipe):
+            if recipe.solospec.solospec_mask_token_id is None:
+                recipe.solospec.solospec_mask_token_id = getattr(tokenizer, "mask_token_id", None)
+            # The LoRA is drawn from the CPU generator, which the Trainer seeds only later: seeding
+            # here makes the initial adapter a function of training.seed.
+            torch.manual_seed(training_args.seed)
+            mtsp.convert(model, [("solospec", recipe.solospec.model_dump())])
         else:
             raise ValueError(f"Unsupported speculative recipe type: {type(recipe).__name__}")
 
@@ -502,12 +526,13 @@ def train():
         # so use local_rank() (env-based) to keep a single writer to output_dir.
         if local_rank() == 0:
             os.makedirs(training_args.output_dir, exist_ok=True)
-            model.save_pretrained(training_args.output_dir)
-            tokenizer.save_pretrained(training_args.output_dir)
-            print_rank_0(
-                f"[dry-run] saved ModelOpt HF checkpoint (untrained draft head) to "
-                f"{training_args.output_dir}"
-            )
+            if isinstance(recipe, ModelOptSoloSpecRecipe):
+                # The base model stays as it is; the adapter is the whole draft.
+                model.save_adapter(training_args.output_dir)
+            else:
+                model.save_pretrained(training_args.output_dir)
+                tokenizer.save_pretrained(training_args.output_dir)
+            print_rank_0(f"[dry-run] saved the untrained draft to {training_args.output_dir}")
         return
 
     is_dflash = isinstance(recipe, ModelOptDFlashRecipe)
@@ -515,59 +540,69 @@ def train():
         check_dflash_context_parallel(model, recipe, training_args)
 
     print_rank_0("Loading dataset...")
-    if recipe.data.mode == "sparse" and not isinstance(recipe, ModelOptExternalDraftRecipe):
-        # Only the external draft reads a sparse policy. Any other mode would build the
-        # dataset, hand the collator's teacher_topk_* to a forward that ignores them, and
-        # train on an all-zero loss -- so refuse instead of running an empty objective.
-        raise ValueError(
-            f"data.sparse_data_path is only supported by the external draft recipe; "
-            f"{type(recipe).__name__} cannot consume a sparse teacher policy."
+    if isinstance(recipe, ModelOptSoloSpecRecipe):
+        data_module = make_solospec_data_module(
+            recipe.data, recipe.solospec, training_args, tokenizer
         )
-    if recipe.data.sparse_eval_fraction:
-        # Checked before the datasets are built: without an eval schedule the held-out
-        # records would be dropped from training and never scored.
-        if training_args.eval_strategy == "no":
+        trainer_cls: type[transformers.Trainer] = SoloSpecTrainer
+        # SoloSpecTrainer logs its own rows; it has no draft accuracies to plot or AR to validate.
+        callbacks: list[transformers.TrainerCallback] = []
+    else:
+        if recipe.data.mode == "sparse" and not isinstance(recipe, ModelOptExternalDraftRecipe):
+            # Only the external draft reads a sparse policy. Any other mode would build the
+            # dataset, hand the collator's teacher_topk_* to a forward that ignores them, and
+            # train on an all-zero loss -- so refuse instead of running an empty objective.
             raise ValueError(
-                "data.sparse_eval_fraction holds out an eval set, but training.eval_strategy "
-                "is 'no', so it would never be evaluated. Set training.eval_strategy=steps "
-                "and training.eval_steps."
+                f"data.sparse_data_path is only supported by the external draft recipe; "
+                f"{type(recipe).__name__} cannot consume a sparse teacher policy."
             )
-        # The loss is the only eval output. Without this the trainer gathers the draft's
-        # full-vocabulary logits for every eval batch and holds them until the end.
-        training_args.prediction_loss_only = True
-    data_module = make_speculative_data_module(
-        tokenizer,
-        recipe.data,
-        train_len=training_args.training_seq_len,
-        answer_only_loss=training_args.answer_only_loss,
-        shift_labels=not is_dflash,
-        final_aux_is_base_hidden=recipe.data.final_aux_is_base_hidden,
-        # The external draft never reads the aux planes, so it can consume dumps
-        # written with --no-aux-hidden-states. Every other mode must still fail
-        # loudly on a dump that omits them.
-        aux_hidden_states_optional=isinstance(recipe, ModelOptExternalDraftRecipe),
-        seed=(
-            training_args.data_seed if training_args.data_seed is not None else training_args.seed
-        ),
-    )
-    if recipe.data.mode == "sparse" and recipe.external.external_loss == "tvd_deploy":
-        # tvd_deploy filters the draft side by external_top_k, while the teacher side is
-        # whatever the producer baked into the dump. If the two disagree the objective
-        # compares two differently-truncated policies: the loss stays well-formed and
-        # still falls, so nothing surfaces except a draft that accepts worse than it
-        # should. Checked here because this is the first point where both the dump's
-        # stored top_k and the configured one are known. A wider draft filter can be a
-        # deliberate choice, so warn rather than refuse.
-        dump_top_k = getattr(data_module.get("train_dataset"), "top_k", None)
-        if dump_top_k and dump_top_k != recipe.external.external_top_k:
-            warn_rank_0(
-                f"the dump stores the teacher's top-{dump_top_k} policy but "
-                f"external.external_top_k={recipe.external.external_top_k} filters the draft; "
-                f"tvd_deploy then compares two differently-truncated policies. Set "
-                f"external.external_top_k={dump_top_k} to match the dump."
-            )
-
-    callbacks = [EagleTrainingPlot(training_args.ar_validate_steps, training_args.estimate_ar)]
+        if recipe.data.sparse_eval_fraction:
+            # Checked before the datasets are built: without an eval schedule the held-out
+            # records would be dropped from training and never scored.
+            if training_args.eval_strategy == "no":
+                raise ValueError(
+                    "data.sparse_eval_fraction holds out an eval set, but training.eval_strategy "
+                    "is 'no', so it would never be evaluated. Set training.eval_strategy=steps "
+                    "and training.eval_steps."
+                )
+            # The loss is the only eval output. Without this the trainer gathers the draft's
+            # full-vocabulary logits for every eval batch and holds them until the end.
+            training_args.prediction_loss_only = True
+        data_module = make_speculative_data_module(
+            tokenizer,
+            recipe.data,
+            train_len=training_args.training_seq_len,
+            answer_only_loss=training_args.answer_only_loss,
+            shift_labels=not is_dflash,
+            final_aux_is_base_hidden=recipe.data.final_aux_is_base_hidden,
+            # The external draft never reads the aux planes, so it can consume dumps
+            # written with --no-aux-hidden-states. Every other mode must still fail
+            # loudly on a dump that omits them.
+            aux_hidden_states_optional=isinstance(recipe, ModelOptExternalDraftRecipe),
+            seed=(
+                training_args.data_seed
+                if training_args.data_seed is not None
+                else training_args.seed
+            ),
+        )
+        if recipe.data.mode == "sparse" and recipe.external.external_loss == "tvd_deploy":
+            # tvd_deploy filters the draft side by external_top_k, while the teacher side is
+            # whatever the producer baked into the dump. If the two disagree the objective
+            # compares two differently-truncated policies: the loss stays well-formed and
+            # still falls, so nothing surfaces except a draft that accepts worse than it
+            # should. Checked here because this is the first point where both the dump's
+            # stored top_k and the configured one are known. A wider draft filter can be a
+            # deliberate choice, so warn rather than refuse.
+            dump_top_k = getattr(data_module.get("train_dataset"), "top_k", None)
+            if dump_top_k and dump_top_k != recipe.external.external_top_k:
+                warn_rank_0(
+                    f"the dump stores the teacher's top-{dump_top_k} policy but "
+                    f"external.external_top_k={recipe.external.external_top_k} filters the draft; "
+                    f"tvd_deploy then compares two differently-truncated policies. Set "
+                    f"external.external_top_k={dump_top_k} to match the dump."
+                )
+        trainer_cls = EagleTrainerWithAccLog
+        callbacks = [EagleTrainingPlot(training_args.ar_validate_steps, training_args.estimate_ar)]
     if training_args.stop_step:
         callbacks.append(StopAtStepCallback(training_args.stop_step))
     if (
@@ -594,10 +629,11 @@ def train():
     # saved data position (to within the batches in flight when dataloader_in_order is
     # off). Setting it True would restart the data order from the top.
 
-    # Tell the draft model the CP degree so it skips the dense eagle mask under CP.
-    model.eagle_cp_size = training_args.cp_size
+    if not isinstance(recipe, ModelOptSoloSpecRecipe):
+        # Tell the draft model the CP degree so it skips the dense eagle mask under CP.
+        model.eagle_cp_size = training_args.cp_size
 
-    trainer = EagleTrainerWithAccLog(
+    trainer = trainer_cls(
         model=model,
         processing_class=tokenizer,
         args=training_args,

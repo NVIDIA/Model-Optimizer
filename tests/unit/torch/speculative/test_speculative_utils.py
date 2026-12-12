@@ -26,7 +26,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from _test_utils.torch.transformers_models import get_tiny_tokenizer
+from _test_utils.torch.transformers_models import get_tiny_qwen3_5_vl_offline, get_tiny_tokenizer
 from transformers import BatchEncoding
 
 import modelopt.torch.speculative.utils as spec_utils
@@ -37,6 +37,7 @@ from modelopt.torch.speculative.utils import (
     get_conversation_input_ids,
     get_last_complete_checkpoint,
     is_speculative_config,
+    load_vlm_or_llm,
 )
 
 CONVERSATIONS = [
@@ -178,3 +179,24 @@ def test_get_last_complete_checkpoint(tmp_path):
             (tmp_path / f"checkpoint-{step}" / "trainer_state.json").write_text(state)
     with pytest.warns(UserWarning):
         assert get_last_complete_checkpoint(tmp_path) == str(tmp_path / "checkpoint-10")
+
+
+def test_load_vlm_or_llm_causal_lm(tmp_path):
+    """causal_lm loads a VL checkpoint as AutoModelForCausalLM does: here the text-only class, whose
+    keys are model.layers.N, with the checkpoint's text weights and no vision tower."""
+    qwen3_5 = pytest.importorskip("transformers.models.qwen3_5")
+    get_tiny_qwen3_5_vl_offline().save_pretrained(tmp_path)
+
+    vlm = load_vlm_or_llm(str(tmp_path))
+    llm = load_vlm_or_llm(str(tmp_path), causal_lm=True)
+
+    assert type(vlm) is qwen3_5.Qwen3_5ForConditionalGeneration
+    assert type(llm) is qwen3_5.Qwen3_5ForCausalLM
+    text = {
+        name.replace("model.language_model.", "model."): tensor
+        for name, tensor in vlm.state_dict().items()
+        if not name.startswith("model.visual.")
+    }
+    loaded = llm.state_dict()
+    assert loaded.keys() == text.keys()
+    assert all(torch.equal(loaded[name], text[name]) for name in loaded)
