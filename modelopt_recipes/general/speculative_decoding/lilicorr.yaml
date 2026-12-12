@@ -137,6 +137,13 @@ dflash:
     lilicorr_logit_scale: 8.0
     lilicorr_vector_eps: 1.0e-4
 
+# Read by solospec_tools/measure_acceptance.py and train_tree_head.py, not by training: see "Tree
+# decoding (PyTorch reference)" in examples/speculative_decoding/doc/dflash.md.
+tree_head:
+  n_nodes: 12
+  candidates: 20
+  stock_candidates: 6
+
 # `data.chat_template` is supplied per run; use the shared
 # tools/launcher/examples/Qwen/Qwen3-8B/chat_template_train.jinja, as the other
 # speculative recipes do, so variants stay comparable to each other.
