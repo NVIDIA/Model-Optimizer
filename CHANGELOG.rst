@@ -143,6 +143,7 @@ Changelog
 
 *Speculative Decoding*
 
+- ``specdec_bench --engine SGLANG`` now works with SGLang 0.5.14 and later.
 - Fix Hugging Face EAGLE hidden-state mixing allowing early positions to attend to future states when predictions wrap around the sequence boundary. Predictions now shift with zero padding instead of circular rolling.
 - LiLiCorr drafters exported by ModelOpt 0.47 and 0.48 failed to load in vLLM and SGLang, because the reranker MLPs were saved under positional ``nn.Sequential`` names. They are now exported as ``feature_norm`` and ``up_proj``/``down_proj``, the names both loaders use, and checkpoints with the old names still load for training. Re-export affected drafters.
 - ``dflash_freeze_base_model=False`` now trains the base model of DFlash, DFlash2, LiLiCorr, DSpark and Domino; the base forward ran under ``torch.no_grad()``, so the base stayed at its initial weights. Training with the base unfrozen now costs the matching activation memory.
