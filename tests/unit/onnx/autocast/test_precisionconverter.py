@@ -2994,3 +2994,41 @@ def test_tensor_block_dict_keeps_custom_op_outputs_in_fp32(graph_outputs):
     assert types[plugin.input[0]] == TensorProto.FLOAT16
     assert types[plugin.output[0]] == TensorProto.FLOAT
     assert types[relu_out.input[0]] == TensorProto.FLOAT16
+
+
+@pytest.mark.parametrize("keep_io_types", [True, False])
+@pytest.mark.parametrize("low_precision_type", ["fp16", "bf16"])
+def test_tensor_block_dict_custom_op_low_precision_graph_output(low_precision_type, keep_io_types):
+    """A custom op output listed in tensor_block_dict keeps the FP16/BF16 type of its graph output."""
+    output_type = TensorProto.FLOAT16 if low_precision_type == "fp16" else TensorProto.BFLOAT16
+    graph = helper.make_graph(
+        [
+            helper.make_node("Relu", ["X"], ["r"], name="relu_in"),
+            helper.make_node("MyPlugin", ["r"], ["Y"], name="plugin", domain="custom.ops"),
+        ],
+        "plugin_low_precision_output",
+        [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("Y", output_type, [1, 4])],
+        value_info=[helper.make_tensor_value_info("r", TensorProto.FLOAT, [1, 4])],
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 19), helper.make_opsetid("custom.ops", 1)]
+    )
+
+    converted = convert_to_f16(
+        model,
+        low_precision_type=low_precision_type,
+        keep_io_types=keep_io_types,
+        tensor_block_dict={"MyPlugin": {"inp": [], "out": [0]}},
+    )
+
+    assert converted.graph.output[0].type.tensor_type.elem_type == output_type
+    if keep_io_types:
+        # The plugin output stays FP32 and a Cast gives the graph output its original type
+        types = {
+            vi.name: vi.type.tensor_type.elem_type
+            for vi in (*converted.graph.value_info, *converted.graph.output)
+        }
+        plugin = next(node for node in converted.graph.node if node.op_type == "MyPlugin")
+        assert types[plugin.output[0]] == TensorProto.FLOAT
+        assert onnx_utils.get_consumer_nodes(converted, plugin.output[0])[0].op_type == "Cast"
