@@ -2683,7 +2683,7 @@ requires-dist = [
     { name = "onnxruntime-ep-nv-tensorrt-rtx-cu13", marker = "platform_machine == 'ARM64' and sys_platform == 'win32' and extra == 'onnx'", specifier = "==0.4.0" },
     { name = "onnxruntime-gpu", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'onnx'", specifier = ">=1.29,<1.31" },
     { name = "onnxruntime-gpu", marker = "platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'onnx'", specifier = "==1.22.0" },
-    { name = "onnxscript", marker = "extra == 'onnx'" },
+    { name = "onnxscript", marker = "extra == 'onnx'", specifier = ">=0.7.1" },
     { name = "onnxslim", marker = "extra == 'onnx'", specifier = ">=0.1.78" },
     { name = "packaging" },
     { name = "pandas", marker = "extra == 'puzzletron'" },
