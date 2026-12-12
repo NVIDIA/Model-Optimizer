@@ -24,14 +24,23 @@ its ``source_id`` (the line number if it has none), ``prompt_tokens``, the compl
 tokens each step committed). The acceptance length (AL) is tokens per step: pooled is all tokens
 over all steps, the decision metric; mean is the mean over chats of each chat's AL.
 
+With ``--tree_nodes``, each step proposes a stock tree instead of a chain (``tree_generate``).
+Trees verify by sample-and-match, each chat with its own noise seed (``--seed`` plus its line
+number), so a chat's completion does not depend on the trees. ``--record_topk 64`` also records
+every step in ``<output_dir>/steps_<rank>``, the data a tree re-scorer head trains on; the first
+shard saves the model's input embeddings, which the head reads, to
+``<output_dir>/input_embeddings.pt``.
+
 The prompt file is JSONL with ``messages`` in OpenAI format (a trailing empty assistant turn is
-dropped) and an optional ``source_id``. Run one process per GPU, each on its share of the chats,
-then summarize the shards; extra arguments override recipe fields, as in main.py::
+dropped), or a corpus record's templated ``prompt_ids``, and an optional ``source_id``. Run one
+process per GPU, each on its share of the chats, then summarize the shards; extra arguments
+override recipe fields, as in main.py::
 
     CUDA_VISIBLE_DEVICES=0 python measure_acceptance.py --recipe <solospec.yaml> \\
         --adapter <adapter dir> --prompts <chats.jsonl> --output_dir <dir> \\
         [--model <base>] [--rank 0 --world_size 4] [--max_new_tokens 1024] [--enable_thinking] \\
-        [--temperature 1 --top_k 20 --top_p 0.95 --seed 1234] [model.config_overrides=...]
+        [--temperature 1 --top_k 20 --top_p 0.95 --seed 1234] [model.config_overrides=...] \\
+        [--tree_nodes 12 [--record_topk 64]]
     python measure_acceptance.py --summarize <dir>
 """
 
@@ -46,21 +55,27 @@ import modelopt.torch.speculative as mtsp
 from modelopt.recipe import load_recipe
 from modelopt.recipe.config import ModelOptSoloSpecRecipe
 from modelopt.torch.speculative.plugins.solospec_decode import solospec_generate
+from modelopt.torch.speculative.plugins.solospec_tree import SoloSpecTreeBackend
+from modelopt.torch.speculative.tree_decoding import TreeStepRecorder, tree_generate
 from modelopt.torch.speculative.utils import load_vlm_or_llm
 
 
 def _chats(path, rank: int, world_size: int):
-    """``(source_id, messages)`` of every world_size-th chat of a prompt file, from line rank."""
+    """``(line, source_id, messages, prompt_ids)`` of every world_size-th chat of a prompt file,
+    from line rank; a chat has ``messages`` or ``prompt_ids``, the other is None."""
     with open(path) as f:
         for i, line in enumerate(f):
             if i % world_size != rank or not line.strip():
                 continue
             chat = json.loads(line)
+            source_id = str(i if chat.get("source_id") is None else chat["source_id"])
+            if "prompt_ids" in chat:
+                yield i, source_id, None, chat["prompt_ids"]
+                continue
             messages = chat["messages"]
             if messages and messages[-1]["role"] == "assistant" and not messages[-1]["content"]:
                 messages = messages[:-1]
-            source_id = chat.get("source_id")
-            yield str(i if source_id is None else source_id), messages
+            yield i, source_id, messages, None
 
 
 def summarize(shards) -> dict:
@@ -125,6 +140,14 @@ def main(argv=None):
     parser.add_argument("--top_k", type=int, default=0, help="Sampling's top-k cut; 0: none.")
     parser.add_argument("--top_p", type=float, default=1.0, help="Sampling's nucleus; 1: none.")
     parser.add_argument("--seed", type=int, default=1234, help="Seed of each chat's sampling.")
+    parser.add_argument("--tree_nodes", type=int, default=0, help="Tree size; 0 drafts chains.")
+    parser.add_argument("--tree_candidates", type=int, default=20, help="Candidates per tree row.")
+    parser.add_argument(
+        "--tree_stock_candidates", type=int, default=6, help="Candidates per row of stock trees."
+    )
+    parser.add_argument(
+        "--record_topk", type=int, default=0, help="Record tree steps with this many top tokens."
+    )
     args, overrides = parser.parse_known_args(argv)
     if args.summarize:
         print(json.dumps(summarize(sorted(Path(args.summarize).glob("shard_*.jsonl")))))
@@ -136,6 +159,8 @@ def main(argv=None):
         parser.error(f"{', '.join(missing)} required without --summarize")
     if not 0 <= args.rank < args.world_size:
         parser.error("--rank must be at least 0 and below --world_size")
+    if args.record_topk and not args.tree_nodes:
+        parser.error("--record_topk needs --tree_nodes")
 
     tokenizer, model = _load(args, overrides)
     device = model.get_input_embeddings().weight.device
@@ -143,25 +168,52 @@ def main(argv=None):
     stops = tuple(stops if isinstance(stops, list) else [] if stops is None else [stops])
     shard = Path(args.output_dir) / f"shard_{args.rank:05d}.jsonl"
     shard.parent.mkdir(parents=True, exist_ok=True)
+    backend = SoloSpecTreeBackend(model)
+    recorder = None
+    if args.record_topk:
+        settings = {k: v for k, v in vars(args).items() if k not in ("rank", "summarize")}
+        recorder = TreeStepRecorder(
+            shard.parent / f"steps_{args.rank:05d}",
+            manifest={**settings, "backend": backend.name},
+        )
+        if args.rank == 0:
+            embeddings = backend.input_embeddings.detach().cpu()
+            torch.save(embeddings, shard.parent / "input_embeddings.pt")
     with open(shard, "w") as f:
-        for source_id, messages in _chats(args.prompts, args.rank, args.world_size):
-            ids = tokenizer.apply_chat_template(
-                messages,
-                add_generation_prompt=True,
-                enable_thinking=args.enable_thinking,
-                return_dict=True,
-            )["input_ids"]
-            out = solospec_generate(
-                model,
-                torch.tensor(ids, device=device),
-                args.max_new_tokens,
-                stop_token_ids=stops,
-                temperature=args.temperature,
-                top_k=args.top_k,
-                top_p=args.top_p,
-                # Per chat, so that a chat's draws do not depend on the sharding.
-                generator=torch.Generator(device).manual_seed(args.seed),
-            )
+        for line, source_id, messages, ids in _chats(args.prompts, args.rank, args.world_size):
+            if ids is None:
+                ids = tokenizer.apply_chat_template(
+                    messages,
+                    add_generation_prompt=True,
+                    enable_thinking=args.enable_thinking,
+                    return_dict=True,
+                )["input_ids"]
+            sampling = {"temperature": args.temperature, "top_k": args.top_k, "top_p": args.top_p}
+            if args.tree_nodes:
+                out = tree_generate(
+                    backend,
+                    torch.tensor(ids, device=device),
+                    args.max_new_tokens,
+                    seed=args.seed + line,
+                    stop_token_ids=stops,
+                    n_nodes=args.tree_nodes,
+                    candidates=args.tree_candidates,
+                    stock_candidates=args.tree_stock_candidates,
+                    record_topk=args.record_topk,
+                    **sampling,
+                )
+                if recorder:
+                    recorder.add_request(len(ids), out, group=source_id)
+            else:
+                out = solospec_generate(
+                    model,
+                    torch.tensor(ids, device=device),
+                    args.max_new_tokens,
+                    stop_token_ids=stops,
+                    # Per chat, so that a chat's draws do not depend on the sharding.
+                    generator=torch.Generator(device).manual_seed(args.seed),
+                    **sampling,
+                )
             record = {
                 "source_id": source_id,
                 "prompt_tokens": len(ids),
@@ -172,6 +224,8 @@ def main(argv=None):
             }
             f.write(json.dumps(record) + "\n")
             f.flush()
+    if recorder:
+        recorder.close()
     print(json.dumps({"shard": str(shard), **summarize([shard])}))
 
 
