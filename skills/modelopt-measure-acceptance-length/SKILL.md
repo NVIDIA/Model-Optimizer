@@ -95,10 +95,11 @@ vllm serve <target> --host 127.0.0.1 \
   history carries the whole reply.
 - The last two lines match `specdec_bench`'s engine on vLLM 0.33.0 (224 = 32 sequences x 7
   draft tokens); `vllm serve`'s own defaults gave the same AL in one test.
-- For `speed_bench_throughput_32k`, use `--max-model-len 40960` (32K input, 4K output and
-  4K headroom); 16384 rejects those prompts. The target must accept that length, and its
-  longest chat-templated prompt plus `max_tokens` must fit; never shorten prompts or the
-  output cap to make them fit.
+- `--max-model-len` must fit every chat-templated prompt plus `max_tokens`; never shorten
+  prompts or the output cap to make them fit. For `speed_bench_throughput_32k` start from
+  40960 (32K input, 4K output and 4K headroom), but first tokenize the Step 1 file with the
+  target's chat template: with Qwen4's tokenizer the longest prompt is 46.6K tokens. Recent
+  vLLM shortens `max_tokens` to fit instead of rejecting the request; Step 4 catches that.
 
 ## Step 3 — Run AIPerf
 
@@ -145,6 +146,8 @@ for r in recs:
     convs[r["metadata"]["x_correlation_id"]].append(r)
 whole = all(sorted(r["metadata"]["turn_index"] for r in c) == list(range(len(c))) for c in convs.values())  # no repeated or skipped turn
 assert not bad and whole and sorted(map(len, convs.values())) == plan, "incomplete run"
+max_model_len, max_tokens = 16384, 4096  # as served in Step 2 and sent in Step 3
+assert all(r["metrics"]["input_sequence_length"]["value"] + max_tokens <= max_model_len for r in recs), "max_tokens was cut"
 def counts(rs):  # accepted draft tokens, verification steps
     s = [r["spec_decode_acceptance"] for r in rs]
     return sum(x["num_accepted_draft_tokens"] for x in s), sum(x["num_spec_steps"] for x in s)
@@ -155,7 +158,8 @@ print("AL, mean over conversations:", statistics.fmean(per_conv), "pooled:", 1 +
 ```
 
 Report AL only from a complete run: the checks stop on failed or cancelled requests, records
-without counters, conversations whose turns differ from the plan, or no verification steps.
+without counters, conversations whose turns differ from the plan, a prompt that left less
+than `max_tokens` of context, or no verification steps.
 AIPerf's own summary does not print the mean over conversations. Its "Token-Weighted
 Acceptance Length" (`spec_decode_token_weighted_acceptance_length` in
 `profile_export_aiperf.json`) equals the pooled AL; its "Acceptance Length" averages
