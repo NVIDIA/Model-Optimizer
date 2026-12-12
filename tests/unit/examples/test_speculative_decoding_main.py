@@ -13,13 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``setup_external_draft`` wiring in the speculative-decoding entrypoint.
+"""The speculative-decoding entrypoint, examples/speculative_decoding/main.py.
 
 Lives under ``tests/unit`` rather than ``tests/examples/`` so CI runs it on every
 change: the example lanes cover a fixed allowlist.
 """
 
 import importlib.util
+import pickle
 import sys
 import types
 from pathlib import Path
@@ -345,3 +346,38 @@ def test_context_parallelism_and_full_determinism_keep_batches_in_order(
     )
     main_mod.init_distributed_env(args)
     assert args.dataloader_in_order == in_order
+
+
+class _Scalar(torch.nn.Module):
+    """The smallest model the Trainer can train and checkpoint."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(1))
+
+    def forward(self, target):
+        return {"loss": ((self.weight - target) ** 2).sum()}
+
+
+def test_stop_step_saves_and_keeps_the_schedule(main_mod, tmp_path):
+    """training.stop_step ends a job with a checkpoint; the schedule still ends at max_steps."""
+    # HF's defaults: a linear decay, and no save before step 500.
+    args = transformers.TrainingArguments(
+        output_dir=str(tmp_path), max_steps=4, learning_rate=0.1, logging_steps=1, use_cpu=True
+    )
+    callbacks = [main_mod.StopAtStepCallback(2)]
+    dataset = [{"target": torch.ones(1)}] * 8
+    trainer = transformers.Trainer(_Scalar(), args, train_dataset=dataset, callbacks=callbacks)
+    trainer.train()
+    assert trainer.state.global_step == 2
+    assert (tmp_path / "checkpoint-2").is_dir()
+    # The linear decay still ends at max_steps = 4: update 2 runs at 3/4 of the peak.
+    lrs = [log["learning_rate"] for log in trainer.state.log_history if "loss" in log]
+    assert lrs == pytest.approx([0.1, 0.075])
+
+
+def test_training_arguments_pickle(main_mod, monkeypatch, tmp_path):
+    """Checkpoints pickle the arguments (training_args.bin), also below Python 3.12."""
+    monkeypatch.setitem(sys.modules, main_mod.__name__, main_mod)
+    args = main_mod.HfTrainingArguments(output_dir=str(tmp_path), use_cpu=True)
+    assert pickle.loads(pickle.dumps(args)) == args
