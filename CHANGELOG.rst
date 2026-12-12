@@ -126,6 +126,7 @@ Changelog
 - Fix ``examples/vllm_serve/vllm_serve_fakequant.py`` calibration failing with a CUDA illegal memory access on vLLM 0.34.0 and later by committing extensible KV-cache blocks before executing calibration steps.
 - Quantized Hugging Face exports (including Megatron-Bridge's and ``export_mcore_gpt_to_hf``) now warn when a MoE layer's routed experts aren't all quantized in one format, e.g. NVFP4 ``gate_proj`` with FP8 ``down_proj`` or some experts left unquantized: vLLM, TensorRT-LLM and SGLang apply one format to a layer's whole experts module, so such a checkpoint does not load correctly in them. Experts quantized with a GGML format are exempt. An expert-parallel export of fused experts now refuses, on every rank, a projection whose experts differ in format, which it cannot pack.
 
+- Unified HF export now writes the tensor names of a source checkpoint stored without the model's base-model prefix, as DeepSeek-V4's release is (``layers.0...``, ``embed.weight``, ``hc_head_fn``), and names the config's modules to match. It kept the ``model.`` prefix transformers adds on load, so names such as ``model.hc_head.hc_fn`` did not load in vLLM. Re-export affected checkpoints.
 
 *ONNX*
 
