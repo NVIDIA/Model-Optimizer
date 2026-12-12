@@ -36,7 +36,6 @@ config
       ExternalDraftConfig
       MTPConfig
       MedusaConfig
-      SoloSpecConfig
    
    
 

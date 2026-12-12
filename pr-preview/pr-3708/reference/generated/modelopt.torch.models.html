@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>models - Model Optimizer 0.0.1.dev1+g51772ede5</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="nas" href="modelopt.torch.nas.html" /><link rel="prev" title="gemm" href="modelopt.torch.kernels.sparsity.gemm.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>models - Model Optimizer 0.0.1.dev1+gf058a42fd</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="nas" href="modelopt.torch.nas.html" /><link rel="prev" title="gemm" href="modelopt.torch.kernels.sparsity.gemm.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=e1a1ceaf" />
@@ -454,7 +454,6 @@ data-aria-dark="Switch to auto color mode">
 <li><a class="reference internal" href="#modelopt.torch.models.ModelSpec.modeling_source"><code class="docutils literal notranslate"><span class="pre">ModelSpec.modeling_source</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.models.ModelSpec.moe_spec"><code class="docutils literal notranslate"><span class="pre">ModelSpec.moe_spec</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.models.ModelSpec.ptq_spec"><code class="docutils literal notranslate"><span class="pre">ModelSpec.ptq_spec</span></code></a></li>
-<li><a class="reference internal" href="#modelopt.torch.models.ModelSpec.solospec_spec"><code class="docutils literal notranslate"><span class="pre">ModelSpec.solospec_spec</span></code></a></li>
 </ul>
 </li>
 <li><a class="reference internal" href="#modelopt.torch.models.PTQSpec"><code class="docutils literal notranslate"><span class="pre">PTQSpec</span></code></a><ul>
@@ -468,13 +467,6 @@ data-aria-dark="Switch to auto color mode">
 <li><a class="reference internal" href="#modelopt.torch.models.PTQSpec.post_ptq_generation_unsupported"><code class="docutils literal notranslate"><span class="pre">PTQSpec.post_ptq_generation_unsupported</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.models.PTQSpec.sequential_device_map"><code class="docutils literal notranslate"><span class="pre">PTQSpec.sequential_device_map</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.models.PTQSpec.vlm_wrapper"><code class="docutils literal notranslate"><span class="pre">PTQSpec.vlm_wrapper</span></code></a></li>
-</ul>
-</li>
-<li><a class="reference internal" href="#modelopt.torch.models.SoloSpecSpec"><code class="docutils literal notranslate"><span class="pre">SoloSpecSpec</span></code></a><ul>
-<li><a class="reference internal" href="#modelopt.torch.models.SoloSpecSpec.__init__"><code class="docutils literal notranslate"><span class="pre">SoloSpecSpec.__init__()</span></code></a></li>
-<li><a class="reference internal" href="#modelopt.torch.models.SoloSpecSpec.config_defaults"><code class="docutils literal notranslate"><span class="pre">SoloSpecSpec.config_defaults</span></code></a></li>
-<li><a class="reference internal" href="#modelopt.torch.models.SoloSpecSpec.lora_target_modules"><code class="docutils literal notranslate"><span class="pre">SoloSpecSpec.lora_target_modules</span></code></a></li>
-<li><a class="reference internal" href="#modelopt.torch.models.SoloSpecSpec.recurrent_mixer"><code class="docutils literal notranslate"><span class="pre">SoloSpecSpec.recurrent_mixer</span></code></a></li>
 </ul>
 </li>
 <li><a class="reference internal" href="#modelopt.torch.models.SpecSection"><code class="docutils literal notranslate"><span class="pre">SpecSection</span></code></a><ul>
@@ -544,10 +536,9 @@ and read its sections.</p>
 <p>The per-model file is named for what it holds, not for who reads it: a model’s spec is
 general model data, and export is only its first consumer.</p>
 <p>A package may also hold <code class="docutils literal notranslate"><span class="pre">modeling_ptq.py</span></code> and <code class="docutils literal notranslate"><span class="pre">modeling_ptq_vllm.py</span></code>, the model-specific PTQ
-wrappers for transformers and vLLM, <code class="docutils literal notranslate"><span class="pre">modeling_mtp.py</span></code>, its MTP native drafter, and
-<code class="docutils literal notranslate"><span class="pre">modeling_solospec.py</span></code>, its SoloSpec code. They are not imported here; the HF and vLLM
-quantization plugins and the speculative plugins import them with <code class="docutils literal notranslate"><span class="pre">import_model_modules</span></code>
-(see <code class="docutils literal notranslate"><span class="pre">README.md</span></code>).</p>
+wrappers for transformers and vLLM, and <code class="docutils literal notranslate"><span class="pre">modeling_mtp.py</span></code>, its MTP native drafter.
+They are not imported here; the HF and vLLM quantization plugins and
+the speculative plugins import them with <code class="docutils literal notranslate"><span class="pre">import_model_modules</span></code> (see <code class="docutils literal notranslate"><span class="pre">README.md</span></code>).</p>
 <p class="rubric">Classes</p>
 <div class="table-wrapper autosummary longtable docutils container">
 <table class="autosummary longtable docutils align-default">
@@ -567,10 +558,7 @@ quantization plugins and the speculative plugins import them with <code class="d
 <tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.torch.models.PTQSpec" title="modelopt.torch.models.PTQSpec"><code class="xref py py-obj docutils literal notranslate"><span class="pre">PTQSpec</span></code></a></p></td>
 <td><p>Subsystem section: per-model facts the Hugging Face PTQ flow needs to load and preview a model.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.torch.models.SoloSpecSpec" title="modelopt.torch.models.SoloSpecSpec"><code class="xref py py-obj docutils literal notranslate"><span class="pre">SoloSpecSpec</span></code></a></p></td>
-<td><p>Subsystem section: what SoloSpec, the self-speculative drafter, needs to know about a model.</p></td>
-</tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.torch.models.SpecSection" title="modelopt.torch.models.SpecSection"><code class="xref py py-obj docutils literal notranslate"><span class="pre">SpecSection</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.torch.models.SpecSection" title="modelopt.torch.models.SpecSection"><code class="xref py py-obj docutils literal notranslate"><span class="pre">SpecSection</span></code></a></p></td>
 <td><p>Base class for the sections composing a <code class="docutils literal notranslate"><span class="pre">ModelSpec</span></code>.</p></td>
 </tr>
 </tbody>
@@ -948,7 +936,7 @@ Consumers must handle an absent section; <code class="docutils literal notransla
 <code class="docutils literal notranslate"><span class="pre">list_all_possible</span></code> already do for the lookups they cover.</p>
 <dl class="py method">
 <dt class="sig sig-object py" id="modelopt.torch.models.ModelSpec.__init__">
-<span class="sig-name descname"><span class="pre">__init__</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">model_type</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">min_transformers_version</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">modeling_source</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">'transformers'</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">moe_spec</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">export_spec</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ep_spec</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ptq_spec</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">solospec_spec</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.torch.models.ModelSpec.__init__" title="Link to this definition">#</a></dt>
+<span class="sig-name descname"><span class="pre">__init__</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">model_type</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">min_transformers_version</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">modeling_source</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">'transformers'</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">moe_spec</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">export_spec</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ep_spec</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ptq_spec</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.torch.models.ModelSpec.__init__" title="Link to this definition">#</a></dt>
 <dd><dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -959,7 +947,6 @@ Consumers must handle an absent section; <code class="docutils literal notransla
 <li><p><strong>export_spec</strong> (<a class="reference internal" href="#modelopt.torch.models.ExportSpec" title="modelopt.torch.models.specs.ExportSpec"><em>ExportSpec</em></a><em> | </em><em>None</em>)</p></li>
 <li><p><strong>ep_spec</strong> (<a class="reference internal" href="#modelopt.torch.models.EPSpec" title="modelopt.torch.models.specs.EPSpec"><em>EPSpec</em></a><em> | </em><em>None</em>)</p></li>
 <li><p><strong>ptq_spec</strong> (<a class="reference internal" href="#modelopt.torch.models.PTQSpec" title="modelopt.torch.models.specs.PTQSpec"><em>PTQSpec</em></a><em> | </em><em>None</em>)</p></li>
-<li><p><strong>solospec_spec</strong> (<a class="reference internal" href="#modelopt.torch.models.SoloSpecSpec" title="modelopt.torch.models.specs.SoloSpecSpec"><em>SoloSpecSpec</em></a><em> | </em><em>None</em>)</p></li>
 </ul>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
@@ -1027,13 +1014,6 @@ spelling rather than a transformers one, and loading the model needs the flag.</
 <span class="sig-name descname"><span class="pre">ptq_spec</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><a class="reference internal" href="#modelopt.torch.models.PTQSpec" title="modelopt.torch.models.specs.PTQSpec"><span class="pre">PTQSpec</span></a><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">None</span></span><a class="headerlink" href="#modelopt.torch.models.ModelSpec.ptq_spec" title="Link to this definition">#</a></dt>
 <dd><p>Per-model facts of the Hugging Face PTQ flow, or <code class="docutils literal notranslate"><span class="pre">None</span></code> when the flow’s generic
 behavior fits the model. Read it through <a class="reference internal" href="#modelopt.torch.models.get_ptq_spec" title="modelopt.torch.models.get_ptq_spec"><code class="xref py py-func docutils literal notranslate"><span class="pre">get_ptq_spec()</span></code></a>.</p>
-</dd></dl>
-
-<dl class="py attribute">
-<dt class="sig sig-object py" id="modelopt.torch.models.ModelSpec.solospec_spec">
-<span class="sig-name descname"><span class="pre">solospec_spec</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><a class="reference internal" href="#modelopt.torch.models.SoloSpecSpec" title="modelopt.torch.models.specs.SoloSpecSpec"><span class="pre">SoloSpecSpec</span></a><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">None</span></span><a class="headerlink" href="#modelopt.torch.models.ModelSpec.solospec_spec" title="Link to this definition">#</a></dt>
-<dd><p>What SoloSpec needs to know about the model, or <code class="docutils literal notranslate"><span class="pre">None</span></code> for a model SoloSpec does not
-train.</p>
 </dd></dl>
 
 </dd></dl>
@@ -1149,60 +1129,6 @@ and puts the quantized language model back into the wrapper.</p>
 <dd class="field-odd"><p>Whether the flow treats the model as a VLM wrapper</p>
 </dd>
 </dl>
-</dd></dl>
-
-</dd></dl>
-
-<dl class="py class">
-<dt class="sig sig-object py" id="modelopt.torch.models.SoloSpecSpec">
-<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">SoloSpecSpec</span></span><a class="headerlink" href="#modelopt.torch.models.SoloSpecSpec" title="Link to this definition">#</a></dt>
-<dd><p>Bases: <a class="reference internal" href="#modelopt.torch.models.SpecSection" title="modelopt.torch.models.specs.SpecSection"><code class="xref py py-class docutils literal notranslate"><span class="pre">SpecSection</span></code></a></p>
-<p>Subsystem section: what SoloSpec, the self-speculative drafter, needs to know about a model.</p>
-<p>SoloSpec trains only the models that fill this section. Behaviour it needs for one model
-alone, such as NemotronH’s Mamba state advance, lives in that model’s
-<code class="docutils literal notranslate"><span class="pre">modeling_solospec.py</span></code> instead.</p>
-<dl class="py method">
-<dt class="sig sig-object py" id="modelopt.torch.models.SoloSpecSpec.__init__">
-<span class="sig-name descname"><span class="pre">__init__</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">lora_target_modules</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">recurrent_mixer</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">config_defaults</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">()</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.torch.models.SoloSpecSpec.__init__" title="Link to this definition">#</a></dt>
-<dd><dl class="field-list simple">
-<dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><ul class="simple">
-<li><p><strong>lora_target_modules</strong> (<em>str</em>)</p></li>
-<li><p><strong>recurrent_mixer</strong> (<em>str</em><em> | </em><em>None</em>)</p></li>
-<li><p><strong>config_defaults</strong> (<em>tuple</em><em>[</em><em>tuple</em><em>[</em><em>str</em><em>, </em><em>object</em><em>]</em><em>, </em><em>...</em><em>]</em>)</p></li>
-</ul>
-</dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p><em>None</em></p>
-</dd>
-</dl>
-</dd></dl>
-
-<dl class="py attribute">
-<dt class="sig sig-object py" id="modelopt.torch.models.SoloSpecSpec.config_defaults">
-<span class="sig-name descname"><span class="pre">config_defaults</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">str</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">object</span><span class="p"><span class="pre">]</span></span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="p"><span class="pre">...</span></span><span class="p"><span class="pre">]</span></span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">()</span></span><a class="headerlink" href="#modelopt.torch.models.SoloSpecSpec.config_defaults" title="Link to this definition">#</a></dt>
-<dd><p>the <code class="docutils literal notranslate"><span class="pre">SoloSpecConfig</span></code> fields that only this model reads, with
-the values they take when unset.</p>
-<dl class="field-list simple">
-<dt class="field-odd">Type<span class="colon">:</span></dt>
-<dd class="field-odd"><p><code class="docutils literal notranslate"><span class="pre">(field,</span> <span class="pre">value)</span></code> pairs</p>
-</dd>
-</dl>
-</dd></dl>
-
-<dl class="py attribute">
-<dt class="sig sig-object py" id="modelopt.torch.models.SoloSpecSpec.lora_target_modules">
-<span class="sig-name descname"><span class="pre">lora_target_modules</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">str</span></span><a class="headerlink" href="#modelopt.torch.models.SoloSpecSpec.lora_target_modules" title="Link to this definition">#</a></dt>
-<dd><p>PEFT regex of the modules that carry the drafter’s LoRA. SoloSpec injects it within the
-decoder’s layer list and saves it in <code class="docutils literal notranslate"><span class="pre">adapter_config.json</span></code>, where it applies to the whole
-model, so it must select the same modules in both.</p>
-</dd></dl>
-
-<dl class="py attribute">
-<dt class="sig sig-object py" id="modelopt.torch.models.SoloSpecSpec.recurrent_mixer">
-<span class="sig-name descname"><span class="pre">recurrent_mixer</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">None</span></span><a class="headerlink" href="#modelopt.torch.models.SoloSpecSpec.recurrent_mixer" title="Link to this definition">#</a></dt>
-<dd><p>The decoder-layer attribute holding the mixer of the model’s recurrent
-(<code class="docutils literal notranslate"><span class="pre">linear_attention</span></code>) layers, or <code class="docutils literal notranslate"><span class="pre">None</span></code> for a model without them.</p>
 </dd></dl>
 
 </dd></dl>

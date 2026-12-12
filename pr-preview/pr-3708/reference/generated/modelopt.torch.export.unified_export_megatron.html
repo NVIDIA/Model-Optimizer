@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>unified_export_megatron - Model Optimizer 0.0.1.dev1+g51772ede5</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="fastgen" href="modelopt.torch.fastgen.html" /><link rel="prev" title="unified_export_hf_streaming" href="modelopt.torch.export.unified_export_hf_streaming.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>unified_export_megatron - Model Optimizer 0.0.1.dev1+gf058a42fd</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="fastgen" href="modelopt.torch.fastgen.html" /><link rel="prev" title="unified_export_hf_streaming" href="modelopt.torch.export.unified_export_hf_streaming.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=e1a1ceaf" />
@@ -520,9 +520,10 @@ whole loaded model. For a VLM checkpoint that holds only the language model, loa
 weights first (<code class="docutils literal notranslate"><span class="pre">bridge.load_hf_weights(model_chunks,</span> <span class="pre">hf_path)</span></code>) and the checkpoint over
 them, as the example does; unlike this function, Megatron-Bridge doesn’t copy the vision
 tower from <code class="docutils literal notranslate"><span class="pre">source_path</span></code>.</p>
+<p>Export an EAGLE-3 draft (<code class="docutils literal notranslate"><span class="pre">export_extra_modules=True</span></code>) at any parallelism with
+<code class="xref py py-func docutils literal notranslate"><span class="pre">export_megatron_speculative_draft()</span></code> instead.</p>
 <p>Megatron-Bridge doesn’t export these yet:</p>
 <ul class="simple">
-<li><p>EAGLE modules (<code class="docutils literal notranslate"><span class="pre">export_extra_modules=True</span></code>);</p></li>
 <li><p>models whose Megatron-Bridge bridge post-processes the exported weights (e.g.
 Nemotron 3.5 Super VL);</p></li>
 <li><p>KV-cache quantizers, with a Megatron-Bridge older than NVIDIA-NeMo/Megatron-Bridge#7057

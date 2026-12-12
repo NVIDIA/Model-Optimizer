@@ -35,7 +35,6 @@ mode
       EagleModeDescriptor
       ExternalDraftModeDescriptor
       MedusaModeDescriptor
-      SoloSpecModeDescriptor
    
    
 

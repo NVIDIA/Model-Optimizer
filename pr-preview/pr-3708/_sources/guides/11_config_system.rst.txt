@@ -519,11 +519,10 @@ The config system is shared infrastructure. Current consumers include:
 Recipes do not define separate config semantics. ``load_recipe()`` is a
 consumer-specific wrapper that uses ``load_config()`` to resolve YAML, dispatches
 on ``metadata.recipe_type`` to select the right recipe schema (PTQ today, plus
-Eagle / DFlash / Medusa / SoloSpec speculative-decoding variants), and returns a
-validated ``ModelOptRecipeBase`` subclass instance. The required body section
-depends on the recipe type (``quantize`` for PTQ, ``eagle`` / ``dflash`` /
-``medusa`` / ``solospec`` for the speculative-decoding variants); ``metadata`` is
-required for all types.
+Eagle / DFlash / Medusa speculative-decoding variants), and returns a validated
+``ModelOptRecipeBase`` subclass instance. The required body section depends on
+the recipe type (``quantize`` for PTQ, ``eagle`` / ``dflash`` / ``medusa`` for
+the speculative-decoding variants); ``metadata`` is required for all types.
 
 * A **file recipe** is a single YAML file with ``metadata`` and the
   algorithm-specific body section. ``load_recipe()`` peeks at

@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>mode - Model Optimizer 0.0.1.dev1+g51772ede5</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="mtp" href="modelopt.torch.speculative.mtp.html" /><link rel="prev" title="medusa_model" href="modelopt.torch.speculative.medusa.medusa_model.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>mode - Model Optimizer 0.0.1.dev1+gf058a42fd</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="mtp" href="modelopt.torch.speculative.mtp.html" /><link rel="prev" title="medusa_model" href="modelopt.torch.speculative.medusa.medusa_model.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=e1a1ceaf" />
@@ -442,13 +442,6 @@ data-aria-dark="Switch to auto color mode">
 <li><a class="reference internal" href="#modelopt.torch.speculative.mode.MedusaModeDescriptor.restore"><code class="docutils literal notranslate"><span class="pre">MedusaModeDescriptor.restore</span></code></a></li>
 </ul>
 </li>
-<li><a class="reference internal" href="#modelopt.torch.speculative.mode.SoloSpecModeDescriptor"><code class="docutils literal notranslate"><span class="pre">SoloSpecModeDescriptor</span></code></a><ul>
-<li><a class="reference internal" href="#modelopt.torch.speculative.mode.SoloSpecModeDescriptor.config_class"><code class="docutils literal notranslate"><span class="pre">SoloSpecModeDescriptor.config_class</span></code></a></li>
-<li><a class="reference internal" href="#modelopt.torch.speculative.mode.SoloSpecModeDescriptor.convert"><code class="docutils literal notranslate"><span class="pre">SoloSpecModeDescriptor.convert</span></code></a></li>
-<li><a class="reference internal" href="#modelopt.torch.speculative.mode.SoloSpecModeDescriptor.name"><code class="docutils literal notranslate"><span class="pre">SoloSpecModeDescriptor.name</span></code></a></li>
-<li><a class="reference internal" href="#modelopt.torch.speculative.mode.SoloSpecModeDescriptor.restore"><code class="docutils literal notranslate"><span class="pre">SoloSpecModeDescriptor.restore</span></code></a></li>
-</ul>
-</li>
 </ul>
 </div><div id="ethical-ad-placement" data-ea-publisher="readthedocs"></div></div>
   </aside>
@@ -509,9 +502,6 @@ data-aria-dark="Switch to auto color mode">
 </tr>
 <tr class="row-even"><td><p><a class="reference internal" href="#modelopt.torch.speculative.mode.MedusaModeDescriptor" title="modelopt.torch.speculative.mode.MedusaModeDescriptor"><code class="xref py py-obj docutils literal notranslate"><span class="pre">MedusaModeDescriptor</span></code></a></p></td>
 <td><p>Class to describe the <code class="docutils literal notranslate"><span class="pre">&quot;medusa&quot;</span></code> mode.</p></td>
-</tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.torch.speculative.mode.SoloSpecModeDescriptor" title="modelopt.torch.speculative.mode.SoloSpecModeDescriptor"><code class="xref py py-obj docutils literal notranslate"><span class="pre">SoloSpecModeDescriptor</span></code></a></p></td>
-<td><p>Class to describe the <code class="docutils literal notranslate"><span class="pre">&quot;solospec&quot;</span></code> mode.</p></td>
 </tr>
 </tbody>
 </table>
@@ -639,38 +629,6 @@ data-aria-dark="Switch to auto color mode">
 <dl class="py property">
 <dt class="sig sig-object py" id="modelopt.torch.speculative.mode.MedusaModeDescriptor.restore">
 <span class="property"><span class="k"><span class="pre">property</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">restore</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">Callable</span><span class="p"><span class="pre">[</span></span><span class="p"><span class="pre">[</span></span><span class="pre">Module</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><a class="reference internal" href="modelopt.torch.opt.config.html#modelopt.torch.opt.config.ModeloptBaseConfig" title="modelopt.torch.opt.config.ModeloptBaseConfig"><span class="pre">ModeloptBaseConfig</span></a><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">dict</span><span class="p"><span class="pre">[</span></span><span class="pre">str</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">Any</span><span class="p"><span class="pre">]</span></span><span class="p"><span class="pre">]</span></span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">Module</span><span class="p"><span class="pre">]</span></span></span><a class="headerlink" href="#modelopt.torch.speculative.mode.MedusaModeDescriptor.restore" title="Link to this definition">#</a></dt>
-<dd><p>The mode’s entrypoint for restoring a model.</p>
-</dd></dl>
-
-</dd></dl>
-
-<dl class="py class">
-<dt class="sig sig-object py" id="modelopt.torch.speculative.mode.SoloSpecModeDescriptor">
-<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">SoloSpecModeDescriptor</span></span><a class="headerlink" href="#modelopt.torch.speculative.mode.SoloSpecModeDescriptor" title="Link to this definition">#</a></dt>
-<dd><p>Bases: <a class="reference internal" href="modelopt.torch.opt.mode.html#modelopt.torch.opt.mode.ModeDescriptor" title="modelopt.torch.opt.mode.ModeDescriptor"><code class="xref py py-class docutils literal notranslate"><span class="pre">ModeDescriptor</span></code></a></p>
-<p>Class to describe the <code class="docutils literal notranslate"><span class="pre">&quot;solospec&quot;</span></code> mode.</p>
-<p>The properties of this mode can be inspected via the source code.</p>
-<dl class="py property">
-<dt class="sig sig-object py" id="modelopt.torch.speculative.mode.SoloSpecModeDescriptor.config_class">
-<span class="property"><span class="k"><span class="pre">property</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">config_class</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><a class="reference internal" href="modelopt.torch.fastgen.config.html#modelopt.torch.fastgen.config.EMAConfig.type" title="modelopt.torch.fastgen.config.EMAConfig.type"><span class="pre">type</span></a><span class="p"><span class="pre">[</span></span><a class="reference internal" href="modelopt.torch.opt.config.html#modelopt.torch.opt.config.ModeloptBaseConfig" title="modelopt.torch.opt.config.ModeloptBaseConfig"><span class="pre">ModeloptBaseConfig</span></a><span class="p"><span class="pre">]</span></span></span><a class="headerlink" href="#modelopt.torch.speculative.mode.SoloSpecModeDescriptor.config_class" title="Link to this definition">#</a></dt>
-<dd><p>Specifies the config class for the mode.</p>
-</dd></dl>
-
-<dl class="py property">
-<dt class="sig sig-object py" id="modelopt.torch.speculative.mode.SoloSpecModeDescriptor.convert">
-<span class="property"><span class="k"><span class="pre">property</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">convert</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">Callable</span><span class="p"><span class="pre">[</span></span><span class="p"><span class="pre">[</span></span><span class="pre">Module</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><a class="reference internal" href="modelopt.torch.opt.config.html#modelopt.torch.opt.config.ModeloptBaseConfig" title="modelopt.torch.opt.config.ModeloptBaseConfig"><span class="pre">ModeloptBaseConfig</span></a><span class="p"><span class="pre">]</span></span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">Module</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">dict</span><span class="p"><span class="pre">[</span></span><span class="pre">str</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">Any</span><span class="p"><span class="pre">]</span></span><span class="p"><span class="pre">]</span></span><span class="p"><span class="pre">]</span></span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">Callable</span><span class="p"><span class="pre">[</span></span><span class="p"><span class="pre">[</span></span><span class="pre">Module</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><a class="reference internal" href="modelopt.torch.opt.config.html#modelopt.torch.opt.config.ModeloptBaseConfig" title="modelopt.torch.opt.config.ModeloptBaseConfig"><span class="pre">ModeloptBaseConfig</span></a><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">Any</span><span class="p"><span class="pre">]</span></span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">Module</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">dict</span><span class="p"><span class="pre">[</span></span><span class="pre">str</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">Any</span><span class="p"><span class="pre">]</span></span><span class="p"><span class="pre">]</span></span><span class="p"><span class="pre">]</span></span></span><a class="headerlink" href="#modelopt.torch.speculative.mode.SoloSpecModeDescriptor.convert" title="Link to this definition">#</a></dt>
-<dd><p>The mode’s entrypoint for converting a model.</p>
-</dd></dl>
-
-<dl class="py property">
-<dt class="sig sig-object py" id="modelopt.torch.speculative.mode.SoloSpecModeDescriptor.name">
-<span class="property"><span class="k"><span class="pre">property</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">name</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">str</span></span><a class="headerlink" href="#modelopt.torch.speculative.mode.SoloSpecModeDescriptor.name" title="Link to this definition">#</a></dt>
-<dd><p>Returns the value (str representation) of the mode.</p>
-</dd></dl>
-
-<dl class="py property">
-<dt class="sig sig-object py" id="modelopt.torch.speculative.mode.SoloSpecModeDescriptor.restore">
-<span class="property"><span class="k"><span class="pre">property</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">restore</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">Callable</span><span class="p"><span class="pre">[</span></span><span class="p"><span class="pre">[</span></span><span class="pre">Module</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><a class="reference internal" href="modelopt.torch.opt.config.html#modelopt.torch.opt.config.ModeloptBaseConfig" title="modelopt.torch.opt.config.ModeloptBaseConfig"><span class="pre">ModeloptBaseConfig</span></a><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">dict</span><span class="p"><span class="pre">[</span></span><span class="pre">str</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">Any</span><span class="p"><span class="pre">]</span></span><span class="p"><span class="pre">]</span></span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">Module</span><span class="p"><span class="pre">]</span></span></span><a class="headerlink" href="#modelopt.torch.speculative.mode.SoloSpecModeDescriptor.restore" title="Link to this definition">#</a></dt>
 <dd><p>The mode’s entrypoint for restoring a model.</p>
 </dd></dl>
 

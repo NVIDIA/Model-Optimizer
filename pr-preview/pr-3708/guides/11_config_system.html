@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>ModelOpt Config System - Model Optimizer 0.0.1.dev1+g51772ede5</title><link rel="index" title="Index" href="../genindex.html" /><link rel="search" title="Search" href="../search.html" /><link rel="next" title="TensorRT-LLM" href="../deployment/1_tensorrt_llm.html" /><link rel="prev" title="Recipes" href="10_recipes.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>ModelOpt Config System - Model Optimizer 0.0.1.dev1+gf058a42fd</title><link rel="index" title="Index" href="../genindex.html" /><link rel="search" title="Search" href="../search.html" /><link rel="next" title="TensorRT-LLM" href="../deployment/1_tensorrt_llm.html" /><link rel="prev" title="Recipes" href="10_recipes.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=e1a1ceaf" />
@@ -945,11 +945,10 @@ more type-specific config sections.</p></li>
 <p>Recipes do not define separate config semantics. <code class="docutils literal notranslate"><span class="pre">load_recipe()</span></code> is a
 consumer-specific wrapper that uses <code class="docutils literal notranslate"><span class="pre">load_config()</span></code> to resolve YAML, dispatches
 on <code class="docutils literal notranslate"><span class="pre">metadata.recipe_type</span></code> to select the right recipe schema (PTQ today, plus
-Eagle / DFlash / Medusa / SoloSpec speculative-decoding variants), and returns a
-validated <code class="docutils literal notranslate"><span class="pre">ModelOptRecipeBase</span></code> subclass instance. The required body section
-depends on the recipe type (<code class="docutils literal notranslate"><span class="pre">quantize</span></code> for PTQ, <code class="docutils literal notranslate"><span class="pre">eagle</span></code> / <code class="docutils literal notranslate"><span class="pre">dflash</span></code> /
-<code class="docutils literal notranslate"><span class="pre">medusa</span></code> / <code class="docutils literal notranslate"><span class="pre">solospec</span></code> for the speculative-decoding variants); <code class="docutils literal notranslate"><span class="pre">metadata</span></code> is
-required for all types.</p>
+Eagle / DFlash / Medusa speculative-decoding variants), and returns a validated
+<code class="docutils literal notranslate"><span class="pre">ModelOptRecipeBase</span></code> subclass instance. The required body section depends on
+the recipe type (<code class="docutils literal notranslate"><span class="pre">quantize</span></code> for PTQ, <code class="docutils literal notranslate"><span class="pre">eagle</span></code> / <code class="docutils literal notranslate"><span class="pre">dflash</span></code> / <code class="docutils literal notranslate"><span class="pre">medusa</span></code> for
+the speculative-decoding variants); <code class="docutils literal notranslate"><span class="pre">metadata</span></code> is required for all types.</p>
 <ul class="simple">
 <li><p>A <strong>file recipe</strong> is a single YAML file with <code class="docutils literal notranslate"><span class="pre">metadata</span></code> and the
 algorithm-specific body section. <code class="docutils literal notranslate"><span class="pre">load_recipe()</span></code> peeks at
