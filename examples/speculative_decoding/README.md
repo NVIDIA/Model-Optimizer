@@ -165,6 +165,16 @@ Include the source conversation's template inputs so training uses the same toke
 Malformed rows and template rendering failures are resampled, with one warning per
 reason per dataset worker. Missing templates, template syntax errors and loss-mask errors still raise.
 
+On GB200/GB300 trainer nodes, set `ACCELERATE_CPU_AFFINITY=1` (requires `nvidia-ml-py`) so each
+rank, and the DataLoader workers it forks, run on the CPUs attached to its GPU; the streaming
+data pipeline is CPU-heavy. accelerate binds a node's i-th rank to its i-th GPU, so leave it
+unset when the trainer sees only some of the node's GPUs. With the binding on, more DataLoader
+workers per rank (`training.dataloader_num_workers`) hide the long tail of per-sample fetch
+times, as long as the serve replicas can take ranks × workers requests at once. In a launcher
+YAML, set `ACCELERATE_CPU_AFFINITY` and `STREAMING_NUM_WORKERS` in the trainer task's
+`environment`. Training a DFlash draft for Qwen3.5-9B on 32 GB300 GPUs, the binding cut the step
+time by 8%, and 16 workers per rank another 5%.
+
 ## Training a Standalone (External) Draft Model
 
 The modes above graft a draft head onto the target. The `external` mode instead
