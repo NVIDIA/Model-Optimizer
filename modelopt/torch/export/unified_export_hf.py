@@ -91,7 +91,7 @@ from modelopt.torch.quantization.algorithms import (
     _linear_attn_qkvz_group_key,
 )
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
-from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
+from modelopt.torch.quantization.nn import ResidueQuantLinear, SequentialQuantizer, TensorQuantizer
 from modelopt.torch.quantization.nn.modules.tensor_quantizer import _QUANT_BACKEND_EXPORT_CONVERTERS
 from modelopt.torch.quantization.qtensor import MXFP8QTensor, NVFP4QTensor
 from modelopt.torch.quantization.qtensor.base_qtensor import QTensorWrapper
@@ -159,6 +159,7 @@ from .quant_format import (
 )
 from .quant_utils import (
     PRQ_EXPORT_UNSUPPORTED,
+    RESIDUE_EXPORT_UNSUPPORTED,
     _fused_experts_formats,
     _get_kv_cache_postprocess_config,
     _get_uncalibrated_static_input_module_names,
@@ -177,6 +178,7 @@ from .quant_utils import (
     sync_tied_input_amax,
     to_quantized_weight,
     uses_prq_quantization,
+    uses_residue_quantization,
 )
 from .registry import ExportContext, ExportModuleRegistry, PrepareMoEInputsRegistry
 
@@ -682,6 +684,9 @@ def _export_quantized_weight(
     pack time only ever made the packed tensors share an address for the address-based
     drop; the name-based drop needs no such aliasing.
     """
+    if isinstance(sub_module, ResidueQuantLinear):
+        raise NotImplementedError(RESIDUE_EXPORT_UNSUPPORTED)
+
     quantization_format = get_quantization_format(sub_module)
     if quantization_format == QUANTIZATION_NONE:
         return
@@ -1030,6 +1035,7 @@ def _process_quantized_modules(
         is_modelopt_qlora: Whether the model is a modelopt-trained QLoRA model.
             If True, modules with base_layer attribute are skipped.
     """
+    _reject_residue_export(model)
     # No per-module dedup cache: tied duplicates are dropped by name in postprocess_state_dict.
     # The handlers pack whatever weight they are handed, and nothing here materializes a shard --
     # FSDP2 models go through collect_export_tensors instead, which packs inside a gather window.
@@ -1257,12 +1263,25 @@ def _check_export_offload(model, *, whole_state=False):
         )
 
 
+def _reject_residue_export(model, components=None):
+    modules = (
+        get_diffusion_components(model, components).values()
+        if HAS_DIFFUSERS and is_diffusers_object(model)
+        else (model,)
+    )
+    if any(
+        isinstance(module, nn.Module) and uses_residue_quantization(module) for module in modules
+    ):
+        raise NotImplementedError(RESIDUE_EXPORT_UNSUPPORTED)
+
+
 def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
     """Run the shared export setup. Packing the weights is a separate step.
 
     Both export paths call this so they cannot drift. Returns the dtype, the tied-weight map and
     the quant config.
     """
+    _reject_residue_export(model)
     _check_export_offload(model, whole_state=True)
     if uses_prq_quantization(model):
         raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
@@ -2390,7 +2409,8 @@ def export_hf_checkpoint(
     """Export quantized HuggingFace model checkpoint (transformers or diffusers).
 
     This function automatically detects whether the model is from transformers
-    or diffusers and applies the appropriate export logic.
+    or diffusers and applies the appropriate export logic. For residue-quantized
+    models, use a ModelOpt checkpoint to save and restore the QDQ model.
 
     Under ``torch.distributed`` (e.g. FSDP2), all ranks participate in the
     collective state-dict gather inside ``_export_transformers_checkpoint``;
@@ -2420,6 +2440,7 @@ def export_hf_checkpoint(
             runtime compatibility; other diffusion components omit them.
             Transformers components always retain them for KV-cache scales.
     """
+    _reject_residue_export(model, components)
     # Weights the model never loaded (MTP head, auxiliary tower, ...) are copied straight from the
     # source so the exported checkpoint is the complete model. Merged here, ahead of the path
     # dispatch, so the gather and no-gather writers behave identically. An explicit extra_state_dict
