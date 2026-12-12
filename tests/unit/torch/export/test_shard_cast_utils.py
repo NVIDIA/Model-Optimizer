@@ -169,6 +169,8 @@ def test_mxfp4_to_nvfp4_lossless_cast_preserves_dequantized_values():
     weight = torch.randn(4, 64, dtype=torch.bfloat16)
     qtensor, scale = MXFP4QTensor.quantize(weight, block_size=32)
     packed = qtensor._quantized_data
+    # The NVFP4 encoder canonicalizes negative zero in either nibble.
+    packed[0, :3] = torch.tensor([0x88, 0x87, 0x78], dtype=torch.uint8)
     scale = scale.reshape(4, 2)
 
     nvfp4_packed, nvfp4_scale, scale_2, n_blocks, n_lossless = quantize_mxfp4_to_nvfp4_lossless(
@@ -186,8 +188,8 @@ def test_mxfp4_to_nvfp4_lossless_cast_preserves_dequantized_values():
     )
 
     assert torch.equal(nvfp4_dequant, source_dequant)
-    assert scale_2.shape == torch.Size([])
-    assert n_blocks == n_lossless == scale.numel()
+    assert nvfp4_packed[0, :3].tolist() == [0x00, 0x07, 0x70]
+    assert scale_2.ndim == 0 and n_blocks == n_lossless == scale.numel()
 
 
 def test_w13_pair_requires_both_projections():

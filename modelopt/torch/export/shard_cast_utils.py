@@ -227,9 +227,28 @@ def quantize_mxfp4_to_nvfp4_lossless(
     device: str,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
     """Closed-form MXFP4-to-NVFP4 cast with lossless-block accounting."""
-    bf16 = dequantize_mxfp4_to_bf16(mxfp4_weight, mxfp4_scale, device)
-    e8m0 = mxfp4_scale.to(bf16.device).contiguous().view(torch.uint8)
-    packed = mxfp4_weight.to(bf16.device).contiguous().view(torch.uint8)
+    # A representable MX block keeps its E2M1 codes and splits its scale between
+    # two NV blocks. Stay within normal FP32/BF16 intermediates of the reference
+    # cast; unusual exponents and blocks needing rounding follow that path below.
+    e8m0 = mxfp4_scale.to(device).contiguous().view(torch.uint8)
+    packed = mxfp4_weight.to(device).contiguous().view(torch.uint8)
+    if (
+        e8m0.numel()
+        and packed.shape[:-1] == e8m0.shape[:-1]
+        and packed.shape[-1] == e8m0.shape[-1] * _MXFP4_BYTES_PER_BLOCK
+        and 1 - E8M0_BIAS + E4M3_KMAX <= k_max <= E8M0_BIAS - 2
+    ):
+        lower = max(k_max - (E4M3_KMAX - E4M3_KMIN), 2 - E8M0_BIAS)
+        if ((e8m0 >= lower + E8M0_BIAS) & (e8m0 <= k_max + E8M0_BIAS)).all():
+            scale_2 = packed.new_tensor(2.0 ** (k_max - E4M3_KMAX), dtype=torch.float32)
+            scales = torch.exp2(e8m0.float() - (E8M0_BIAS + k_max - E4M3_KMAX))
+            scales = scales.to(torch.float8_e4m3fn).repeat_interleave(2, dim=-1)
+            # Normalize E2M1 negative zero as _cast_fp4 does. Adding seven to
+            # each magnitude sets that nibble's sign-mask bit iff it is nonzero.
+            packed = packed & (((packed & 0x77) + 0x77) | 0x77)
+            return packed, scales, scale_2, e8m0.numel(), e8m0.numel()
+
+    bf16 = dequantize_mxfp4_to_bf16(packed, e8m0, device)
     blocks = packed.view(*packed.shape[:-1], e8m0.shape[-1], _MXFP4_BYTES_PER_BLOCK)
     per_block_amax = mxfp4_to_nvfp4_per_block_amax(blocks, e8m0)
 
