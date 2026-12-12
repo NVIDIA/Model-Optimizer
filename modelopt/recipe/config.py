@@ -29,9 +29,11 @@ from modelopt.torch.speculative.config import (
     EagleConfig,
     ExternalDraftConfig,
     MedusaConfig,
+    SoloSpecConfig,
 )
 from modelopt.torch.speculative.plugins.hf_training_args import DataArguments as SpecDataArgs
 from modelopt.torch.speculative.plugins.hf_training_args import ModelArguments as SpecModelArgs
+from modelopt.torch.speculative.plugins.hf_training_args import SoloSpecDataArguments
 from modelopt.torch.speculative.plugins.hf_training_args import (
     TrainingArguments as SpecTrainingArgs,
 )
@@ -48,6 +50,7 @@ __all__ = [
     "ModelOptMedusaRecipe",
     "ModelOptPTQRecipe",
     "ModelOptRecipeBase",
+    "ModelOptSoloSpecRecipe",
     "ModelOptSpeculativeRecipeBase",
     "RecipeMetadataConfig",
     "RecipeType",
@@ -63,6 +66,7 @@ class RecipeType(StrEnum):
     SPECULATIVE_DFLASH = "speculative_dflash"
     SPECULATIVE_MEDUSA = "speculative_medusa"
     SPECULATIVE_EXTERNAL = "speculative_external"
+    SPECULATIVE_SOLOSPEC = "speculative_solospec"
     # QAT = "qat" # Not implemented yet, will be added in the future.
 
 
@@ -606,6 +610,59 @@ class ModelOptMedusaRecipe(ModelOptSpeculativeRecipeBase):
     )
 
 
+class ModelOptSoloSpecRecipe(ModelOptSpeculativeRecipeBase):
+    """Our config class for SoloSpec speculative decoding recipes."""
+
+    RECIPE_TYPE: ClassVar[RecipeType] = RecipeType.SPECULATIVE_SOLOSPEC
+
+    metadata: RecipeMetadataConfig = _metadata_field()
+
+    data: SoloSpecDataArguments = ModeloptField(
+        default=SoloSpecDataArguments(),
+        title="HF data args",
+        description="SoloSpecDataArguments for the corpus of the verifier's own completions.",
+        validate_default=True,
+    )
+    solospec: SoloSpecConfig = ModeloptField(
+        default=SoloSpecConfig(),
+        title="SoloSpec config",
+        description="SoloSpec speculative decoding configuration.",
+        validate_default=True,
+    )
+
+    @model_validator(mode="after")
+    def _require_ddp(self) -> Self:
+        # main.py resolves an unset dp_shard_size to the world size (FSDP2); the objective reads
+        # whole weights.
+        if self.training.dp_shard_size is None:
+            self.training.dp_shard_size = 1
+        if self.training.cp_size != 1 or self.training.dp_shard_size != 1:
+            raise ValueError(
+                "SoloSpec trains with DDP only: training.cp_size and training.dp_shard_size must "
+                f"be 1, got {self.training.cp_size} and {self.training.dp_shard_size}."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _reject_unused_fields(self) -> Self:
+        # SoloSpec trains with the base model in the loop and reads only these speculative training
+        # fields; HF's own training fields are extras, not model_fields.
+        used = ("cp_size", "dp_shard_size", "stop_step")
+        unused = [
+            f"training.{name}"
+            for name, field in SpecTrainingArgs.model_fields.items()
+            if name not in used and getattr(self.training, name) != field.default
+        ]
+        if self.model.use_fake_base_for_offline:
+            unused.append("model.use_fake_base_for_offline")
+        if unused:
+            raise ValueError(
+                f"SoloSpec does not use {', '.join(unused)}, which only the draft-head recipes "
+                "(EAGLE, DFlash, Medusa) read."
+            )
+        return self
+
+
 # Single source of truth mapping YAML ``metadata.recipe_type`` to its schema class. The loader
 # uses this for typed-list ``$import`` resolution; add a new entry when introducing a recipe.
 RECIPE_TYPE_TO_CLASS: dict[RecipeType, type[ModelOptRecipeBase]] = {
@@ -615,4 +672,5 @@ RECIPE_TYPE_TO_CLASS: dict[RecipeType, type[ModelOptRecipeBase]] = {
     RecipeType.SPECULATIVE_DFLASH: ModelOptDFlashRecipe,
     RecipeType.SPECULATIVE_MEDUSA: ModelOptMedusaRecipe,
     RecipeType.SPECULATIVE_EXTERNAL: ModelOptExternalDraftRecipe,
+    RecipeType.SPECULATIVE_SOLOSPEC: ModelOptSoloSpecRecipe,
 }
