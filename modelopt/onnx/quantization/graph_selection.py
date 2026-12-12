@@ -193,7 +193,8 @@ def find_nodes_from_matmul_to_exclude(
             model,
             matmul_nodes,
             use_external_data_format,
-            intermediate_generated_files or [],
+            # An empty list is the caller's, which deletes the copies it registers.
+            intermediate_generated_files if intermediate_generated_files is not None else [],
             calibration_data_reader,
             calibration_eps,
             input_shapes_profile,
