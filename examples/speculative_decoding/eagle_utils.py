@@ -256,6 +256,17 @@ class EagleTrainerWithAccLog(Trainer):
         self.lora_lr_multiplier = lora_lr_multiplier
         # compute_loss drops num_items_in_batch, so Trainer must average the mean loss.
         self.model_accepts_loss_kwargs = False
+        self._num_parameters = None
+
+    def floating_point_ops(self, inputs):
+        """``Trainer.floating_point_ops``, counting the parameters once rather than every step."""
+        main_input = getattr(self.model, "main_input_name", "input_ids")
+        if main_input not in inputs or not hasattr(self.model, "num_parameters"):
+            return 0
+        if self._num_parameters is None:
+            # The base class recounts them on every step, walking every module to do so.
+            self._num_parameters = self.model.num_parameters(exclude_embeddings=True)
+        return 6 * inputs[main_input].numel() * self._num_parameters
 
     def get_train_dataloader(self):
         """Apply ``dataloader_in_order``, which ``Trainer`` forwards only from transformers 5.15."""
