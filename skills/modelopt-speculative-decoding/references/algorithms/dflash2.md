@@ -124,12 +124,9 @@ task_2 (`vllm_smoke_test.sh`, gate `MIN_ACCEPTANCE_LENGTH=1.2`); the online exam
 ships no such step, so benchmark its export separately on the serving stack
 (vLLM PR #52816) or via the offline acceptance-length harness.
 
-Only the online example runs the training-regression gate from `dflash.md`, with
-`MAX_FINAL_LOSS=7.0` (DFlash2's loss runs higher than DFlash's, so 5.0 fails healthy
-runs) and `MIN_FINAL_ACC=0.15` for its 2000-step convergence check, strict
-(`REGRESSION_STRICT=1`): a missed threshold, or no metrics to check, fails the
-training task. The streaming example has no regression gate, so judge it by task_2's
-acceptance length; do not run `check_regression.py` on it with the online thresholds.
+Online only: `MAX_FINAL_LOSS=7.0` (DFlash2's loss runs higher than DFlash's, so 5.0
+fails healthy runs), `MIN_FINAL_ACC=0.15`, `REGRESSION_STRICT=1` (see `dflash.md`). Do
+not reuse these thresholds for streaming.
 
 ## Known failures
 

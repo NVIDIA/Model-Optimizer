@@ -127,9 +127,8 @@ non-offline model can generate correctly — but the offline/streaming path dele
 layers and refuses. Evaluate by exporting and running the offline acceptance-length
 harness separately.
 
-No DSpark example runs the training-regression gate from `dflash.md`: only
-`dflash_online_training.sh` calls `check_regression.py`, and the training examples are
-streaming. Do not run it by hand with another example's thresholds.
+No committed DSpark example runs the training-regression check; do not borrow another
+example's thresholds.
 
 The **PTQ** examples are the exception — they do produce a real inference metric, via
 `quick_check.sh` on MT-Bench with `--speculative_algorithm DSPARK`. There is no fixed
