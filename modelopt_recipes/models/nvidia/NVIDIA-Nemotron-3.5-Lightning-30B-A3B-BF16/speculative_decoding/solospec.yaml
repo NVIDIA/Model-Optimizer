@@ -73,3 +73,10 @@ solospec:
   solospec_out_k: 8
   # Keep transformers' Mamba dt >= time_step_min clamp: this recipe was validated with it.
   solospec_serving_dt_limit: false
+
+# Read by solospec_tools/measure_acceptance.py and train_tree_head.py, not by training: see "Tree
+# decoding and the re-scorer head" in examples/speculative_decoding/doc/solospec.md.
+tree_head:
+  n_nodes: 12
+  candidates: 20
+  stock_candidates: 6

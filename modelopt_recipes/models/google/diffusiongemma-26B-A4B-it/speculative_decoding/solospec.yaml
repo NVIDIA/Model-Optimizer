@@ -74,3 +74,10 @@ solospec:
   solospec_out_k:  # null
   solospec_tv_pos_decay: 0.043
   solospec_ce_pos_decay: 0.043
+
+# Read by solospec_tools/measure_acceptance.py and train_tree_head.py, not by training: see "Tree
+# decoding and the re-scorer head" in examples/speculative_decoding/doc/solospec.md.
+tree_head:
+  n_nodes: 12
+  candidates: 20
+  stock_candidates: 6

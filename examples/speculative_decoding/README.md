@@ -553,7 +553,12 @@ every checkpoint. There is no export step, and `scripts/ar_validate.py`,
 `scripts/export_hf_checkpoint.py` and `scripts/merge_lora.py` do not apply; in particular the
 adapter must stay unmerged, since the base model without it is the verifier.
 `solospec_tools/measure_acceptance.py` measures the adapter's acceptance length by SoloSpec decoding
-in PyTorch ([doc/solospec.md](doc/solospec.md#measuring-acceptance-length)).
+in PyTorch ([doc/solospec.md](doc/solospec.md#measuring-acceptance-length)), by chains or by trees,
+whose scores `solospec_tools/train_tree_head.py` trains a re-scorer head to condition on the parent
+node ([doc/solospec.md](doc/solospec.md#tree-decoding-and-the-re-scorer-head)). The recipes'
+`tree_head` section sets the trees and the head, and a
+[launcher example](../../tools/launcher/examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/hf_solospec_tree_head.yaml)
+runs the drafter's training, the recording, the head's training and the measuring as tasks.
 
 See [doc/solospec.md](doc/solospec.md) for the corpus format and sampling, how each recipe's base
 and corpus are built, the training setup, checkpoints, the model families and recipes, and
