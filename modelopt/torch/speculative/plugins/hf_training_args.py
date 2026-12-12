@@ -145,3 +145,5 @@ class TrainingArguments(BaseModel):
     # CP and full_determinism force it on. Mirrors HF's field (transformers>=5.15) so older
     # versions accept it.
     dataloader_in_order: bool = False
+    # Stop (and save) at this step, 0 for never; max_steps stays the learning-rate schedule length.
+    stop_step: int = 0

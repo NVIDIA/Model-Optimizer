@@ -41,11 +41,11 @@ from eagle_utils import (
     EagleTrainerWithAccLog,
     EagleTrainingPlot,
     LoRAWarmupCallback,
+    StopAtStepCallback,
     make_speculative_data_module,
     patch_ring_attention_for_ttt,
 )
 from rich.pretty import pprint
-from transformers.trainer_utils import get_last_checkpoint
 
 import modelopt.torch.opt as mto
 import modelopt.torch.speculative as mtsp
@@ -68,7 +68,11 @@ from modelopt.torch.speculative.plugins.hf_training_args import (
 )
 from modelopt.torch.speculative.plugins.master_weight_adamw import VerifyMasterWeightsCallback
 from modelopt.torch.speculative.plugins.modeling_fakebase import find_final_norm_path
-from modelopt.torch.speculative.utils import load_vlm_or_llm, patch_transformers5_params_loading
+from modelopt.torch.speculative.utils import (
+    get_last_complete_checkpoint,
+    load_vlm_or_llm,
+    patch_transformers5_params_loading,
+)
 from modelopt.torch.utils import print_rank_0
 from modelopt.torch.utils.distributed import is_master, local_rank
 from modelopt.torch.utils.logging import warn_rank_0
@@ -92,6 +96,9 @@ HfTrainingArguments = dataclasses.make_dataclass(
     ],
     bases=(transformers.TrainingArguments,),
 )
+# Checkpoints pickle the arguments (training_args.bin); make_dataclass only names the defining
+# module itself from Python 3.12 on.
+HfTrainingArguments.__module__ = __name__
 
 
 def _parse_cli() -> tuple[str, bool, list[str]]:
@@ -366,11 +373,7 @@ def train():
         pprint(recipe)
 
     # Detect checkpoint to resume from
-    last_checkpoint = (
-        get_last_checkpoint(training_args.output_dir)
-        if os.path.isdir(training_args.output_dir)
-        else None
-    )
+    last_checkpoint = get_last_complete_checkpoint(training_args.output_dir)
     if last_checkpoint:
         print_rank_0(f"Last checkpoint detected: {last_checkpoint}")
 
@@ -565,6 +568,8 @@ def train():
             )
 
     callbacks = [EagleTrainingPlot(training_args.ar_validate_steps, training_args.estimate_ar)]
+    if training_args.stop_step:
+        callbacks.append(StopAtStepCallback(training_args.stop_step))
     if (
         isinstance(recipe, ModelOptEagleRecipe)
         and recipe.eagle.eagle_base_lora
