@@ -140,7 +140,8 @@ judging whether a run under-trained.
 
 Judge an online or offline run by `<output_dir>/regression_check.json`: it passed only
 if `pass` is true and `thresholds` is non-empty. A missing file means no verdict was
-written (training or export failed first), so read the training log.
+written: training, the export or the check itself failed, and the training task log
+shows which.
 `failure_class` is `TRAIN_REGRESSION` (a metric missed its threshold or is NaN/inf) or
 `METRICS_MISSING` (no readable metrics, or an invalid threshold). Only
 `REGRESSION_STRICT=1` (DFlash2 online) fails the task on either; elsewhere a green Slurm
