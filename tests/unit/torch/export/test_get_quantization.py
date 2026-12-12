@@ -54,7 +54,10 @@ from modelopt.torch.export.quant_utils import (
     seed_carried_over_exclusions,
     uses_iq_quantization,
 )
-from modelopt.torch.export.quantized_weight_export import capture_quantized_weight_export_state
+from modelopt.torch.export.quantized_weight_export import (
+    capture_quantized_weight_export_state,
+    export_quantized_weight_tensors,
+)
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import (
     GroupedQuantizer,
@@ -469,6 +472,37 @@ def test_nvfp4_static_quantizer_export():
     quant_config = get_quant_config(model)
     assert quant_config["quantization"]["quant_algo"] == "NVFP4"
     assert quant_config["quantization"]["group_size"] == 16
+
+
+def test_functional_nvfp4_export_refreshes_live_weight_scale():
+    module = torch.nn.Linear(32, 4, bias=False)
+    module.weight_quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(
+            type="dynamic",
+            num_bits=(2, 1),
+            block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
+        )
+    )
+    module.input_quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(
+            num_bits=(2, 1),
+            block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
+        )
+    )
+    module.input_quantizer.amax = torch.tensor(8.0)
+
+    for weight_value in (-2.0, 6.0, 0.0):
+        with torch.no_grad():
+            module.weight.fill_(weight_value)
+        state = capture_quantized_weight_export_state(module)
+        packed = export_quantized_weight_tensors(module.weight, state, module.weight.dtype)
+        torch.testing.assert_close(
+            packed["weight_scale_2"],
+            torch.tensor(max(abs(weight_value), 1e-8) / (6 * 448)),
+            atol=0,
+            rtol=1e-6,
+        )
+        assert module.weight_quantizer.amax is None
 
 
 def test_projection_output_quantizers_are_not_exported_as_kv_cache():
