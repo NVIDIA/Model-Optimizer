@@ -254,6 +254,29 @@ def test_native_mtp_dry_run_has_one_global_writer(main_mod, native_setup, monkey
     assert (Path(args.output_dir) / "model.safetensors").exists() == (rank == 0)
 
 
+def test_native_mtp_dry_run_rejects_explicit_resume(main_mod, tmp_path, monkeypatch):
+    weights = tmp_path / "model.safetensors"
+    weights.write_bytes(b"trained weights")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "main.py",
+            "--config",
+            "general/speculative_decoding/mtp_boost",
+            "--dry_run",
+            f"training.resume_from_checkpoint={tmp_path}",
+            f"training.output_dir={tmp_path}",
+            "training.use_cpu=true",
+            "training.tf32=false",
+        ],
+    )
+    with pytest.raises(ValueError, match="resume_from_checkpoint"):
+        main_mod.train()
+    assert list(tmp_path.iterdir()) == [weights]
+    assert weights.read_bytes() == b"trained weights"
+
+
 @pytest.mark.parametrize(
     ("world_size", "missing"),
     [(1, "optimizer.pt"), (2, "optimizer.bin"), (1, "scheduler.pt"), (1, "trainer_state.json")],

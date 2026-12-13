@@ -423,7 +423,16 @@ def train():
 
     # Pydantic-typed sections flow straight through as *_args; only TrainingArguments is
     # reconstructed as an HF dataclass so it can be handed to transformers.Trainer.
-    training_args = HfTrainingArguments(**recipe.training.model_dump())
+    training_config = recipe.training.model_dump()
+    if (
+        dry_run
+        and isinstance(recipe, ModelOptMTPRecipe)
+        and training_config.get("resume_from_checkpoint")
+    ):
+        raise ValueError(
+            "Native MTP --dry_run cannot be combined with training.resume_from_checkpoint."
+        )
+    training_args = HfTrainingArguments(**training_config)
     init_distributed_env(training_args)
 
     # Nonwriting dry-run ranks never enter FSDP preparation to receive initialized weights.
@@ -696,8 +705,11 @@ def train():
     # type off the accelerator; full-state-dict runs (DDP, single-device, FSDP2
     # FULL_STATE_DICT) use the launcher's post-run export instead.
     if isinstance(recipe, ModelOptDFlashRecipe):
-        fsdp_plugin = getattr(trainer.accelerator.state, "fsdp_plugin", None)
-        sd_type = str(getattr(fsdp_plugin, "state_dict_type", "") or "")
+        sd_type = (
+            str(trainer.accelerator.state.fsdp_plugin.state_dict_type)
+            if trainer.is_fsdp_enabled
+            else ""
+        )
         if "SHARDED_STATE_DICT" in sd_type:
             trainer.add_callback(DFlashFSDP2ShardedSDExportCallback())
             print_rank_0("DFlash: FSDP2 SHARDED_STATE_DICT — enabling per-save draft export.")

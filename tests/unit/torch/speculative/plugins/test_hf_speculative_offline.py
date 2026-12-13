@@ -586,6 +586,7 @@ def _make_data_args(sample_size, tmp_path, n_files=5):
         vlm_processor=None,
         vlm_img_dir=None,
         offline_data_path=str(tmp_path),
+        offline_feature_key_mapping=None,
         lazy_preprocess=True,
         sample_size=sample_size,
     )
