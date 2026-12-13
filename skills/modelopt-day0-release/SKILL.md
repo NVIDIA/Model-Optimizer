@@ -1,6 +1,6 @@
 ---
 name: modelopt-day0-release
-description: Deterministic end-to-end driver for day-0 quantized-checkpoint releases — chains PTQ → evaluation → comparison with enforced gates between stages (the evaluation stage deploys the checkpoint itself), and returns a publish decision (ACCEPT / REGRESSION / INDETERMINATE / ANOMALOUS / INFEASIBLE). Use when the user asks to "release a model at day-0", "quantize and validate model X is within N% of baseline and tell me if it's publishable", or "run the full day-0 workflow". Do NOT use for single-stage requests — quantizing only (use modelopt-ptq), serving only (use modelopt-deployment), evaluating only (use modelopt-evaluation), or comparing two existing runs (use modelopt-compare-results).
+description: Deterministic end-to-end driver for day-0 quantized-checkpoint releases — chains PTQ → evaluation → comparison with enforced gates between stages (the evaluation stage deploys the checkpoint itself), and returns a publish decision (ACCEPT / REGRESSION / INDETERMINATE / ANOMALOUS / INFEASIBLE). Use when the user asks to "release a model at day-0", "quantize and validate model X is within N% of baseline and tell me if it's publishable", or "run the full day-0 workflow". Do NOT use for single-stage requests — quantizing only (use modelopt-ptq), serving only (use modelopt-deployment), evaluating only (use modelopt-eval-guidance, which names the tool's skills), or comparing two existing runs (use modelopt-compare-results).
 license: Apache-2.0
 ---
 
@@ -19,7 +19,7 @@ benchmark set versus the matching baseline, plus a publish recommendation.
 
 Use only for the full goal-driven release. For a single stage, route to the
 domain skill directly: quantize → **ptq**, serve → **deployment**, evaluate →
-**evaluation**, compare two existing runs → **compare-results**.
+**eval-guidance** (it names the tool's skills), compare two existing runs → **compare-results**.
 
 ## Inputs
 
