@@ -8,7 +8,7 @@ description: >-
   checkpoint, an MTP head) measured or explained. Do NOT use for training, debugging or
   validating a ModelOpt draft-training pipeline run (use modelopt-speculative-decoding),
   serving a checkpoint without measuring AL (use modelopt-deployment), or accuracy
-  evaluation (use modelopt-evaluation).
+  evaluation (use modelopt-eval-guidance).
 license: Apache-2.0
 ---
 
