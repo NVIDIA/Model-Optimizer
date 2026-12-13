@@ -480,24 +480,27 @@ remove the batch dimension before saving.
   `hc_head`, immediately before `lm_head`. Its shape is `[seq_len, hidden_size]`.
 
 The [DSV4 recipe](../../modelopt_recipes/models/deepseek-ai/DeepSeek-V4-Pro/speculative_decoding/mtp_boost.yaml)
-sets up the feature mapping, LK loss, hidden-state mixing, and FSDP2. The adapter
-converts the native quantized weights for training automatically.
+sets up the feature mapping, LK loss, hidden-state mixing, and FSDP2 with
+`FULL_STATE_DICT` checkpoints. The adapter converts the native quantized weights
+for training automatically.
 
-From the repository root, run:
+From the repository root, launch two workers on one node. Set `--num_processes`
+to the number of GPUs you want to use, with one worker per GPU.
 
 ```bash
-bash examples/speculative_decoding/launch_train.sh \
+accelerate launch --multi_gpu --num_processes 2 --num_machines 1 --gpu_ids all --mixed_precision bf16 \
+  examples/speculative_decoding/main.py \
   --config models/deepseek-ai/DeepSeek-V4-Pro/speculative_decoding/mtp_boost \
   model.model_name_or_path=/path/to/DeepSeek-V4-Pro \
   data.offline_data_path=/path/to/hidden_states \
   training.output_dir=/path/to/mtp-training
 ```
 
-For multiple nodes, run the launcher on each node with `--num_nodes`,
-`--head_node_ip`, and `--machine_rank`.
+For multiple nodes, run `examples/speculative_decoding/launch_train.sh` on each node
+with the same recipe and paths, plus `--num_nodes`, `--head_node_ip`, and `--machine_rank`.
 
-To resume, add `training.resume_from_checkpoint=/path/to/mtp-training/checkpoint-N`
-to the same command, keeping the original model path and training settings.
+To resume from step 1024, repeat the same launch with the original model path,
+worker count, and FSDP2 recipe. Add `training.resume_from_checkpoint=/path/to/mtp-training/checkpoint-1024`.
 If a rank's random number generator (RNG) state file is missing, training can
 resume with a different sequence of hidden-state mixing samples on that rank.
 
