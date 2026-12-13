@@ -174,10 +174,6 @@ def test_native_mtp_setup(main_mod, native_setup, monkeypatch, rank):
         assert all(not p.requires_grad for p in module.parameters())
     if rank == 0:
         torch.testing.assert_close(model.embed_tokens.weight, model.lm_head.weight, rtol=0, atol=0)
-        monkeypatch.delenv("FSDP_TRANSFORMER_CLS_TO_WRAP", raising=False)
-        plugin = main_mod.FullyShardedDataParallelPlugin(**args.fsdp_plugin_args)
-        assert plugin.transformer_cls_names_to_wrap is None
-        main_mod._validate_native_mtp_fsdp(plugin, model)
 
 
 def test_native_mtp_materializes_tied_weights_once(main_mod, native_setup, tmp_path, monkeypatch):
@@ -208,71 +204,38 @@ def test_native_mtp_materializes_tied_weights_once(main_mod, native_setup, tmp_p
         ("data", "offline_feature_key_mapping", None),
         ("data", "offline_feature_key_mapping", {"raw": "draft_hidden_states"}),
         ("model", "model_name_or_path", None),
-        ("training", "fsdp_config", {"version": 1}),
-        ("training", "fsdp_config", {"version": 2, "auto_wrap_policy": "NO_WRAP"}),
-        ("training", "fsdp_config", {"version": 2, "state_dict_type": "SHARDED_STATE_DICT"}),
-        ("training", "fsdp_config", {"version": 2, "activation_checkpointing": True}),
-        (
-            "training",
-            "fsdp_config",
-            {"version": 2, "transformer_layer_cls_to_wrap": ["Linear"]},
-        ),
     ],
 )
 def test_native_mtp_rejects_unsupported_setup(main_mod, native_setup, section, field, value):
     recipe, args = native_setup
     if section == "training":
         setattr(args, field, value)
-        if field == "fsdp_config":
-            args.fsdp_plugin_args = args._process_fsdp_args()
     else:
         values = getattr(recipe, section).model_dump()
         values[field] = value
         setattr(recipe, section, type(getattr(recipe, section)).model_validate(values))
     with pytest.raises(ValueError):
-        model, _ = main_mod.setup_native_mtp(recipe, args)
-        # Wrapping is validated against the effective plugin before Trainer starts training.
-        plugin = main_mod.FullyShardedDataParallelPlugin(**args.fsdp_plugin_args)
-        main_mod._validate_native_mtp_fsdp(plugin, model)
-
-
-@pytest.mark.parametrize(
-    ("dp_shard_size", "external_fsdp", "world_size"), [(2, False, 1), (1, True, 1), (1, False, 2)]
-)
-def test_native_mtp_requires_explicit_sharding_config(
-    main_mod, native_setup, monkeypatch, dp_shard_size, external_fsdp, world_size
-):
-    recipe, args = native_setup
-    args.fsdp_plugin_args = None
-    args.dp_shard_size = dp_shard_size
-    monkeypatch.setattr(args.distributed_state, "num_processes", world_size)
-    monkeypatch.setenv("ACCELERATE_USE_FSDP", str(external_fsdp).lower())
-    with pytest.raises(ValueError):
         main_mod.setup_native_mtp(recipe, args)
 
 
-@pytest.mark.parametrize("launch_type", ["MULTI_CPU", "DEEPSPEED", "MULTI_GPU"])
-def test_native_mtp_requires_active_fsdp2(main_mod, native_setup, monkeypatch, launch_type):
+@pytest.mark.parametrize("is_fsdp2", [False, True], ids=["no-fsdp", "sharded-state-dict"])
+def test_native_mtp_requires_full_state_fsdp2(main_mod, native_setup, monkeypatch, is_fsdp2):
     recipe, args = native_setup
     monkeypatch.setattr(args.distributed_state, "num_processes", 2)
-    monkeypatch.setattr(args.distributed_state, "distributed_type", launch_type)
     monkeypatch.setattr(main_mod, "_parse_cli", lambda: ("unused", False, []))
     monkeypatch.setattr(main_mod, "load_recipe", lambda *a, **kw: recipe)
     monkeypatch.setattr(main_mod, "HfTrainingArguments", lambda **kw: args)
-    if launch_type != "MULTI_GPU":
-        monkeypatch.setattr(
-            main_mod.mtsp,
-            "create_native_mtp_boost_model",
-            lambda *a, **kw: pytest.fail("Unsupported launches must fail before model loading"),
-        )
-    # A GPU launch can request FSDP2 even if Trainer ends up with plain DDP.
     monkeypatch.setattr(main_mod, "make_speculative_data_module", lambda *a, **kw: {})
+    state = types.SimpleNamespace()
+    if is_fsdp2:
+        state.fsdp_plugin = types.SimpleNamespace(
+            state_dict_type=main_mod.StateDictType.SHARDED_STATE_DICT
+        )
     trainer = types.SimpleNamespace(
-        accelerator=types.SimpleNamespace(state=types.SimpleNamespace(), is_fsdp2=False),
-        is_fsdp_enabled=False,
+        accelerator=types.SimpleNamespace(state=state, is_fsdp2=is_fsdp2)
     )
     monkeypatch.setattr(main_mod, "EagleTrainerWithAccLog", lambda **kw: trainer)
-    with pytest.raises(ValueError, match="FSDP2"):
+    with pytest.raises(ValueError, match="FSDP2 with FULL_STATE_DICT"):
         main_mod.train()
 
 

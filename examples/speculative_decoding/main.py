@@ -39,14 +39,7 @@ from pathlib import Path
 import fsdp2_buffer_patch
 import torch
 import transformers
-from accelerate.utils import (
-    DistributedType,
-    FullyShardedDataParallelPlugin,
-    find_tied_parameters,
-    retie_parameters,
-    set_module_tensor_to_device,
-)
-from accelerate.utils.fsdp_utils import fsdp2_prepare_auto_wrap_policy
+from accelerate.utils import find_tied_parameters, retie_parameters, set_module_tensor_to_device
 from eagle_utils import (
     DFlashFSDP2ShardedSDExportCallback,
     EagleTrainerWithAccLog,
@@ -58,7 +51,6 @@ from eagle_utils import (
 )
 from rich.pretty import pprint
 from torch.distributed.fsdp import StateDictType
-from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 
 import modelopt.torch.opt as mto
 import modelopt.torch.speculative as mtsp
@@ -439,28 +431,6 @@ def setup_external_draft(
     return draft, tokenizer
 
 
-def _validate_native_mtp_fsdp(plugin, model=None):
-    if plugin is None:
-        return
-    if plugin.fsdp_version != 2:
-        raise ValueError("Native MTP distributed sharding requires FSDP2.")
-    if plugin.state_dict_type != StateDictType.FULL_STATE_DICT:
-        raise ValueError("Native MTP requires FULL_STATE_DICT training checkpoints.")
-    if plugin.activation_checkpointing or plugin.ignored_modules:
-        raise ValueError(
-            "Native MTP manages its own checkpointing and precision groups; "
-            "use activation_checkpointing=false and no ignored_modules."
-        )
-    if plugin.auto_wrap_policy is not transformer_auto_wrap_policy:
-        raise ValueError("Native MTP requires TRANSFORMER_BASED_WRAP, as in the MTP recipe.")
-    if model is not None:
-        # Accelerate 1.12 resolves the model's default wrapping classes in this step.
-        plugin.set_auto_wrap_policy(model)
-        policy = fsdp2_prepare_auto_wrap_policy(plugin, model)
-        if {module for module in model.modules() if policy(module)} != {model.eagle_module}:
-            raise ValueError("Native MTP requires auto wrapping of only the MTP module.")
-
-
 def _validate_native_mtp_resume(checkpoint, *, fsdp, output_dir=None):
     """Check Trainer resume artifacts before either Trainer or Accelerate reads them."""
     root = Path(checkpoint).resolve(strict=True)
@@ -527,39 +497,16 @@ def setup_native_mtp(recipe, training_args, *, checkpoint=None, dry_run=False):
         )
     if recipe.model.model_name_or_path is None:
         raise ValueError("model.model_name_or_path must name the original native checkpoint.")
-    fsdp_args = training_args.fsdp_plugin_args or {}
-    # Before Trainer promotes the launcher to FSDP, Accelerate reports the MULTI_* device type.
-    launch_type = getattr(training_args.distributed_state, "distributed_type", DistributedType.NO)
-    use_fsdp = (
-        bool(fsdp_args)
-        and launch_type.startswith("MULTI_")
-        and launch_type != DistributedType.MULTI_CPU
-    )
-    if not dry_run and training_args.world_size > 1 and not use_fsdp:
-        raise ValueError(
-            "Multi-process native MTP training requires an accelerator launch with FSDP2 settings in the recipe."
-        )
-    if not fsdp_args and (
-        (training_args.dp_shard_size or 1) > 1
-        or os.environ.get("ACCELERATE_USE_FSDP", "false").lower() == "true"
-    ):
-        raise ValueError("Multi-process native MTP training requires FSDP2 settings in the recipe.")
-    if fsdp_args and fsdp_args.get("fsdp_version") != 2:
-        raise ValueError("Native MTP distributed sharding requires FSDP2.")
-    # Transformers 5.5 omits the recipe's state_dict_type from Trainer's FSDP plugin arguments.
-    if fsdp_args and "state_dict_type" in training_args.fsdp_config:
-        fsdp_args.setdefault("state_dict_type", training_args.fsdp_config["state_dict_type"])
-    plugin = FullyShardedDataParallelPlugin(**fsdp_args) if fsdp_args else None
-    _validate_native_mtp_fsdp(plugin)
     if checkpoint and not dry_run:
         _validate_native_mtp_resume(
             checkpoint,
-            fsdp=use_fsdp,
+            fsdp=training_args.world_size > 1,
             output_dir=training_args.output_dir
             if not training_args.resume_from_checkpoint
             else None,
         )
-    empty_rank = plugin is not None and plugin.cpu_ram_efficient_loading and not is_master()
+    fsdp_args = training_args.fsdp_plugin_args or {}
+    empty_rank = fsdp_args.get("cpu_ram_efficient_loading", False) and not is_master()
     model = mtsp.create_native_mtp_boost_model(
         recipe.model.model_name_or_path,
         device="meta" if empty_rank else "cpu",
@@ -595,9 +542,6 @@ def train():
     # reconstructed as an HF dataclass so it can be handed to transformers.Trainer.
     training_args = HfTrainingArguments(**recipe.training.model_dump())
     init_distributed_env(training_args)
-
-    if isinstance(recipe, ModelOptMTPRecipe) and training_args.cp_size != 1:
-        raise ValueError("Native MTP does not support context parallelism; set cp_size=1.")
 
     # Nonwriting dry-run ranks never enter FSDP preparation to receive initialized weights.
     if dry_run and not is_master():
@@ -753,14 +697,15 @@ def train():
         **data_module,
     )
 
-    if isinstance(recipe, ModelOptMTPRecipe):
-        if training_args.world_size > 1 and not (
-            trainer.is_fsdp_enabled and trainer.accelerator.is_fsdp2
+    if isinstance(recipe, ModelOptMTPRecipe) and training_args.world_size > 1:
+        accelerator = trainer.accelerator
+        if not (
+            accelerator.is_fsdp2
+            and accelerator.state.fsdp_plugin.state_dict_type == StateDictType.FULL_STATE_DICT
         ):
             raise ValueError(
-                "Multi-process native MTP training requires an active FSDP2 plugin in Trainer."
+                "Multi-process native MTP training requires FSDP2 with FULL_STATE_DICT."
             )
-        _validate_native_mtp_fsdp(getattr(trainer.accelerator.state, "fsdp_plugin", None), model)
 
     if os.environ.get("PATCH_FSDP2_BUFFERS_TF457") == "1":
         fsdp2_buffer_patch.patch_accelerator(trainer.accelerator)
