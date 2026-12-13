@@ -66,7 +66,10 @@ def process_layerwise_result(
                 }
     """
     layerwise_profiling = read_string(profile_path)
-    layerwise_results = json.loads(layerwise_profiling)[1:]
+    try:
+        layerwise_results = json.loads(layerwise_profiling)[1:]
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Failed to parse layerwise profiling JSON from {profile_path}: {e}") from e
 
     # Just keep averageMs from layerwise profiling result
     layer_latency_dict = {}
