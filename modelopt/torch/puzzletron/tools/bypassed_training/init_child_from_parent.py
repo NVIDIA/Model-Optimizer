@@ -98,7 +98,10 @@ def init_child_from_parent(
 
     # Parse JSON if string
     if isinstance(model_config_overrides_dict, str):
-        model_config_overrides_dict = json.loads(model_config_overrides_dict)
+        try:
+            model_config_overrides_dict = json.loads(model_config_overrides_dict)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Failed to parse model_config_overrides_dict JSON: {e}") from e
 
     # Separate global config overrides from block-level overrides
     global_config_overrides = {}
