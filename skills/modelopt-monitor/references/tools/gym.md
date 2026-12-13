@@ -11,4 +11,4 @@
   inspect reports a final verdict (accept, `UNVERIFIED` or failed) and no job of the chain is pending or running;
   report that verdict, then remove the entry. Run-level health, coverage and recovery decisions stay with the Gym
   skill; this skill does not re-derive them.
-- **Do not** poll a Gym run with `nel` commands, and do not cancel jobs of a run that is not yours.
+- **Do not** cancel jobs of a run that is not yours.

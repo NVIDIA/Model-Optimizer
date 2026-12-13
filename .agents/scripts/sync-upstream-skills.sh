@@ -16,9 +16,7 @@
 
 # Re-vendor upstream Claude skills from NVIDIA-NeMo/Evaluator at a pinned SHA.
 #
-# Scope: only skills we vendor verbatim (launching-evals, accessing-mlflow).
-# The `evaluation` skill is a *modified* fork of upstream nel-assistant and is
-# NOT managed by this script — update it manually when pulling upstream changes.
+# Scope: only skills we vendor verbatim (accessing-mlflow).
 #
 # Usage:
 #   .agents/scripts/sync-upstream-skills.sh            # re-vendor at the pinned SHA
@@ -135,7 +133,7 @@ inject_provenance() {
     mv "$path.tmp" "$path"
 }
 
-for skill in launching-evals accessing-mlflow; do
+for skill in accessing-mlflow; do
     echo ""
     echo "== $skill =="
     rm -rf "${DEST_BASE:?}/modelopt-$skill"
@@ -156,5 +154,5 @@ for skill in launching-evals accessing-mlflow; do
 done
 
 echo ""
-echo "Done. Review with: git diff $DEST_BASE/modelopt-launching-evals $DEST_BASE/modelopt-accessing-mlflow"
+echo "Done. Review with: git diff $DEST_BASE/modelopt-accessing-mlflow"
 echo "If the SHA changed, update DEFAULT_SHA at the top of this script before committing."

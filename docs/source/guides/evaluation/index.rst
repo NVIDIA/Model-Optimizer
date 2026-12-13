@@ -3,7 +3,7 @@ Evaluation
 
 * ModelOpt skills: for standardized evaluation and acceptance checks before
   releasing optimized models, follow the
-  `ModelOpt evaluation skill <https://github.com/NVIDIA/Model-Optimizer/blob/main/skills/modelopt-evaluation/SKILL.md>`__
+  `ModelOpt evaluation guidance skill <https://github.com/NVIDIA/Model-Optimizer/blob/main/skills/modelopt-eval-guidance/SKILL.md>`__
   and
   `ModelOpt results-comparison skill <https://github.com/NVIDIA/Model-Optimizer/blob/main/skills/modelopt-compare-results/SKILL.md>`__.
 
