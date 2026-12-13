@@ -1,5 +1,5 @@
 {
- "_note": "Trimmed copies of real runs in the shared MLflow experiment, read on 2026-11-20: tags, status and only the token and sample-count metrics.",
+ "_note": "Trimmed copies of real MLflow runs (2026-11-20): tags, status and only the token and sample-count metrics.",
  "artifacts": {
   "nel_gpqa_simple_evals": {
    "simple_evals.gpqa_diamond_aa_v3/artifacts/eval_factory_metrics.json": {

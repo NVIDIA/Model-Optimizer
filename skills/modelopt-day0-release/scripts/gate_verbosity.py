@@ -22,9 +22,8 @@ harvests token counts either from a tool's result directories on disk (``--basel
 finds its files in a side reads it) or, for any tool that exports to MLflow, from MLflow runs
 (``--baseline-mlflow`` / ``--candidate-mlflow``; metric names are in each tool's adapter module).
 
-Read ``response_stats.avg_completion_tokens``. The ``reasoning.*_tokens`` fields
-are always 0 (only the reasoning/content split is missing, not the total) and the
-``*_words`` siblings are a proxy that can disagree with the gate.
+Which token field each tool's results carry, and which fields to avoid, is in that tool's adapter module and
+reference (`references/tools/<tool>.md`).
 
 ``main`` also attaches ``harvest_diagnostics`` recording anything dropped before the
 comparison (excluded run dirs, unreadable artifacts, metrics missing token counts).
@@ -416,6 +415,18 @@ def main(argv=None):
                     "failure_class": "USER_CONFIG_ERROR",
                     "detail": "give both --baseline and --candidate, or both "
                     "--baseline-mlflow and --candidate-mlflow (not a mix)",
+                }
+            )
+        )
+        return 2
+    if use_mlflow and (args.glob or args.exclude):
+        print(
+            json.dumps(
+                {
+                    "pass": False,
+                    "failure_class": "USER_CONFIG_ERROR",
+                    "detail": "--glob and --exclude select run directories; MLflow mode takes its runs "
+                    "from the --baseline-mlflow/--candidate-mlflow files",
                 }
             )
         )

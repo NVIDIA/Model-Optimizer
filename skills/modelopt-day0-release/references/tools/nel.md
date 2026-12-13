@@ -1,6 +1,6 @@
 # NEL in the Day 0 release gates
 
-Use this only when the task names NEL.
+Use this for NEL runs: the task names NEL, or names no evaluation tool (NEL is the default).
 
 - **Serving failure recovery:** carry the working command back into NEL's `deployment.command` and resume the eval.
 - **Config parity:** diff the two NEL configs as in Step 4 (`checkpoint_path`, `served_model_name` aside). Never set an

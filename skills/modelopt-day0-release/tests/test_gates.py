@@ -992,6 +992,10 @@ def test_verbosity_cli_mlflow_mode(tmp_path, monkeypatch, capsys):
     ]  # fmt: skip
     assert verbosity_main(argv) == 0
     assert json.loads(capsys.readouterr().out)["pass"] is True
+    # a run-directory filter has nothing to select in MLflow mode; refuse it rather than ignore it
+    for flag in (["--glob", "eval_*"], ["--exclude", "_high"]):
+        assert verbosity_main(argv + flag) == 2
+        assert json.loads(capsys.readouterr().out)["failure_class"] == "USER_CONFIG_ERROR"
 
 
 def test_verbosity_cli_rejects_mixed_or_missing_sources(tmp_path, capsys):
@@ -1206,10 +1210,10 @@ def _write_gym_aggregate(
     d.joinpath("rollouts_aggregate_metrics.json").write_text(json.dumps(entries))
 
 
-# Per-run means of the r20 release run on IFBench (4 runs per side, 300 tasks x 5 repeats each), which an agent
+# Per-run means of a release run on IFBench (4 runs per side, 300 tasks x 5 repeats each), which an agent
 # had to harvest by hand because the gate read Gym results from MLflow only.
-_R20_BASELINE = (8278.513333333334, 8811.909333333333, 8679.352666666668, 8677.431333333334)
-_R20_CANDIDATE = (7721.631333333334, 7913.992666666667, 7886.508666666667, 8077.488666666667)
+_RELEASE_BASELINE = (8278.513333333334, 8811.909333333333, 8679.352666666668, 8677.431333333334)
+_RELEASE_CANDIDATE = (7721.631333333334, 7913.992666666667, 7886.508666666667, 8077.488666666667)
 
 
 def _gym_side(root, means):
@@ -1220,14 +1224,14 @@ def _gym_side(root, means):
 
 def test_gym_dirs_harvest_mean_tokens_and_summed_repeat_counts(tmp_path):
     diag = {}
-    out = harvest_dirs(_gym_side(tmp_path, _R20_BASELINE), diagnostics=diag)
-    assert out == {"ifbench": [(m, 1500) for m in _R20_BASELINE]}
+    out = harvest_dirs(_gym_side(tmp_path, _RELEASE_BASELINE), diagnostics=diag)
+    assert out == {"ifbench": [(m, 1500) for m in _RELEASE_BASELINE]}
     assert diag["adapter"] == "gym_adapter" and diag["metrics_without_tokens"] == []
 
 
-def test_gym_dirs_reproduce_the_r20_release_verdict(tmp_path, capsys):
-    b = _gym_side(tmp_path / "b", _R20_BASELINE)
-    c = _gym_side(tmp_path / "c", _R20_CANDIDATE)
+def test_gym_dirs_reproduce_a_release_verdict(tmp_path, capsys):
+    b = _gym_side(tmp_path / "b", _RELEASE_BASELINE)
+    c = _gym_side(tmp_path / "c", _RELEASE_CANDIDATE)
     assert verbosity_main(["--baseline", b, "--candidate", c]) == 1
     r = json.loads(capsys.readouterr().out)
     assert r["failure_class"] == "VERBOSITY_EXCEEDED"

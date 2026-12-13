@@ -29,8 +29,9 @@ Resolve these before starting (ask the user for anything missing):
 - **Recipe / qformat** — e.g. `nvfp4`, `fp8`, or a recipe path. One candidate for v1.
 - **Cluster / launcher** — from `clusters.yaml` (see the common skill's
   `environment-setup.md`).
-- **Eval set** — defaults to the evaluation skill's AA suite
-  (`recipes/tasks/aa/`).
+- **Eval set** — defaults to the AA suite of the default tool's evaluation skill
+  (`recipes/tasks/aa/`); with another tool, the quantization-sensitive benchmarks
+  `modelopt-eval-guidance` lists.
 - **Threshold** — max accuracy drop; default `0.01` (1%).
 
 ## The chain
@@ -42,7 +43,8 @@ setup ─▶ PTQ ─▶ canary ─▶ baseline-eval ─▶ quantized-eval ─▶
                  + 1 gen
 ```
 
-The **evaluation** skill deploys the model it evaluates (it stands up its own
+The **evaluation** skill (the evaluation tool's skills; `modelopt-eval-guidance`
+says which) deploys the model it evaluates (it stands up its own
 endpoint per run), so there is no separate deploy *stage* — a serving failure
 during evaluation surfaces through the eval gate (`DEPLOYMENT_HEALTH_FAILED`) and
 triages to the **deployment** skill (see Step 4). The Step 2b **canary** is not
@@ -137,7 +139,7 @@ sequential/selection-aware method, before confidence-based ACCEPT.
 
 Invoke the **evaluation** skill on the quantized checkpoint, matching the
 baseline's task set, sampling params, and declared run plan. The evaluation skill
-stands up the serving endpoint itself (it builds the `deployment.command`, e.g. a
+stands up the serving endpoint itself (the default tool builds a `deployment.command`, e.g. a
 `vllm serve …`), so a serving failure surfaces here as a failed `gate_run.py`
 with `DEPLOYMENT_HEALTH_FAILED`. When that happens, **drop to the deployment
 skill** to reproduce and debug serving in isolation (serve the checkpoint
@@ -254,7 +256,7 @@ per tool, in its adapter (`scripts/<tool>_adapter.py`) and reference.
 
 Exit codes follow the other gates: `0` pass, `1` the gate failed, `2` it could not read its input.
 A `2` means fix the invocation, not the checkpoint — check `--baseline`/`--candidate`, `--glob`
-(`no_files_matched` names the pattern that missed), and `--exclude`. The tool's reference under
+(`no_files_matched` lists the patterns each tool adapter tried), and `--exclude`. The tool's reference under
 `references/tools/` explains any other detail.
 
 The gate is two-sided; a large drop in output length is also a change.

@@ -49,7 +49,8 @@ set `NEMO_GYM_VLLM_TRANSPORT_LOG` to a mounted path before submitting.
 
 ## MLflow
 
-- Runs carry the tags `precision`, `pair_id`, `stage`, `requested_task`.
+- Runs carry the tags the submission sets in `mlflow_run_tags`; for a baseline and candidate pair Gym's
+  `add-model-eval-config` reference sets `precision` and a shared `pair_id`.
 - The run summary score is the metric `<agent>/mean/reward` on a 0 to 1 scale (multiply by 100; on every checked run
   it equalled the run summary score). For a benchmark listed under "Which metric is the headline", report the metric
   named there instead. Token averages are `<agent>/mean/output_tokens`; sample counts are

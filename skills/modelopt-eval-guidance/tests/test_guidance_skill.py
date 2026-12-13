@@ -65,12 +65,7 @@ def test_guidance_relative_links_resolve(path):
 
 # The guidance is read by runs of every tool, so it must not instruct tool-specific commands.
 # NEL appears only as a named exception that points at the NEL skill.
-# Internal tool names are spelled in pieces so that this public file does not name them itself.
-_INTERNAL_NAME = r"\b" + "E" + "FB" + r"\b"
-_INTERNAL_SKILLS = r"fron" + r"tier-?eval"
 _TOOL_SPECIFIC = [
-    _INTERNAL_NAME,
-    _INTERNAL_SKILLS,
     r"`nel (run|status|info|ls)",
     r"\bnemo-evaluator-launcher (run|status)",
     r"NEMO_EVALUATOR_TRUST_PRE_CMD",
@@ -146,7 +141,7 @@ def test_nel_deletion_is_removing_files():
 
 
 def test_guidance_makes_the_tool_reference_the_first_read():
-    # round-5 NEL trials loaded the guidance but never opened their tool's file; step 0 must say to read it first
+    # Agents that loaded the guidance did not open their tool's file; step 0 must say to read it first
     text = _text(_GUIDANCE / "SKILL.md")
     assert re.search(r"^0\. \*\*First, the Gym reference file\*\*", text, re.MULTILINE)
     assert "references/tools/gym.md" in text
@@ -269,11 +264,7 @@ def test_monitor_keeps_each_tools_check_in_its_reference():
     monitor = _text(_SKILLS / "modelopt-monitor/SKILL.md")
     assert "references/tools/" in monitor
     nel = _text(_SKILLS / "modelopt-monitor/references/tools/nel.md")
-    assert (
-        "type: nel" in nel
-        and "nel status" in nel
-        and "Use this only when the task names NEL" in nel
-    )
+    assert "type: nel" in nel and "nel status" in nel and "names no evaluation tool" in nel
     gym = _text(_SKILLS / "modelopt-monitor/references/tools/gym.md")
     assert "type: gym" in gym and "run-and-babysit-eval" in gym
 

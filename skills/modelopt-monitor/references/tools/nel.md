@@ -1,6 +1,6 @@
 # NEL jobs (`type: nel`)
 
-Use this only when the task names NEL.
+Use this for NEL runs: the task names NEL, or names no evaluation tool (NEL is the default).
 
 - **Check:** `nel status <id>`.
 
