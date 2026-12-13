@@ -80,7 +80,7 @@ def test_guidance_is_tool_neutral(path):
 
 
 # Generic guidance names no tool at all: every tool-specific fact is in references/tools/<tool>.md, so
-# retiring a tool is deleting its file (and its adapter), not editing the generic text.
+# retiring a tool is deleting its file, not editing the generic text.
 _NAMED_TOOLS = [
     r"\bNEL\b",
     r"\bnemo[- ]?gym\b",
@@ -97,11 +97,10 @@ def test_generic_guidance_names_no_tool(path):
         assert not re.search(pattern, text, re.IGNORECASE), f"{path.name}: names a tool ({pattern})"
 
 
-# The skills that carry tool-specific facts keep them under references/tools/ (and the gate adapters).
+# The skills that carry tool-specific facts keep them under references/tools/.
 _GENERIC_SKILLS = (
     "modelopt-compare-results",
     "modelopt-monitor",
-    "modelopt-day0-release",
     "modelopt-quant-recipe-search",
 )
 
@@ -126,18 +125,10 @@ def test_generic_skill_files_name_no_tool(name):
             assert not re.search(pattern, text, re.IGNORECASE), f"{path}: names a tool ({pattern})"
 
 
-@pytest.mark.parametrize(
-    "name", ["modelopt-compare-results", "modelopt-monitor", "modelopt-day0-release"]
-)
+@pytest.mark.parametrize("name", ["modelopt-compare-results", "modelopt-monitor"])
 def test_skills_with_tool_facts_keep_one_file_per_tool(name):
     names = {p.name for p in (_SKILLS / name / "references/tools").glob("*.md")}
     assert {"nel.md", "gym.md"} <= names
-
-
-def test_nel_deletion_is_removing_files():
-    """The files NEL retirement removes are exactly the tool references and the adapter."""
-    adapters = {p.name for p in (_SKILLS / "modelopt-day0-release/scripts").glob("*_adapter.py")}
-    assert adapters == {"nel_adapter.py", "gym_adapter.py"}
 
 
 def test_guidance_makes_the_tool_reference_the_first_read():
@@ -183,7 +174,6 @@ def test_run_validity_leaves_the_fault_rule_to_the_tool():
     [
         _ROOT / ".claude/agents/modelopt-model-evaluator.md",
         _ROOT / ".codex/agents/modelopt_model_evaluator.toml",
-        _SKILLS / "modelopt-day0-release/SKILL.md",
         _SKILLS / "modelopt-quant-recipe-search/SKILL.md",
     ],
     ids=lambda p: str(p.relative_to(_ROOT)),
@@ -305,7 +295,6 @@ def test_recipe_search_points_at_each_tools_evaluation_skills():
         "modelopt-compare-results",
         "modelopt-monitor",
         "modelopt-eval-guidance",
-        "modelopt-day0-release",
     ],
 )
 def test_general_skills_do_not_depend_on_the_day0_evaluator_role(name):
@@ -334,7 +323,6 @@ _CASE_FILES = [
         "modelopt-monitor",
         "modelopt-quant-recipe-search",
         "modelopt-compare-results",
-        "modelopt-day0-release",
     )
 ]
 
