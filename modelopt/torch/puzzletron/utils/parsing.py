@@ -68,9 +68,12 @@ def simple_parse_args_string(args_string):
 
 
 def parse_json(s: str | None) -> Any:
-    if s is None:
+    if not s or not s.strip():
         return None
-    return json.loads(s)
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Failed to parse JSON string: {e}") from e
 
 
 def parse_path(s: str | None) -> Path | None:
