@@ -21,6 +21,7 @@ import math
 import sys
 import time
 import warnings
+import weakref
 from collections import Counter, defaultdict
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
@@ -462,6 +463,33 @@ def _every_rank_calibrating() -> Generator[None, None, None]:
         yield
     finally:
         _EVERY_RANK_CALIBRATES = every_rank_calibrates
+
+
+# The modules of each model being calibrated, as they were when its calibration began: _calibrating holds them
+# until the calibration returns or raises.
+_CALIBRATING: dict[object, weakref.WeakSet] = {}
+
+
+@contextmanager
+def _calibrating(model: nn.Module) -> Generator[None, None, None]:
+    """Mark ``model`` as being calibrated for the block, which ends with it even when it raises.
+
+    A forward that only calibration should trigger, such as the MTP head that a model's forward skips, checks
+    :func:`_calibration_running` instead of quantizer state that a failed calibration may leave set.
+    """
+    key = object()
+    _CALIBRATING[key] = weakref.WeakSet(model.modules())
+    try:
+        yield
+    finally:
+        del _CALIBRATING[key]
+
+
+def _calibration_running(module: nn.Module | None = None) -> bool:
+    """Whether a calibration (:func:`_calibrating`) is running: of any model, or of one that holds ``module``."""
+    if module is None:
+        return bool(_CALIBRATING)
+    return any(module in modules for modules in tuple(_CALIBRATING.values()))
 
 
 @torch.no_grad()
@@ -1276,13 +1304,16 @@ def _expert_slices(offs: torch.Tensor, num_experts: int, rows: int):
 
 
 class _WeightInputHook:
-    """Identify active input collectors so auxiliary modules can request a calibration forward."""
+    """Identify active input collectors so auxiliary modules can request a calibration forward.
+
+    Wraps a forward pre-hook or forward hook and discards its result, so it never replaces inputs or outputs.
+    """
 
     def __init__(self, hook: Callable):
         self.hook = hook
 
-    def __call__(self, module, args):
-        self.hook(module, args)
+    def __call__(self, module, *args):
+        self.hook(module, *args)
 
 
 def _register_weight_input_hooks(model, names, capture, on_weight=None):
@@ -2885,7 +2916,7 @@ def gptq(
                         expert_handles.update((id(quantizers[i]), h) for i, h in per_expert.items())
                         hooks.append(
                             input_quantizer.register_forward_hook(
-                                _make_expert_hook(module, per_expert)
+                                _WeightInputHook(_make_expert_hook(module, per_expert))
                             )
                         )
 

@@ -28,8 +28,9 @@ The per-model file is named for what it holds, not for who reads it: a model's s
 general model data, and export is only its first consumer.
 
 A package may also hold ``modeling_ptq.py`` and ``modeling_ptq_vllm.py``, the model-specific PTQ
-wrappers for transformers and vLLM. They are not imported here; the HF and vLLM quantization
-plugins import them with ``import_model_modules`` (see ``README.md``).
+wrappers for transformers and vLLM, and ``modeling_mtp.py``, its MTP native drafter.
+They are not imported here; the HF and vLLM quantization plugins and
+the speculative plugins import them with ``import_model_modules`` (see ``README.md``).
 """
 
 import importlib
@@ -112,6 +113,7 @@ from . import (  # isort: skip
     nemotron_nas,
     nemotron_parse,
     minimax_m3_vl,
+    kimi_k3,
     llama4_text,
     kimi_vl,
     kimi_k25,

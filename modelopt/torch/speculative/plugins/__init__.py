@@ -21,6 +21,7 @@ write your own one. Currently, we support plugins for
 - :meth:`hf_eagle<modelopt.torch.speculative.plugins.hf_eagle>`
 """
 
+from modelopt.torch.models import import_model_modules
 from modelopt.torch.utils import import_plugin
 
 with import_plugin("megatron_eagle"):
@@ -38,3 +39,7 @@ with import_plugin("transformers"):
     from .hf_external import *
     from .hf_lilicorr import *
     from .hf_medusa import *
+
+    # Model-specific speculative-decoding modeling, e.g. native MTP drafters that train
+    # through the EAGLE plugin above.
+    import_model_modules("modeling_mtp")

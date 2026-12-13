@@ -42,7 +42,7 @@ from modelopt.torch.quantization.nn.modules.tensor_quantizer import (
 )
 from modelopt.torch.quantization.utils import representative_weight_quantizer, weight_attr_names
 from modelopt.torch.utils import import_plugin, warn_rank_0
-from modelopt.torch.utils.distributed import allgather, gather_state_dicts
+from modelopt.torch.utils.distributed import allgather, fail_together, gather_state_dicts
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     copy_non_model_files,
     load_multimodal_components,
@@ -59,7 +59,6 @@ from .plugins.mcore_custom import (
     get_safetensor,
     save_safetensors_by_layer_index,
 )
-from .plugins.megatron_importer import GPTModelImporter, _get_mamba_conv1d
 from .quant_format import (
     GGML_FORMATS,
     KV_CACHE_FP8,
@@ -80,6 +79,7 @@ from .quant_format import (
     QUANTIZATION_W4A16_NVFP4,
 )
 from .quant_utils import (
+    PRQ_EXPORT_UNSUPPORTED,
     get_activation_scaling_factor,
     get_kv_cache_dtype,
     get_kv_cache_scaling_factor,
@@ -90,6 +90,7 @@ from .quant_utils import (
     process_layer_quant_config,
     to_quantized_weight,
     uses_iq_quantization,
+    uses_prq_quantization,
 )
 
 with import_plugin("transformers", verbose=False):
@@ -129,8 +130,35 @@ with import_plugin("megatron"):
 
 __all__ = [
     "export_mcore_gpt_to_hf",
-    "import_mcore_gpt_from_hf",
 ]
+
+
+class _MambaConv1dCompat(torch.nn.Module):
+    """Expose the mixer's raw ``conv1d_weight`` / ``conv1d_bias`` as legacy Conv1d state_dict keys."""
+
+    def __init__(self, mixer):
+        super().__init__()
+        self.weight = mixer.conv1d_weight
+        self.bias = mixer.conv1d_bias
+
+
+def _get_mamba_conv1d(mixer):
+    """Return the mixer's conv as a module.
+
+    nemo:26.06 and earlier keep a ``conv1d`` module; Megatron-LM PR #4899 replaced it with raw
+    ``conv1d_weight`` / ``conv1d_bias`` parameters, which are wrapped to keep the same keys.
+    """
+    conv1d = getattr(mixer, "conv1d", None)
+    if conv1d is not None:
+        return conv1d
+
+    if hasattr(mixer, "conv1d_weight") and hasattr(mixer, "conv1d_bias"):
+        return _MambaConv1dCompat(mixer)
+
+    raise AttributeError(
+        "MambaMixer does not have `conv1d` or `conv1d_weight`/`conv1d_bias` fields."
+    )
+
 
 # TODO: OMNIML-5980 - decide whether to export pre_quant_scale from Megatron; until then refuse it.
 _PRE_QUANT_SCALE_UNSUPPORTED = (
@@ -193,6 +221,10 @@ class GPTModelExporter:
         clamp_kv_cache_scales: Whether to clamp FP8 KV cache scaling factors to at least 1.0.
         export_mtp: Include MTP predictors, or clear their HF config counts when False.
     """
+
+    # False for subclasses that write fake-quantized BF16 weights rather than packed ones, so a
+    # format with no packed export (PRQ) is not refused there.
+    _packs_weights = True
 
     def __init__(
         self,
@@ -364,6 +396,7 @@ class GPTModelExporter:
         save_directory: str | os.PathLike,
     ):
         """Save a EAGLE or Medusa checkpoints which can be deployed by vLLM and TensorRT-LLM."""
+        self._refuse_prq(self._export_roots(draft=True))
         if self._any_rank(self._has_pre_quant_scale(self._export_roots(draft=True))):
             raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
         # We use the last PP rank to write the config because
@@ -411,6 +444,7 @@ class GPTModelExporter:
         is_last_stage_main_rank = pp_rank == pp_size - 1 and tp_rank == 0
         is_writer_rank = self._is_sidecar_writer_rank(is_last_stage_main_rank)
 
+        self._refuse_prq(self._export_roots(draft=False))
         if self._any_rank_uses_iq_quantization():
             # Both sizes below are identical on every rank, and the GGML flag is agreed across
             # ranks, so these raise everywhere or nowhere. Raising on only a subset would strand
@@ -523,9 +557,20 @@ class GPTModelExporter:
         # kv_cache_dtype is only set on attention-owning ranks; writer rank may not be one.
         gathered_kv_cache_dtype = self._gather_kv_cache_dtype()
 
+        if quantization is not None and combined_layer_config_dict:
+            # On every rank, so its warnings (e.g. of routed experts quantized in mixed formats,
+            # where exclusions count as one) reach rank 0, which may not be the writer.
+            layer_quant_config = process_layer_quant_config(
+                dict.fromkeys(
+                    (f"{module}.quantization" for module in combined_exclude_modules),
+                    QUANTIZATION_NONE,
+                )
+                | combined_layer_config_dict
+            )
+
         if is_writer_rank and quantization is not None:
             if combined_layer_config_dict:
-                quantization_config = process_layer_quant_config(combined_layer_config_dict)
+                quantization_config = layer_quant_config
                 quantization_config["exclude_modules"] = combined_exclude_modules
             else:
                 quantization_config = {
@@ -551,19 +596,23 @@ class GPTModelExporter:
         # Add multimodal components to state_dict. Since only support decoder model quantization,
         # no changes will be made to the multimodal components. We copy the multimodal components
         # from the pretrained model directly to the state_dict to avoid implementing the export logic.
-        if is_first_stage_main_rank and is_stage_layer_writer:
-            # layer_state_dicts is keyed by layer_number (1-indexed), so the first
-            # decoder layer on this (first) PP stage is the smallest key, not 0.
-            # Merge the multimodal components into that shard so they land in a file
-            # the index builder picks up (it scans shards 1..num_layers).
-            first_layer_key = next(iter(layer_state_dicts))
-            if self.vision_passthrough_prefixes is not None:
-                layer_state_dicts[first_layer_key].update(
-                    load_multimodal_components(
-                        pretrained_model_name_or_path,
-                        prefixes=self.vision_passthrough_prefixes,
+        # Only one rank reads them, and it can refuse (e.g. a shard outside the checkpoint), so every
+        # rank enters fail_together: a lone raise would strand the others in the next barrier. The
+        # prefixes come from the HF config, so every rank takes the same branch.
+        if self.vision_passthrough_prefixes is not None:
+            with fail_together("Loading the multimodal components"):
+                if is_first_stage_main_rank and is_stage_layer_writer:
+                    # layer_state_dicts is keyed by layer_number (1-indexed), so the first
+                    # decoder layer on this (first) PP stage is the smallest key, not 0.
+                    # Merge the multimodal components into that shard so they land in a file
+                    # the index builder picks up (it scans shards 1..num_layers).
+                    first_layer_key = next(iter(layer_state_dicts))
+                    layer_state_dicts[first_layer_key].update(
+                        load_multimodal_components(
+                            pretrained_model_name_or_path,
+                            prefixes=self.vision_passthrough_prefixes,
+                        )
                     )
-                )
 
         # Bracket the writer's config.json read-modify-write with barriers so peers
         # never observe a truncated file (also ensures export_dir exists).
@@ -981,7 +1030,7 @@ class GPTModelExporter:
                 elif "experts.linear_fc1" in self.rules:
                     # TEGroupedMLP: experts use fused grouped GEMM with a single
                     # linear_fc1/linear_fc2 for all experts (no local_experts attribute).
-                    # Uses "experts.linear_fc1" rule (GroupedMLPMerging) instead of
+                    # Uses "experts.linear_fc1" rule (GroupedMLPSlicing) instead of
                     # "local_experts.linear_fc1" which expects per-expert iteration.
                     self.rules["experts.linear_fc1"](
                         layer.mlp.experts.linear_fc1, layer_id, is_mtp=is_mtp
@@ -1521,6 +1570,11 @@ class GPTModelExporter:
             for name, module in self.model.named_children()
             if (name in ("eagle_module", "medusa_heads")) == draft and (mtp or name != "mtp")
         ]
+
+    def _refuse_prq(self, roots: list[torch.nn.Module]) -> None:
+        """Refuse a packed export of PRQ layers; agreed across ranks so all raise or none do."""
+        if self._packs_weights and self._any_rank(any(uses_prq_quantization(m) for m in roots)):
+            raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
 
     def _has_pre_quant_scale(self, roots: list[torch.nn.Module]) -> bool:
         return any(self._drops_pre_quant_scale(module) for module in roots)
@@ -2801,9 +2855,11 @@ def export_mcore_gpt_to_hf(
         them, as the example does; unlike this function, Megatron-Bridge doesn't copy the vision
         tower from ``source_path``.
 
+        Export an EAGLE-3 draft (``export_extra_modules=True``) at any parallelism with
+        :func:`~modelopt.torch.export.export_megatron_speculative_draft` instead.
+
         Megatron-Bridge doesn't export these yet:
 
-        * EAGLE modules (``export_extra_modules=True``);
         * models whose Megatron-Bridge bridge post-processes the exported weights (e.g.
           Nemotron 3.5 Super VL);
         * KV-cache quantizers, with a Megatron-Bridge older than NVIDIA-NeMo/Megatron-Bridge#7057
@@ -2823,7 +2879,8 @@ def export_mcore_gpt_to_hf(
         "export_mcore_gpt_to_hf is deprecated as of 0.50.0 and planned for removal in 0.51.0. "
         "Where it supports the checkpoint, export with Megatron-Bridge's "
         "AutoBridge.save_hf_pretrained_modelopt instead; see this function's docstring for what "
-        "it doesn't export (e.g. EAGLE and Medusa modules).",
+        "it doesn't export (e.g. Medusa modules); export EAGLE-3 drafts with "
+        "export_megatron_speculative_draft.",
         DeprecationWarning,
         stacklevel=2,
     )
@@ -2841,43 +2898,3 @@ def export_mcore_gpt_to_hf(
         exporter.save_pretrained_extra_modules(export_dir)
     else:
         exporter.save_pretrained(export_dir, pretrained_model_name_or_path)
-
-
-def import_mcore_gpt_from_hf(
-    model: torch.nn.Module,
-    pretrained_model_path: str,
-    workspace_dir: str | None = None,
-    dtype: torch.dtype = torch.bfloat16,
-    trust_remote_code: bool = False,
-    moe_router_dtype: torch.dtype | None = None,
-):
-    """Import GPTModel state_dict from supported HuggingFace pretrained model path.
-
-    Args:
-        model: The Megatron Core GPTModel instance.
-        pretrained_model_path: A path to a *directory* containing model weights saved using
-            [`~PreTrainedModel.save_pretrained`], e.g., `./my_model_directory/`.
-        workspace_dir: The directory to save the workspace.
-        dtype: The weights data type to import.
-        trust_remote_code: If True, this allows importing from a wider range of sources.
-        moe_router_dtype: The data type to import the moe router weights.
-
-    .. deprecated:: 0.49.0
-        Use Megatron-Bridge's ``AutoBridge`` to load Hugging Face checkpoints instead.
-    """
-    warnings.warn(
-        "import_mcore_gpt_from_hf is deprecated as of 0.49.0 and will be removed in 0.50.0. Load "
-        "Hugging Face checkpoints with Megatron-Bridge instead, e.g. "
-        "AutoBridge.from_hf_pretrained(path).to_megatron_provider(load_weights=True).",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    importer = GPTModelImporter(
-        model,
-        pretrained_model_path,
-        workspace_dir=workspace_dir,
-        dtype=dtype,
-        trust_remote_code=trust_remote_code,
-        moe_router_dtype=moe_router_dtype,
-    )
-    importer._import_state_dict()

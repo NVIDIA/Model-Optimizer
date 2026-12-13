@@ -230,6 +230,28 @@ def test_iq_experts_only_recipe_quantizes_the_routed_experts(
     assert quantize["algorithm"] == {"method": method}
 
 
+@pytest.mark.parametrize(
+    ("qformat", "effective_bits"), [("prq1", 1.0625), ("prq2", 2.0625), ("prq3", 3.0625)]
+)
+def test_prq_experts_only_recipe_quantizes_the_routed_experts(qformat, effective_bits):
+    quantize = load_recipe(f"general/ptq/{qformat}_experts_only").quantize.model_dump(
+        exclude_unset=True
+    )
+    weight_cfgs = {
+        entry["quantizer_name"]: entry["cfg"]
+        for entry in quantize["quant_cfg"]
+        if isinstance(entry.get("cfg"), dict) and entry["cfg"].get("num_bits") == qformat
+    }
+
+    assert f"{qformat}_experts_only" in presets.QUANT_CFG_CHOICES
+    assert set(weight_cfgs) == {"*.experts.*weight_quantizer", "*block_sparse_moe*weight_quantizer"}
+    for weight_cfg in weight_cfgs.values():
+        assert weight_cfg["backend"] == "prq"
+        assert weight_cfg["block_sizes"][-1] == 128
+        assert weight_cfg["effective_bits"] == effective_bits
+    assert quantize["algorithm"] is None
+
+
 # --- RecipeSupersededAction: the flags --recipe replaces ----------------------------------------
 
 

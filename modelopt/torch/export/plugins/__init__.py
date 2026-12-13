@@ -15,11 +15,6 @@
 
 """Export package plugin."""
 
-from modelopt.torch.utils import import_plugin
-
-with import_plugin("megatron_importer"):
-    from .megatron_importer import *
-
 from .hf_spec_export import *
 from .vllm_fakequant_hf import *
 from .vllm_fakequant_megatron_checks import *

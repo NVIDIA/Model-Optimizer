@@ -314,6 +314,20 @@ def test_copy_aux_files_rejects_unsafe_sources(tmp_path, source_kind, message):
     assert not (tmp_path / "output").exists()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlink support")
+def test_resolve_checkpoint_file_rejects_a_snapshot_whose_blobs_link_out(tmp_path):
+    repository, private = tmp_path / "models--org--model", tmp_path / "private"
+    snapshot = repository / "snapshots" / "revision"
+    snapshot.mkdir(parents=True)
+    private.mkdir()
+    (private / "secret.txt").write_text("secret")
+    (repository / "blobs").symlink_to(private)
+    (snapshot / "README.md").symlink_to("../../blobs/secret.txt")
+
+    with pytest.raises(ValueError):
+        resolve_checkpoint_file(snapshot, "README.md")
+
+
 def test_resolve_checkpoint_file_rejects_oversized_metadata(tmp_path):
     source = tmp_path / "source"
     source.mkdir()

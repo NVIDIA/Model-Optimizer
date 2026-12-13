@@ -46,9 +46,11 @@ from modelopt.torch.utils import distributed as _dist
 from .model_utils import _release_exported_tensors, get_export_units
 from .quant_aware_conversion import _build_reverse_rules, build_reverse_name_mapper
 from .quant_utils import (
+    PRQ_EXPORT_UNSUPPORTED,
     _get_kv_cache_postprocess_config,
     _postprocess_single_tensor,
     get_quant_config,
+    uses_prq_quantization,
 )
 from .registry import ExportContext
 from .unified_export_hf import (
@@ -355,6 +357,8 @@ def _export_transformers_checkpoint_streaming(
 
     # Refuses a model that needs an export converter, since it is offloaded, before anything is
     # written.
+    if uses_prq_quantization(model):
+        raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
     _convert_custom_backends(model)
 
     export_dir = Path(export_dir)

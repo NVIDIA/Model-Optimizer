@@ -39,18 +39,23 @@ from modelopt.torch.models.kimi_k3 import _remote_fixes
 # ------------------------------------------------------------------- the linear-attention fixes
 
 
+@pytest.mark.parametrize("neg_eigval", [False, True], ids=["sigmoid", "2-sigmoid"])
 @pytest.mark.parametrize("by", ["keyword", "position"])
-def test_kda_beta_is_squashed_in_torch_only_when_the_kernel_flag_asks_for_it(by):
-    """fla-core ignores ``use_beta_sigmoid_in_kernel``, so both KDA entry points apply
-    ``sigmoid(beta)`` themselves (in beta's dtype) and clear the flag, whether the remote code
-    passes beta by name or by position; calls without the flag pass beta through untouched. Each
-    entry point is wrapped once, and keeps its kernel's name and signature."""
+def test_kda_beta_is_squashed_in_torch_only_when_the_kernel_flag_asks_for_it(by, neg_eigval):
+    """fla-core 0.5.0's kernels take neither flag, so the wrapper applies ``sigmoid(beta)``, or
+    ``2 * sigmoid(beta)`` under ``allow_neg_eigval``, as 0.5.1 does, drops both flags, and refuses
+    ``allow_neg_eigval`` alone as 0.5.1 does. Each kernel is wrapped once, keeping its signature.
+    """
     remote = remote_module()
     kernels = (remote.chunk_kda, remote.fused_recurrent_kda)
     _remote_fixes._patch_kda_beta_sigmoid(remote)
     wrapped = (remote.chunk_kda, remote.fused_recurrent_kda)
     _remote_fixes._patch_kda_beta_sigmoid(remote)
     assert (remote.chunk_kda, remote.fused_recurrent_kda) == wrapped
+    # Executed again in place, the module binds its kernels anew: each is wrapped again.
+    remote.chunk_kda, remote.fused_recurrent_kda = kernels
+    _remote_fixes._patch_kda_beta_sigmoid(remote)
+    assert all(k._kimi_k3_beta_wrapped for k in (remote.chunk_kda, remote.fused_recurrent_kda))
     for kernel, entry in zip(kernels, wrapped):
         assert entry is not kernel
         assert entry.__name__ == kernel.__name__
@@ -62,10 +67,11 @@ def test_kda_beta_is_squashed_in_torch_only_when_the_kernel_flag_asks_for_it(by)
             kda(1, 2, 3, 4, beta=beta, **flag) if by == "keyword" else kda(1, 2, 3, 4, beta, **flag)
         )
 
-    assert call(remote.chunk_kda, use_beta_sigmoid_in_kernel=True) == "chunk_kda"
-    call(remote.fused_recurrent_kda, use_beta_sigmoid_in_kernel=True)
+    flags = {"use_beta_sigmoid_in_kernel": True, "allow_neg_eigval": neg_eigval}
+    assert call(remote.chunk_kda, **flags) == "chunk_kda"
+    call(remote.fused_recurrent_kda, **flags)
 
-    squashed = torch.sigmoid(beta.float()).to(torch.bfloat16)
+    squashed = ((2 if neg_eigval else 1) * torch.sigmoid(beta.float())).to(torch.bfloat16)
     assert [name for name, *_ in remote.calls] == ["chunk_kda", "fused_recurrent_kda"]
     for _, seen, flag in remote.calls:
         assert flag is False
@@ -76,6 +82,25 @@ def test_kda_beta_is_squashed_in_torch_only_when_the_kernel_flag_asks_for_it(by)
     call(remote.chunk_kda)
     call(remote.fused_recurrent_kda, use_beta_sigmoid_in_kernel=False)
     assert [(seen is beta, flag) for _, seen, flag in remote.calls] == [(True, False)] * 2
+    with pytest.raises(ValueError, match="`allow_neg_eigval=True` requires"):
+        call(remote.chunk_kda, allow_neg_eigval=True)
+
+
+def test_kda_kernels_that_apply_the_beta_flags_themselves_are_left_as_they_are():
+    """fla-core 0.5.1 and later take ``use_beta_sigmoid_in_kernel`` and ``allow_neg_eigval`` and
+    apply them themselves, as their FlashKDA backend requires: such kernels are left unwrapped."""
+    remote = remote_module()
+
+    def kernel(
+        q, k, v, g, beta, use_beta_sigmoid_in_kernel=False, allow_neg_eigval=False, **kwargs
+    ):
+        return beta
+
+    remote.chunk_kda = remote.fused_recurrent_kda = kernel
+    _remote_fixes._patch_kda_beta_sigmoid(remote)
+
+    assert remote.chunk_kda is kernel
+    assert remote.fused_recurrent_kda is kernel
 
 
 def test_a_kernel_call_whose_beta_the_patch_cannot_find_is_refused():

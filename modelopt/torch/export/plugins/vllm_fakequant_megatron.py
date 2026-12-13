@@ -162,6 +162,7 @@ class VllmFqGPTModelExporter(GPTModelExporter):
     """VLLM fakequant GPTModel exporter."""
 
     _QUANT_RECIPE_MARKER_SUFFIX = "._vllm_fakequant_recipe_marker"
+    _packs_weights = False
 
     def __init__(self, *args, **kwargs):
         """Initialize recipe capture before lazy export shards are built."""
