@@ -49,10 +49,15 @@ def _assert_te_fp8_enabled():
 
 
 def _is_calibrating(quantizer):
-    """Return whether a tensor or sequential quantizer is collecting calibration stats."""
-    if isinstance(quantizer, SequentialQuantizer):
-        return any(getattr(q, "_if_calib", False) for q in quantizer)
-    return getattr(quantizer, "_if_calib", False)
+    """Return whether a tensor or sequential quantizer collects stats or has quantization off.
+
+    Max calibration stops the weight quantizers collecting after its direct weight pass, but keeps
+    their quantization off until it finishes.
+    """
+    quantizers = quantizer if isinstance(quantizer, SequentialQuantizer) else (quantizer,)
+    return any(
+        getattr(q, "_if_calib", False) or not getattr(q, "_if_quant", True) for q in quantizers
+    )
 
 
 @QuantModuleRegistry.register({te.pytorch.Linear: "te_Linear"})

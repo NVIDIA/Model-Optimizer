@@ -317,6 +317,28 @@ def weight_only_quantize(model: nn.Module):
         seen_modules.add(module)
 
 
+def _stop_weight_stats_after_weight_pass(model: nn.Module):
+    """Stop the weight quantizers collecting statistics once :func:`weight_only_quantize` has run.
+
+    The forward loop feeds them the same weights again, so collecting there would recompute the
+    weight statistics for every calibration batch. Their calibrators keep the weight pass's, which
+    :func:`finish_stats_collection` loads. Quantizers fed something else in the forward
+    (:meth:`QuantModule.iter_weight_quantizers_calibrated_in_forward`) keep collecting.
+    """
+    modules = [module for module in model.modules() if isinstance(module, QuantModule)]
+    in_forward = {
+        id(leaf)
+        for module in modules
+        for quantizer in module.iter_weight_quantizers_calibrated_in_forward()
+        for leaf in _iter_leaf_quantizers(quantizer)
+    }
+    for module in modules:
+        for quantizer in module.iter_weight_quantizers_for_calibration():
+            for leaf in _iter_leaf_quantizers(quantizer):
+                if isinstance(leaf, TensorQuantizer) and id(leaf) not in in_forward:
+                    leaf.disable_calib()
+
+
 def _run_and_load_max_stats(model: nn.Module, forward_loop: ForwardLoop | None = None):
     """Run max-stat collection and load collected stats without post-processing."""
     enable_stats_collection(model)
@@ -536,6 +558,7 @@ def max_calibrate(
     # (MSE, AWQ, export) then no longer need to patch in a missing ``_amax``.
     enable_stats_collection(model)
     weight_only_quantize(model)
+    _stop_weight_stats_after_weight_pass(model)
     if forward_loop is not None:
         if skip_forward_without_activation_calib and not _needs_activation_forward_for_max_calib(
             model
