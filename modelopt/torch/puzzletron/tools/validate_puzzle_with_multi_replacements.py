@@ -276,13 +276,19 @@ def load_puzzle_solutions(
 ) -> list[dict]:
     assert solutions_path.exists(), f"{solutions_path=} does not exist"
 
+    def _load_solution(path: Path):
+        try:
+            return json.loads(path.read_text())
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Failed to parse solution JSON at {path}: {e}") from e
+
     if solutions_path.is_file():
-        puzzle_solutions = json.loads(solutions_path.read_text())
+        puzzle_solutions = _load_solution(solutions_path)
         if isinstance(puzzle_solutions, dict):
             puzzle_solutions = [puzzle_solutions]
     else:
         puzzle_solutions = [
-            json.loads(p.read_text()) for p in solutions_path.glob("*solution*.json")
+            _load_solution(p) for p in solutions_path.glob("*solution*.json")
         ]
 
     if len(puzzle_solutions) == 0:
