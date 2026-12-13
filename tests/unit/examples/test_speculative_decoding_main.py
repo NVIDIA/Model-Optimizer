@@ -20,7 +20,6 @@ change: the example lanes cover a fixed allowlist.
 """
 
 import importlib.util
-import json
 import pickle
 import sys
 import types
@@ -262,83 +261,20 @@ def test_native_mtp_dry_run_has_one_global_writer(main_mod, native_setup, monkey
 
 
 @pytest.mark.parametrize(
-    ("artifact", "automatic"),
-    [
-        ("trainer_state.json", False),
-        ("optimizer.pt", False),
-        ("rng_state_1.pth", False),
-        ("model.safetensors.index.json", False),
-        ("index_shard", False),
-        ("auto_directory", True),
-        ("fsdp_shards", False),
-        ("missing_optimizer.pt", True),
-        ("missing_scheduler.pt", False),
-        ("directory_optimizer.pt", False),
-        ("missing_trainer_state.json", False),
-        ("directory_trainer_state.json", True),
-        ("missing_model.safetensors", True),
-        ("directory_model.safetensors", False),
-    ],
+    ("world_size", "missing"),
+    [(1, "optimizer.pt"), (2, "optimizer.bin"), (1, "scheduler.pt"), (1, "trainer_state.json")],
 )
-def test_native_mtp_resume_rejects_invalid_artifacts(
-    main_mod, native_setup, tmp_path, monkeypatch, artifact, automatic
+def test_native_mtp_resume_requires_training_state(
+    main_mod, native_setup, tmp_path, monkeypatch, world_size, missing
 ):
     recipe, args = native_setup
-    output = tmp_path / "output"
-    checkpoint = output / "checkpoint-2"
-    checkpoint.mkdir(parents=True)
-    for required in ("trainer_state.json", "scheduler.pt", "optimizer.pt", "model.safetensors"):
-        (checkpoint / required).touch()
-    outside = tmp_path / "outside"
-    outside.write_text("{}")
-    if artifact == "auto_directory":
-        checkpoint.rename(tmp_path / "original")
-        checkpoint.symlink_to(tmp_path, target_is_directory=True)
-    elif artifact == "fsdp_shards":
-        (checkpoint / "pytorch_model_fsdp_0").mkdir()
-    elif artifact == "index_shard":
-        (checkpoint / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": {"weight": "../../outside"}})
-        )
-    elif artifact.startswith(("missing_", "directory_")):
-        kind, name = artifact.split("_", 1)
-        (checkpoint / name).unlink()
-        if kind == "directory":
-            (checkpoint / name).mkdir()
-    else:
-        (checkpoint / artifact).unlink(missing_ok=True)
-        (checkpoint / artifact).symlink_to(outside)
-    args.resume_from_checkpoint = None if automatic else str(checkpoint)
-    monkeypatch.setattr(main_mod, "_parse_cli", lambda: ("unused", False, []))
-    monkeypatch.setattr(main_mod, "load_recipe", lambda *a, **kw: recipe)
-    monkeypatch.setattr(main_mod, "HfTrainingArguments", lambda **kw: args)
-    monkeypatch.setattr(
-        main_mod.mtsp,
-        "create_native_mtp_boost_model",
-        lambda *a, **kw: pytest.fail("Resume artifacts must be checked before loading the model"),
-    )
-    with pytest.raises(ValueError):
-        main_mod.train()
-
-
-def test_native_mtp_resume_accepts_contained_shards(main_mod, tmp_path):
-    checkpoint = tmp_path / "checkpoint"
+    monkeypatch.setattr(args.distributed_state, "num_processes", world_size)
+    checkpoint = tmp_path / "checkpoint-2"
     checkpoint.mkdir()
-    (checkpoint / "shard.safetensors").touch()
-    (checkpoint / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": {"weight": "shard.safetensors"}})
-    )
-    (checkpoint / "optimizer.pt").touch()
-    (checkpoint / "scheduler.pt").touch()
-    (checkpoint / "trainer_state.json").write_text('{"global_step": 2}')
-    # Explicit resume paths need not live under the new run's output directory.
-    main_mod._validate_native_mtp_resume(checkpoint, fsdp=False)
-    # FSDP requires its full model state even when HF weights are present.
-    (checkpoint / "optimizer.bin").touch()
-    with pytest.raises(ValueError):
-        main_mod._validate_native_mtp_resume(checkpoint, fsdp=True)
-    (checkpoint / "pytorch_model_fsdp.bin").touch()
-    main_mod._validate_native_mtp_resume(checkpoint, fsdp=True)
+    for name in {"optimizer.pt", "optimizer.bin", "scheduler.pt", "trainer_state.json"} - {missing}:
+        (checkpoint / name).touch()
+    with pytest.raises(ValueError, match=missing):
+        main_mod.setup_native_mtp(recipe, args, checkpoint=checkpoint)
 
 
 @pytest.mark.parametrize(

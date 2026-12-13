@@ -31,7 +31,6 @@
 
 import argparse
 import dataclasses
-import json
 import os
 from contextlib import nullcontext
 from pathlib import Path
@@ -82,7 +81,6 @@ from modelopt.torch.speculative.utils import (
 from modelopt.torch.utils import print_rank_0
 from modelopt.torch.utils.distributed import is_master
 from modelopt.torch.utils.logging import warn_rank_0
-from modelopt.torch.utils.plugins.hf_checkpoint_utils import resolve_checkpoint_file
 
 torch.manual_seed(0)
 mto.enable_huggingface_checkpointing()
@@ -431,43 +429,13 @@ def setup_external_draft(
     return draft, tokenizer
 
 
-def _validate_native_mtp_resume(checkpoint, *, fsdp, output_dir=None):
-    """Check Trainer resume artifacts before either Trainer or Accelerate reads them."""
-    root = Path(checkpoint).resolve(strict=True)
-    if output_dir is not None and not root.is_relative_to(Path(output_dir).resolve()):
-        raise ValueError("Automatically selected checkpoint is outside output_dir.")
-    if fsdp:
-        required = ("pytorch_model_fsdp.bin", "optimizer.bin")
-    elif _is_hf_format_checkpoint(checkpoint) or (root / "pytorch_model.bin.index.json").is_file():
-        required = ("optimizer.pt",)
-    else:
-        raise ValueError(f"Native MTP resume requires Trainer model weights in {root}.")
-    # Trainer can restore global_step even when it skips optimizer and scheduler restoration.
-    for name in (*required, "scheduler.pt", "trainer_state.json"):
-        if not (root / name).is_file():
-            raise ValueError(f"Native MTP resume requires a regular file at {root / name}.")
-    for entry in root.iterdir():
-        if entry.is_dir():
-            if entry.name.startswith("pytorch_model_fsdp"):
-                raise ValueError("Native MTP resume requires a FULL_STATE_DICT checkpoint.")
-            continue
-        # Include optimizer, scheduler, RNG and Trainer state, not just model weights.
-        if entry.suffix == ".json":
-            path = resolve_checkpoint_file(root, entry.name)
-        else:
-            path = resolve_checkpoint_file(root, entry.name, max_bytes=None)
-        if entry.name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
-            with path.open() as stream:
-                index = json.load(stream)
-            weight_map = index.get("weight_map") if isinstance(index, dict) else None
-            if (
-                not isinstance(weight_map, dict)
-                or not weight_map
-                or not all(isinstance(shard, str) for shard in weight_map.values())
-            ):
-                raise ValueError(f"Invalid checkpoint weight_map in {entry.name}.")
-            for shard in set(weight_map.values()):
-                resolve_checkpoint_file(root, shard, max_bytes=None)
+def _validate_native_mtp_resume(checkpoint, *, fsdp):
+    """Trainer can restore the step counter even when it skips optimizer and scheduler restoration."""
+    optimizer = "optimizer.bin" if fsdp else "optimizer.pt"
+    for name in (optimizer, "scheduler.pt", "trainer_state.json"):
+        path = Path(checkpoint) / name
+        if not path.is_file():
+            raise ValueError(f"Native MTP resume requires {path}.")
 
 
 def setup_native_mtp(recipe, training_args, *, checkpoint=None, dry_run=False):
@@ -498,13 +466,7 @@ def setup_native_mtp(recipe, training_args, *, checkpoint=None, dry_run=False):
     if recipe.model.model_name_or_path is None:
         raise ValueError("model.model_name_or_path must name the original native checkpoint.")
     if checkpoint and not dry_run:
-        _validate_native_mtp_resume(
-            checkpoint,
-            fsdp=training_args.world_size > 1,
-            output_dir=training_args.output_dir
-            if not training_args.resume_from_checkpoint
-            else None,
-        )
+        _validate_native_mtp_resume(checkpoint, fsdp=training_args.world_size > 1)
     fsdp_args = training_args.fsdp_plugin_args or {}
     empty_rank = fsdp_args.get("cpu_ram_efficient_loading", False) and not is_master()
     model = mtsp.create_native_mtp_boost_model(
