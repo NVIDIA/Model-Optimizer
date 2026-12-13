@@ -31,8 +31,8 @@ See how we apply these guidelines in practice across a broader set of benchmarks
 <https://github.com/NVIDIA/Model-Optimizer/blob/main/examples/megatron_bridge/tutorials/Qwen3.6-35B-A3B/kto/README.md>`__.
 
 For standardized evaluation and acceptance checks before releasing optimized models, follow the
-`ModelOpt evaluation
-skill <https://github.com/NVIDIA/Model-Optimizer/blob/main/skills/modelopt-evaluation/SKILL.md>`__
+`ModelOpt evaluation guidance
+skill <https://github.com/NVIDIA/Model-Optimizer/blob/main/skills/modelopt-eval-guidance/SKILL.md>`__
 and `ModelOpt results-comparison
 skill <https://github.com/NVIDIA/Model-Optimizer/blob/main/skills/modelopt-compare-results/SKILL.md>`__.
 For benchmark commands, see the `LLM evaluation
@@ -165,7 +165,7 @@ The candidate has fewer cap hits on SciCode (p < 0.001).
    triggers for each checkpoint. To measure how often responses would reach the token cap
    without early stopping, run with the detector off. See the
    `ModelOpt instructions for stopping repeated reasoning
-   <https://github.com/NVIDIA/Model-Optimizer/blob/main/skills/modelopt-evaluation/references/doom_loops.md>`__.
+   <https://github.com/NVIDIA/Model-Optimizer/blob/main/skills/modelopt-eval-guidance/references/tools/gym.md#doom-loops>`__.
 
 Measure verbosity
 ~~~~~~~~~~~~~~~~~

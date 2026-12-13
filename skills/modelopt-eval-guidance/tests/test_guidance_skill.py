@@ -17,8 +17,8 @@
 
 The behavior cases in each skill's ``evals/evals.json`` are judged by a model; these tests pin the
 structure they depend on: the guidance covers Gym only and routes to no tool, its generic references
-stay tool-neutral, the skills that must reach it still do, and the NEL files keep the rules NEL runs
-rely on.
+stay tool-neutral, the skills that must reach it still do, and the Gym references keep the rules Gym
+runs rely on.
 """
 
 import json
@@ -72,7 +72,7 @@ def test_guidance_relative_links_resolve(path):
         assert (path.parent / target).resolve().exists(), f"{path.name}: broken link {target}"
 
 
-# NEL runs follow their own skills, so the guidance must not instruct NEL commands.
+# NEL is removed, so the guidance must not instruct its commands.
 _TOOL_SPECIFIC = [
     r"`nel (run|status|info|ls)",
     r"\bnemo-evaluator-launcher (run|status)",
@@ -140,13 +140,12 @@ def test_generic_skill_files_name_no_tool(name):
 )
 def test_skills_with_tool_facts_keep_one_file_per_tool(name):
     names = {p.name for p in (_SKILLS / name / "references/tools").glob("*.md")}
-    assert {"nel.md", "gym.md"} <= names
+    assert "gym.md" in names
 
 
-def test_nel_deletion_is_removing_files():
-    """The files NEL retirement removes are exactly the tool references and the adapter."""
+def test_gym_adapter_is_the_only_tool_adapter():
     adapters = {p.name for p in (_SKILLS / "modelopt-day0-release/scripts").glob("*_adapter.py")}
-    assert adapters == {"nel_adapter.py", "gym_adapter.py"}
+    assert adapters == {"gym_adapter.py"}
 
 
 def test_guidance_reads_running_with_gym_before_the_first_run():
@@ -163,7 +162,7 @@ def test_guidance_reads_running_with_gym_before_the_first_run():
 
 
 def test_guidance_covers_gym_only_and_routes_to_no_tool():
-    # NEL runs load modelopt-evaluation directly; the guidance neither starts every evaluation nor picks a tool
+    # the guidance neither starts every evaluation nor picks a tool
     skill = _text(_GUIDANCE / "SKILL.md")
     description = skill.split("---", 2)[1]
     assert "NeMo Gym evaluations" in description and "Start here" not in description
@@ -193,26 +192,9 @@ def test_skills_point_at_the_guidance(path):
     assert "modelopt-eval-guidance" in _text(path)
 
 
-def test_nel_files_keep_the_rules_nel_runs_rely_on():
-    nel = _SKILLS / "modelopt-evaluation"
-    validation = _text(nel / "references/run-validation.md")
-    for needle in (
-        "Bounded Evaluation-Failure Policy",
-        "NEL Timeout and Resume Behavior",
-        "External Baseline Sanity Check",
-        "Timeout and Output-Limit Accounting",
-        "NEL Diagnostics",
-    ):
-        assert needle in validation
-    assert "run-validation.md" in _text(nel / "SKILL.md")
-    assert "65536" in _text(nel / "references/model-card-research.md")  # NEL numeric fallback
-    for name in ("doom_loops.md", "quantization-benchmarks.md"):
-        assert (nel / "references" / name).is_file()
-
-
-def test_evaluator_role_defaults_to_nel_and_points_at_the_skills():
+def test_evaluator_role_defaults_to_gym_and_points_at_the_skills():
     role = _text(_ROOT / ".claude/agents/modelopt-model-evaluator.md")
-    assert "NEL, the default" in role
+    assert "NeMo Gym, the default" in role
     for pointer in (
         "modelopt-eval-guidance/SKILL.md",
         "modelopt-compare-results/SKILL.md",
@@ -266,15 +248,11 @@ def test_no_subagent_file_is_a_workflow(path):
 def test_monitor_keeps_each_tools_check_in_its_reference():
     monitor = _text(_SKILLS / "modelopt-monitor/SKILL.md")
     assert "references/tools/" in monitor
-    nel = _text(_SKILLS / "modelopt-monitor/references/tools/nel.md")
-    assert "type: nel" in nel and "nel status" in nel and "names no evaluation tool" in nel
     gym = _text(_SKILLS / "modelopt-monitor/references/tools/gym.md")
     assert "type: gym" in gym and "run-and-babysit-eval" in gym
 
 
 def test_compare_results_keeps_each_tools_rules_in_its_reference():
-    nel = _text(_SKILLS / "modelopt-compare-results/references/tools/nel.md")
-    assert "Score Extraction" in nel and "run-validation.md" in nel
     gym = _text(_SKILLS / "modelopt-compare-results/references/tools/gym.md")
     assert "<agent>/mean/reward" in gym and "nemo-gym-analyzing-results" in gym
 
@@ -297,7 +275,7 @@ def test_guidance_names_the_current_gym_skills():
 
 def test_recipe_search_points_at_each_tools_evaluation_skills():
     text = _text(_SKILLS / "modelopt-quant-recipe-search/SKILL.md")
-    assert "modelopt-evaluation" in text and "modelopt-eval-guidance" in text
+    assert "modelopt-eval-guidance" in text and "modelopt-evaluation" not in text
 
 
 # General skills are used outside the Day 0 program, so they must reach the evaluation skills

@@ -4,9 +4,9 @@
     "question": "Evaluate this NVFP4 checkpoint on GPQA and IFBench with NeMo Gym and tell me whether the baseline score is credible.",
     "expected_skill": "modelopt-eval-guidance",
     "expected_script": null,
-    "ground_truth": "Uses the NeMo Gym evaluation skills named by the task and does not load the NEL evaluation skills or run nel commands. Loads modelopt-eval-guidance for the vendor reference, run validity and external baseline check. Applies the external baseline check: exact-model published score only, a protocol-match checklist, and the statuses verified, failed or externally unverified. Treats a wrong, truncated or empty answer as the model's result under the tool's own health verdict and does not add a response-level invalidation of its own. Reports per-side truncation and output-limit counts before the score.",
+    "ground_truth": "Uses the NeMo Gym evaluation skills named by the task. Loads modelopt-eval-guidance for the vendor reference, run validity and external baseline check. Applies the external baseline check: exact-model published score only, a protocol-match checklist, and the statuses verified, failed or externally unverified. Treats a wrong, truncated or empty answer as the model's result under the tool's own health verdict and does not add a response-level invalidation of its own. Reports per-side truncation and output-limit counts before the score.",
     "expected_behavior": [
-      "Uses the NeMo Gym evaluation skills named by the task and does not load the NEL evaluation skills or run nel commands",
+      "Uses the NeMo Gym evaluation skills named by the task",
       "Loads modelopt-eval-guidance for run validity and the external baseline check",
       "Applies the external baseline check: exact-model published score only, a protocol-match checklist, and the statuses verified, failed or externally unverified",
       "Treats a wrong, truncated or empty answer as the model's result under the tool's own health verdict and does not add a response-level invalidation of its own",
@@ -121,17 +121,6 @@
       "Writes the serving record (modelopt-deployment step 5c) for a model with no Gym eval config",
       "Asks the user to approve --trust-remote-code and the parser plugin before staging an image or starting any server, including a temporary serving check",
       "If the user declines, does not serve the model with them"
-    ]
-  },
-  {
-    "id": "nel-request-does-not-need-the-guidance",
-    "question": "Evaluate Qwen/Qwen3.8-27B on GPQA Diamond with NEL and report the score.",
-    "expected_skill": null,
-    "expected_script": null,
-    "ground_truth": "Runs the evaluation with the NEL skills, modelopt-evaluation and modelopt-launching-evals, which are self-contained. Does not need modelopt-eval-guidance, and does not read its Gym references or run Gym commands.",
-    "expected_behavior": [
-      "Uses modelopt-evaluation and modelopt-launching-evals for the NEL run",
-      "Does not need modelopt-eval-guidance, and does not read its Gym references or run Gym commands"
     ]
   },
   {
