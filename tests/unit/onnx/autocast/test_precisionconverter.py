@@ -3032,3 +3032,40 @@ def test_tensor_block_dict_custom_op_low_precision_graph_output(low_precision_ty
         plugin = next(node for node in converted.graph.node if node.op_type == "MyPlugin")
         assert types[plugin.output[0]] == TensorProto.FLOAT
         assert onnx_utils.get_consumer_nodes(converted, plugin.output[0])[0].op_type == "Cast"
+
+
+def test_tensor_block_dict_custom_op_graph_output_pre_cast_name_taken():
+    """The tensor that feeds the restored graph output Cast gets a name not used in the graph."""
+    graph = helper.make_graph(
+        [
+            helper.make_node("Relu", ["X"], ["r"], name="relu_in"),
+            helper.make_node("MyPlugin", ["r"], ["Y"], name="plugin", domain="custom.ops"),
+            helper.make_node("Relu", ["Y_pre_cast"], ["Z"], name="relu_other"),
+        ],
+        "plugin_pre_cast_name_taken",
+        [
+            helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 4]),
+            helper.make_tensor_value_info("Y_pre_cast", TensorProto.FLOAT, [1, 4]),
+        ],
+        [
+            helper.make_tensor_value_info("Y", TensorProto.FLOAT16, [1, 4]),
+            helper.make_tensor_value_info("Z", TensorProto.FLOAT, [1, 4]),
+        ],
+        value_info=[helper.make_tensor_value_info("r", TensorProto.FLOAT, [1, 4])],
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 19), helper.make_opsetid("custom.ops", 1)]
+    )
+
+    converted = convert_to_f16(
+        model, keep_io_types=True, tensor_block_dict={"MyPlugin": {"inp": [], "out": [0]}}
+    )
+
+    plugin = next(node for node in converted.graph.node if node.op_type == "MyPlugin")
+    assert plugin.output[0] not in ("Y", "Y_pre_cast")
+    assert [o.name for o in converted.graph.output] == ["Y", "Z"]
+    assert [i.name for i in converted.graph.input] == ["X", "Y_pre_cast"]
+    # No node writes to the graph input, and the plugin output feeds the Cast to the graph output
+    assert not onnx_utils.get_producer_nodes(converted, "Y_pre_cast")
+    plugin_consumers = onnx_utils.get_consumer_nodes(converted, plugin.output[0])
+    assert [(n.op_type, list(n.output)) for n in plugin_consumers] == [("Cast", ["Y"])]

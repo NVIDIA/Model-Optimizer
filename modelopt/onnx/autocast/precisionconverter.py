@@ -1633,6 +1633,12 @@ class PrecisionConverter:
 
     def _fix_network_output_names(self):
         modified = False
+        graph = self.model.graph
+        # A generated pre-cast name must not reuse a tensor name of the graph
+        used_names = {
+            *(t.name for t in (*graph.input, *graph.output, *graph.value_info, *graph.initializer)),
+            *(name for node in graph.node for name in (*node.input, *node.output)),
+        }
         for output in self.model.graph.output:
             if "_cast_to_" in output.name:
                 post_cast_name = output.name
@@ -1656,6 +1662,12 @@ class PrecisionConverter:
                         modified = True
                         continue
                     pre_cast_name = original_name + "_pre_cast"
+                    suffix = 1
+                    while pre_cast_name in used_names:
+                        # Keep the "_pre_cast" suffix, _refresh_gathernd_pre_cast_declarations looks for it
+                        pre_cast_name = f"{original_name}_{suffix}_pre_cast"
+                        suffix += 1
+                    used_names.add(pre_cast_name)
                     output.name = original_name
                     # Update all consumers of the original (pre-cast) output to use the pre-cast name
                     for node in onnx_utils.get_consumer_nodes(self.model, original_name):
