@@ -595,6 +595,22 @@ class VisionLanguageDataCollator(LanguageDataCollator):
 
         return assistant_masks
 
+    @staticmethod
+    def _move_padding_right(tokenized_messages):
+        """Move each left-padded row's padding to its end, as _pad_sequence_tensors pads."""
+        attention_mask = tokenized_messages.get("attention_mask")
+        if not isinstance(attention_mask, torch.Tensor) or attention_mask.ndim != 2:
+            return tokenized_messages
+        pad_counts = (attention_mask == 0).sum(dim=1).tolist()
+        if not any(pad_counts):
+            return tokenized_messages
+        for key, value in tokenized_messages.items():
+            if isinstance(value, torch.Tensor) and value.shape == attention_mask.shape:
+                tokenized_messages[key] = torch.stack(
+                    [row.roll(-pad) for row, pad in zip(value, pad_counts)]
+                )
+        return tokenized_messages
+
     def _pad_sequence_tensors(self, tokenized_messages):
         """Pad processor outputs to the fixed DFlash training sequence length."""
         if self.train_len is None:
@@ -692,9 +708,14 @@ class VisionLanguageDataCollator(LanguageDataCollator):
             tokenize=True,
             return_tensors="pt",
             return_dict=True,
+            # Pad to the batch's longest row so unequal rows stack into one tensor. Pad on the
+            # left: Hugging Face's generation-tag mask bisects each row's token offsets, and
+            # right padding appends (0, 0) offsets that unsort them and empty the mask.
+            processor_kwargs={"padding": True, "padding_side": "left"},
             add_generation_prompt=self.add_generation_prompt,
             return_assistant_tokens_mask=self.answer_only_loss and not derive_masks_from_markers,
         )
+        tokenized_messages = self._move_padding_right(tokenized_messages)
         tokenized_messages = self._pad_sequence_tensors(tokenized_messages)
         if self.answer_only_loss and derive_masks_from_markers:
             tokenized_messages["assistant_masks"] = self._build_assistant_masks(tokenized_messages)
