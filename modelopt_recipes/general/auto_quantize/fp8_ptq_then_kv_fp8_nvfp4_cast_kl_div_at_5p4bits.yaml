@@ -21,7 +21,7 @@ imports:
   base_disabled_layers: configs/auto_quantize/units/base_disabled_layers
   default_disabled_quantizers: configs/ptq/units/default_disabled_quantizers
   fp8: configs/numerics/fp8
-  nvfp4: configs/numerics/nvfp4
+  nvfp4: configs/numerics/nvfp4_fp8_upcast
   w8a8_fp8_fp8: configs/ptq/units/w8a8_fp8_fp8
 
 metadata:

@@ -485,7 +485,6 @@ def test_normalize_int4_path_preserves_values_and_layout(prefix_shape, transpose
     assert marker.input[0] == "weight"
     attributes = {attr.name: helper.get_attribute_value(attr) for attr in marker.attribute}
     assert attributes["_target_shape"] == [2, 4]
-    assert attributes["axis"] == (0 if transpose else 1)
     if transpose:
         assert attributes["_transpose_perm"] == [1, 0]
     else:

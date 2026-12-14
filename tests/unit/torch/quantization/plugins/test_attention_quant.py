@@ -246,6 +246,10 @@ def test_p_qdq_mode_detection():
     sq.num_bits = (2, 1)
     sq.block_sizes = {-1: 16, "type": "dynamic", "scale_bits": (4, 3)}
     assert quant_attention._p_qdq_mode() == "nvfp4"
+    # fp8_upcast is a KV-cache format the Triton kernel's P QDQ does not simulate
+    sq.block_sizes = {-1: 16, "type": "dynamic", "scale_bits": (4, 3), "fp8_upcast": True}
+    with pytest.raises(NotImplementedError, match="fp8_upcast"):
+        quant_attention._triton_qdq_attention("nvfp4", None, None, None)
 
     # Static (calibrated) NVFP4 must not map to the dynamic-scale kernel,
     # including configs where a missing "type" key means static.

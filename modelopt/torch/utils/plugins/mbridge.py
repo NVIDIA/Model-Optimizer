@@ -47,7 +47,6 @@ from torch.distributed.checkpoint import FileSystemReader
 from transformers import AutoConfig, AutoTokenizer
 
 import modelopt.torch.utils.distributed as dist
-from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mapping
 from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
     _converted_alike,
     _forget_checkpoint_layout,
@@ -131,6 +130,8 @@ def use_moe_grouped_gemm(
     )
     if not is_moe:
         return True  # ignored for dense models
+    from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mapping
+
     architectures = getattr(config, "architectures", None) or [""]
     exportable = "experts.linear_fc1" in all_mcore_hf_export_mapping.get(architectures[0], {})
     if not exportable:

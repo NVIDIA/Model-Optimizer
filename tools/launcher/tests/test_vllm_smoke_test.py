@@ -36,13 +36,22 @@ _RANK_VARS = ("PMIX_LOCAL_RANK", "OMPI_COMM_WORLD_LOCAL_RANK", "SLURM_LOCALID", 
 
 
 def _run(tmp_path, **env_overrides):
-    """Run the script from a directory with no modules/, as rank 0. Returns (proc, JSON)."""
+    """Run the script from a directory with no modules/, as rank 0. Returns (proc, JSON).
+
+    The stub ``vllm`` records its arguments and exits at once, so a run that gets as far as
+    starting the server stops at ``server_died``.
+    """
     (tmp_path / "common" / "specdec").mkdir(parents=True)
     for name in ("service_utils.sh", "specdec/vllm_smoke_test.sh"):
         shutil.copy(_COMMON / name, tmp_path / "common" / name)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for tool, body in (("pip", "exit 0"), ("nvidia-smi", "echo 1")):
+    for tool, body in (
+        ("pip", "exit 0"),
+        ("nvidia-smi", "echo 1"),
+        ("curl", "exit 7"),
+        ("vllm", f'printf "%s\\n" "$@" > {tmp_path / "vllm_args"}'),
+    ):
         (bin_dir / tool).write_text(f"#!/bin/bash\n{body}\n")
         (bin_dir / tool).chmod(0o755)
     (tmp_path / "train_out").mkdir()  # training left no exported-checkpoint-*
@@ -84,15 +93,61 @@ def test_sources_service_utils_outside_a_launcher_workdir(tmp_path):
         # Not valid as the bare JSON number SPEC_CONFIG passes to vLLM.
         ({"NUM_SPEC_TOKENS": "08"}, "NUM_SPEC_TOKENS='08' is not a positive integer"),
         ({"SERVER_TIMEOUT": "15m"}, "SERVER_TIMEOUT='15m' is not a positive integer"),
+        # _run sets DRAFT_CKPT_DIR, which a target-only run must not silently ignore.
+        (
+            {"SPEC_METHOD": "none"},
+            (
+                "SPEC_METHOD=none serves the target alone; "
+                "unset DRAFT_MODEL, DRAFT_CKPT_DIR and MIN_ACCEPTANCE_LENGTH"
+            ),
+        ),
     ],
 )
 def test_invalid_config_fails_with_a_result(tmp_path, env, reason):
-    """A bad number fails before any work, and the trap still writes a readable result."""
+    """A bad setting fails before any work, and the trap still writes a readable result."""
     proc, result = _run(tmp_path, **env)
     assert proc.returncode == 1
     assert result["stage"] == "invalid_config"
     assert result["reason"] == reason
     assert result["pass"] is False
+
+
+def test_spec_method_none_serves_the_target_alone(tmp_path):
+    """No speculative config reaches vLLM, so a draft-free target can be checked."""
+    _, result = _run(tmp_path, SPEC_METHOD="none", DRAFT_CKPT_DIR="")
+    assert result["stage"] == "server_died", result["reason"]
+    args = (tmp_path / "vllm_args").read_text().splitlines()
+    assert args[:2] == ["serve", "/hf-local/target"]
+    assert "--speculative-config" not in args
+
+
+def test_serve_variables_of_the_streaming_task_reach_vllm(tmp_path):
+    """A streaming example's SERVE_* settings serve the target the way training will."""
+    _, result = _run(
+        tmp_path,
+        SPEC_METHOD="none",
+        DRAFT_CKPT_DIR="",
+        SERVE_TP="4",
+        SERVE_EXTRA_ARGS="--trust-remote-code",
+        SERVE_MAX_MODEL_LEN="4608",
+        SERVE_BLOCK_SIZE="64",
+    )
+    assert result["stage"] == "server_died", result["reason"]
+    args = (tmp_path / "vllm_args").read_text().splitlines()
+    for flag, value in (
+        ("--tensor-parallel-size", "4"),
+        ("--max-model-len", "4608"),
+        ("--block-size", "64"),
+    ):
+        assert args[args.index(flag) + 1] == value
+    assert "--trust-remote-code" in args
+
+
+def test_tp_size_wins_over_serve_tp(tmp_path):
+    """The smoke test's own TP_SIZE takes precedence over the shared SERVE_TP."""
+    _run(tmp_path, SPEC_METHOD="none", DRAFT_CKPT_DIR="", TP_SIZE="2", SERVE_TP="4")
+    args = (tmp_path / "vllm_args").read_text().splitlines()
+    assert args[args.index("--tensor-parallel-size") + 1] == "2"
 
 
 def test_smoke_only_rerun_keeps_the_original_verdict(tmp_path):
