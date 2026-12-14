@@ -1072,6 +1072,10 @@ def remove_graph_input_q(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
             continue
 
         inp = node.input[0]
+        # Changing the input's type would break any other reader, e.g. a non-quantized Add.
+        if any(consumer.op_type != "QuantizeLinear" for consumer in tensor_consumers[inp]):
+            logger.debug(f"Keeping Q on graph input {inp}: it has non-Q consumers")
+            continue
         for out_name in node.output:
             logger.debug(f"Processing QDQ node for output {out_name}")
 

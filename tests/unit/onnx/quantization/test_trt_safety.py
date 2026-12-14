@@ -59,7 +59,10 @@ def test_rewrite_strided_convs(kernel, pads, rewritable):
         attrs={"strides": [16, 16], "pads": pads},
         name="patch_embed",
     )[0]
-    graph.outputs = [graph.layer(op="Relu", inputs=[y], outputs=["y"])[0]]
+    y = graph.layer(op="Relu", inputs=[y], outputs=["relu"])[0]
+    # An existing initializer with the name the rewrite would give the MatMul weight.
+    offset = gs.Constant("w_matmul", np.full([1], 0.5, np.float32))
+    graph.outputs = [graph.layer(op="Add", inputs=[y, offset], outputs=["y"])[0]]
     graph.outputs[0].dtype = np.float32
     model = _export(graph)
 
@@ -67,8 +70,8 @@ def test_rewrite_strided_convs(kernel, pads, rewritable):
         with pytest.raises(ValueError, match="patch_embed"):
             rewrite_strided_convs(model, max_stride=8)
         return
-    rewritten, count = rewrite_strided_convs(model, max_stride=8)
-    assert count == 1
+    rewritten, names = rewrite_strided_convs(model, max_stride=8)
+    assert names == ["patch_embed"]
     assert "Conv" not in {n.op_type for n in rewritten.graph.node}
     # The MatMul keeps the Conv's name, so node exclusion patterns still match it.
     assert "patch_embed" in {n.name for n in rewritten.graph.node if n.op_type == "MatMul"}
@@ -80,8 +83,8 @@ def _transformer_blocks(num_blocks=2, dim=16):
     """Post-norm residual blocks x = LayerNorm(x + fc(x)) on the graph input, then a head MatMul.
 
     The stream starts at a graph input, which has no producer, and reaches the first residual Add
-    through a Reshape. The first block's output is also a graph output, which ORT quantization
-    renames.
+    through a Reshape whose runtime shape, Shape(x), the branch shares. The first block's output is
+    also a graph output, which ORT quantization renames.
     """
     x = gs.Variable("input", np.float32, [1, 8, dim])
     graph = gs.Graph(inputs=[x], opset=17)
@@ -93,8 +96,9 @@ def _transformer_blocks(num_blocks=2, dim=16):
         h = graph.layer(op="Add", inputs=[h, _const(f"fc{i}_b", [dim])], outputs=[f"fc{i}_bias"])[0]
         skip = x
         if i == 0:
-            shape = gs.Constant("skip_shape", np.array([1, 8, dim], np.int64))
+            shape = graph.layer(op="Shape", inputs=[x], outputs=["x_shape"])[0]
             skip = graph.layer(op="Reshape", inputs=[x, shape], outputs=["skip"])[0]
+            h = graph.layer(op="Reshape", inputs=[h, shape], outputs=["fc0_reshaped"])[0]
         h = graph.layer(op="Add", inputs=[skip, h], outputs=[f"resid{i}"], name=f"resid{i}")[0]
         scale = gs.Constant(f"ln{i}_scale", np.ones(dim, np.float32))
         x = graph.layer(op="LayerNormalization", inputs=[h, scale], outputs=[f"ln{i}"])[0]
@@ -117,14 +121,21 @@ def test_safety_keeps_residual_stream_unquantized(tmp_path, trt_runtime):
         calibration_data={"input": RNG.standard_normal([4, 8, 16]).astype(np.float32)},
         calibration_eps=["cpu"],
         trt_runtime=trt_runtime,
+        direct_io_types=True,
+        high_precision_dtype="fp32",
     )
+    # Graph inputs that a non-Q node reads stay float, so ORT can load the model.
+    ort.InferenceSession(str(output), providers=["CPUExecutionProvider"])
     graph = gs.import_onnx(onnx.load(output))
 
     def reads_dq(node, idx=0):
         return any(p.op == "DequantizeLinear" for p in node.inputs[idx].inputs)
 
-    reshape = next(n for n in graph.nodes if n.op == "Reshape")
-    resid1 = next(n for n in graph.nodes if n.name == "resid1")
+    resid0, resid1 = (next(n for n in graph.nodes if n.name == f"resid{i}") for i in (0, 1))
+    reshape = resid0.inputs[0].inputs[0]  # quantization renames tensors; node names are kept
+    while reshape.op in ("QuantizeLinear", "DequantizeLinear"):
+        reshape = reshape.inputs[0].inputs[0]
+    assert reshape.op == "Reshape"
     stream_reads = [reads_dq(reshape), reads_dq(resid1)]
     # Safety: the residual stream is read unquantized, both through the Reshape of the graph input
     # (resid0's skip) and from the renamed graph output (resid1's skip). General quantizes both.
@@ -133,3 +144,44 @@ def test_safety_keeps_residual_stream_unquantized(tmp_path, trt_runtime):
     fcs = [n for n in graph.nodes if n.op == "MatMul" and n.outputs[0].name.startswith("fc")]
     assert len(fcs) == 2
     assert all(reads_dq(n) for n in fcs)
+
+
+@pytest.mark.parametrize("op_types_to_exclude", [None, ["Conv"]])
+def test_safety_quantize_patch_conv(tmp_path, op_types_to_exclude):
+    """The rewritten patch embedding is staged without touching other files and follows Conv exclusion."""
+    x = gs.Variable("x", np.float32, [1, 3, 128, 128])
+    graph = gs.Graph(inputs=[x], opset=17)
+    y = graph.layer(
+        op="Conv",
+        inputs=[x, _const("w", [64, 3, 16, 16])],
+        outputs=["patches"],
+        attrs={"strides": [16, 16]},
+        name="patch_embed",
+    )[0]
+    y = graph.layer(
+        op="Conv", inputs=[y, _const("w1", [64, 64, 1, 1])], outputs=["y"], name="proj"
+    )[0]
+    y.dtype = np.float32
+    graph.outputs = [y]
+    source = tmp_path / "model.onnx"
+    _export(graph, source)
+    unrelated = tmp_path / "model_safety.onnx"  # e.g. a saved baseline at the old staging name
+    unrelated.write_bytes(b"keep me")
+
+    moq.quantize(
+        str(source),
+        quantize_mode="int8",
+        calibration_data={"x": RNG.standard_normal([2, 3, 128, 128]).astype(np.float32)},
+        calibration_eps=["cpu"],
+        op_types_to_exclude=op_types_to_exclude,
+        trt_runtime="safety",
+    )
+    assert unrelated.read_bytes() == b"keep me"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "model.onnx", "model.quant.onnx", "model_safety.onnx"
+    ]  # fmt: skip
+    quantized = gs.import_onnx(onnx.load(tmp_path / "model.quant.onnx"))
+    patch = next(n for n in quantized.nodes if n.name == "patch_embed")
+    assert patch.op == "MatMul"
+    reads_dq = patch.inputs[0].inputs[0].op == "DequantizeLinear"
+    assert reads_dq == (op_types_to_exclude is None)

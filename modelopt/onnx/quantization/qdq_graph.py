@@ -577,10 +577,11 @@ def _residual_skip_input(add: Node) -> gs.Tensor | None:
         return None
     if a.inputs and b.inputs:
         lca, dist0, dist1 = find_lowest_common_ancestor(add.i(0), add.i(1))
-        if lca is not None:
-            return None if dist0 == dist1 else (a if dist0 < dist1 else b)
-    # The lowest common ancestor only sees nodes, so it misses a stream rooted at a graph input:
-    # then the skip input is (a copy of) a graph input that the other input is computed from.
+        if lca is not None and dist0 != dist1:
+            return a if dist0 < dist1 else b
+    # The lowest common ancestor only sees nodes, so it misses a stream rooted at a graph input,
+    # or ties on a shared side input such as Shape(x): then the skip input is (a copy of) a graph
+    # input that the other input is computed from.
     for skip, branch in ((a, b), (b, a)):
         root = _copy_root(skip)
         if not root.inputs and _copy_root(branch) is not root and _depends_on(branch, root):

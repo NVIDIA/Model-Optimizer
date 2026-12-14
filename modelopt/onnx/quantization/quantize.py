@@ -35,6 +35,7 @@ import copy
 import math
 import os
 import platform
+import re
 import shutil
 import tempfile
 import warnings
@@ -853,12 +854,25 @@ def quantize(
     if autotune and _has_qdq_site(onnx_model):
         raise ValueError("Autotune requires an unquantized source model without Q/DQ nodes")
 
+    rewritten_convs: list[str] = []
     if trt_runtime == "safety":
-        onnx_model, num_rewritten = rewrite_strided_convs(onnx_model, SAFETY_MAX_CONV_STRIDE)
-        if num_rewritten:
-            onnx_path = os.path.join(intermediate_dir, f"{model_name}_safety.onnx")
-            save_onnx(onnx_model, onnx_path, use_external_data_format)
-            intermediate_generated_files.append(onnx_path)
+        onnx_model, rewritten_convs = rewrite_strided_convs(onnx_model, SAFETY_MAX_CONV_STRIDE)
+    if rewritten_convs:
+        if calibration_cache_path:
+            raise ValueError(
+                f"trt_runtime='safety' rewrote Conv(s) {rewritten_convs} into MatMul, whose inputs "
+                "the calibration cache of the source model does not cover. Calibrate with "
+                "calibration_data instead of calibration_cache_path."
+            )
+        onnx_path = os.path.join(intermediate_dir, f"{model_name}_safety.onnx")
+        save_onnx(onnx_model, onnx_path, use_external_data_format)
+        intermediate_generated_files.append(onnx_path)
+        # The rewritten patch embeddings are MatMuls now; keep excluding them like Convs.
+        if op_types_to_exclude and "Conv" in op_types_to_exclude:
+            nodes_to_exclude = [
+                *(nodes_to_exclude or []),
+                *(f"^{re.escape(n)}$" for n in rewritten_convs),
+            ]
 
     original_calibration_eps = list(calibration_eps)
     if trt_unavailable:

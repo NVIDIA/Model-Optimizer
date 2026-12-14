@@ -279,13 +279,22 @@ def test_conv_layernorm_quantization(tmp_path):
     )
 
 
-@pytest.mark.parametrize("target_dla", [False, True])
-def test_target_dla_conv(tmp_path, target_dla):
+@pytest.mark.parametrize(
+    ("target_dla", "trt_runtime"), [(False, "general"), (True, "general"), (False, "dla")]
+)
+def test_target_dla_conv(tmp_path, target_dla, trt_runtime):
     model = build_small_grouped_conv_model()
     onnx_path = os.path.join(tmp_path, "model.onnx")
     onnx.save(model, onnx_path)
 
-    quantize(onnx_path, quantize_mode="int8", high_precision_dtype="fp16", target_dla=target_dla)
+    quantize(
+        onnx_path,
+        quantize_mode="int8",
+        high_precision_dtype="fp16",
+        target_dla=target_dla,
+        trt_runtime=trt_runtime,
+    )
+    target_dla = target_dla or trt_runtime == "dla"  # target_dla=True is the deprecated alias
 
     # Output model should be produced in the same tmp_path
     output_onnx_path = onnx_path.replace(".onnx", ".quant.onnx")
