@@ -422,7 +422,8 @@ def nvfp4_fake_quant(weight: torch.Tensor) -> torch.Tensor:
 
 def _quantize_draft_weight(module: nn.Linear):
     with torch.no_grad():
-        draft = nvfp4_fake_quant(module.weight)
+        # HF restores the mode on meta before loading checkpoint tensors.
+        draft = None if module.weight.is_meta else nvfp4_fake_quant(module.weight)
     module.register_buffer("solospec_draft_weight", draft, persistent=False)
 
 
@@ -469,9 +470,16 @@ class DraftWeights:
                 "solospec_draft_weight_quant."
             )
 
+    @staticmethod
+    def weight(module: nn.Linear) -> torch.Tensor:
+        """Return the draft weight, building it after HF has materialized a meta-initialized layer."""
+        if module.solospec_draft_weight is None:
+            _quantize_draft_weight(module)
+        return module.solospec_draft_weight
+
     def _forward(self, module, forward, x):
         if self._active:
-            return F.linear(x, module.solospec_draft_weight, module.bias)
+            return F.linear(x, self.weight(module), module.bias)
         return forward(x)
 
     @contextmanager
