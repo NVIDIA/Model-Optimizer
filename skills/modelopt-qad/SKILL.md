@@ -129,7 +129,7 @@ For Megatron Bridge, before constructing commands, read:
 | Dataset | `nvidia/Nemotron-Cascade-2-SFT-Data` by default |
 | Materialized token budget | cover `train_iters` at the chosen length |
 | Training validation | every 25 iterations on a fixed holdout of at least 32 packed sequences; log KL separately for prompt and generated tokens |
-| Checkpoint interval | 25 iterations; `--checkpoint_keep_last -1` (the default rotates) |
+| Checkpoint interval | 50 iterations (saves at 50, 100, 150, 200); `--checkpoint_keep_last 2`, exporting the knee before it rotates out |
 | Loss logging | every 10 iterations |
 | Recovery benchmark | the knee first; the end of the LR decay if the knee fails |
 | Slurm duration exit | 220 minutes for a 4-hour allocation |
@@ -151,11 +151,11 @@ For Megatron Bridge, before constructing commands, read:
   the largest PTQ drops or that failed in earlier loops. Run the remaining
   original PTQ suite at that checkpoint once the targeted benchmarks are within
   run noise of 1%, or after recovery beyond run noise.
-- Evaluate the knee first: the first validation point, from iteration 50 on,
-  that improves on the previous one by under 2%. If the knee fails, evaluate
-  the last checkpoint (end of the LR decay). KD loss does not rank
-  checkpoints; judge by benchmarks alone. Between near ties, the benchmark
-  most sensitive to quantization decides.
+- Evaluate the knee first: the first saved iteration, from 50 on, whose
+  validation improves on the previous save's by under 2%; export it as soon as
+  it is known. If the knee fails, evaluate the last checkpoint (end of the LR
+  decay). KD loss does not rank checkpoints; judge by benchmarks alone. Between
+  near ties, the benchmark most sensitive to quantization decides.
 - Run noise is 2x the standard error of a benchmark's gap to BF16: paired per
   question when both sides score the same questions, otherwise from both
   sides' per-sample standard errors, and pooled across runs once repeats
