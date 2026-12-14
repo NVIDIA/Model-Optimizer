@@ -47,16 +47,25 @@ def _model_with_lora(rank=4):
 def test_the_lora_alone_trains_and_its_files_load_exactly(tmp_path):
     """The LoRA, in FP32 on a BF16 base, is all that trains, also after switching it off and on;
     its saved adapter loads into another model exactly."""
-    model = _model_with_lora()
+    model = get_tiny_llama().eval()
+    input_ids = torch.tensor([[1, 2, 3, 4]])
+    with torch.no_grad():
+        base_output = model(input_ids, use_cache=False).logits
+    inject_lora(model, TARGETS, rank=4, alpha=8)
     lora = _lora(model)
     assert lora
     assert all(p.dtype == torch.float32 for p in lora.values())
-    set_lora_enabled(model, False)
-    set_lora_enabled(model, True)
-    assert all(p.requires_grad == (n in lora) for n, p in model.named_parameters())
     with torch.no_grad():
         for p in lora.values():
             p.normal_()
+        adapted_output = model(input_ids, use_cache=False).logits
+        assert not torch.allclose(adapted_output, base_output)
+        set_lora_enabled(model, False)
+        torch.testing.assert_close(model(input_ids, use_cache=False).logits, base_output)
+        assert all(p.requires_grad == (n in lora) for n, p in model.named_parameters())
+        set_lora_enabled(model, True)
+        torch.testing.assert_close(model(input_ids, use_cache=False).logits, adapted_output)
+    assert all(p.requires_grad == (n in lora) for n, p in model.named_parameters())
     save_lora_weights(model, tmp_path, TARGETS, rank=4, alpha=8)
     other = _model_with_lora()
     load_lora_weights(other, tmp_path)
