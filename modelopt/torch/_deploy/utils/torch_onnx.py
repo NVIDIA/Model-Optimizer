@@ -54,7 +54,6 @@ from modelopt.onnx.export._dynamo_adapter import (
 from modelopt.onnx.export.fp8_exporter import _DynamoFP8QuantExporter
 from modelopt.onnx.quantization.qdq_utils import qdq_to_dq, replace_zero_scale_with_smallest_nonzero
 from modelopt.onnx.utils import (
-    BASE_MIN_OPSET,
     change_casts_to_fp16,
     check_model_uses_external_data,
     fold_dq_fp32_to_fp16_casts,
@@ -689,14 +688,6 @@ def get_onnx_bytes_and_metadata(
     }
 
     if not onnx_load_path:
-        # FP8 Q/DQ is invalid below opset 19 and the NVFP4 exporter raises the opset to 23, so an
-        # explicit older opset would yield an invalid graph or be silently overridden.
-        min_quant_opset = 23 if uses_fp4 else BASE_MIN_OPSET if uses_fp8 else None
-        if onnx_opset is not None and min_quant_opset and onnx_opset < min_quant_opset:
-            raise ValueError(
-                f"{'NVFP4' if uses_fp4 else 'FP8'} ONNX export requires opset {min_quant_opset} "
-                f"or newer, got {onnx_opset}."
-            )
         if onnx_opset is None:
             onnx_opset = DEFAULT_DYNAMO_ONNX_OPSET if dynamo_export else DEFAULT_ONNX_OPSET
         if dynamo_export and onnx_opset < DEFAULT_DYNAMO_ONNX_OPSET:

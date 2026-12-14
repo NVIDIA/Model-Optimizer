@@ -124,20 +124,29 @@ def test_cli_rejects_unsupported_opset(monkeypatch, tmp_path, opset, dynamo_expo
         torch_quant_to_onnx.main()
 
 
-def test_cli_rejects_trt_build_for_int4(tmp_path):
+@pytest.mark.parametrize(
+    ("qformat", "extra_args"),
+    [
+        ("int4_awq", ["--trt_build"]),
+        ("fp8", ["--onnx_opset=18"]),
+        ("nvfp4", ["--onnx_opset=22"]),
+        ("int8", ["--onnx_opset=12"]),
+    ],
+)
+def test_cli_rejects_incompatible_quantized_export(tmp_path, qformat, extra_args):
     timm_model_name, model_kwargs = _MODELS["vit_tiny"]
-    onnx_save_path = tmp_path / "vit_tiny.int4_awq.onnx"
+    onnx_save_path = tmp_path / f"vit_tiny.{qformat}.onnx"
     cmd_parts = extend_cmd_parts(
         ["python", "torch_quant_to_onnx.py"],
         timm_model_name=timm_model_name,
         model_kwargs=model_kwargs,
-        qformat="int4_awq",
+        qformat=qformat,
         onnx_save_path=str(onnx_save_path),
         calibration_data_size="1",
     )
-    cmd_parts.extend(["--no_pretrained", "--trt_build"])
+    cmd_parts.extend(["--no_pretrained", *extra_args])
 
-    # Exit status 2 is the CLI's argument error; a missed guard would fail later with status 1.
+    # Exit status 2 is the CLI's argument error; a missed check exports or fails with another status.
     with pytest.raises(subprocess.CalledProcessError) as error:
         run_example_command(cmd_parts, "torch_onnx")
     assert error.value.returncode == 2

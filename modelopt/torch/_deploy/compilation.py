@@ -23,7 +23,7 @@ from modelopt.torch.utils import is_channels_last
 
 from ._runtime import Deployment, RuntimeRegistry
 from .device_model import DeviceModel
-from .utils import OnnxBytes, get_onnx_bytes_and_metadata
+from .utils import DEFAULT_ONNX_OPSET, OnnxBytes, get_onnx_bytes_and_metadata
 
 __all__ = ["compile"]
 
@@ -122,14 +122,12 @@ def compile(
     # Add check for nhwc format before we formally support NHWC models
     assert not is_channels_last(model), "Only NCHW models are supported!"
 
-    # Export onnx model and get some required names from it. An unset opset stays None so the
-    # helper picks its default, which formats such as NVFP4 may raise.
-    onnx_opset = deployment.get("onnx_opset")
+    # Export onnx model and get some required names from it
     onnx_bytes, metadata = get_onnx_bytes_and_metadata(
         model,
         dummy_input,
         dynamic_axes=dynamic_axes,
-        onnx_opset=None if onnx_opset is None else int(onnx_opset),
+        onnx_opset=int(deployment.get("onnx_opset", DEFAULT_ONNX_OPSET)),
     )
 
     client = RuntimeRegistry.get(deployment)
