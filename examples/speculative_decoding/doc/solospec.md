@@ -264,12 +264,43 @@ python solospec_tools/measure_acceptance.py --summarize <dir>
 AL is tokens per draft-verify step, the pending token counted in its step. Pooled AL divides all
 tokens by all steps, as the authors' tables do; the mean of the chats' AL differs from it. The
 decoding is the authors' PyTorch evaluator's, not a server's: two passes per block, a chain of
-`solospec_block_len` rows rather than a tree, batch 1, eager, and no speed measured. It differs from
+`solospec_block_len` rows (trees: see below), batch 1, eager, and no speed measured. It differs from
 that evaluator in details that real models barely feel: the verifier may choose MASK, as the base
 model does, and the carry drops MASK from the top-k after taking it, as training does; at
 temperature above 0 the first token is drawn from the cut distribution too; the stop tokens are all
 of the generation config's EOS tokens; and the adapter runs in FP32, as trained, where the evaluator
 casts it to BF16.
+
+## Tree decoding
+
+With `--tree_nodes N`, `measure_acceptance.py` decodes by trees with `tree_generate`
+(`modelopt/torch/speculative/tree_decoding.py`), which drives a block drafter and its verifier
+through a `TreeBackend`; `SoloSpecTreeBackend` is SoloSpec's. One draft pass gives each block row a
+marginal distribution; the tree's root is the pending token, and a node at depth j offers the top
+`--tree_candidates` candidates of row j + 1 as its children. A best-first builder pops the best
+path score until the tree has N nodes, root included. Stock scores renormalize each row's top
+`--tree_stock_candidates` log-probs, the same for every parent. Each root-to-leaf branch verifies
+as one window of a batch, so recurrent families verify as attention ones do.
+
+Trees verify by sample-and-match: at every position the verifier commits its own sample, the argmax
+of its logits at the temperature, cut by top-k and top-p, plus Gumbel noise keyed by the chat's
+seed, the position and the token; a node is accepted if it holds that sample, and at temperature 0
+the sample is the greedy token. The completion so does not depend on the trees: trees of any scores
+decode the same tokens, and a recorded step replays exactly under any other tree. On GPU the
+verifier's numerics depend on the batch of branches, as any batch does, so two trees can still part
+at a near-tie sample, which MoE routing makes common; trees therefore compare best by replaying the
+same recorded steps.
+
+`--record_topk 64` records every step (`TreeStepRecorder`): each row's top drafter candidates and
+final hidden state, the tree, the verifier's sampled distribution at every node, and the committed
+tokens after the root; the first shard saves the model's input embeddings. A prompt may be a corpus
+record's templated `prompt_ids` instead of `messages`:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python solospec_tools/measure_acceptance.py --recipe <recipe> \
+    --adapter <adapter> --prompts <corpus prompts> --output_dir <records> --rank 0 --world_size 4 \
+    --temperature 1 --top_p 0.95 --max_new_tokens 2048 --tree_nodes 12 --record_topk 64
+```
 
 ## Model families
 
