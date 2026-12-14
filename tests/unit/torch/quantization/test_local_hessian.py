@@ -400,6 +400,38 @@ def test_local_hessian_refuses_together_hessians_that_do_not_fit(cpu_dist_worker
     cpu_dist_workers.run(_hessians_that_do_not_fit_job)
 
 
+def _one_replica_group_short_job(rank, size):
+    # Experts as an expert-parallel load seeds them: ranks 0 and 2 hold one shard of the experts and
+    # ranks 1 and 3 the other, so each pair sums its own Hessians. new_group is collective over
+    # every rank, members or not.
+    pairs = [torch.distributed.new_group([0, 2]), torch.distributed.new_group([1, 3])]
+    probe = model_calib._free_bytes
+    try:
+        # Ranks 0 and 1 feed their pair's expert, so ranks 2 and 3 create its Hessian, 1024 bytes,
+        # and every rank stages a sum through a 1024-byte buffer. Only rank 2 is short, by a byte.
+        model_calib._free_bytes = lambda device: (1024, 1024, 2047, 2048)[rank]
+        # Ranks 1 and 3 share no Hessian with the short rank and refuse all the same, instead of
+        # going on to wait for it in a later collective.
+        with pytest.raises(RuntimeError, match="1 MiB short"):
+            _calibrate_routed(rank, expert_ranks={0, 1}, expert_group=pairs[rank % 2])
+        model_calib._free_bytes = lambda device: (1024, 1024, 2048, 2048)[rank]
+        model, accs = _calibrate_routed(rank, expert_ranks={0, 1}, expert_group=pairs[rank % 2])
+        for module, ranks in ((model.shared, range(size)), (model.expert, [rank % 2])):
+            acc, ref = accs[id(module.weight_quantizer)], _pooled_hessian(ranks)
+            assert acc.num_samples == ref.num_samples
+            assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+    finally:
+        model_calib._free_bytes = probe
+        for group in pairs:
+            if isinstance(group, torch.distributed.ProcessGroup):
+                torch.distributed.destroy_process_group(group)
+
+
+def test_local_hessian_refuses_on_every_rank_when_one_replica_group_is_short(cpu_dist_workers_x4):
+    """A shortfall in one group of replicas refuses the ranks of the other groups too."""
+    cpu_dist_workers_x4.run(_one_replica_group_short_job)
+
+
 def test_free_bytes_counts_what_pytorch_holds_unused(monkeypatch):
     """A CUDA device's room is its free memory plus PyTorch's unused reserve; the CPU's is unknown."""
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1000, 8000))

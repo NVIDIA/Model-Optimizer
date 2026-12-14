@@ -1546,44 +1546,47 @@ def _free_bytes(device: torch.device) -> int | None:
     return free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
 
 
-def _refuse_hessians_that_do_not_fit(
-    missing: list[tuple[_LocalHessianAccumulator, torch.device]],
-    staging_numel: int,
-    group,
-    device: torch.device,
-) -> None:
-    """Raise on every rank of ``group`` if one of them has no room to sum the group's Hessians.
+def _refuse_hessians_that_do_not_fit(plans: list[tuple], buffer_numel: int) -> None:
+    """Raise on every rank of the job if one of them has no room to sum its groups' Hessians.
 
-    ``missing`` lists this rank's weights that only other ranks fed, each with the device its
-    Hessian goes to. A rank creates all of them before the first sum and keeps each until its
-    weight is encoded or searched, on top of the Hessians it captured: with sparsely routed experts
-    that can be most of the model's. Every rank, with Hessians to create or not, then stages the
-    sum through a buffer of ``staging_numel`` floats on ``device`` (see
-    :func:`_all_reduce_through`). The ranks agree with one collective, joined by every rank of the
-    group, so they refuse together instead of one running out of memory while the others wait for
-    it in the sum.
+    ``plans`` holds, for each data-parallel group this rank sums over, the group, its collective
+    device, its weights' accumulators and those whose Hessian this rank must create because only
+    other ranks fed the weight, each with the device the Hessian goes to. A rank keeps the
+    Hessians it creates until their weights are encoded or searched, on top of the ones it
+    captured: with sparsely routed experts that can be most of the model's. It also stages each
+    group's sum through a buffer of at most ``buffer_numel`` floats on the group's collective
+    device, one group at a time (see :func:`_all_reduce_through`).
+
+    The verdict is one collective over every rank of the job, issued before any Hessian is created
+    or summed, so the ranks refuse together: a rank that ran out of memory, or refused with its
+    group alone, would leave the ranks of other groups waiting for it in a later collective.
     """
-    needed: dict[torch.device, int] = defaultdict(int)
-    needed[device] = 4 * staging_numel
-    for acc, home in missing:
-        needed[home] += 4 * acc.num_blocks_per_cin * acc.block_size**2
+    created: dict[torch.device, int] = defaultdict(int)
+    staging: dict[torch.device, int] = defaultdict(int)
+    count = 0
+    for _, device, ordered, missing in plans:
+        numel = sum(acc.num_blocks_per_cin * acc.block_size**2 for acc in ordered)
+        staging[device] = max(staging[device], 4 * min(numel, buffer_numel))
+        for acc, home in missing:
+            created[home] += 4 * acc.num_blocks_per_cin * acc.block_size**2
+            count += 1
     short = 0
-    for home, size in needed.items():
+    for home in created.keys() | staging.keys():
         free = _free_bytes(home)
         if free is not None:
-            short = max(short, size - free)
-    worst = torch.tensor([float(short)], dtype=torch.float64, device=device)
-    dist.all_reduce(worst, op=dist.ReduceOp.MAX, group=group)
+            short = max(short, created.get(home, 0) + staging.get(home, 0) - free)
+    worst = torch.tensor([float(short)], dtype=torch.float64, device=_collective_device(None))
+    dist.all_reduce(worst, op=dist.ReduceOp.MAX)
     if worst.item() > 0:
-        created = sum(needed.values()) - 4 * staging_numel
         raise RuntimeError(
             f"local_hessian: a rank is {math.ceil(worst.item() / 2**20)} MiB short of the memory "
-            "to sum the Hessians over its data-parallel group. Every rank holds the Hessian of "
-            "each weight a rank of the group fed, until that weight is encoded or searched, and "
-            f"stages the sum through a buffer; this rank has to create {len(missing)} Hessians "
-            f"its calibration data never reached, {math.ceil(created / 2**20)} MiB, next to a "
-            f"{math.ceil(4 * staging_numel / 2**20)} MiB buffer. Enable layerwise calibration to "
-            "hold one layer's Hessians at a time, or give each rank more memory."
+            "to sum the Hessians over their data-parallel groups. Every rank holds the Hessian of "
+            "each weight a rank of the weight's group fed, until that weight is encoded or "
+            "searched, and stages each sum through a buffer; this rank has to create "
+            f"{count} Hessians its calibration data never reached, "
+            f"{math.ceil(sum(created.values()) / 2**20)} MiB, next to a buffer of "
+            f"{math.ceil(max(staging.values(), default=0) / 2**20)} MiB. Enable layerwise "
+            "calibration to hold one layer's Hessians at a time, or give each rank more memory."
         )
 
 
@@ -1604,16 +1607,20 @@ def _sync_local_hessians(
     expert-parallel shard of the experts, whose same-named weights on other ranks are different
     weights. Only the groups of hooked weights are reduced, whether or not tokens reached them, so a
     module whose quantizers are all disabled joins no collective, as in max calibration's amax sync,
-    and cannot leave one pipeline stage waiting for another. Groups are reduced in the order of
-    their ranks, so every rank issues them alike. Within a group, the ranks agree on the weights and
-    their order through quantizer names gathered with tensor collectives (loaded ``weights_only``);
-    a rank that never fed a weight (an expert none of its tokens reached) adds a zero Hessian, so
-    every rank issues the same collectives. Hessians are summed through a staging buffer of at most
-    ``buffer_numel`` floats on the group's collective device (see :func:`_all_reduce_through`); a
-    rank keeps each Hessian where it accumulated it, and creates a missing one where the weight
-    quantizer's calibrated amax lives, the device its weight search runs on. The group refuses
-    together if a rank has no room for the Hessians it creates and that buffer (see
-    :func:`_refuse_hessians_that_do_not_fit`).
+    and no Hessian sum leaves one pipeline stage waiting for another. Groups are reduced in the
+    order of their ranks, so every rank issues them alike. Within a group, the ranks agree on the
+    weights and their order through quantizer names gathered with tensor collectives (loaded
+    ``weights_only``); a rank that never fed a weight (an expert none of its tokens reached) adds a
+    zero Hessian, so every rank issues the same collectives. Hessians are summed through a staging
+    buffer of at most ``buffer_numel`` floats on the group's collective device (see
+    :func:`_all_reduce_through`); a rank keeps each Hessian where it accumulated it, and creates a
+    missing one where the weight quantizer's calibrated amax lives, the device its weight search
+    runs on.
+
+    Every group is planned before any Hessian is created or summed, and the ranks of the whole job
+    then agree, in one collective, whether each has room for the Hessians it creates and the
+    buffers (see :func:`_refuse_hessians_that_do_not_fit`). That is the one collective here that
+    spans groups: every rank of the job must reach it, as it does when each runs this calibration.
     """
     groups: dict[tuple[int, ...], DistributedProcessGroup] = {}
     owner_keys: dict[int, tuple[int, ...] | None] = {}  # id(owner) -> its group's key
@@ -1632,6 +1639,9 @@ def _sync_local_hessians(
         if name is not None and key is not None and acc.is_enabled:
             local[key][name] = (acc.cout, acc.cin, acc.block_size)
 
+    # Per group: its process group, its collective device, its weights in the order the ranks agree
+    # on, and those whose Hessian this rank has to create, each with the device it goes to.
+    plans: list[tuple] = []
     for key in sorted(groups):
         group = groups[key]
         device = _collective_device(group.group)
@@ -1655,11 +1665,11 @@ def _sync_local_hessians(
                     home = _quantizer_state_device(owners[id(quantizer)])
                 missing.append((acc, home or device))
             ordered.append(acc)
-        # The buffer _all_reduce_through takes for the sum below.
-        staging_numel = min(
-            sum(a.num_blocks_per_cin * a.block_size**2 for a in ordered), buffer_numel
-        )
-        _refuse_hessians_that_do_not_fit(missing, staging_numel, group.group, device)
+        plans.append((group.group, device, ordered, missing))
+
+    _refuse_hessians_that_do_not_fit(plans, buffer_numel)
+
+    for process_group, device, ordered, missing in plans:
         for acc, home in missing:
             # float32 as accumulate() makes it, whatever the default dtype, so every rank
             # stages the same dtype in the collectives below.
@@ -1672,12 +1682,12 @@ def _sync_local_hessians(
             )
 
         _all_reduce_through(
-            [a.hessian_per_block for a in ordered], group.group, device, buffer_numel
+            [a.hessian_per_block for a in ordered], process_group, device, buffer_numel
         )
         counts = torch.tensor(
             [float(a.num_samples) for a in ordered], device=device, dtype=torch.float64
         )
-        dist.all_reduce(counts, group=group.group)
+        dist.all_reduce(counts, group=process_group)
         for acc, count in zip(ordered, counts.tolist()):
             acc.num_samples = int(count)
             acc._normalized_hessian = None
