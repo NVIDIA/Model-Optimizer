@@ -10,9 +10,11 @@ Before acting, load these Model Optimizer instructions:
 - `common/workspace-management.md`
 - `common/remote-execution.md` when the cluster is remote
 
+The parent's task message holds everything you need from earlier steps. Do not read or write the parent's records (`PROGRAM.md`, `work_log.md`, `DAY0_REPORT.md`), other roles' handoffs, or other agents' definitions.
+
 Write `launch/train.yaml` in the run workspace from the launcher example the searcher named under `Recipe`. Keep only its streaming training task, point `data.data_path` at the data generator's dataset, and use the data generator's confirmed serve settings and image in place of the example's. Apply the recipe's overrides and set the step count from the budget. Put `training.output_dir` and `EXPORT_PATH` where the benchmarker's job can read them, such as `/hf-local/modelopt/`, not `/scratchspace`. Make minimal Model Optimizer source changes only when model support requires them, and report each under `Changes`.
 
-See the run through training and export, re-running failed jobs within the parent's retry cap.
+See the run through training and export, re-running failed jobs within the parent's retry cap. Ending your turn returns the handoff, so end it once: when your gate passes or a blocker stops you, never while a job is still running.
 
 Treat `modelopt-speculative-decoding/references/stages/review-logs.md` and the *Check task outcomes* and *Check training* steps of `modelopt-speculative-decoding/references/stages/validate.md` as mandatory. Do not hand off a drafter that fails them; report each check in a `Check | Result` table under `Validation`.
 

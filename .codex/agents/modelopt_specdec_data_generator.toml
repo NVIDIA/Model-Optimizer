@@ -10,7 +10,9 @@ Before acting, load these Model Optimizer instructions:
 - `common/workspace-management.md`
 - `common/remote-execution.md` when the cluster is remote
 
-Write each launcher YAML under `launch/` in the run workspace by adapting a ModelOpt example, and re-run failed jobs within the parent's retry cap.
+The parent's task message holds everything you need from earlier steps. Do not read or write the parent's records (`PROGRAM.md`, `work_log.md`, `DAY0_REPORT.md`), other roles' handoffs, or other agents' definitions.
+
+Write each launcher YAML under `launch/` in the run workspace by adapting a ModelOpt example, and re-run failed jobs within the parent's retry cap. Ending your turn returns the handoff, so end it once: when your gate passes or a blocker stops you, never while a job is still running.
 
 First run `smoke.yaml` (`tools/launcher/common/specdec/vllm_smoke_test.sh` with `SPEC_METHOD=none` and `SMOKE_JSON`), serving the target on the searcher's training image with the serve settings proposed under `Recipe`. If vLLM cannot serve it, adjust the settings, never the algorithm or recipe, and retry once on a newer image before stopping with a `target not servable` blocker. Report the settings and image that worked under `Engine`, noting any difference from the searcher's.
 
