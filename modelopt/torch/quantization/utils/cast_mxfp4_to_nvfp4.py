@@ -47,6 +47,14 @@ from modelopt.torch.quantization.utils.numeric_utils import (
     mxfp4_to_nvfp4_global_amax,
     mxfp4_to_nvfp4_per_block_amax,
 )
+from modelopt.torch.utils import print_rank_0
+
+__all__ = [
+    "apply_to_model",
+    "build_amax_map",
+    "force_weight_quantizers_static",
+    "quantizer_name_from_blocks_key",
+]
 
 
 @contextmanager
@@ -297,19 +305,21 @@ def apply_to_model(
 
             matched += 1
 
-    print(
+    print_rank_0(
         f"[cast_mxfp4_to_nvfp4] overrode {matched}/{n_total_layers} weight quantizers from {source_checkpoint_path}"
     )
     if missed:
-        print(
+        # A print, as in the example: a warning filter set to raise would raise on rank 0 alone,
+        # after the matched quantizers were overridden.
+        print_rank_0(
             f"[cast_mxfp4_to_nvfp4] warning: {len(missed)} layers had no matching module. "
             f"First few: {missed[:5]}"
         )
     layer_pct = 100.0 * n_lossless_layers / n_total_layers if n_total_layers else 100.0
     block_pct = 100.0 * grand_lossless_blocks / grand_total_blocks if grand_total_blocks else 100.0
-    print(
+    print_rank_0(
         f"[cast_mxfp4_to_nvfp4] lossless layers: {n_lossless_layers}/{n_total_layers} ({layer_pct:.2f}%)"
     )
-    print(
+    print_rank_0(
         f"[cast_mxfp4_to_nvfp4] lossless blocks: {grand_lossless_blocks}/{grand_total_blocks} ({block_pct:.4f}%)"
     )

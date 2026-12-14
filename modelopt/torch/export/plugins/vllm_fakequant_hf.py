@@ -48,6 +48,7 @@ from modelopt.torch.quantization.utils.core_utils import (
     has_accelerate_offload,
     module_name_maps,
     requires_weight_materialization,
+    weight_attr_names,
 )
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
 from modelopt.torch.utils import get_unwrapped_name, safe_save
@@ -432,8 +433,12 @@ def _resmooth_experts_for_export(
     """
     if not inplace and state_dict is None:
         raise ValueError("state_dict is required when inplace=False")
-    qfmt = get_quantization_format(model)
-    if qfmt is None or "awq" not in qfmt.lower():
+    # Any AWQ layer, not only the first quantized one, which may use another format.
+    if not any(
+        "awq" in (get_quantization_format(m) or "").lower()
+        for m in model.modules()
+        if next(weight_attr_names(m), None)
+    ):
         return {}, set()
 
     names = module_name_maps(model) if inplace else None
