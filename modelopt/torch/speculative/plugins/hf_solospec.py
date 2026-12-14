@@ -63,7 +63,7 @@ def _fp32_logits_fn(model, draft: bool = False):
     With ``draft``, the copy is of the head's draft weight (see :class:`DraftWeights`).
     """
     head = model.get_output_embeddings()
-    head = (head.solospec_draft_weight if draft else head.weight).float()
+    head = (DraftWeights.weight(head) if draft else head.weight).float()
 
     def logits(hidden):
         return F.linear(hidden.float(), head)

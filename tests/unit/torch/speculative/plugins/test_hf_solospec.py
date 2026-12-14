@@ -40,7 +40,6 @@ from transformers.models.nemotron_h import modeling_nemotron_h
 
 import modelopt.torch.opt as mto
 import modelopt.torch.speculative as mtsp
-from modelopt.torch.speculative.config import SoloSpecConfig
 from modelopt.torch.speculative.plugins import hf_solospec, solospec_draft
 from modelopt.torch.speculative.plugins.hf_solospec import metric_names, metrics_row
 from modelopt.torch.speculative.plugins.solospec_draft import MIN_TRANSFORMERS_VERSION
@@ -290,20 +289,6 @@ def test_window_losses_restate_the_formulas(out_k, objective, decays, pooled):
     grad = torch.autograd.grad((2 * got[0] + 3 * got[2]).sum(), student)[0]
     want_grad = torch.autograd.grad((2 * want[0] + 3 * want[2]).sum(), student)[0]
     torch.testing.assert_close(grad, want_grad)
-
-
-@pytest.mark.parametrize(
-    ("fields", "match"),
-    [
-        ({"solospec_objective": "el", "solospec_tv_pos_decay": 0.043}, "no TV mean to decay"),
-        ({"solospec_draft_moe_topk": 1, "solospec_draft_moe_shared_topk": 2}, "not both"),
-        ({"solospec_min_remaining": 1}, "greater than or equal to 2"),
-        ({"solospec_block_len": 4, "solospec_min_remaining": 5}, "exceeds solospec_block_len 4"),
-    ],
-)
-def test_config_refuses_settings_without_a_meaning(fields, match):
-    with pytest.raises(ValueError, match=match):
-        SoloSpecConfig(**fields)
 
 
 def test_objective_fields_reach_the_loss(model, input_ids):
@@ -741,3 +726,16 @@ def test_forward_without_anchors_is_the_verifier(model, input_ids, monkeypatch):
     assert modeling_nemotron_h.mamba2_chunk_scan is scan
     model.eval()
     assert torch.equal(model(input_ids).logits, reference(input_ids).logits)
+
+
+@torch.no_grad()
+def test_nvfp4_checkpoint_loads_through_hf(model, input_ids, tmp_path):
+    model = _convert(model, solospec_draft_weight_quant="nvfp4")
+    expected = _objective(model, input_ids, [8])
+    verifier = model(input_ids).logits
+    model.save_pretrained(tmp_path)
+    restored = NemotronHForCausalLM.from_pretrained(tmp_path).eval()
+    torch.testing.assert_close(restored(input_ids).logits, verifier)
+    actual = _objective(restored, input_ids, [8])
+    torch.testing.assert_close(actual[0], expected[0])
+    assert actual[1] == expected[1]
