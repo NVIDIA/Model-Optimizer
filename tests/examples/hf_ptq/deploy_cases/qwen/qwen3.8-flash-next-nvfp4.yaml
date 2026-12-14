@@ -4,7 +4,7 @@
 # Source: https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4
 # Hybrid NVFP4 routed experts + FP8 PLE n-gram embedding (Qwen4ExpForConditionalGeneration).
 # Requires vLLM commit d4d703ca+ with Transformers >= 5.16.0 (or TRT-LLM >= 1.4.0rc6).
-test_qwen:
+test_qwen3_8_flash_next:
   - model_id: nvidia/Qwen3.8-Flash-Next-NVFP4
     tensor_parallel_size: 8
     mini_sm: 100
