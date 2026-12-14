@@ -340,3 +340,7 @@ def test_step5_preview(command):
 
 def test_nvidia_nemotron_3_ultra_550b_a55b_bf16(command):
     command.run()
+
+
+def test_deepseek_v41_flash_1017(command):
+    command.run()
