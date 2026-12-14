@@ -54,7 +54,11 @@ from modelopt.torch.utils import get_unwrapped_name, safe_save
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import copy_off_index_safetensors
 
 from ..layer_utils import get_experts_list
-from ..quant_utils import get_quantization_format
+from ..quant_utils import (
+    RESIDUE_EXPORT_UNSUPPORTED,
+    get_quantization_format,
+    uses_residue_quantization,
+)
 from ..unified_export_hf import (
     _check_export_offload,
     _copy_non_model_files_from_source,
@@ -660,6 +664,9 @@ def export_hf_vllm_fq_checkpoint(
             dict materialization. This is destructive — model weights are permanently
             modified and weight quantizers are not re-enabled after export.
     """
+    if uses_residue_quantization(model):
+        raise NotImplementedError(RESIDUE_EXPORT_UNSUPPORTED)
+
     _check_export_offload(model)
     export_dir = Path(export_dir)
     export_dir.mkdir(parents=True, exist_ok=True)
