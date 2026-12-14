@@ -51,6 +51,7 @@ class HierarchicalRouter(nn.Module):
             token_to_cluster_from_token_ordering(token_ordering, num_clusters),
             persistent=False,
         )
+        self.register_load_state_dict_post_hook(_rebuild_token_to_cluster)
 
     @torch.no_grad()
     def init_from_lm_head(self, lm_head_weight: torch.Tensor) -> None:
@@ -68,6 +69,18 @@ class HierarchicalRouter(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Cluster logits, ``[num_tokens, num_clusters]``."""
         return self.centroids(hidden_states)
+
+
+def _rebuild_token_to_cluster(router: HierarchicalRouter, incompatible_keys) -> None:
+    """Re-derive the cluster lookup after a load replaced ``token_ordering``.
+
+    Without this, a state dict from a router with another partition would update
+    the ordering and centroids but leave the loss scoring the old partition.
+    """
+    with torch.no_grad():
+        router.token_to_cluster.copy_(
+            token_to_cluster_from_token_ordering(router.token_ordering, router.num_clusters)
+        )
 
 
 def hierarchical_distillation_loss(

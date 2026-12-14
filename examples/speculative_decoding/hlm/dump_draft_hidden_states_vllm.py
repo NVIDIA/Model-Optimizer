@@ -39,14 +39,62 @@ import os
 import random
 from pathlib import Path
 
-# The hook functions below are shipped to the engine process by value.
-os.environ.setdefault("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+import torch
+from safetensors.torch import save_file
 
-from vllm import LLM, SamplingParams
-
-_STATE = "_hlm_dump_state"
 # Rows held on the GPU before moving to host memory: 64K x 2688 bf16 is 344 MiB.
 _SPILL_ROWS = 65536
+# Records the run settings that decide which prompts land in which shard.
+MANIFEST = "dump_manifest.json"
+
+
+class Recorder:
+    """Rows the draft head scored, sampled by ``keep_fraction`` and capped at ``max_rows``."""
+
+    def __init__(self, keep_fraction=1.0, max_rows=None, seed=0, device="cuda"):
+        self.keep_fraction = keep_fraction
+        self.remaining = max_rows  # None: no cap
+        self.generator = torch.Generator(device=device).manual_seed(seed)
+        self.rows = []  # host-side bf16 chunks
+        self.gpu_rows = []  # recent rows, moved to host every _SPILL_ROWS
+        self.gpu_count = 0
+
+    def record(self, hidden_states):
+        if self.keep_fraction < 1.0:
+            keep = (
+                torch.rand(
+                    hidden_states.shape[0], generator=self.generator, device=hidden_states.device
+                )
+                < self.keep_fraction
+            )
+            hidden_states = hidden_states[keep]
+        if self.remaining is not None:
+            # Stage nothing past the cap, even mid-batch.
+            hidden_states = hidden_states[: self.remaining]
+            self.remaining -= hidden_states.shape[0]
+        if hidden_states.shape[0] == 0:
+            return
+        self.gpu_rows.append(hidden_states.detach().to(torch.bfloat16))
+        self.gpu_count += hidden_states.shape[0]
+        if self.gpu_count >= _SPILL_ROWS:
+            self.spill()
+
+    def spill(self):
+        """Move the GPU-resident rows to host memory, bounding GPU use within a batch."""
+        if self.gpu_rows:
+            self.rows.append(torch.cat(self.gpu_rows).cpu())
+            self.gpu_rows.clear()
+            self.gpu_count = 0
+
+    def flush(self, path):
+        """Write the recorded rows to ``path`` and return how many there were."""
+        self.spill()
+        if not self.rows:
+            return 0
+        rows = torch.cat(self.rows).contiguous()
+        self.rows.clear()
+        save_file({"hidden_states": rows}, path)
+        return rows.shape[0]
 
 
 def _draft_model(worker):
@@ -58,104 +106,105 @@ def _draft_model(worker):
     return model
 
 
-def _install(worker, keep_fraction, verify_calls, seed):
-    """Wrap the draft model's scoring methods to record their inputs."""
-    import torch
+class HLMDumpWorker:
+    """vLLM worker extension that records the draft head's inputs.
 
-    model = _draft_model(worker)
-    if getattr(model, "masked_embedding", None) is not None:
-        raise RuntimeError("draft already has a hierarchical head; dump from the dense draft")
-    state = {
-        "rows": [],  # host-side bf16 chunks
-        "gpu_rows": [],  # recent rows, moved to host every _SPILL_ROWS
-        "gpu_count": 0,
-        "keep_fraction": keep_fraction,
-        "generator": torch.Generator(device="cuda").manual_seed(seed),
-        "verify_left": verify_calls,
-        "max_abs_err": 0.0,
-        "max_logit": 0.0,
-        "argmax_agree": 0,
-        "argmax_total": 0,
-    }
-    setattr(model, _STATE, state)
-    dense_logits, dense_top = model.compute_logits, model.get_top_tokens
+    Loaded by name (``worker_extension_cls``) and called through string RPC, so
+    nothing is pickled into the engine process.
+    """
 
-    def record(hidden_states):
-        if state["keep_fraction"] < 1.0:
-            keep = (
-                torch.rand(
-                    hidden_states.shape[0],
-                    generator=state["generator"],
-                    device=hidden_states.device,
+    def hlm_install(self, keep_fraction, verify_calls, seed, max_rows):
+        """Wrap the draft model's scoring methods to record their inputs."""
+        model = _draft_model(self)
+        if getattr(model, "masked_embedding", None) is not None:
+            raise RuntimeError("draft already has a hierarchical head; dump from the dense draft")
+        recorder = Recorder(keep_fraction, max_rows, seed)
+        stats = {
+            "verify_left": verify_calls,
+            "max_abs_err": 0.0,
+            "max_logit": 0.0,
+            "argmax_agree": 0,
+            "argmax_total": 0,
+        }
+        self._hlm_recorder, self._hlm_stats = recorder, stats
+        dense_logits, dense_top = model.compute_logits, model.get_top_tokens
+
+        def reference(hidden_states):
+            return hidden_states.float() @ model.lm_head.weight.float().T
+
+        def compute_logits(hidden_states, *args, **kwargs):
+            logits = dense_logits(hidden_states, *args, **kwargs)
+            recorder.record(hidden_states)
+            if stats["verify_left"] > 0 and logits is not None:
+                stats["verify_left"] -= 1
+                ref = reference(hidden_states)
+                ours = logits[:, : ref.shape[1]].float()
+                stats["max_abs_err"] = max(stats["max_abs_err"], float((ours - ref).abs().max()))
+                stats["max_logit"] = max(stats["max_logit"], float(ref.abs().max()))
+                stats["argmax_agree"] += int((ours.argmax(-1) == ref.argmax(-1)).sum())
+                stats["argmax_total"] += ref.shape[0]
+            return logits
+
+        def get_top_tokens(hidden_states, *args, **kwargs):
+            tokens = dense_top(hidden_states, *args, **kwargs)
+            recorder.record(hidden_states)
+            if stats["verify_left"] > 0:
+                stats["verify_left"] -= 1
+                stats["argmax_agree"] += int(
+                    (tokens.view(-1) == reference(hidden_states).argmax(-1)).sum()
                 )
-                < state["keep_fraction"]
+                stats["argmax_total"] += hidden_states.shape[0]
+            return tokens
+
+        model.compute_logits, model.get_top_tokens = compute_logits, get_top_tokens
+        return {
+            "lm_head": tuple(model.lm_head.weight.shape),
+            "dtype": str(model.lm_head.weight.dtype),
+        }
+
+    def hlm_flush(self, path):
+        return self._hlm_recorder.flush(path)
+
+    def hlm_stats(self):
+        return {key: value for key, value in self._hlm_stats.items() if key != "verify_left"}
+
+
+def prepare_output_dir(output_dir, manifest, shard_index, overwrite):
+    """Bind ``output_dir`` to one shard layout and clear this shard's earlier recordings.
+
+    Training reads every ``hidden_*.safetensors`` in the directory, so recordings
+    from a run with another shard count, seed or prompt set would silently mix in
+    (and could put the same prompts on both sides of the validation split). Such a
+    directory is refused outright; ``overwrite`` only replaces this shard's files
+    from a run with the same layout, leaving the other shards' files alone.
+    """
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = output_dir / MANIFEST
+    if manifest_path.exists():
+        existing = json.loads(manifest_path.read_text())
+        if existing != manifest:
+            raise FileExistsError(
+                f"{output_dir} holds recordings from another run layout ({existing}); "
+                "use a fresh --output-dir"
             )
-            hidden_states = hidden_states[keep]
-        state["gpu_rows"].append(hidden_states.detach().to(torch.bfloat16))
-        state["gpu_count"] += hidden_states.shape[0]
-        if state["gpu_count"] >= _SPILL_ROWS:
-            _spill(state)
-
-    def reference(hidden_states):
-        weight = model.lm_head.weight
-        return hidden_states.float() @ weight.float().T
-
-    def compute_logits(hidden_states, *args, **kwargs):
-        logits = dense_logits(hidden_states, *args, **kwargs)
-        record(hidden_states)
-        if state["verify_left"] > 0 and logits is not None:
-            state["verify_left"] -= 1
-            ref = reference(hidden_states)
-            ours = logits[:, : ref.shape[1]].float()
-            state["max_abs_err"] = max(state["max_abs_err"], float((ours - ref).abs().max()))
-            state["max_logit"] = max(state["max_logit"], float(ref.abs().max()))
-            state["argmax_agree"] += int((ours.argmax(-1) == ref.argmax(-1)).sum())
-            state["argmax_total"] += ref.shape[0]
-        return logits
-
-    def get_top_tokens(hidden_states, *args, **kwargs):
-        tokens = dense_top(hidden_states, *args, **kwargs)
-        record(hidden_states)
-        if state["verify_left"] > 0:
-            state["verify_left"] -= 1
-            state["argmax_agree"] += int(
-                (tokens.view(-1) == reference(hidden_states).argmax(-1)).sum()
-            )
-            state["argmax_total"] += hidden_states.shape[0]
-        return tokens
-
-    model.compute_logits, model.get_top_tokens = compute_logits, get_top_tokens
-    return {"lm_head": tuple(model.lm_head.weight.shape), "dtype": str(model.lm_head.weight.dtype)}
-
-
-def _spill(state):
-    """Move the GPU-resident rows to host memory, bounding GPU use within a batch."""
-    import torch
-
-    if state["gpu_rows"]:
-        state["rows"].append(torch.cat(state["gpu_rows"]).cpu())
-        state["gpu_rows"].clear()
-        state["gpu_count"] = 0
-
-
-def _flush(worker, path):
-    """Write recorded rows to ``path`` and return how many there were."""
-    import torch
-    from safetensors.torch import save_file
-
-    state = getattr(_draft_model(worker), _STATE)
-    _spill(state)
-    if not state["rows"]:
-        return 0
-    rows = torch.cat(state["rows"]).contiguous()
-    state["rows"].clear()
-    save_file({"hidden_states": rows}, path)
-    return rows.shape[0]
-
-
-def _stats(worker):
-    state = getattr(_draft_model(worker), _STATE)
-    return {key: state[key] for key in ("max_abs_err", "max_logit", "argmax_agree", "argmax_total")}
+    elif any(output_dir.glob("hidden_*.safetensors")):
+        raise FileExistsError(
+            f"{output_dir} holds recordings without a {MANIFEST}; use a fresh --output-dir"
+        )
+    else:
+        # Shards start together; each writes the same content, atomically.
+        staged = output_dir / f".{MANIFEST}.{shard_index}.tmp"
+        staged.write_text(json.dumps(manifest, indent=2) + "\n")
+        os.replace(staged, manifest_path)
+    stale = sorted(output_dir.glob(f"hidden_s{shard_index:03d}_b*.safetensors"))
+    if stale and not overwrite:
+        raise FileExistsError(
+            f"{len(stale)} recordings for shard {shard_index} already in {output_dir}; "
+            "pass --overwrite to replace them"
+        )
+    for path in stale:
+        path.unlink()
 
 
 def _chat_turns(record):
@@ -226,7 +275,12 @@ def main():
         default=1.0,
         help="Record each row with this probability, to spread a row budget over more prompts.",
     )
-    parser.add_argument("--max-rows", type=int, default=None, help="Stop after this many rows.")
+    parser.add_argument(
+        "--max-rows",
+        type=int,
+        default=None,
+        help="Record at most this many rows for this shard; rows past the cap are never staged.",
+    )
     parser.add_argument("--verify-calls", type=int, default=64)
     parser.add_argument("--num-shards", type=int, default=1)
     parser.add_argument("--shard-index", type=int, default=0)
@@ -255,17 +309,14 @@ def main():
     random.Random(args.seed).shuffle(prompts)
     prompts = prompts[args.shard_index :: args.num_shards]
     output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    # Training reads every hidden_*.safetensors in the directory, so leftovers from
-    # an earlier run of this shard would silently mix in. Other shards' files stay.
-    stale = sorted(output_dir.glob(f"hidden_s{args.shard_index:03d}_b*.safetensors"))
-    if stale and not args.overwrite:
-        raise FileExistsError(
-            f"{len(stale)} recordings for shard {args.shard_index} already in {output_dir}; "
-            "pass --overwrite to replace them"
-        )
-    for path in stale:
-        path.unlink()
+    prepare_output_dir(
+        output_dir,
+        {"num_shards": args.num_shards, "seed": args.seed, "prompts": args.prompts},
+        args.shard_index,
+        args.overwrite,
+    )
+
+    from vllm import LLM, SamplingParams
 
     llm = LLM(
         model=args.model,
@@ -276,6 +327,8 @@ def main():
         enforce_eager=True,
         speculative_config={"method": "mtp", "num_speculative_tokens": args.num_speculative_tokens},
         seed=args.seed,
+        # Imported by name in the engine process; this script's directory is on sys.path.
+        worker_extension_cls=f"{Path(__file__).stem}.HLMDumpWorker",
         **engine_args,
     )
     # vLLM rejects a whole generate call if any prompt cannot fit with room for the
@@ -291,7 +344,8 @@ def main():
     print(f"kept {len(kept)}/{len(prompts)} prompts within {budget} input tokens")
     prompts = kept
     info = llm.collective_rpc(
-        _install, args=(args.keep_fraction, args.verify_calls, args.seed + args.shard_index)
+        "hlm_install",
+        args=(args.keep_fraction, args.verify_calls, args.seed + args.shard_index, args.max_rows),
     )
     print(f"hooked draft head: {info}")
     sampling = SamplingParams(temperature=args.temperature, max_tokens=args.max_tokens)
@@ -300,14 +354,14 @@ def main():
     for batch_index, start in enumerate(range(0, len(prompts), args.batch_size)):
         llm.chat(prompts[start : start + args.batch_size], sampling, use_tqdm=False)
         path = output_dir / f"hidden_s{args.shard_index:03d}_b{batch_index:05d}.safetensors"
-        total += llm.collective_rpc(_flush, args=(str(path),))[0]
+        total += llm.collective_rpc("hlm_flush", args=(str(path),))[0]
         print(
             f"batch {batch_index}: {start + args.batch_size}/{len(prompts)} prompts, {total} rows"
         )
         if args.max_rows is not None and total >= args.max_rows:
             break
 
-    stats = llm.collective_rpc(_stats)[0]
+    stats = llm.collective_rpc("hlm_stats")[0]
     stats.update(rows=total, args=vars(args))
     if stats["argmax_total"]:
         stats["argmax_agreement"] = stats["argmax_agree"] / stats["argmax_total"]

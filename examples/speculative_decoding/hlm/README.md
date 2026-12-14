@@ -60,9 +60,15 @@ Two points matter here:
   checks that equality on its first scoring calls and reports
   `max_abs_err` and `argmax_agreement` in `stats_*.json`.
 
-Each row is `hidden_size` bf16 values (5.4 KB for Lightning). Use `--max-rows` and
-`--keep-fraction` to fit a storage budget while spreading rows over many
-prompts, and `--num-shards`/`--shard-index` to run several jobs in parallel.
+Each row is `hidden_size` bf16 values (5.4 KB for Lightning). Use `--max-rows`
+(a per-shard cap, enforced while recording) and `--keep-fraction` to fit a
+storage budget while spreading rows over many prompts, and
+`--num-shards`/`--shard-index` to run several jobs in parallel.
+
+Training reads every `hidden_*.safetensors` in the data directory, so the first
+shard to start writes `dump_manifest.json` (shard count, seed, prompt sources)
+and a run with a different layout refuses the directory. Rerunning one shard of
+the same layout needs `--overwrite`, which replaces only that shard's files.
 
 The prompts decide which tokens the router learns to keep, so cover every
 language and domain you serve. `--prompts` takes several files or globs, each
@@ -113,17 +119,28 @@ The draft checkpoint holds the MTP layers, `masked_embedding.centroids.weight`,
 `masked_embedding.token_ordering`, and a `config.json` that sets
 `use_ordered_embeddings`, `num_centroids` and `centroid_intermediate_top_k`.
 Change top-K by editing `centroid_intermediate_top_k`; no retraining is needed.
+Export into a new directory (or one holding only an earlier single-file export):
+it refuses the source checkpoint and any directory with an index or other shards.
+
+A vLLM build without the hierarchical head serves the dense head without an
+error. Before measuring the draft, confirm the router is served and scoring:
+
+```bash
+python check_hlm_serving.py --model $MODEL --draft draft-hlm/ \
+    --engine-args ../../../tools/launcher/examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/engine_args.json
+```
 
 ## Running the pipeline with the ModelOpt launcher
 
 The scripts above run anywhere. To run the whole pipeline on a Slurm cluster or a
-local Docker host, the [ModelOpt launcher](../../../tools/launcher) adds three
+local Docker host, the [ModelOpt launcher](../../../tools/launcher) adds four
 files:
 
 | File | What it does |
 |---|---|
 | [`tools/launcher/common/specdec/hlm_dump.sh`](../../../tools/launcher/common/specdec/hlm_dump.sh) | Step 2 on one node: runs `dump_draft_hidden_states_vllm.py` once per GPU, each on its own prompt shard, and fails early if the vLLM image cannot serve the hierarchical head |
 | [`tools/launcher/common/specdec/hlm_train.sh`](../../../tools/launcher/common/specdec/hlm_train.sh) | Steps 1, 3 and 4 on one GPU: `cluster_lm_head.py`, `train_router.py`, then `export_draft.py` |
+| [`tools/launcher/common/specdec/hlm_bench.sh`](../../../tools/launcher/common/specdec/hlm_bench.sh) | Acceptance length of the hierarchical draft: runs `check_hlm_serving.py`, then the `specdec_bench` benchmark |
 | [`tools/launcher/examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/hf_hlm_router.yaml`](../../../tools/launcher/examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/hf_hlm_router.yaml) | The four-task pipeline for Lightning: dump, train, then acceptance length with the dense and the hierarchical head |
 
 ```bash

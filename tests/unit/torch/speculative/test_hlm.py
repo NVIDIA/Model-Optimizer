@@ -174,3 +174,100 @@ def test_validate_rejects_non_permutation(tmp_path):
     save_file(tensors, out / "model.safetensors")
     with pytest.raises(ValueError, match="permutation"):
         validate_hlm_draft(out)
+
+
+def _router(token_to_cluster=None):
+    if token_to_cluster is None:
+        token_to_cluster = torch.arange(VOCAB) % CLUSTERS
+    return HierarchicalRouter(
+        token_ordering_from_token_to_cluster(token_to_cluster), CLUSTERS, HIDDEN
+    )
+
+
+def test_load_state_dict_rebuilds_cluster_lookup():
+    source = _router(torch.randperm(VOCAB, generator=torch.Generator().manual_seed(1)) % CLUSTERS)
+    target = _router()
+    target.load_state_dict(source.state_dict())
+    assert torch.equal(target.token_to_cluster, source.token_to_cluster)
+    hidden, weight = torch.randn(16, HIDDEN), torch.randn(VOCAB, HIDDEN)
+    loss_source, metrics_source = hierarchical_distillation_loss(
+        source, hidden, weight, top_ks=(2,)
+    )
+    loss_target, metrics_target = hierarchical_distillation_loss(
+        target, hidden, weight, top_ks=(2,)
+    )
+    torch.testing.assert_close(loss_target, loss_source)
+    torch.testing.assert_close(metrics_target["mass@2"], metrics_source["mass@2"])
+
+
+def test_export_rejects_shard_outside_checkpoint(tmp_path):
+    _fake_target(tmp_path / "target")
+    save_file({"mtp.layers.0.w": torch.zeros(2, 2)}, tmp_path / "outside.safetensors")
+    index = tmp_path / "target" / "model.safetensors.index.json"
+    content = json.loads(index.read_text())
+    content["weight_map"]["mtp.layers.0.w"] = "../outside.safetensors"
+    index.write_text(json.dumps(content))
+    with pytest.raises(ValueError, match="outside the checkpoint"):
+        export_hlm_draft(_router(), tmp_path / "target", tmp_path / "draft", top_k=2)
+    assert not (tmp_path / "draft").exists()
+
+
+def test_export_rejects_link_outside_checkpoint(tmp_path):
+    _fake_target(tmp_path / "target")
+    shard = tmp_path / "target" / "model-00001-of-00002.safetensors"
+    shard.rename(tmp_path / "elsewhere.safetensors")
+    shard.symlink_to(tmp_path / "elsewhere.safetensors")
+    with pytest.raises(ValueError, match="outside the checkpoint"):
+        export_hlm_draft(_router(), tmp_path / "target", tmp_path / "draft", top_k=2)
+
+
+def test_export_follows_hub_snapshot_links(tmp_path):
+    # A hub snapshot links every file into the repository's blobs/ directory.
+    repo = tmp_path / "models--org--target"
+    _fake_target(tmp_path / "staging")
+    (repo / "blobs").mkdir(parents=True)
+    snapshot = repo / "snapshots" / "abc123"
+    snapshot.mkdir(parents=True)
+    for path in (tmp_path / "staging").iterdir():
+        blob = repo / "blobs" / path.name
+        path.rename(blob)
+        (snapshot / path.name).symlink_to(f"../../blobs/{path.name}")
+    out = export_hlm_draft(
+        _router(), snapshot, tmp_path / "draft", top_k=2, weight_prefixes=("mtp.",)
+    )
+    assert "mtp.layers.0.w" in load_file(out / "model.safetensors")
+
+
+def test_export_validates_before_writing(tmp_path):
+    _fake_target(tmp_path / "target")
+    out = export_hlm_draft(_router(), tmp_path / "target", tmp_path / "draft", top_k=2)
+    before = {path.name: path.read_bytes() for path in out.iterdir()}
+    bad = _router()
+    with torch.no_grad():
+        bad.centroids.weight[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        export_hlm_draft(bad, tmp_path / "target", out, top_k=2)
+    assert {path.name: path.read_bytes() for path in out.iterdir()} == before
+
+
+@pytest.mark.parametrize("layout", ["source", "sharded"])
+def test_export_refuses_destination(tmp_path, layout):
+    _fake_target(tmp_path / "target")
+    if layout == "source":
+        destination = tmp_path / "target"
+    else:
+        destination = tmp_path / "draft"
+        destination.mkdir()
+        (destination / "model.safetensors.index.json").write_text("{}")
+    before = {path.name: path.read_bytes() for path in destination.iterdir()}
+    with pytest.raises(ValueError, match=r"differ|other weight files"):
+        export_hlm_draft(_router(), tmp_path / "target", destination, top_k=2)
+    assert {path.name: path.read_bytes() for path in destination.iterdir()} == before
+
+
+def test_reexport_replaces_single_file_draft(tmp_path):
+    _fake_target(tmp_path / "target")
+    export_hlm_draft(_router(), tmp_path / "target", tmp_path / "draft", top_k=2)
+    out = export_hlm_draft(_router(), tmp_path / "target", tmp_path / "draft", top_k=4)
+    assert validate_hlm_draft(out)["centroid_intermediate_top_k"] == 4
+    assert sorted(path.name for path in out.iterdir()) == ["config.json", "model.safetensors"]

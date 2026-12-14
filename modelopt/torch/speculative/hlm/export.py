@@ -24,12 +24,18 @@ uses the head it already has.
 """
 
 import json
+import os
 from collections.abc import Sequence
 from pathlib import Path
 
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
+
+from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
+    indexed_weight_map,
+    resolve_checkpoint_file,
+)
 
 from .clustering import validate_token_ordering
 from .router import HierarchicalRouter
@@ -40,20 +46,72 @@ ROUTER_PREFIX = "masked_embedding."
 _CONFIG_KEYS = ("use_ordered_embeddings", "num_centroids", "centroid_intermediate_top_k")
 
 
-def _weight_files(source_dir: Path) -> dict[str, Path]:
-    """Map each tensor name in a safetensors checkpoint to the file holding it."""
-    index = source_dir / "model.safetensors.index.json"
-    if index.exists():
-        weight_map = json.loads(index.read_text())["weight_map"]
-        return {name: source_dir / file for name, file in weight_map.items()}
-    files = sorted(source_dir.glob("*.safetensors"))
-    if not files:
-        raise FileNotFoundError(f"no safetensors weights under {source_dir}")
-    names = {}
-    for file in files:
-        with safe_open(file, framework="pt") as handle:
-            names.update(dict.fromkeys(handle.keys(), file))
-    return names
+def _weight_files(checkpoint_dir: Path) -> dict[str, Path]:
+    """Map each tensor name in a safetensors checkpoint to the file holding it.
+
+    The index (or the single ``model.safetensors``) names the files, and each is
+    resolved inside the checkpoint: an index entry or link that points elsewhere on
+    the host is rejected, while the links of a Hugging Face cache snapshot resolve.
+    """
+    weight_map = indexed_weight_map(checkpoint_dir)
+    if not weight_map:
+        raise FileNotFoundError(f"no model.safetensors or index under {checkpoint_dir}")
+    resolved = {
+        file: resolve_checkpoint_file(checkpoint_dir, file, max_bytes=None)
+        for file in set(weight_map.values())
+    }
+    return {name: resolved[file] for name, file in weight_map.items()}
+
+
+def _read_config(checkpoint_dir: Path) -> dict:
+    return json.loads(resolve_checkpoint_file(checkpoint_dir, "config.json").read_text())
+
+
+def _validate_router_payload(
+    config: dict, centroids: torch.Tensor, token_ordering: torch.Tensor, where: object
+) -> dict[str, int]:
+    """The checks vLLM applies to the router config and tensors when loading a draft."""
+    missing = [key for key in _CONFIG_KEYS if key not in config]
+    if missing or config["use_ordered_embeddings"] is not True:
+        raise ValueError(f"{where} config does not enable the router: missing {missing}")
+    num_clusters = config["num_centroids"]
+    top_k = config["centroid_intermediate_top_k"]
+    vocab_size, hidden_size = config["vocab_size"], config["hidden_size"]
+    if not 1 <= top_k <= num_clusters:
+        raise ValueError(f"centroid_intermediate_top_k={top_k} outside [1, {num_clusters}]")
+    if tuple(centroids.shape) != (num_clusters, hidden_size):
+        raise ValueError(
+            f"centroids shape {tuple(centroids.shape)} != ({num_clusters}, {hidden_size})"
+        )
+    if not centroids.is_floating_point() or not torch.isfinite(centroids).all():
+        raise ValueError("centroids must be finite floating-point values")
+    if token_ordering.numel() != vocab_size:
+        raise ValueError(
+            f"token_ordering has {token_ordering.numel()} ids, vocab_size={vocab_size}"
+        )
+    validate_token_ordering(token_ordering, num_clusters)
+    return {"num_centroids": num_clusters, "centroid_intermediate_top_k": top_k}
+
+
+def _check_destination(source_dir: Path, output_dir: Path) -> None:
+    """Refuse a destination the single-file export would leave inconsistent."""
+    if output_dir.exists() and output_dir.resolve() == source_dir.resolve():
+        raise ValueError(f"output_dir must differ from source_dir ({source_dir})")
+    if not output_dir.exists():
+        return
+    # vLLM reads an index in preference to model.safetensors, so a stale index or
+    # extra shard would be served in place of the export.
+    others = [
+        path.name
+        for pattern in ("*.safetensors", "*.safetensors.index.json")
+        for path in output_dir.glob(pattern)
+        if path.name != "model.safetensors"
+    ]
+    if others:
+        raise ValueError(
+            f"{output_dir} already holds other weight files ({', '.join(sorted(others))}); "
+            "export into an empty directory"
+        )
 
 
 def export_hlm_draft(
@@ -86,7 +144,8 @@ def export_hlm_draft(
     source_dir, output_dir = Path(source_dir), Path(output_dir)
     if not 1 <= top_k <= router.num_clusters:
         raise ValueError(f"top_k must be in [1, {router.num_clusters}], got {top_k}")
-    config = json.loads((source_dir / "config.json").read_text())
+    _check_destination(source_dir, output_dir)
+    config = _read_config(source_dir)
     if config.get("vocab_size") != router.vocab_size:
         raise ValueError(
             f"router covers {router.vocab_size} tokens but {source_dir} has "
@@ -103,25 +162,37 @@ def export_hlm_draft(
     if not selected:
         raise ValueError(f"no tensors in {source_dir} match prefixes {weight_prefixes}")
 
+    centroids = router.centroids.weight.detach().to(device="cpu", dtype=centroid_dtype)
+    token_ordering = router.token_ordering.detach().cpu()
+    config.update(
+        use_ordered_embeddings=True,
+        num_centroids=router.num_clusters,
+        centroid_intermediate_top_k=top_k,
+    )
+    # Validate before writing anything, so a bad router leaves the destination as it was.
+    _validate_router_payload(config, centroids, token_ordering, "exported")
+
     tensors: dict[str, torch.Tensor] = {}
     for file in sorted({files[name] for name in selected}):
         with safe_open(file, framework="pt") as handle:
             tensors.update(
                 (name, handle.get_tensor(name)) for name in selected if files[name] == file
             )
-    tensors[ROUTER_PREFIX + "centroids.weight"] = (
-        router.centroids.weight.detach().to(device="cpu", dtype=centroid_dtype).contiguous()
-    )
-    tensors[ROUTER_PREFIX + "token_ordering"] = router.token_ordering.detach().cpu().contiguous()
+    tensors[ROUTER_PREFIX + "centroids.weight"] = centroids.contiguous()
+    tensors[ROUTER_PREFIX + "token_ordering"] = token_ordering.contiguous()
 
-    config.update(
-        use_ordered_embeddings=True,
-        num_centroids=router.num_clusters,
-        centroid_intermediate_top_k=top_k,
-    )
     output_dir.mkdir(parents=True, exist_ok=True)
-    save_file(tensors, output_dir / "model.safetensors", metadata={"format": "pt"})
-    (output_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+    # Stage both files, then swap them in, so a failed write leaves no half export.
+    staged_weights = output_dir / ".model.safetensors.tmp"
+    staged_config = output_dir / ".config.json.tmp"
+    try:
+        save_file(tensors, staged_weights, metadata={"format": "pt"})
+        staged_config.write_text(json.dumps(config, indent=2) + "\n")
+        os.replace(staged_weights, output_dir / "model.safetensors")
+        os.replace(staged_config, output_dir / "config.json")
+    finally:
+        staged_weights.unlink(missing_ok=True)
+        staged_config.unlink(missing_ok=True)
     validate_hlm_draft(output_dir)
     return output_dir
 
@@ -133,34 +204,15 @@ def validate_hlm_draft(draft_dir: str | Path) -> dict[str, int]:
     Returns the router configuration.
     """
     draft_dir = Path(draft_dir)
-    config = json.loads((draft_dir / "config.json").read_text())
-    missing = [key for key in _CONFIG_KEYS if key not in config]
-    if missing or config["use_ordered_embeddings"] is not True:
-        raise ValueError(f"{draft_dir}/config.json does not enable the router: missing {missing}")
-    num_clusters = config["num_centroids"]
-    top_k = config["centroid_intermediate_top_k"]
-    vocab_size, hidden_size = config["vocab_size"], config["hidden_size"]
-    if not 1 <= top_k <= num_clusters:
-        raise ValueError(f"centroid_intermediate_top_k={top_k} outside [1, {num_clusters}]")
-
+    config = _read_config(draft_dir)
     files = _weight_files(draft_dir)
+    tensors = {}
     for suffix in ("centroids.weight", "token_ordering"):
-        if ROUTER_PREFIX + suffix not in files:
-            raise ValueError(f"{draft_dir} is missing {ROUTER_PREFIX + suffix}")
-    with safe_open(files[ROUTER_PREFIX + "centroids.weight"], framework="pt") as handle:
-        centroids = handle.get_tensor(ROUTER_PREFIX + "centroids.weight")
-    with safe_open(files[ROUTER_PREFIX + "token_ordering"], framework="pt") as handle:
-        token_ordering = handle.get_tensor(ROUTER_PREFIX + "token_ordering")
-
-    if tuple(centroids.shape) != (num_clusters, hidden_size):
-        raise ValueError(
-            f"centroids shape {tuple(centroids.shape)} != ({num_clusters}, {hidden_size})"
-        )
-    if not centroids.is_floating_point() or not torch.isfinite(centroids).all():
-        raise ValueError("centroids must be finite floating-point values")
-    if token_ordering.numel() != vocab_size:
-        raise ValueError(
-            f"token_ordering has {token_ordering.numel()} ids, vocab_size={vocab_size}"
-        )
-    validate_token_ordering(token_ordering, num_clusters)
-    return {"num_centroids": num_clusters, "centroid_intermediate_top_k": top_k}
+        name = ROUTER_PREFIX + suffix
+        if name not in files:
+            raise ValueError(f"{draft_dir} is missing {name}")
+        with safe_open(files[name], framework="pt") as handle:
+            tensors[suffix] = handle.get_tensor(name)
+    return _validate_router_payload(
+        config, tensors["centroids.weight"], tensors["token_ordering"], draft_dir
+    )

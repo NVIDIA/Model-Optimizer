@@ -10,7 +10,8 @@
 #   task_2: Acceptance length with the dense MTP head (baseline)
 #   task_3: Acceptance length with the hierarchical head
 #
-# task_2 and task_3 differ only in --draft_model_dir. NemotronH serves the
+# task_2 and task_3 differ only in --draft_model_dir; task_3 first fails unless
+# vLLM loads the draft's router and scores proposals with it. NemotronH serves the
 # hierarchical head at TP=1 only, so both use TP=1.
 #
 # Every vLLM step uses the model card's Mamba settings (engine_args.json). Without
@@ -109,9 +110,9 @@ pipeline:
       container: vllm/vllm-openai:nightly
 
   # Step 4: Same benchmark with the hierarchical draft. Needs a vLLM build that
-  # includes vllm-project/vllm#67300.
+  # includes vllm-project/vllm#67300; hlm_bench.sh checks that it serves the router.
   task_3:
-    script: common/specdec_bench/run.sh
+    script: common/specdec/hlm_bench.sh
     args:
       - --engine VLLM
       - --speculative_algorithm MTP
