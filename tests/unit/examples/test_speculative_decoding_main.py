@@ -131,6 +131,34 @@ def test_solospec_recipe_allows_ordered_workers(main_mod, tmp_path):
     main_mod.SoloSpecTrainer.check_args(args)
 
 
+def test_solospec_dry_run_protects_trained_adapter(main_mod, tmp_path, monkeypatch):
+    weights = tmp_path / "adapter_model.safetensors"
+    weights.write_bytes(b"trained weights")
+    (tmp_path / "solospec_run.json").write_text("{}")
+    monkeypatch.setattr(
+        main_mod,
+        "load_vlm_or_llm",
+        lambda *a, **kw: pytest.fail("Dry-run output must be validated before loading the base"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "main.py",
+            "--config",
+            "models/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/speculative_decoding/solospec",
+            "--dry_run",
+            f"training.output_dir={tmp_path}",
+            "training.use_cpu=true",
+            "training.tf32=false",
+            "training.report_to=[]",
+        ],
+    )
+    with pytest.raises(ValueError, match="output directory without a training run"):
+        main_mod.train()
+    assert weights.read_bytes() == b"trained weights"
+
+
 @pytest.fixture
 def native_setup(main_mod, tmp_path, monkeypatch):
     monkeypatch.setitem(adapter_registry._ADAPTERS, TinyMTPAdapter.name, TinyMTPAdapter)

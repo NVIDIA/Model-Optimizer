@@ -70,6 +70,7 @@ from modelopt.torch.speculative.plugins.hf_dflash import HFDFlashModel
 from modelopt.torch.speculative.plugins.hf_domino import DominoLambdaCallback
 from modelopt.torch.speculative.plugins.hf_external import SPARSE_CAPABLE_LOSSES
 from modelopt.torch.speculative.plugins.hf_solospec_trainer import (
+    RUN_IDENTITY_NAME,
     SoloSpecTrainer,
     make_solospec_data_module,
 )
@@ -467,6 +468,13 @@ def train():
     last_checkpoint = get_last_complete_checkpoint(training_args.output_dir)
     if last_checkpoint:
         print_rank_0(f"Last checkpoint detected: {last_checkpoint}")
+
+    if (
+        dry_run
+        and isinstance(recipe, ModelOptSoloSpecRecipe)
+        and (last_checkpoint or (Path(training_args.output_dir) / RUN_IDENTITY_NAME).exists())
+    ):
+        raise ValueError("SoloSpec --dry_run requires an output directory without a training run.")
 
     checkpoint = training_args.resume_from_checkpoint or last_checkpoint
 

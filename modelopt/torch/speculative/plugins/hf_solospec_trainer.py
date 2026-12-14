@@ -364,10 +364,17 @@ def _check_setup(args: TrainingArguments) -> None:
             "split_batches would split across processes and dispatch_batches concatenate: set "
             "training.accelerator_config.split_batches and dispatch_batches false."
         )
-    if args.optim in ("lomo", "adalomo"):
+    if args.optim in (
+        "lomo",
+        "adalomo",
+        "galore_adamw_layerwise",
+        "galore_adamw_8bit_layerwise",
+        "galore_adafactor_layerwise",
+        "apollo_adamw_layerwise",
+    ):
         raise ValueError(
             "SoloSpec divides an update's summed gradient by its units after the last backward, "
-            "but LOMO and AdaLomo update the weights inside backward: set training.optim to "
+            f"but {args.optim} updates the weights inside backward: set training.optim to "
             "another optimizer, such as adamw_torch."
         )
     if args.save_only_model:

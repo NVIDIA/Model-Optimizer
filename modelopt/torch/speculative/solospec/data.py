@@ -27,6 +27,7 @@ anchor position is equally likely to start a window (except in records with fewe
 import glob
 import hashlib
 import os
+from functools import cached_property
 
 import numpy as np
 import pyarrow.compute as pc
@@ -197,11 +198,21 @@ class SoloSpecDataset(torch.utils.data.Dataset):
         end = min(len(ids), int(anchors[-1]) + self.reach)
         return {"input_ids": torch.tensor(ids[:end]), "anchors": torch.as_tensor(anchors)}
 
-    def identity(self) -> dict:
-        """The corpus size, record lengths and draw settings, which a resumed run must share."""
-        digest = hashlib.sha1(usedforsecurity=False)
+    @cached_property
+    def _tokens_sha256(self) -> str:
+        """Fingerprint ordered sequences once, excluding source paths and Arrow chunking."""
+        digest = hashlib.sha256()
         for column in ("prompt_ids", "completion_ids"):
-            digest.update(_list_lengths(self.records, column).tobytes())
+            # Include lengths to distinguish different record boundaries in the flattened ids.
+            digest.update(_list_lengths(self.records, column).astype("<i8", copy=False))
+            batches = self.records.select_columns([column]).with_format("arrow")
+            for batch in batches.iter(batch_size=1024):
+                ids = pc.list_flatten(batch[column]).to_numpy(zero_copy_only=False)
+                digest.update(ids.astype("<i8", copy=False))
+        return digest.hexdigest()
+
+    def identity(self) -> dict:
+        """The corpus tokens and draw settings, which a resumed run must share."""
         return {
             "records": len(self),
             "seed": self.seed,
@@ -209,7 +220,7 @@ class SoloSpecDataset(torch.utils.data.Dataset):
             "min_remaining": self.min_remaining,
             "reach": self.reach,
             "max_completion_tokens": self.max_completion_tokens,
-            "lengths_sha1": digest.hexdigest(),
+            "tokens_sha256": self._tokens_sha256,
         }
 
 
