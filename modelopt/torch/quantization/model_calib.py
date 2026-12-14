@@ -65,6 +65,7 @@ from .nn import (
     StaticBlockScaleQuantizer,
     TensorQuantizer,
 )
+from .nn.modules.tensor_quantizer import _collective_device
 from .utils import (
     SHARED_PATTERNS,
     ModuleNames,
@@ -254,6 +255,34 @@ def _sync_fused_projection_global_amax(model: nn.Module) -> None:
             shared = torch.stack([q.global_amax.float().reshape(()) for q in quantizers]).max()
             for quantizer in quantizers:
                 quantizer.global_amax = shared
+
+
+def _sync_static_nvfp4_global_amax_across_tp(model: nn.Module) -> None:
+    """Give each tensor-parallel static NVFP4 weight its whole weight's global amax (MAX over TP).
+
+    Promotion derives it from the rank's own shard. MSE searches the block scales against it, and a
+    checkpoint keeps one rank's copy of it, so every shard must hold the same value.
+    """
+    for module in model.modules():
+        parallel_state = getattr(module, "_parallel_state", None)
+        if parallel_state is None or not (
+            getattr(module, "_is_column_parallel", False)
+            or getattr(module, "_is_row_parallel", False)
+        ):
+            continue
+        tp_group = parallel_state.tensor_parallel_group
+        if tp_group is None or not tp_group.is_initialized() or tp_group.world_size() <= 1:
+            continue
+        weight_quantizer = getattr(module, "weight_quantizer", None)
+        if weight_quantizer is None:
+            continue
+        # The structure and config decide which leaves sync, so every TP rank issues the same all_reduces.
+        for leaf in _iter_leaf_quantizers(weight_quantizer):
+            if not (leaf.is_enabled and leaf.is_nvfp4_static):
+                continue
+            global_amax = leaf.global_amax.float().to(_collective_device(tp_group.group))
+            dist.all_reduce(global_amax, op=dist.ReduceOp.MAX, group=tp_group.group)
+            leaf.global_amax = global_amax
 
 
 def _finalize_with_shared_state(model: nn.Module, weight_patterns: list[str]) -> None:
@@ -580,14 +609,6 @@ def max_calibrate(
         if hasattr(module, "layer_sync_moe_local_experts_amax"):
             module.layer_sync_moe_local_experts_amax(sync_weight_amax=sync_expert_weight_amax)
 
-    # Fail fast on NVFP4 static-block with TP>1 (sharded_state_dict treats _amax as replicated).
-    try:
-        from .plugins.megatron import _check_nvfp4_static_tp_supported
-    except ImportError:
-        pass
-    else:
-        _check_nvfp4_static_tp_supported(model)
-
     if not distributed_sync:
         # Single-process: _amax is final.
         _finalize_with_shared_state(model, weight_patterns)
@@ -771,6 +792,7 @@ def max_calibrate(
 
     # _amax is now cross-rank consistent across ranks.
     _finalize_with_shared_state(model, weight_patterns)
+    _sync_static_nvfp4_global_amax_across_tp(model)
 
 
 def _is_nvfp4_dynamic_activation_quantizer(module: nn.Module) -> bool:
