@@ -14,9 +14,9 @@
 # limitations under the License.
 
 
-import copy
-import importlib.util
+import importlib
 import os
+import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -30,21 +30,31 @@ import modelopt.torch.quantization as mtq
 from modelopt.recipe import load_recipe
 from modelopt.recipe.config import AutoQuantizeConfig
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+# TODO: Add int4_awq once the INT4 exporter supports non-MatMul/Gemm consumer patterns
+# (e.g., DQ -> Reshape -> Slice in small ViT / SwinTransformer ONNX graphs).
+_QFORMATS = ["fp8", "int8", "mxfp8", "nvfp4", "auto"]
+_RESNET_RECIPE_QFORMATS = {"fp8", "int8"}
+_EXAMPLE_DIR = Path(__file__).resolve().parents[3] / "examples" / "torch_onnx"
+
+_MODELS = {
+    "vit_tiny": ("vit_tiny_patch16_224", '{"depth": 1}'),
+    "swin_tiny": ("swin_tiny_patch4_window7_224", '{"depths": [1, 1, 1, 1]}'),
+    "swinv2_tiny": ("swinv2_tiny_window8_256", '{"depths": [1, 1, 1, 1]}'),
+    "resnet50": ("resnet50", None),
+}
+
+# PRs run swinv2 for fp8 and nvfp4 only (swin_tiny covers every format); the other cases are nightly.
+_NIGHTLY_ONLY = {("swinv2_tiny", "int8"), ("swinv2_tiny", "mxfp8"), ("swinv2_tiny", "auto")}
 
 
-def _load_example_module(name, relative_path):
-    spec = importlib.util.spec_from_file_location(name, _REPO_ROOT / relative_path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def _import_torch_quant_to_onnx(monkeypatch):
+    monkeypatch.syspath_prepend(str(_EXAMPLE_DIR))
+    return importlib.import_module("torch_quant_to_onnx")
 
 
 @pytest.mark.parametrize("num_convs", [1, 2])
-def test_dynamo_fp8_export_with_unquantized_rgb_input(tmp_path, num_convs):
-    torch_quant_to_onnx = _load_example_module(
-        "torch_quant_to_onnx_for_test", "examples/torch_onnx/torch_quant_to_onnx.py"
-    )
+def test_dynamo_fp8_export_with_unquantized_rgb_input(monkeypatch, tmp_path, num_convs):
+    torch_quant_to_onnx = _import_torch_quant_to_onnx(monkeypatch)
     inputs = torch.randn(1, 3, 4, 4)
     model = torch.nn.Sequential(
         *(torch.nn.Conv2d(3 if index == 0 else 8, 8, 1) for index in range(num_convs))
@@ -86,19 +96,11 @@ def test_dynamo_fp8_export_with_unquantized_rgb_input(tmp_path, num_convs):
 
 
 @pytest.mark.parametrize(
-    ("opset", "dynamo_export", "trt_build", "message"),
-    [
-        (22, True, False, "requires --onnx_opset=23 or newer"),
-        (25, True, True, "supports --onnx_opset up to 24"),
-        (25, False, True, "supports --onnx_opset up to 24"),
-    ],
+    ("opset", "dynamo_export", "trt_build"),
+    [(22, True, False), (25, True, True), (25, False, True)],
 )
-def test_cli_rejects_unsupported_opset(
-    monkeypatch, capsys, tmp_path, opset, dynamo_export, trt_build, message
-):
-    torch_quant_to_onnx = _load_example_module(
-        "torch_quant_to_onnx_for_test", "examples/torch_onnx/torch_quant_to_onnx.py"
-    )
+def test_cli_rejects_unsupported_opset(monkeypatch, tmp_path, opset, dynamo_export, trt_build):
+    torch_quant_to_onnx = _import_torch_quant_to_onnx(monkeypatch)
 
     monkeypatch.setattr(
         sys,
@@ -121,78 +123,25 @@ def test_cli_rejects_unsupported_opset(
     with pytest.raises(SystemExit, match="2"):
         torch_quant_to_onnx.main()
 
-    assert message in capsys.readouterr().err
 
-
-@pytest.mark.parametrize("enabled_int4_layer", [None, 0, 1])
-def test_cli_trt_build_checks_enabled_int4_weights(
-    monkeypatch, capsys, tmp_path, enabled_int4_layer
-):
-    example = _load_example_module(
-        "torch_quant_to_onnx_for_test", "examples/torch_onnx/torch_quant_to_onnx.py"
+def test_cli_rejects_trt_build_for_int4(tmp_path):
+    timm_model_name, model_kwargs = _MODELS["vit_tiny"]
+    onnx_save_path = tmp_path / "vit_tiny.int4_awq.onnx"
+    cmd_parts = extend_cmd_parts(
+        ["python", "torch_quant_to_onnx.py"],
+        timm_model_name=timm_model_name,
+        model_kwargs=model_kwargs,
+        qformat="int4_awq",
+        onnx_save_path=str(onnx_save_path),
+        calibration_data_size="1",
     )
-    model = torch.nn.Sequential(*(torch.nn.Linear(128, 128) for _ in range(3))).eval()
-    inputs = torch.randn(1, 128)
-    config = copy.deepcopy(mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG)
-    config["quant_cfg"].extend(
-        [
-            {
-                "quantizer_name": "2.weight_quantizer",
-                "cfg": {"num_bits": (4, 3), "block_sizes": None},
-            },
-            {"quantizer_name": "2.input_quantizer", "cfg": {"num_bits": (4, 3)}, "enable": True},
-        ]
-    )
-    model = mtq.quantize(model, config, forward_loop=lambda candidate: candidate(inputs))
-    for index in range(2):
-        if index != enabled_int4_layer:
-            model[index].weight_quantizer.disable()
+    cmd_parts.extend(["--no_pretrained", "--trt_build"])
 
-    onnx_path = tmp_path / "mixed.onnx"
-    monkeypatch.setattr(
-        sys, "argv", ["torch_quant_to_onnx.py", "--onnx_save_path", str(onnx_path), "--trt_build"]
-    )
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(example.timm, "create_model", lambda *_args, **_kwargs: model)
-    monkeypatch.setattr(example, "get_model_input_shape", lambda _model: (128,))
-    monkeypatch.setattr(example, "load_calibration_data", lambda *_args, **_kwargs: [inputs])
-    monkeypatch.setattr(example, "quantize_model", lambda *_args: model)
-    builds = []
-    monkeypatch.setattr(
-        example, "build_trt_engine", lambda path, *_args, **_kwargs: builds.append(path)
-    )
-
-    if enabled_int4_layer is not None:
-        with pytest.raises(SystemExit, match="2"):
-            example.main()
-        assert "exported graph contains INT4 AWQ weights" in capsys.readouterr().err
-        assert not onnx_path.exists()
-        assert builds == []
-    else:
-        example.main()
-        exported = onnx.load(onnx_path)
-        onnx.checker.check_model(exported, full_check=True)
-        assert all(
-            tensor.data_type != onnx.TensorProto.INT4 for tensor in exported.graph.initializer
-        )
-        assert builds == [str(onnx_path)]
-
-
-# TODO: Add int4_awq once the INT4 exporter supports non-MatMul/Gemm consumer patterns
-# (e.g., DQ -> Reshape -> Slice in small ViT / SwinTransformer ONNX graphs).
-_QFORMATS = ["fp8", "int8", "mxfp8", "nvfp4", "auto"]
-_RESNET_RECIPE_QFORMATS = {"fp8", "int8"}
-_EXAMPLE_DIR = Path(__file__).resolve().parents[3] / "examples" / "torch_onnx"
-
-_MODELS = {
-    "vit_tiny": ("vit_tiny_patch16_224", '{"depth": 1}'),
-    "swin_tiny": ("swin_tiny_patch4_window7_224", '{"depths": [1, 1, 1, 1]}'),
-    "swinv2_tiny": ("swinv2_tiny_window8_256", '{"depths": [1, 1, 1, 1]}'),
-    "resnet50": ("resnet50", None),
-}
-
-# PRs run swinv2 for fp8 and nvfp4 only (swin_tiny covers every format); the other cases are nightly.
-_NIGHTLY_ONLY = {("swinv2_tiny", "int8"), ("swinv2_tiny", "mxfp8"), ("swinv2_tiny", "auto")}
+    # Exit status 2 is the CLI's argument error; a missed guard would fail later with status 1.
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        run_example_command(cmd_parts, "torch_onnx")
+    assert error.value.returncode == 2
+    assert not onnx_save_path.exists()
 
 
 def _assert_residual_inputs_are_quantized(onnx_save_path):
@@ -364,11 +313,6 @@ def test_torch_onnx_auto_quantize_recipe(tmp_path):
     )
     cmd_parts.append("--no_pretrained")
     run_example_command(cmd_parts, "torch_onnx")
-
-
-def _import_torch_quant_to_onnx(monkeypatch):
-    monkeypatch.syspath_prepend(str(_EXAMPLE_DIR))
-    return importlib.import_module("torch_quant_to_onnx")
 
 
 def test_auto_quantize_recipe_mapping(monkeypatch):

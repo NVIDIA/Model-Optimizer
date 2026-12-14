@@ -35,7 +35,11 @@ from evaluation import evaluate
 import modelopt.torch.quantization as mtq
 from modelopt.recipe import ModelOptAutoQuantizeRecipe, ModelOptPTQRecipe, load_recipe
 from modelopt.recipe.presets import QUANT_CFG_CHOICES, RecipeSupersededAction
-from modelopt.torch._deploy.utils.torch_onnx import is_int4_quantized
+from modelopt.torch._deploy.utils.torch_onnx import (
+    DEFAULT_DYNAMO_ONNX_OPSET,
+    DEFAULT_ONNX_OPSET,
+    is_int4_quantized,
+)
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.quantization.plugins.custom import CUSTOM_POST_CONVERSION_PLUGINS
 
@@ -547,13 +551,19 @@ def main():
     parser.add_argument(
         "--dynamo_export",
         action="store_true",
-        help="Use the torch.export-based ONNX exporter. Requires ONNX opset 23 or newer.",
+        help=(
+            "Use the torch.export-based ONNX exporter. Requires ONNX opset "
+            f"{DEFAULT_DYNAMO_ONNX_OPSET} or newer."
+        ),
     )
     parser.add_argument(
         "--onnx_opset",
         type=int,
         default=None,
-        help="ONNX opset version. Defaults to 20, or 23 with --dynamo_export.",
+        help=(
+            f"ONNX opset version. Defaults to {DEFAULT_ONNX_OPSET}, or "
+            f"{DEFAULT_DYNAMO_ONNX_OPSET} with --dynamo_export."
+        ),
     )
     parser.add_argument(
         "--calibration_data_size",
@@ -637,8 +647,12 @@ def main():
 
     args = parser.parse_args()
 
-    if args.dynamo_export and args.onnx_opset is not None and args.onnx_opset < 23:
-        parser.error("--dynamo_export requires --onnx_opset=23 or newer.")
+    if (
+        args.dynamo_export
+        and args.onnx_opset is not None
+        and args.onnx_opset < DEFAULT_DYNAMO_ONNX_OPSET
+    ):
+        parser.error(f"--dynamo_export requires --onnx_opset={DEFAULT_DYNAMO_ONNX_OPSET} or newer.")
     if args.trt_build and args.onnx_opset is not None and args.onnx_opset > 24:
         parser.error("--trt_build supports --onnx_opset up to 24.")
 

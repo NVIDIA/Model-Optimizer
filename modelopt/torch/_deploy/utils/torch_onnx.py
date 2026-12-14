@@ -107,7 +107,7 @@ ValueInfoType = Any
 
 # a few constants...
 DEFAULT_ONNX_OPSET = 20
-_DEFAULT_DYNAMO_ONNX_OPSET = 23
+DEFAULT_DYNAMO_ONNX_OPSET = 23
 ONNX_EXPORT_OUT_PREFIX = "out"
 
 
@@ -698,10 +698,10 @@ def get_onnx_bytes_and_metadata(
                 f"or newer, got {onnx_opset}."
             )
         if onnx_opset is None:
-            onnx_opset = _DEFAULT_DYNAMO_ONNX_OPSET if dynamo_export else DEFAULT_ONNX_OPSET
-        if dynamo_export and onnx_opset < _DEFAULT_DYNAMO_ONNX_OPSET:
+            onnx_opset = DEFAULT_DYNAMO_ONNX_OPSET if dynamo_export else DEFAULT_ONNX_OPSET
+        if dynamo_export and onnx_opset < DEFAULT_DYNAMO_ONNX_OPSET:
             raise ValueError(
-                f"Dynamo ONNX export requires opset {_DEFAULT_DYNAMO_ONNX_OPSET} or newer."
+                f"Dynamo ONNX export requires opset {DEFAULT_DYNAMO_ONNX_OPSET} or newer."
             )
         if dynamo_export and dynamic_axes:
             raise NotImplementedError("Dynamo ONNX export does not support dynamic_axes yet.")
