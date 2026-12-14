@@ -22,6 +22,7 @@ from _test_utils.torch.quantization.models import SimpleLinear
 
 import modelopt.torch.quantization as mtq
 from modelopt.onnx.export import NVFP4QuantExporter
+from modelopt.torch._deploy import compilation
 from modelopt.torch.quantization.utils import is_quantized_linear
 
 dtype_to_onnx_type_name = {
@@ -103,3 +104,20 @@ def test_simple_linear(tmp_path, dtype: str):
 
     onnx_model = NVFP4QuantExporter.process_model(onnx.load(onnx_path))
     _check_gemm_quantized(onnx_model, dtype)
+
+
+def test_compile_exports_nvfp4_without_explicit_opset(monkeypatch):
+    # An unset deployment opset must reach the helper as None: an explicit 20 is too old for NVFP4.
+    class _ExportDoneError(Exception):
+        pass
+
+    def _stop_after_export(_deployment):
+        raise _ExportDoneError
+
+    model = SimpleLinear().cuda().eval()
+    inputs = (model.get_input().cuda(),)
+    model = mtq.quantize(model, mtq.NVFP4_DEFAULT_CFG, forward_loop=lambda m: m(*inputs))
+    monkeypatch.setattr(compilation.RuntimeRegistry, "get", staticmethod(_stop_after_export))
+
+    with pytest.raises(_ExportDoneError):
+        compilation.compile(model, inputs, {"runtime": "TRT"})
