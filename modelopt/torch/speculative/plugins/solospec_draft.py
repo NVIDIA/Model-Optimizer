@@ -467,12 +467,13 @@ def replay_advance(mixers, conv, recurrent, inputs, lengths):
     ``recurrent`` and ``inputs`` are by layer index, as :class:`MixerInputRecorder` records them;
     none of them changes.
     """
+    # These groups depend only on the commit lengths and are shared by every mixer.
+    groups = [(n, (lengths == n).nonzero().squeeze(-1)) for n in lengths.unique().tolist()]
     new_conv, new_recurrent = {}, {}
     for i, rows in inputs.items():
         mixer = mixers[i]
         new_conv[i], new_recurrent[i] = torch.empty_like(conv[i]), torch.empty_like(recurrent[i])
-        for n in lengths.unique().tolist():
-            idx = (lengths == n).nonzero().squeeze(-1)
+        for n, idx in groups:
             # Indexing copies, so the replay writes no anchor state.
             layer = _seed(LinearAttentionLayer(), conv[i][idx], recurrent[i][idx])
             # The mixer finds its cache layer by its index.

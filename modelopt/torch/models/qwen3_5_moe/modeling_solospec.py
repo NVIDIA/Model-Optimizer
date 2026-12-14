@@ -89,8 +89,9 @@ def _shared_forward(router, hidden_states, k, block_len):
     pooled = (probs * votes[..., None]).sum(1)  # [W, E]
     shared = pooled.argsort(dim=-1, descending=True, stable=True)[:, :k]  # [W, k]
     index = shared[:, None].expand(-1, valid.shape[1], -1)
-    weights = probs.gather(-1, index)
-    weights = weights / weights.sum(-1, keepdim=True)
+    # An expert chosen by the voting rows can have zero full-softmax mass on the pending row.
+    selected_logits = logits.view_as(probs).gather(-1, index)
+    weights = F.softmax(selected_logits, dtype=torch.float, dim=-1)
     return logits, weights.reshape(-1, k).to(logits.dtype), index.reshape(-1, k)
 
 
