@@ -692,6 +692,9 @@ class VisionLanguageDataCollator(LanguageDataCollator):
             tokenize=True,
             return_tensors="pt",
             return_dict=True,
+            # Pad to the batch's longest row so unequal rows stack into one tensor;
+            # _pad_sequence_tensors then right-pads every row to train_len.
+            processor_kwargs={"padding": True, "padding_side": "right"},
             add_generation_prompt=self.add_generation_prompt,
             return_assistant_tokens_mask=self.answer_only_loss and not derive_masks_from_markers,
         )

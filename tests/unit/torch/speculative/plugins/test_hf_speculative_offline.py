@@ -320,9 +320,62 @@ def test_vlm_collator_pads_template_output_and_builds_unshifted_labels():
         tokenize=True,
         return_tensors="pt",
         return_dict=True,
+        processor_kwargs={"padding": True, "padding_side": "right"},
         add_generation_prompt=False,
         return_assistant_tokens_mask=True,
     )
+
+
+def test_vlm_collator_batches_unequal_length_samples(monkeypatch):
+    """A batch of unequal-length samples stacks, and each row matches its single-sample collation."""
+    tokenizer = get_tiny_tokenizer()  # left padding, so batching must force right padding
+    vision_tokens = {
+        "image_token": "<|image_pad|>",
+        "video_token": "<|video_pad|>",
+        "vision_start_token": "<|vision_start|>",
+        "vision_end_token": "<|vision_end|>",
+    }
+    tokenizer.add_special_tokens(
+        {"additional_special_tokens": [*vision_tokens.values(), "<|im_start|>", "<|im_end|>"]}
+    )
+    tokenizer._set_model_specific_special_tokens(vision_tokens)
+    processor = transformers_dataset.transformers.Qwen3VLProcessor(
+        image_processor=transformers_dataset.transformers.Qwen2VLImageProcessor(),
+        video_processor=transformers_dataset.transformers.Qwen3VLVideoProcessor(),
+        tokenizer=tokenizer,
+    )
+    monkeypatch.setattr(
+        transformers_dataset.transformers.AutoProcessor,
+        "from_pretrained",
+        lambda *_args, **_kwargs: processor,
+    )
+    collator = transformers_dataset.VisionLanguageDataCollator(
+        processor="tiny-vlm-processor",
+        chat_template=(
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n"
+            "{% for c in m.content %}{{ c.text }}{% endfor %}<|im_end|>\n{% endfor %}"
+        ),
+        train_len=128,
+        answer_only_loss=True,
+        return_labels=True,
+    )
+    samples = [
+        {"messages": [{"role": "user", "content": "Hi."}, {"role": "assistant", "content": "Yo."}]},
+        {
+            "messages": [
+                {"role": "user", "content": "Say hello to the world."},
+                {"role": "assistant", "content": "Hello world, nice to meet you."},
+            ]
+        },
+    ]
+
+    batch = collator(samples)
+
+    for row, sample in enumerate(samples):
+        single = collator([sample])
+        for key in ("input_ids", "attention_mask", "assistant_masks", "labels"):
+            assert batch[key].shape == (2, 128)
+            assert torch.equal(batch[key][row], single[key][0]), (row, key)
 
 
 def test_vlm_collator_preserves_processor_length_when_it_matches_training_length():
