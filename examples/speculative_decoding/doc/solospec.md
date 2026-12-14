@@ -161,6 +161,10 @@ before it loads the base model, so such a launch fails within seconds.
   process's `per_device_train_batch_size` sequences together. The summed gradient is divided by the
   global number of (window, pass) units. `training.ddp_broadcast_buffers` defaults to false: no
   buffer changes in training, and the NVFP4 draft-weight copies are buffers as large as the weights.
+- **Attention.** With SDPA attention, on a GPU with flash attention (sm80 or later), the draft and
+  verify passes run packed flash attention on the attention layers it takes (a BF16 or FP16 base,
+  head dims of at most 256 and a multiple of 8) and masks on the others, such as Gemma-4's global
+  layers.
 - **Schedule.** `training.max_steps` is the length of the schedule, a linear warmup over
   `training.warmup_steps` and then a cosine to 0. `training.stop_step` ends a job earlier with a
   checkpoint.
@@ -191,6 +195,7 @@ before it loads the base model, so such a launch fails within seconds.
 | `solospec_draft_moe_topk`, `solospec_draft_moe_shared_topk` | | draft-only MoE routing, while the verifier routes as the model does: each token to its top k experts (NemotronH, Gemma-4, Qwen3.5-MoE), or all rows of a block to the same k experts (Qwen3.5-MoE: those of the authors' vote, which weighs the rows' router probabilities 10, 8, 7, ... from row 1 and leaves the pending row out) |
 | `solospec_draft_weight_quant` | | `nvfp4` drafts from NVFP4 fake-quantized copies of the decoder's linear weights and the output head, as a drafter served from quantized copies reads them; converting refuses a linear layer whose input width 16 does not divide. Fused MoE experts (3-D parameters: NemotronH's, Qwen3.5-MoE's, Gemma-4's) are read as loaded, so they draft at NVFP4 only from a base whose experts hold NVFP4 values, as Gemma-4-26B-A4B's does (see [Preparing the base and the corpus](#preparing-the-base-and-the-corpus)) |
 | `solospec_serving_dt_limit` | true | NemotronH only: drop transformers' Mamba `dt >= time_step_min` clamp, which vLLM and SGLang do not apply; the NemotronH recipe keeps the clamp, as it was validated |
+| `solospec_cuda_graphs` | true | on GPU, replay the draft and verify passes from CUDA graphs, captured in the first update, when every attention layer runs packed flash attention (see **Attention** above); on Gemma-4, whose global layers take masks, the passes run eagerly and the setting costs nothing |
 
 `SoloSpecConfig` refuses a value without a meaning: a rank, pass count, window count or top-k below
 1, a block of fewer than 2 rows, an alpha or temperature not above 0, a negative weight or decay, or
@@ -212,9 +217,9 @@ whose `trainer_state.json` (written last) is whole, and skips the draws it train
 `training.ignore_data_skip` is refused. It refuses a checkpoint whose `solospec_run.json` differs
 from the recipe and names the settings; a SoloSpec config field that the checkpoint predates counts
 as unchanged at its default. The number of processes and `per_device_train_batch_size` (except with
-`solospec_pool_windows`), with `gradient_accumulation_steps` keeping the sequences per update, and
-`stop_step` may change between jobs. The logging and saving cadence comes from the checkpoint; to
-change it, train into a new output directory.
+`solospec_pool_windows`), with `gradient_accumulation_steps` keeping the sequences per update,
+`stop_step` and `solospec_cuda_graphs` may change between jobs. The logging and saving cadence
+comes from the checkpoint; to change it, train into a new output directory.
 
 The drafter in `<run dir>`, and in every checkpoint, is a LoRA adapter in PEFT's file format:
 `adapter_config.json`, PEFT's own `LoraConfig` with every field, and `adapter_model.safetensors`,
@@ -285,14 +290,17 @@ harnesses, which are not shipped. The recipes' main settings:
 | `data.max_completion_tokens` | 2048 | 4096 | 8192 | 6144 | 4096 | 8192 |
 | `training.max_steps` | 50000 | 50000 | 30000 | 30000 | 20000 | 30000 |
 | Learning rate | 1e-4, 20 warmup updates | 1e-4 | 1e-4 | 1e-4 | 1e-4 | 3e-5 |
+| Peak `mem_gib` | 71 | 90 | 92 | 239 | 191 | 153 |
 
-The validated runs trained one sequence per GB300 GPU (288 GB). As written, the five recipes other
-than NemotronH's need more than an 80 GB GPU, and NemotronH's is not validated on one. Fewer
-windows per sequence, with proportionally more sequences per update, lower peak memory, as
-Gemma-4-31B's recipe does; the other recipes are not validated that way. Launch Gemma-4-31B's
-recipe with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, the setting it was validated with
-and the authors' too. Without it, fragmentation ran a GB300 out of memory at the authors' 8192
-completion tokens; with it, 8192 still ran out on the longest records, hence the recipe's 6144.
+The validated runs trained one sequence per GB300 GPU (288 GB), with packed flash attention and CUDA
+graphs where the model takes them; the last row is the largest `mem_gib` each run logged. As
+written, the five recipes other than NemotronH's need more than an 80 GB GPU, and NemotronH's is not
+validated on one. Fewer windows per sequence, with proportionally more sequences per update, lower
+peak memory, as Gemma-4-31B's recipe does; the other recipes are not validated that way. Launch
+Gemma-4-31B's recipe with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, the setting it was
+validated with and the authors' too. Without it, fragmentation ran a GB300 out of memory at the
+authors' 8192 completion tokens; with it, 8192 still ran out on the longest records, hence the
+recipe's 6144.
 
 ## Limitations
 

@@ -13,7 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests of SoloSpecTrainer that spawn processes, which train on the CPU."""
+"""Tests of SoloSpecTrainer that spawn processes, which train on the CPU, or need a GPU for its
+CUDA graphs."""
 
 import inspect
 import json
@@ -24,15 +25,24 @@ import pytest
 import torch
 import transformers
 from _test_utils.torch.distributed.utils import spawn_multiprocess_job
+from _test_utils.torch.speculative.solospec import TINY_FAMILY_MODELS
 from _test_utils.torch.speculative.solospec_trainer import (
     THREADS,
     StopAfterUpdate,
+    solospec_config,
+    solospec_data_args,
     solospec_trainer,
+    training_args,
     without_timings,
     write_workspace,
 )
 from packaging.version import Version
 
+import modelopt.torch.speculative as mtsp
+from modelopt.torch.speculative.plugins.hf_solospec_trainer import (
+    SoloSpecTrainer,
+    make_solospec_data_module,
+)
 from modelopt.torch.speculative.plugins.solospec_draft import MIN_TRANSFORMERS_VERSION
 
 pytestmark = pytest.mark.skipif(
@@ -113,3 +123,65 @@ def test_two_processes_train_as_one(workspace, tmp_path, fixed_threads, monkeypa
     # HF divides only a run's own summed loss by its updates, so a resumed run's is not their mean.
     losses = [row["loss"] for row in _rows(fresh).values()]
     assert fresh[-1]["train_loss"] == pytest.approx(np.mean(losses), rel=1e-6)
+
+
+def _train(workspace, output_dir, graphs):
+    """Each update's logged row, without timings or memory, of two updates of two micro-batches of
+    two sequences."""
+    model = TINY_FAMILY_MODELS["qwen3"](dtype=torch.bfloat16)
+    config = solospec_config(
+        solospec_block_len=6, solospec_windows_per_seq=4, solospec_cuda_graphs=graphs
+    )
+    mtsp.convert(model, [("solospec", config.model_dump())])
+    torch.manual_seed(0)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "lora_" in name:
+                p.normal_(std=0.1)
+    args = training_args(
+        output_dir,
+        use_cpu=False,
+        max_steps=2,
+        per_device_train_batch_size=2,
+        # SGD, as test_solospec_graphs.py trains: AdamW's first step would turn a rounding
+        # difference into a full step. Its steps move the LoRA far enough that the second update
+        # shows which weights the graphs read.
+        optim="sgd",
+        learning_rate=0.1,
+        max_grad_norm=1.0,
+        save_strategy="no",
+    )
+    # Short records within the tiny Qwen3's 64 positions.
+    data_args = solospec_data_args(workspace, sample_size=16, max_completion_tokens=40)
+    trainer = SoloSpecTrainer(
+        model=model, args=args, **make_solospec_data_module(data_args, config, args)
+    )
+    trainer.train()
+    if graphs:
+        assert model._solospec_graphs.passes, "the graphs never replayed"
+    return [without_timings(row) for row in trainer.state.log_history if "units" in row]
+
+
+def _gap(rows, reference):
+    """The largest relative difference of the logged values over the updates."""
+    gap = 0.0
+    for row, ref_row in zip(rows, reference, strict=True):
+        assert row.keys() == ref_row.keys()
+        for key, ref in ref_row.items():
+            gap = max(gap, abs(row[key] - ref) / max(abs(ref), 1e-6))
+    return gap
+
+
+def test_graphs_replay_the_eager_updates(workspace, tmp_path, monkeypatch):
+    """The trainer turns the graphs on for the corpus's longest record, on one GPU: two updates of
+    two micro-batches agree with the eager ones to BF16's precision, as in test_solospec_graphs.py.
+    """
+    # HF would run one process on every visible GPU; SoloSpec trains one GPU per process.
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    # The trainer's wiring of the graphs knows no family; test_solospec_graphs.py covers them.
+    runs = {
+        name: _train(workspace, tmp_path / name, graphs=name == "graphed")
+        for name in ("eager", "eager_again", "graphed")
+    }
+    noise = _gap(runs["eager_again"], runs["eager"])
+    assert _gap(runs["graphed"], runs["eager"]) <= max(2 * noise, 2e-2)
