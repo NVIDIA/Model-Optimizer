@@ -1094,10 +1094,16 @@ def test_helper_rejects_block_quantized_conv_before_capture(fail_dynamo_capture)
         get_onnx_bytes_and_metadata(model, inputs, dynamo_export=True)
 
 
-def test_helper_rejects_unsupported_dynamo_opset():
-    model, inputs = nn.Linear(128, 64, bias=False), (torch.randn(1, 128),)
-    with pytest.raises(ValueError, match="opset 23 or newer"):
-        get_onnx_bytes_and_metadata(model, inputs, dynamo_export=True, onnx_opset=22)
+@pytest.mark.parametrize(
+    ("config", "dynamo_export", "opset"),
+    [(None, True, 22), (mtq.FP8_DEFAULT_CFG, False, 18), (mtq.NVFP4_DEFAULT_CFG, False, 22)],
+)
+def test_helper_rejects_unsupported_opset(fail_dynamo_capture, config, dynamo_export, opset):
+    model, inputs = nn.Linear(128, 64, bias=False).eval(), (torch.randn(1, 128),)
+    if config is not None:
+        model = _quantize(model, inputs, config)
+    with pytest.raises(ValueError, match="opset"):
+        get_onnx_bytes_and_metadata(model, inputs, dynamo_export=dynamo_export, onnx_opset=opset)
 
 
 def test_helper_rejects_dynamic_axes():
