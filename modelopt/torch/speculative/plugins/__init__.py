@@ -40,6 +40,7 @@ with import_plugin("transformers"):
     from .hf_lilicorr import *
     from .hf_medusa import *
     from .hf_solospec import *
+    from .solospec_decode import *
 
     # Model-specific speculative-decoding modeling, e.g. native MTP drafters that train
     # through the EAGLE plugin above.
