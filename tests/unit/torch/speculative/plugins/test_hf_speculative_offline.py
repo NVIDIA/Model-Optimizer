@@ -320,15 +320,27 @@ def test_vlm_collator_pads_template_output_and_builds_unshifted_labels():
         tokenize=True,
         return_tensors="pt",
         return_dict=True,
-        processor_kwargs={"padding": True, "padding_side": "right"},
+        processor_kwargs={"padding": True, "padding_side": "left"},
         add_generation_prompt=False,
         return_assistant_tokens_mask=True,
     )
 
 
-def test_vlm_collator_batches_unequal_length_samples(monkeypatch):
+_CHATML_TEMPLATE = (
+    "{% for m in messages %}<|im_start|>{{ m.role }}\n"
+    "{% for c in m.content %}{{ c.text }}{% endfor %}<|im_end|>\n{% endfor %}"
+)
+_GENERATION_TAG_TEMPLATE = (
+    "{% for m in messages %}{{ m.role }}: {% if m.role == 'assistant' %}{% generation %}"
+    "{% for c in m.content %}{{ c.text }}{% endfor %}{% endgeneration %}"
+    "{% else %}{% for c in m.content %}{{ c.text }}{% endfor %}{% endif %}\n{% endfor %}"
+)
+
+
+@pytest.mark.parametrize("chat_template", [_CHATML_TEMPLATE, _GENERATION_TAG_TEMPLATE])
+def test_vlm_collator_batches_unequal_length_samples(monkeypatch, chat_template):
     """A batch of unequal-length samples stacks, and each row matches its single-sample collation."""
-    tokenizer = get_tiny_tokenizer()  # left padding, so batching must force right padding
+    tokenizer = get_tiny_tokenizer()
     vision_tokens = {
         "image_token": "<|image_pad|>",
         "video_token": "<|video_pad|>",
@@ -351,16 +363,18 @@ def test_vlm_collator_batches_unequal_length_samples(monkeypatch):
     )
     collator = transformers_dataset.VisionLanguageDataCollator(
         processor="tiny-vlm-processor",
-        chat_template=(
-            "{% for m in messages %}<|im_start|>{{ m.role }}\n"
-            "{% for c in m.content %}{{ c.text }}{% endfor %}<|im_end|>\n{% endfor %}"
-        ),
+        chat_template=chat_template,
         train_len=128,
         answer_only_loss=True,
         return_labels=True,
     )
     samples = [
-        {"messages": [{"role": "user", "content": "Hi."}, {"role": "assistant", "content": "Yo."}]},
+        {
+            "messages": [
+                {"role": "user", "content": "Hi."},
+                {"role": "assistant", "content": "Yo there."},
+            ]
+        },
         {
             "messages": [
                 {"role": "user", "content": "Say hello to the world."},
@@ -373,6 +387,7 @@ def test_vlm_collator_batches_unequal_length_samples(monkeypatch):
 
     for row, sample in enumerate(samples):
         single = collator([sample])
+        assert single["assistant_masks"].any()
         for key in ("input_ids", "attention_mask", "assistant_masks", "labels"):
             assert batch[key].shape == (2, 128)
             assert torch.equal(batch[key][row], single[key][0]), (row, key)
