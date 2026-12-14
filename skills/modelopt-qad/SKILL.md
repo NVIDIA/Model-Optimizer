@@ -201,12 +201,13 @@ checkpoint; repeat with the result:
   `2e-5`); lower it when QAD falls below its PTQ or drifts in length, raise it
   when checkpoints barely move from the PTQ.
 
-Combine the knobs that each helped into one variant before giving up.
+Run at most three knob rounds, then one variant combining the knobs that each
+helped.
 
 Compare each variant with the control at the same checkpoints, on benchmark
 scores and lengths pooled over fresh runs.
 
-Give up when the control, the chosen knobs, and their combination miss, or
+Give up when the control, the knob rounds, and the combination all miss, or
 when the QAD budget is spent.
 Return the clear miss with the best checkpoint, its scores and lengths against
 BF16 and PTQ, and which benchmarks and module groups failed, so the caller can
