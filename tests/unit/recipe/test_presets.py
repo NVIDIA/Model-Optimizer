@@ -249,7 +249,7 @@ def test_prq_experts_only_recipe_quantizes_the_routed_experts(qformat, effective
         assert weight_cfg["backend"] == "prq"
         assert weight_cfg["block_sizes"] == {-1: 128, "type": "dynamic"}
         assert weight_cfg["effective_bits"] == effective_bits
-    assert quantize["algorithm"] == "max"
+    assert quantize["algorithm"] == {"method": "max", "skip_forward_without_activation_calib": True}
 
 
 # --- RecipeSupersededAction: the flags --recipe replaces ----------------------------------------

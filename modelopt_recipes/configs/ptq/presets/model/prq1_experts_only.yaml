@@ -22,8 +22,11 @@ imports:
   prq1: configs/numerics/prq1
 
 # Max calibration records each weight's amax, which the packed export shares across fused
-# weights.
-algorithm: max
+# weights. Weight amaxes come from the weights alone and no activation is quantized, so the
+# calibration forward is skipped.
+algorithm:
+  method: max
+  skip_forward_without_activation_calib: true
 quant_cfg:
   - $import: base_disable_all
   - quantizer_name: '*.experts.*weight_quantizer'
