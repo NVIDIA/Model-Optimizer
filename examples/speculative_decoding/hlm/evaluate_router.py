@@ -55,13 +55,16 @@ def main():
     parser.add_argument("--data", required=True)
     parser.add_argument("--shards", type=int, default=1, help="Evaluate the first N shards.")
     parser.add_argument("--max-rows", type=int, default=200_000)
-    parser.add_argument("--top-ks", default="8,16,32,64")
+    parser.add_argument(
+        "--top-ks",
+        default=None,
+        help="Comma list; default 8,16,32,64, keeping those no larger than each router.",
+    )
     parser.add_argument("--batch-rows", type=int, default=4096)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--output", default=None, help="Write results as JSON here.")
     args = parser.parse_args()
 
-    top_ks = tuple(int(k) for k in args.top_ks.split(","))
     lm_head = load_tensor(args.model, args.lm_head_key).to(args.device, torch.float32)
     paths = shard_paths(args.data)[: args.shards]
     rows = torch.cat([load_file(p)["hidden_states"] for p in paths])[: args.max_rows]
@@ -69,6 +72,13 @@ def main():
     results = {}
     for draft in args.draft:
         router = load_router(Path(draft)).to(args.device)
+        num_clusters = router.num_clusters
+        if args.top_ks:
+            top_ks = tuple(int(k) for k in args.top_ks.split(","))
+            if not all(1 <= k <= num_clusters for k in top_ks):
+                raise ValueError(f"--top-ks {top_ks} outside [1, {num_clusters}] for {draft}")
+        else:
+            top_ks = tuple(k for k in (8, 16, 32, 64) if k <= num_clusters) or (num_clusters,)
         totals: dict[str, float] = {}
         for start in range(0, rows.shape[0], args.batch_rows):
             chunk = rows[start : start + args.batch_rows].to(args.device).float()

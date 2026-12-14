@@ -231,6 +231,11 @@ def main():
     parser.add_argument("--num-shards", type=int, default=1)
     parser.add_argument("--shard-index", type=int, default=0)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Delete this shard's earlier recordings in --output-dir instead of refusing to run.",
+    )
     parser.add_argument("--max-model-len", type=int, default=8192)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     parser.add_argument(
@@ -251,6 +256,16 @@ def main():
     prompts = prompts[args.shard_index :: args.num_shards]
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    # Training reads every hidden_*.safetensors in the directory, so leftovers from
+    # an earlier run of this shard would silently mix in. Other shards' files stay.
+    stale = sorted(output_dir.glob(f"hidden_s{args.shard_index:03d}_b*.safetensors"))
+    if stale and not args.overwrite:
+        raise FileExistsError(
+            f"{len(stale)} recordings for shard {args.shard_index} already in {output_dir}; "
+            "pass --overwrite to replace them"
+        )
+    for path in stale:
+        path.unlink()
 
     llm = LLM(
         model=args.model,
