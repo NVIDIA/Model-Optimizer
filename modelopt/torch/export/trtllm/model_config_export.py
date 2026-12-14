@@ -37,9 +37,11 @@ from ..layer_utils import is_layernorm
 from ..quant_format import QUANTIZATION_INT4_AWQ, QUANTIZATION_W4A8_AWQ
 from ..quant_utils import (
     PRQ_EXPORT_UNSUPPORTED,
+    RESIDUE_EXPORT_UNSUPPORTED,
     get_quantization_format,
     process_layer_quant_config,
     uses_prq_quantization,
+    uses_residue_quantization,
 )
 from .decoder_type import get_decoder_type
 from .layer_utils import (
@@ -170,6 +172,8 @@ def _torch_to_tensorrt_llm_checkpoint(
     workspace_path: Path | str | None = None,
 ) -> Iterator[tuple[dict[str, Any], dict[str, torch.Tensor], dict[str, Any]]]:
     """Generator behind :func:`torch_to_tensorrt_llm_checkpoint`; see it for the contract."""
+    if uses_residue_quantization(model):
+        raise NotImplementedError(RESIDUE_EXPORT_UNSUPPORTED)
     if uses_prq_quantization(model):
         raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
     if decoder_type is None:
@@ -548,6 +552,9 @@ def export_tensorrt_llm_checkpoint(
         DeprecationWarning,
         stacklevel=2,
     )
+    if uses_residue_quantization(model):
+        raise NotImplementedError(RESIDUE_EXPORT_UNSUPPORTED)
+
     export_dir = Path(export_dir)
     export_root = export_dir
     export_dir.mkdir(parents=True, exist_ok=True)
