@@ -21,4 +21,5 @@ num_bits: prq3
 effective_bits: 3.0625
 block_sizes:
   -1: 128
+  type: dynamic
 backend: prq

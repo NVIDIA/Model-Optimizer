@@ -21,9 +21,9 @@ import torch
 
 from ..extensions import get_cuda_ext_prq
 from .codebook import PRQFormat, codebook
-from .reference import codebook_dmax, prq_fake_quant_reference, validate_args
+from .reference import codebook_dmax, prq_encode_reference, prq_fake_quant_reference, validate_args
 
-__all__ = ["prq_fake_quant"]
+__all__ = ["prq_encode", "prq_fake_quant"]
 
 # Above this many elements the reference search takes minutes, so falling back to it is announced.
 _SLOW_REFERENCE_ELEMENTS = 1 << 16
@@ -52,21 +52,69 @@ def prq_fake_quant(
     if x.numel() == 0:
         return x.detach().clone()
     if not x.is_cuda:
-        if x.numel() > _SLOW_REFERENCE_ELEMENTS:
-            warnings.warn(
-                f"PRQ fake quantization of a {x.device} tensor with {x.numel()} elements runs the "
-                "PyTorch reference search, which is far slower than the CUDA kernel; move the "
-                "weight to a CUDA device to use it.",
-                stacklevel=2,
-            )
+        _warn_if_slow(x)
         return prq_fake_quant_reference(x, fmt, block_size=block_size, sign_scale=sign_scale)
 
+    return _cuda_quantize(x, fmt, block_size, sign_scale)[0]
+
+
+def prq_encode(
+    x: torch.Tensor,
+    fmt: str | PRQFormat,
+    *,
+    block_size: int,
+    sign_scale: bool = True,
+    global_amax: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PRQ quantization of ``x`` as its fake-quant values, seeds and block scales.
+
+    Takes :func:`prq_fake_quant`'s arguments and makes the same choices. Returns the fake-quant
+    output, the int32 seed of each ``vector_size`` run of the flattened ``x``, and the float32
+    signed decode scale of each block, so that the output equals ``codebook(fmt)[seed] * scale``
+    up to rounding to ``x.dtype``. The scales are E4M3 values on the grid anchored at
+    ``global_amax``, by default ``x``'s amax: weights fused at serving time share one anchor.
+    """
+    fmt = validate_args(x, fmt, block_size)
+    if not x.is_cuda or x.numel() == 0:
+        _warn_if_slow(x)
+        return prq_encode_reference(
+            x, fmt, block_size=block_size, sign_scale=sign_scale, global_amax=global_amax
+        )
+    return _cuda_quantize(x, fmt, block_size, sign_scale, encode=True, global_amax=global_amax)
+
+
+def _warn_if_slow(x: torch.Tensor) -> None:
+    if x.numel() > _SLOW_REFERENCE_ELEMENTS:
+        warnings.warn(
+            f"PRQ quantization of a {x.device} tensor with {x.numel()} elements runs the PyTorch "
+            "reference search, which is far slower than the CUDA kernel; move the weight to a "
+            "CUDA device to use it.",
+            stacklevel=3,
+        )
+
+
+def _cuda_quantize(
+    x: torch.Tensor,
+    fmt: PRQFormat,
+    block_size: int,
+    sign_scale: bool,
+    encode: bool = False,
+    global_amax: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Run the CUDA kernel on validated arguments; with ``encode``, also return rows and scales."""
     ext = get_cuda_ext_prq(raise_if_failed=True)
     flat = x.detach().contiguous().reshape(-1)
     # A float32 device scalar read by the kernel on the device, so no host sync is needed.
-    gmax = torch.linalg.vector_norm(flat, float("inf")).float()
+    if global_amax is None:
+        gmax = torch.linalg.vector_norm(flat, float("inf")).float()
+    else:
+        gmax = torch.tensor(global_amax, dtype=torch.float32, device=x.device)
     # A non-finite amax would give every block a unit scale; fail on the device, without a sync.
     torch._assert_async(gmax.isfinite(), "PRQ fake quantization requires finite inputs")
+    rows_out = scales_out = None
+    if encode:
+        rows_out = torch.empty(flat.numel() // fmt.vector_size, dtype=torch.int32, device=x.device)
+        scales_out = torch.empty(flat.numel() // block_size, dtype=torch.float32, device=x.device)
     out = ext.fake_quant_exhaustive(
         flat,
         block_size,
@@ -74,5 +122,7 @@ def prq_fake_quant(
         codebook_dmax(fmt.name),
         gmax,
         sign_scale,
+        rows_out,
+        scales_out,
     )
-    return out.reshape(x.shape)
+    return out.reshape(x.shape), rows_out, scales_out

@@ -381,7 +381,7 @@ def _resolve_quantized_weight_export_inputs(
         )
     if not weight_quantizer.is_enabled:
         return None
-    # Before format resolution: a custom backend's format may not resolve (PRQ maps to none).
+    # Before format resolution: a custom backend's format may not resolve.
     # GGML is checked against its resolved format below; a SequentialQuantizer has no backend.
     if any(
         quantizer is not None

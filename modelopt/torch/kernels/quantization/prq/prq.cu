@@ -20,7 +20,9 @@
 // One thread per element; the VS lanes of a vector reduce its squared error with warp shuffles
 // and the threads of a block reduce block statistics through shared memory. Each block's scale
 // comes from its amax and is refit to the chosen codewords afterwards. With SIGN, each block also
-// tries the negated scale and keeps the lower-error sign. The extension is built without fast math
+// tries the negated scale and keeps the lower-error sign. With ENCODE, each vector's chosen
+// codebook row and each block's signed decode scale are also written out, so an exporter can
+// store seeds and scales instead of values. The extension is built without fast math
 // or FMA contraction, so its codeword choices are bit-identical to the PyTorch reference in
 // modelopt/torch/quantization/prq/reference.py. Weights must be finite.
 
@@ -32,6 +34,7 @@
 #include <cuda_fp8.h>
 
 #include <cfloat>
+#include <optional>
 
 namespace {
 
@@ -75,6 +78,12 @@ __device__ __forceinline__ float block_sse(const float x, const float y, const i
   return sum;
 }
 
+// The float32 per-tensor scale of the two-level grid: an E4M3 code e decodes to e * it, as the
+// exported checkpoint's weight_scale * weight_scale_2 does.
+__device__ __forceinline__ float grid_scale(const double two_level) {
+  return static_cast<float>(1.0 / two_level);
+}
+
 // Decode scale amax / dmax, rounded to E4M3 on the two-level grid anchored at global_amax.
 __device__ __forceinline__ float e4m3_scale(const float global_amax, const float amax,
                                             const float dmax) {
@@ -89,8 +98,7 @@ __device__ __forceinline__ float e4m3_scale(const float global_amax, const float
   const double two_level = static_cast<double>(kE4M3Max * (dmax / global_amax));
   scale = static_cast<float>(scale * two_level);
   scale = static_cast<float>(static_cast<__nv_fp8_e4m3>(scale));
-  scale /= two_level;
-  return scale;
+  return scale * grid_scale(two_level);
 }
 
 __device__ __forceinline__ float e4m3_grid(const int encoding) {
@@ -118,16 +126,17 @@ __device__ __forceinline__ float refit_amax_scale(const float x_amax, const floa
   const double two_level = static_cast<double>(kE4M3Max * (dmax / global_amax));
   if (!(two_level > 0.0) || !isfinite(two_level))
     return previous_scale;
+  const float grid = grid_scale(two_level);
   int lower = 1, upper = 126;
   while (lower < upper) {
     const int encoding = (lower + upper + 1) / 2;
-    const float candidate = static_cast<float>(e4m3_grid(encoding) / two_level);
+    const float candidate = e4m3_grid(encoding) * grid;
     if (candidate <= fitted)
       lower = encoding;
     else
       upper = encoding - 1;
   }
-  return copysignf(static_cast<float>(e4m3_grid(lower) / two_level), previous_scale);
+  return copysignf(e4m3_grid(lower) * grid, previous_scale);
 }
 
 // Exponent of a positive finite amax, clamped so that 2^-shift stays a normal float; 0 otherwise.
@@ -144,13 +153,25 @@ template <int VS> __device__ __forceinline__ float lane_sum(float v) {
   return v;
 }
 
+// Write the vector's chosen codebook row (once per vector) and its block's signed decode scale
+// (once per block).
+template <int VS>
+__device__ __forceinline__ void write_encoding(int32_t *rows_out, float *scales_out,
+                                               const int64_t idx, const int block_size,
+                                               const int row, const float scale) {
+  if (idx % VS == 0)
+    rows_out[idx / VS] = row;
+  if (idx % block_size == 0)
+    scales_out[idx / block_size] = scale;
+}
+
 // Exhaustive search over all codewords, staged through shared memory in tiles.
-template <typename T, int VS, bool SIGN>
+template <typename T, int VS, bool SIGN, bool ENCODE>
 __global__ void prq_exhaustive_kernel(T *dst, const T *src, const int64_t num_elements,
                                       const int block_size, const int num_entries,
                                       const float *__restrict__ values,
                                       const float *__restrict__ global_amax_ptr, const float dmax,
-                                      const int tile_size) {
+                                      const int tile_size, int32_t *rows_out, float *scales_out) {
   // Read on the device so that callers need no device-to-host copy of the amax. Search on x
   // scaled by the power of two that brings the global amax to [1, 2): the scaling is exact, so
   // codeword choices are unchanged, but squared errors and the two-level scale cannot underflow
@@ -173,6 +194,7 @@ __global__ void prq_exhaustive_kernel(T *dst, const T *src, const int64_t num_el
   // Keep the unscaled codeword; the refit scale is applied on output.
   float xb_pos = 0.0f, mm_pos = FLT_MAX;
   float xb_neg = 0.0f, mm_neg = FLT_MAX;
+  int ib_pos = 0, ib_neg = 0;
   for (int tile_start = 0; tile_start < num_entries; tile_start += tile_size) {
     const int tile_count = min(tile_size, num_entries - tile_start);
     for (int j = threadIdx.x; j < tile_count * VS; j += blockDim.x)
@@ -186,6 +208,8 @@ __global__ void prq_exhaustive_kernel(T *dst, const T *src, const int64_t num_el
       if (e_pos < mm_pos) {
         mm_pos = e_pos;
         xb_pos = xquant;
+        if constexpr (ENCODE)
+          ib_pos = tile_start + i;
       }
       if constexpr (SIGN) {
         const float xq_neg = xquant * ds_neg;
@@ -193,6 +217,8 @@ __global__ void prq_exhaustive_kernel(T *dst, const T *src, const int64_t num_el
         if (e_neg < mm_neg) {
           mm_neg = e_neg;
           xb_neg = -xquant;
+          if constexpr (ENCODE)
+            ib_neg = tile_start + i;
         }
       }
     }
@@ -211,8 +237,12 @@ __global__ void prq_exhaustive_kernel(T *dst, const T *src, const int64_t num_el
   float selected = use_neg ? ds_neg : ds_pos;
   selected =
       refit_amax_scale(amax, block_amax(xbest, block_size, smem), selected, global_amax, dmax);
-  if (active)
+  if (active) {
     fromfloat(&dst[idx], ldexpf(xbest * fabsf(selected), shift));
+    if constexpr (ENCODE)
+      write_encoding<VS>(rows_out, scales_out, idx, block_size, use_neg ? ib_neg : ib_pos,
+                         ldexpf(selected, shift));
+  }
 }
 
 struct Launch {
@@ -281,11 +311,38 @@ template <typename Fn> void dispatch_bool(bool b, Fn &&fn) {
     fn(std::false_type{});
 }
 
+struct Encoding {
+  int32_t *rows = nullptr;
+  float *scales = nullptr;
+};
+
+// Optional encode outputs: one int32 codebook row per vector and one float32 signed decode scale
+// per block.
+Encoding check_encoding(const at::Tensor &x, int64_t block_size, int vector_size,
+                        const std::optional<at::Tensor> &rows_out,
+                        const std::optional<at::Tensor> &scales_out) {
+  TORCH_CHECK(rows_out.has_value() == scales_out.has_value(),
+              "rows_out and scales_out must be given together");
+  if (!rows_out.has_value())
+    return {};
+  const at::Tensor &r = *rows_out, &s = *scales_out;
+  TORCH_CHECK(r.is_cuda() && r.is_contiguous() && r.scalar_type() == at::kInt &&
+                  r.device() == x.device() && r.numel() == x.numel() / vector_size,
+              "rows_out must be contiguous int32 with one entry per vector, on x's device");
+  TORCH_CHECK(s.is_cuda() && s.is_contiguous() && s.scalar_type() == at::kFloat &&
+                  s.device() == x.device() && s.numel() == x.numel() / block_size,
+              "scales_out must be contiguous float32 with one entry per block, on x's device");
+  return {r.data_ptr<int32_t>(), s.data_ptr<float>()};
+}
+
 } // namespace
 
 at::Tensor prq_fake_quant_exhaustive(at::Tensor x, int64_t block_size, at::Tensor values,
-                                     double dmax, at::Tensor global_amax, bool sign_scale) {
+                                     double dmax, at::Tensor global_amax, bool sign_scale,
+                                     std::optional<at::Tensor> rows_out,
+                                     std::optional<at::Tensor> scales_out) {
   const Launch plan = check_and_plan(x, block_size, values, dmax, global_amax);
+  const Encoding enc = check_encoding(x, block_size, plan.vector_size, rows_out, scales_out);
   const at::cuda::CUDAGuard guard(x.device());
   auto y = at::empty_like(x);
   if (x.numel() == 0)
@@ -299,11 +356,14 @@ at::Tensor prq_fake_quant_exhaustive(at::Tensor x, int64_t block_size, at::Tenso
     using T = decltype(tag);
     dispatch_vs(plan.vector_size, [&](auto vs) {
       dispatch_bool(sign_scale, [&](auto sign) {
-        auto kernel = prq_exhaustive_kernel<T, decltype(vs)::value, decltype(sign)::value>;
-        kernel<<<plan.grid, kCta, smem_bytes, stream>>>(
-            reinterpret_cast<T *>(y.data_ptr()), reinterpret_cast<const T *>(x.data_ptr()),
-            x.numel(), static_cast<int>(block_size), entries, values.data_ptr<float>(),
-            global_amax.data_ptr<float>(), plan.dmax, tile_size);
+        dispatch_bool(enc.rows != nullptr, [&](auto encode) {
+          auto kernel = prq_exhaustive_kernel<T, decltype(vs)::value, decltype(sign)::value,
+                                              decltype(encode)::value>;
+          kernel<<<plan.grid, kCta, smem_bytes, stream>>>(
+              reinterpret_cast<T *>(y.data_ptr()), reinterpret_cast<const T *>(x.data_ptr()),
+              x.numel(), static_cast<int>(block_size), entries, values.data_ptr<float>(),
+              global_amax.data_ptr<float>(), plan.dmax, tile_size, enc.rows, enc.scales);
+        });
       });
     });
   });

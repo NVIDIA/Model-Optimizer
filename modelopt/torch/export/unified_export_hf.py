@@ -85,7 +85,7 @@ except ImportError:  # transformers without the layer type renames has nothing t
 
 from modelopt.torch.opt.conversion import ModeloptStateManager, modelopt_state
 from modelopt.torch.opt.plugins.huggingface import _MODELOPT_STATE_SAVE_NAME
-from modelopt.torch.quantization import set_quantizer_by_cfg_context
+from modelopt.torch.quantization import prq, set_quantizer_by_cfg_context
 from modelopt.torch.quantization.algorithms import (
     _linear_attn_ba_group_key,
     _linear_attn_qkvz_group_key,
@@ -145,6 +145,7 @@ from .quant_aware_conversion import (
 from .quant_format import (
     FUSION_FREE_FORMATS,
     GGML_FORMATS,
+    PRQ_FORMATS,
     QUANTIZATION_FP8,
     QUANTIZATION_FP8_PB_REAL,
     QUANTIZATION_FP8_PC_PT,
@@ -162,6 +163,7 @@ from .quant_utils import (
     _fused_experts_formats,
     _get_kv_cache_postprocess_config,
     _get_uncalibrated_static_input_module_names,
+    assert_prq_exportable,
     fuse_prequant_layernorm,
     fuse_prequant_to_linear,
     get_activation_scaling_factor,
@@ -711,6 +713,19 @@ def _export_quantized_weight(
         maybe_clear_cuda_cache()
         return
 
+    if quantization_format in PRQ_FORMATS:
+        # Encode the module's own weight on its fusion group's amax.
+        packed = prq.pack_weight(
+            weight,
+            getattr(sub_module, quantizer_attrs.weight_quantizer),
+            getattr(sub_module, quantizer_attrs.input_quantizer, None),
+        )
+        setattr(sub_module, weight_name, nn.Parameter(packed["weight"], requires_grad=False))
+        sub_module.register_buffer(quantizer_attrs.weight_scale, packed["weight_scale"])
+        sub_module.register_buffer(quantizer_attrs.weight_scale_2, packed["weight_scale_2"])
+        maybe_clear_cuda_cache()
+        return
+
     weight_quantizer: TensorQuantizer | SequentialQuantizer = getattr(
         sub_module, quantizer_attrs.weight_quantizer
     )
@@ -1257,15 +1272,14 @@ def _check_export_offload(model, *, whole_state=False):
         )
 
 
-def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
+def _prepare_model_for_export(model, dtype, is_modelopt_qlora, keep_fused_experts=False):
     """Run the shared export setup. Packing the weights is a separate step.
 
     Both export paths call this so they cannot drift. Returns the dtype, the tied-weight map and
     the quant config.
     """
     _check_export_offload(model, whole_state=True)
-    if uses_prq_quantization(model):
-        raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
+    assert_prq_exportable(model, keep_fused_experts)
 
     _convert_custom_backends(model)
     dtype = _resolve_export_dtype(model, dtype)
@@ -1346,7 +1360,9 @@ def _process_hf_model_for_export(
     there the fused MoE experts stay fused, since each rank folds only its local shard, and the
     writer then splits each rank's experts into per-expert tensors.
     """
-    dtype, _, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
+    dtype, _, quant_config = _prepare_model_for_export(
+        model, dtype, is_modelopt_qlora, keep_fused_experts=True
+    )
     # Only the no-gather writer calls this, and only for a sharded model, so the experts stay fused
     # without reading the plan a second time.
     pack_quantized_weights(model, dtype, is_modelopt_qlora, keep_fused_experts=True)
