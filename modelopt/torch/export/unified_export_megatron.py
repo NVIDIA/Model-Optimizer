@@ -557,9 +557,20 @@ class GPTModelExporter:
         # kv_cache_dtype is only set on attention-owning ranks; writer rank may not be one.
         gathered_kv_cache_dtype = self._gather_kv_cache_dtype()
 
+        if quantization is not None and combined_layer_config_dict:
+            # On every rank, so its warnings (e.g. of routed experts quantized in mixed formats,
+            # where exclusions count as one) reach rank 0, which may not be the writer.
+            layer_quant_config = process_layer_quant_config(
+                dict.fromkeys(
+                    (f"{module}.quantization" for module in combined_exclude_modules),
+                    QUANTIZATION_NONE,
+                )
+                | combined_layer_config_dict
+            )
+
         if is_writer_rank and quantization is not None:
             if combined_layer_config_dict:
-                quantization_config = process_layer_quant_config(combined_layer_config_dict)
+                quantization_config = layer_quant_config
                 quantization_config["exclude_modules"] = combined_exclude_modules
             else:
                 quantization_config = {
@@ -2844,9 +2855,11 @@ def export_mcore_gpt_to_hf(
         them, as the example does; unlike this function, Megatron-Bridge doesn't copy the vision
         tower from ``source_path``.
 
+        Export an EAGLE-3 draft (``export_extra_modules=True``) at any parallelism with
+        :func:`~modelopt.torch.export.export_megatron_speculative_draft` instead.
+
         Megatron-Bridge doesn't export these yet:
 
-        * EAGLE modules (``export_extra_modules=True``);
         * models whose Megatron-Bridge bridge post-processes the exported weights (e.g.
           Nemotron 3.5 Super VL);
         * KV-cache quantizers, with a Megatron-Bridge older than NVIDIA-NeMo/Megatron-Bridge#7057
@@ -2866,7 +2879,8 @@ def export_mcore_gpt_to_hf(
         "export_mcore_gpt_to_hf is deprecated as of 0.50.0 and planned for removal in 0.51.0. "
         "Where it supports the checkpoint, export with Megatron-Bridge's "
         "AutoBridge.save_hf_pretrained_modelopt instead; see this function's docstring for what "
-        "it doesn't export (e.g. EAGLE and Medusa modules).",
+        "it doesn't export (e.g. Medusa modules); export EAGLE-3 drafts with "
+        "export_megatron_speculative_draft.",
         DeprecationWarning,
         stacklevel=2,
     )

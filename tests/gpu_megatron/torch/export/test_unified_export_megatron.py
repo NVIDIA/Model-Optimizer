@@ -17,6 +17,7 @@ import fnmatch
 import json
 import os
 import re
+import warnings
 from copy import deepcopy
 from functools import partial
 from pathlib import Path
@@ -422,9 +423,9 @@ def test_megatron_export_rejects_packed_local_experts_at_ep():
         exporter.save_pretrained("unused", "unused")
 
 
-def _test_sequential_experts_export_at_ep(model_dir, tmp_path, rank, size):
+def _get_tiny_qwen3_moe_sequential_ep(model_dir, size):
     config = transformers.AutoConfig.from_pretrained(model_dir)
-    model = get_mcore_gpt_model(
+    return get_mcore_gpt_model(
         expert_model_parallel_size=size,
         initialize_megatron=True,
         num_layers=config.num_hidden_layers,
@@ -441,6 +442,10 @@ def _test_sequential_experts_export_at_ep(model_dir, tmp_path, rank, size):
         moe_ffn_hidden_size=config.moe_intermediate_size,
         moe_grouped_gemm=False,
     ).cuda()
+
+
+def _test_sequential_experts_export_at_ep(model_dir, tmp_path, rank, size):
+    model = _get_tiny_qwen3_moe_sequential_ep(model_dir, size)
     export_dir = tmp_path / "export"
     stale = export_dir / "model-00001-of-00002-ep007.json"  # left by an export at a larger EP
     if rank == 0:
@@ -477,6 +482,43 @@ def test_sequential_experts_export_at_ep(dist_workers_size_2, tmp_path):
     """SequentialMLP experts exported at EP=2 keep every expert under its global id."""
     model_dir = create_tiny_qwen3_moe_dir(tmp_path)
     dist_workers_size_2.run(partial(_test_sequential_experts_export_at_ep, model_dir, tmp_path))
+
+
+def _test_ep2_warns_of_experts_in_mixed_formats(model_dir, export_dir, fc2_cfg, rank, size):
+    model = _get_tiny_qwen3_moe_sequential_ep(model_dir, size)
+    cfg = deepcopy(mtq.W4A16_NVFP4_CFG)
+    cfg["quant_cfg"].append({"quantizer_name": "*linear_fc2*", **fc2_cfg})
+    mtq.quantize(model, cfg)
+    with warnings.catch_warnings(record=True) as caught, bounded_collectives(seconds=120):
+        warnings.simplefilter("always")
+        export_mcore_gpt_to_hf(model, model_dir, dtype=torch.bfloat16, export_dir=str(export_dir))
+    mixed = [w for w in caught if "will not load correctly" in str(w.message)]
+    # Once, from rank 0.
+    assert len(mixed) == (1 if rank == 0 else 0), [str(w.message) for w in mixed]
+    assert (export_dir / "hf_quant_config.json").exists()
+
+
+@pytest.mark.parametrize(
+    "fc2_cfg",
+    [
+        {
+            "cfg": {
+                "num_bits": (4, 3),
+                "block_sizes": {-1: 32, "type": "dynamic", "scale_bits": (8, 0)},
+            }
+        },
+        {"enable": False},  # recorded as an exclusion, not a layer config
+    ],
+    ids=["mxfp8", "unquantized"],
+)
+def test_ep2_warns_of_experts_in_mixed_formats(dist_workers_size_2, tmp_path, fc2_cfg):
+    """W4A16 NVFP4 gate/up with another down_proj format still exports, with a warning."""
+    model_dir = create_tiny_qwen3_moe_dir(tmp_path)
+    dist_workers_size_2.run(
+        partial(
+            _test_ep2_warns_of_experts_in_mixed_formats, model_dir, tmp_path / "export", fc2_cfg
+        )
+    )
 
 
 def _test_mla_export_keeps_hf_head_dim(model_dir, rank, size):

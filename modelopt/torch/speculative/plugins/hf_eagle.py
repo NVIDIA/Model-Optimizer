@@ -437,8 +437,24 @@ class HFEagleModel(EagleModel):
         self._cached_attn_blk_masks = {}
         self._cached_attn_blk_mask_context = None
 
+    def _draft_block_mask_builder(self, device):
+        builder = getattr(self.eagle_module, "build_block_mask", None)
+        if (
+            builder
+            and device.type == "cuda"
+            and self.eagle_module.config._attn_implementation == "flex_attention"
+        ):
+            return builder
+        return None
+
     def _get_ttt_attention_mask(self, batch_size, seq_length, ttt_step, *, device, dtype):
-        context = (seq_length, device, dtype, self.eagle_config._attn_implementation)
+        context = (
+            seq_length,
+            device,
+            dtype,
+            self.eagle_config._attn_implementation,
+            bool(self._draft_block_mask_builder(device)),
+        )
         if context != self._cached_attn_blk_mask_context:
             self._cached_attn_blk_masks.clear()
             self._cached_attn_blk_mask_context = context
@@ -456,7 +472,18 @@ class HFEagleModel(EagleModel):
     def _prepare_decoder_attention_mask(
         self, attention_mask, input_shape, past_key_values_length, device, dtype
     ):
-        """Expand the 2-D attention mask to 4-D and apply causal mask."""
+        """Combine causal and padding constraints in the draft's attention format."""
+        if build_mask := self._draft_block_mask_builder(device):
+            batch, length = input_shape
+            kv_length = length + past_key_values_length
+
+            def allowed(b, h, q, kv):
+                causal = kv <= q + past_key_values_length
+                if attention_mask is None:
+                    return causal
+                return causal & (attention_mask[b, kv.clamp(max=kv_length - 1)] == 1)
+
+            return build_mask(allowed, batch, length, kv_length, device)
         # create causal mask
         # [bsz, seq_len] -> [bsz, 1, tgt_seq_len, src_seq_len]
         combined_attention_mask = None
@@ -572,6 +599,9 @@ class HFEagleModel(EagleModel):
         dtypemin = torch.finfo(dtype).min
         q_len = seq_length
         kv_len = seq_length * (1 + ttt_step)
+        if build_mask := self._draft_block_mask_builder(device):
+            # All examples share the same cached-round visibility.
+            return build_mask(msk_func, 1, q_len, kv_len, device)
         if self.eagle_config._attn_implementation == "flex_attention":
             # Return block mask for flex attention
             block_mask = create_block_mask(

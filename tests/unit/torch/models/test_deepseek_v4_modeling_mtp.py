@@ -1,0 +1,255 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Native DSV4 checkpoint loading and real decoder training on small CPU tensors."""
+
+import json
+
+import pytest
+import torch
+from safetensors.torch import load_file, save_file
+from torch.nn import functional as F
+
+pytest.importorskip("transformers.models.deepseek_v4.modeling_deepseek_v4")
+
+from _test_utils.torch.speculative.mtp import write_dsv4_mtp_checkpoint
+
+from modelopt.torch.models.deepseek_v4.modeling_mtp import DeepSeekV4MTPAdapter
+from modelopt.torch.speculative.mtp import NativeMTPCheckpointError, create_native_mtp_boost_model
+
+
+@pytest.mark.parametrize("layout", ["sharded", "single", "hub_snapshot"])
+@pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.int8, torch.float8_e8m0fnu])
+def test_native_load_maps_weights_and_freezes_target(tmp_path, layout, scale_dtype):
+    tied = layout == "single"
+    path = tmp_path
+    if layout == "hub_snapshot":
+        path = tmp_path / "snapshots" / "abc123"
+        path.mkdir(parents=True)
+    expected = write_dsv4_mtp_checkpoint(path, tied=tied, sharded=not tied, scale_dtype=scale_dtype)
+    if layout == "hub_snapshot":
+        blobs = tmp_path / "blobs"
+        blobs.mkdir()
+        for entry in list(path.iterdir()):
+            blob = entry.rename(blobs / entry.name)
+            entry.symlink_to(blob)
+    model = create_native_mtp_boost_model(path)
+    mtp = model.eagle_module
+    assert model.mtp_config.mtp_adapter == "deepseek_v4"
+    assert mtp.state_shape == (2, 128)
+    assert not list(model.model.parameters())
+    assert torch.equal(model.embed_tokens.weight, expected["embed.weight"])
+    assert torch.equal(model.lm_head.weight, expected["embed.weight" if tied else "head.weight"])
+    assert torch.equal(model.norm.weight, expected["norm.weight"])
+    assert (model.embed_tokens.weight is model.lm_head.weight) == tied
+    router = mtp.decoder.mlp.gate
+    _, _, experts = router(torch.zeros(1, 128, dtype=torch.bfloat16))
+    assert experts.item() == 1
+    for source, target in [
+        ("e_proj.weight", mtp.e_proj.weight),
+        ("h_proj.weight", mtp.h_proj.weight),
+        ("attn.wq_a.weight", mtp.decoder.self_attn.q_a_proj.weight),
+        ("hc_attn_fn", mtp.decoder.attn_hc.fn),
+        ("hc_head_fn", mtp.hc_head.hc_fn),
+        ("ffn.gate.bias", mtp.decoder.mlp.gate.e_score_correction_bias),
+    ]:
+        torch.testing.assert_close(target, expected["mtp.0." + source], rtol=0, atol=0)
+    inputs = torch.randn(2, 128, dtype=torch.bfloat16)
+    indices = torch.arange(2).unsqueeze(1)
+    actual = mtp.decoder.mlp.experts(inputs, indices, torch.ones_like(indices, dtype=inputs.dtype))
+    limit = mtp.config.swiglu_limit
+    for i, x in enumerate(inputs):
+        prefix = f"mtp.0.ffn.experts.{i}"
+        gate = F.linear(x, expected[f"{prefix}.w1.weight"]).clamp(max=limit)
+        up = F.linear(x, expected[f"{prefix}.w3.weight"]).clamp(-limit, limit)
+        reference = F.linear(F.silu(gate) * up, expected[f"{prefix}.w2.weight"])
+        torch.testing.assert_close(actual[i], reference)
+    for name, param in model.named_parameters():
+        assert param.requires_grad == (
+            name.startswith("eagle_module.") and not name.endswith("e_score_correction_bias")
+        )
+
+
+@pytest.mark.parametrize("mix", [True, False])
+def test_native_decoder_trains_through_shared_eagle(tmp_path, mix):
+    write_dsv4_mtp_checkpoint(tmp_path)
+    model = create_native_mtp_boost_model(
+        tmp_path, mtp_ttt_steps=3, mtp_mix_hidden_states=mix, mtp_use_torch_compile=False
+    )
+    inputs = {
+        "input_ids": torch.arange(7).unsqueeze(0),
+        "attention_mask": torch.tensor([[1, 1, 1, 1, 1, 1, 0]]),
+        "loss_mask": torch.tensor([[1, 1, 1, 1, 1, 1, 0]]),
+        "base_model_outputs": {
+            "draft_hidden_states": torch.randn(1, 7, 2, 128).bfloat16(),
+            "base_model_hidden_states": torch.randn(1, 7, 128).bfloat16(),
+        },
+    }
+    output = model(**inputs)
+    assert torch.isfinite(output.loss)
+    assert len(output.train_acc[0]) == 3
+    output.loss.backward()
+    assert model.eagle_module.e_proj.weight.grad is not None
+    assert model.eagle_module.decoder.mlp.experts.gate_up_proj.grad is not None
+    assert all(
+        p.grad is None for n, p in model.named_parameters() if not n.startswith("eagle_module.")
+    )
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+    model.eval()
+    with torch.no_grad():
+        evaluation = model(**inputs)
+    assert torch.isfinite(evaluation.loss)
+    assert all(value == 0 for value in evaluation.train_acc[0][1:])
+    assert model.eagle_module.config._attn_implementation == "flex_attention"
+
+
+def test_native_meta_loading_keeps_rotary_buffers_real(tmp_path):
+    expected = write_dsv4_mtp_checkpoint(tmp_path)
+    meta = DeepSeekV4MTPAdapter.load_mtp(tmp_path, dtype=torch.bfloat16, device="meta")
+    assert all(p.is_meta for p in meta.parameters())
+    assert all(not b.is_meta for b in meta.rotary_emb.buffers())
+    for name, value in DeepSeekV4MTPAdapter._native_tensors(meta.state_dict(), meta.config):
+        assert value.dtype == expected[name].dtype
+
+    meta.register_buffer("new_decoder_state", torch.empty(1, device="meta"))
+    with pytest.raises(NativeMTPCheckpointError, match="new_decoder_state"):
+        DeepSeekV4MTPAdapter._load_targets(meta, None, {})
+
+
+def test_tied_endpoints_and_mixed_headers_on_cpu_and_meta(tmp_path):
+    expected = write_dsv4_mtp_checkpoint(tmp_path, tied=True, sharded=False)
+    path = tmp_path / "model.safetensors"
+    weights = load_file(path)
+    weights["head.weight"] = expected["embed.weight"].clone()
+    weights["mtp.0.e_proj.weight"] = expected["mtp.0.e_proj.weight"].float()
+    del weights["mtp.0.e_proj.scale"]
+    weights["mtp.0.hc_head_scale"] = weights["mtp.0.hc_head_scale"].bfloat16()
+    save_file(weights, path)
+
+    for device in ("cpu", "meta"):
+        model = create_native_mtp_boost_model(tmp_path, device=device)
+        assert model.embed_tokens.weight is model.lm_head.weight
+        assert model.eagle_module.hc_head.hc_scale.dtype == torch.float32
+        assert model.eagle_module.e_proj.weight.dtype == torch.bfloat16
+    weights["head.weight"].zero_()
+    save_file(weights, path)
+    with pytest.raises(NativeMTPCheckpointError, match="Tied embedding and head"):
+        create_native_mtp_boost_model(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("scale_dtype", "storage_dtype"),
+    [(torch.uint8, "U8"), (torch.int8, "I8"), (torch.float8_e8m0fnu, "F8_E8M0")],
+)
+def test_native_training_checkpoint_saves_export_metadata(tmp_path, scale_dtype, storage_dtype):
+    source = tmp_path / "base"
+    source.mkdir()
+    expected = write_dsv4_mtp_checkpoint(source, scale_dtype=scale_dtype)
+    config_path = source / "config.json"
+    config_bytes = config_path.read_bytes() + b"\r\n"
+    config_path.write_bytes(config_bytes)
+
+    model = create_native_mtp_boost_model(source)
+    source.rename(tmp_path / "moved-base")
+    checkpoint = tmp_path / "training"
+    model.save_pretrained(checkpoint)
+
+    metadata = json.loads((checkpoint / "config.json").read_text())["mtp_export"]
+    assert metadata["version"] == 1
+    assert metadata["base_config"].encode("utf-8") == config_bytes
+    tensors = metadata["tensors"]
+    assert set(tensors) == {key for key in expected if key.startswith("mtp.0.")}
+    assert tensors["mtp.0.e_proj.weight"] == {
+        "dtype": "F8_E4M3",
+        "scale": {"dtype": storage_dtype, "shape": [1, 1]},
+    }
+    assert tensors["mtp.0.ffn.experts.0.w1.weight"] == {
+        "dtype": "I8",
+        "scale": {"dtype": storage_dtype, "shape": [96, 4]},
+    }
+    assert tensors["mtp.0.enorm.weight"] == {"dtype": "BF16", "scale": None}
+    assert tensors["mtp.0.hc_head_scale"] == {"dtype": "F32", "scale": None}
+
+
+@pytest.mark.parametrize(
+    "filename",
+    ["config.json", "model.safetensors.index.json", "model.safetensors", "mtp.safetensors"],
+)
+def test_native_checkpoint_rejects_external_files(tmp_path, filename):
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    write_dsv4_mtp_checkpoint(checkpoint, sharded=filename != "model.safetensors")
+    unrelated = tmp_path / "unrelated.txt"
+    unrelated.write_text("not a checkpoint file")
+    entry = checkpoint / filename
+    entry.unlink()
+    entry.symlink_to(unrelated)
+
+    if filename != "mtp.safetensors":
+        assert not DeepSeekV4MTPAdapter.supports(checkpoint)
+    with pytest.raises(ValueError, match="outside the checkpoint directory"):
+        DeepSeekV4MTPAdapter.load_mtp(checkpoint, dtype=torch.bfloat16, device="meta")
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "missing_weight",
+        "missing_scale",
+        "extra_mtp",
+        "scale_shape",
+        "scalar_packed",
+        "reserved_mxfp4_scale",
+        "multiple_mtp",
+        "compressed_mtp",
+    ],
+)
+def test_invalid_native_checkpoint_fails_before_loading(tmp_path, corruption):
+    write_dsv4_mtp_checkpoint(tmp_path)
+    index_path = tmp_path / "model.safetensors.index.json"
+    index = json.loads(index_path.read_text())
+    if corruption == "missing_weight":
+        del index["weight_map"]["mtp.0.ffn.experts.1.w3.weight"]
+    elif corruption == "missing_scale":
+        del index["weight_map"]["mtp.0.e_proj.scale"]
+    elif corruption == "extra_mtp":
+        index["weight_map"]["mtp.1.e_proj.weight"] = "mtp.safetensors"
+    elif corruption == "scale_shape":
+        save_file(
+            {"mtp.0.e_proj.scale": torch.ones(2, 2).to(torch.float8_e8m0fnu)},
+            tmp_path / "bad-scale.safetensors",
+        )
+        index["weight_map"]["mtp.0.e_proj.scale"] = "bad-scale.safetensors"
+    elif corruption in ("scalar_packed", "reserved_mxfp4_scale"):
+        key = "mtp.0.ffn.experts.0.w1"
+        if corruption == "scalar_packed":
+            key += ".weight"
+            value = torch.tensor(0, dtype=torch.uint8)
+        else:
+            key += ".scale"
+            value = torch.full((96, 4), 255, dtype=torch.uint8)
+        save_file({key: value}, tmp_path / "bad-expert.safetensors")
+        index["weight_map"][key] = "bad-expert.safetensors"
+    else:
+        config_path = tmp_path / "config.json"
+        config = json.loads(config_path.read_text())
+        if corruption == "multiple_mtp":
+            config["num_nextn_predict_layers"] = 2
+        else:
+            config["compress_ratios"][-1] = 128
+        config_path.write_text(json.dumps(config))
+    index_path.write_text(json.dumps(index))
+    with pytest.raises(NativeMTPCheckpointError):
+        create_native_mtp_boost_model(tmp_path)
