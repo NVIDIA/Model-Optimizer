@@ -353,3 +353,38 @@ def test_fused_expert_searches_get_mtp_inputs(method, monkeypatch):
         method, "*mtp.experts*weight_quantizer*", monkeypatch, experts
     )
     _assert_collected_only_while_calibrating(model, collected)
+
+
+def _fsdp2_mtp_calibration_job(rank, size, prepare_first):
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    torch.manual_seed(0)
+    model = _Model()
+    if prepare_first:
+        hf.prepare_model_for_calibration(model)
+    # as fsdp2_wrap does: the head is a group of its own, and the root holds the embeddings the head reads
+    mesh = init_device_mesh("cpu", (size,))
+    fully_shard(model.model.mtp, mesh=mesh)
+    fully_shard(model, mesh=mesh)
+    if not prepare_first:
+        hf.prepare_model_for_calibration(model)
+    data = [torch.randint(0, VOCAB, (2, 8)) for _ in range(2)]
+
+    def forward_loop(m):
+        for ids in data:
+            m(ids)
+
+    model = mtq.quantize(model, _mtp_int8_cfg(), forward_loop)
+    assert model.model.mtp_calls == 2
+    assert model.model.mtp.eh_proj.input_quantizer.amax is not None
+    # the root's parameters are sharded again, and its next call gathers them as usual
+    model(data[0])
+    assert model.model.mtp_calls == 2
+
+
+@pytest.mark.parametrize("prepare_first", [True, False])
+def test_mtp_head_is_calibrated_on_an_fsdp2_model(cpu_dist_workers, prepare_first):
+    """The head runs when the model call returns, after FSDP2 sharded the root's parameters again: the
+    embeddings it reads are gathered around its run."""
+    cpu_dist_workers.run(_fsdp2_mtp_calibration_job, prepare_first)

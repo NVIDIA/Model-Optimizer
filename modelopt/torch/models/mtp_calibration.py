@@ -36,6 +36,7 @@ from torch import nn
 from modelopt.torch.quantization.model_calib import _calibration_running, _WeightInputHook
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.quantization.utils.calib_utils import GPTQHelper
+from modelopt.torch.utils.fsdp2_utils import fsdp2_root_unsharded
 
 __all__ = ["install_mtp_calibration_forward"]
 
@@ -91,7 +92,8 @@ def install_mtp_calibration_forward(model: nn.Module) -> bool:
     Idempotent for a given ``model``. The token ids and attention mask come from the call to ``model`` itself, passed
     positionally or by keyword, because a multimodal wrapper may pass its language model ``inputs_embeds`` only; the
     hidden states are the decoder output of that call (``last_hidden_state`` or the first element of a tuple). The
-    head runs when the call returns, unless the call ran it already. Nested calls, and calls on other threads, keep
+    head runs when the call returns, unless the call ran it already. On an FSDP2 root, whose own parameters are sharded
+    again by then, they are gathered around the head's run. Nested calls, and calls on other threads, keep
     their own inputs. Installing on the decoder and on a wrapper of it serves calls to either: a call to the wrapper
     still runs the head once.
     """
@@ -144,7 +146,10 @@ def install_mtp_calibration_forward(model: nn.Module) -> bool:
         # e.g. image tokens expanded inside the decoder: the token ids no longer match the positions
         if hidden_states.shape[:2] != input_ids.shape[:2] or not _mtp_is_calibrating(decoder.mtp):
             return
-        decoder.get_mtp_hidden_states(input_ids, hidden_states, call["attention_mask"])
+        # FSDP2 sharded the root's own parameters again when the call returned, and the head reads some of them
+        # (the embeddings): gather them around its run. The head's own group gathers itself when it is called.
+        with fsdp2_root_unsharded(model):
+            decoder.get_mtp_hidden_states(input_ids, hidden_states, call["attention_mask"])
 
     def leave(*_):
         if calls.stack:
