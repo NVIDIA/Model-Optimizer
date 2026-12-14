@@ -852,7 +852,7 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
                 parallel_state.get_pipeline_model_parallel_rank()
             ]
             student = unwrap_model(model_chunks[0])
-            if hasattr(student, "language_model"):  # KD-converted VLM is already the LM
+            if hasattr(student, "language_model"):
                 student = student.language_model
             config = student.decoder.config
             config.recompute_granularity = "full" if num_layers > 0 else None
