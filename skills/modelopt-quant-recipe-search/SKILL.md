@@ -148,8 +148,9 @@ Do not collapse the search to one dimension such as numeric format only. Read
      test first/last-layer BF16 exclusions when evidence points to boundary
      sensitivity.
    - PTQ still fails and the user authorized QAD: hand the recipe and its
-     checkpoint to `modelopt-qad`. A QAD pass counts as a pass; after a clear
-     miss, protect or slice the added family, or drop it.
+     checkpoint to `modelopt-qad`, and evaluate its exported checkpoints like
+     any candidate. A QAD pass counts as a pass; after a clear miss, protect or
+     slice the added family, or drop it.
    - Poor performance/cost: quantize the next high-cost active family or a
      slice (middle layers or some projections, possibly across families),
      adjust active-cost objective, or try a more aggressive format.

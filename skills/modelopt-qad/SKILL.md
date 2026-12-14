@@ -21,7 +21,10 @@ says so.
 Scope: one PTQ recipe and its quantized checkpoint, fixed by the caller (the
 user or the quant-recipe-search skill). Recover it with the default run and a
 few knobs, then return a pass or a clear miss; changing the recipe is the
-caller's job.
+caller's job. The training agent only trains, exports, and validates
+checkpoints. Dispatch benchmark runs (`modelopt-evaluation`,
+`modelopt-launching-evals`) and comparisons (`modelopt-compare-results`) to
+their own sub-agents; the decisions below use their results.
 
 ## Confirm the gap
 
@@ -182,22 +185,29 @@ For Megatron Bridge, before constructing commands, read:
 
 ### Knobs and when to give up
 
-Start with the default policy as the control. On a miss, run one-knob
-variants from the same PTQ checkpoint, in parallel when GPUs allow, in this
-order:
+Start with the default policy as the control. On a miss, choose the next
+knob from what failed, not in a fixed order, and run it from the same PTQ
+checkpoint; repeat with the result:
 
-1. **Loss mask:** all tokens (pre-tokenized blend) vs generated tokens only
-   (chat `.jsonl`, `--sft_loss_mode assistant`).
-2. **Freezing** (`--trainable_parameter_patterns`): the module group with the
-   largest relative weight update, or every unquantized module.
-3. **Data:** a blend matched to the failing benchmark, or teacher-generated
-   answers when instruction following fails.
+- **Loss mask:** all tokens (pre-tokenized blend) vs generated tokens only
+  (chat `.jsonl`, `--sft_loss_mode assistant`); try the other mask when length
+  moves or the KL-by-role breakdown puts most of the loss on prompt tokens.
+- **Freezing** (`--trainable_parameter_patterns`): the module group with the
+  largest relative weight update when length grows, or every unquantized
+  module.
+- **Data:** a blend matched to the failing benchmark, or teacher-generated
+  answers when instruction following fails.
+- **Learning rate:** a small change of the peak LR, at most 2x (`5e-6` to
+  `2e-5`); lower it when QAD falls below its PTQ or drifts in length, raise it
+  when checkpoints barely move from the PTQ.
 
-Keep the peak LR at `1e-5`; do not raise it. Compare each variant with the
-control at the same checkpoints, on benchmark scores and lengths pooled over
-fresh runs.
+Combine the knobs that each helped into one variant before giving up.
 
-Give up when the control and every knob miss, or when the QAD budget is spent.
+Compare each variant with the control at the same checkpoints, on benchmark
+scores and lengths pooled over fresh runs.
+
+Give up when the control, the chosen knobs, and their combination miss, or
+when the QAD budget is spent.
 Return the clear miss with the best checkpoint, its scores and lengths against
 BF16 and PTQ, and which benchmarks and module groups failed, so the caller can
 change the recipe.
