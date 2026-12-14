@@ -248,6 +248,8 @@ class ModuleBypassAdapter:
 
     def resolve_units(self, student, teacher, config):
         """Use explicit paths or disjoint named MLP/MoE owners containing IQ weights."""
+        if config.layer_indices is not None:
+            raise ValueError("layer_indices requires a decoder-aware Bypass adapter")
         paths = config.modules
         if paths is None:
             candidates = [

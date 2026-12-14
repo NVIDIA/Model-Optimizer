@@ -207,6 +207,14 @@ def test_bypass_refuses_aliases_and_cleans_failed_replay():
                 [malformed],
                 {"num_steps": 1, "global_batch_size": 2, "sequence_length": 2},
             )
+    shared = copy.deepcopy(student)
+    shared.moe.input_quantizer = shared.mlp.input_quantizer
+    shared.mlp.input_quantizer._if_calib = True
+    with pytest.raises(
+        ValueError, match="Selected Bypass quantizers are shared with another owner"
+    ):
+        mtd.bypass(shared, teacher, batches, {"num_steps": 0})
+    assert shared.mlp.input_quantizer._if_calib
     teacher.mlp.weight = nn.Parameter(student.mlp.weight.detach())
     with pytest.raises(ValueError):
         mtd.bypass(student, teacher, batches, {"num_steps": 0, "modules": ["mlp"]})
@@ -326,7 +334,18 @@ def test_bypass_validates_held_out_budgets_and_public_arguments():
     with torch.no_grad():
         assert mtd.bypass(plain, teacher, batches, recipe) is plain
     assert any(not torch.equal(v, before[k]) for k, v in plain.state_dict().items())
-    transformers = pytest.importorskip("transformers")
+
+
+def test_bypass_selects_the_transformers_adapter_for_hf_models():
+    from modelopt.torch.distill.plugins.transformers.bypass import _require_transformers
+
+    try:
+        _require_transformers()
+    except ImportError as exc:
+        pytest.skip(str(exc))
+    import transformers
+
+    _, _, batches = _problem()
     hf = transformers.LlamaForCausalLM(
         transformers.LlamaConfig(
             vocab_size=8,
@@ -336,7 +355,8 @@ def test_bypass_validates_held_out_budgets_and_public_arguments():
             num_attention_heads=1,
         )
     )
-    with pytest.raises(ValueError, match="Transformers Bypass"):
+    # Real Transformers models select the decoder-aware adapter, which finds no IQ boundary here.
+    with pytest.raises(ValueError, match="eligible text boundaries"):
         mtd.bypass(hf, hf, batches, {"num_steps": 0})
 
 
