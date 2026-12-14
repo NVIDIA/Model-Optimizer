@@ -842,9 +842,9 @@ class SoloSpecConfig(ModeloptBaseConfig):
     )
     solospec_mask_token_id: int | None = ModeloptField(
         default=None,
-        description="Token id of the MASK rows (18 for Nemotron-3.5), which the drafter never "
-        "proposes; no completion token a record trains on may be it, a prompt token may. "
-        "Unset, main.py takes tokenizer.mask_token_id.",
+        description="Token id of the MASK rows (18 for Nemotron-3.5, <|fim_pad|> for Qwen3), which "
+        "the drafter never proposes; no completion token a record trains on may be it, a prompt "
+        "token may. Unset, main.py takes tokenizer.mask_token_id.",
     )
     solospec_carry_topk: int = ModeloptField(
         default=8, ge=1, description="Verifier top-k kept in the soft-carry rows."
@@ -926,7 +926,8 @@ class SoloSpecConfig(ModeloptBaseConfig):
         default=None,
         ge=1,
         description="Experts that all rows of a draft block share, those with the highest router "
-        "probabilities pooled over the block's rows; None routes every row on its own.",
+        "probabilities pooled over the block's rows with the authors' row weights; None routes "
+        "every row on its own.",
     )
     solospec_draft_weight_quant: Literal["nvfp4"] | None = ModeloptField(
         default=None,

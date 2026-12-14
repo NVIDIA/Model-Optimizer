@@ -15,9 +15,17 @@
 
 """Qwen3.5-MoE specs (HF model type ``qwen3_5_moe``)."""
 
-from ..specs import ModelSpec, MoESpec, register
+from ..specs import ModelSpec, MoESpec, SoloSpecSpec, register
 
 __all__: list[str] = []
+
+# Every projection of the attention and Gated DeltaNet layers, as the authors' Qwen3.6-35B-A3B
+# adapter; the experts and the vision tower stay frozen. Validated, like Qwen3.5, on transformers'
+# torch reference of the gated delta rule. Shared with ``qwen3_5_moe_text``.
+_QWEN3_5_MOE_SOLOSPEC_SPEC = SoloSpecSpec(
+    lora_target_modules=r".*\.(self_attn\.[qkvo]_proj|linear_attn\.(in_proj_(qkv|z|b|a)|out_proj))$",
+    recurrent_mixer="linear_attn",
+)
 
 # No ExportSpec.grouped_expert_export here, which preserves pre-refactor behavior: the
 # legacy get_experts_list keyed off ``type(root_model).__name__.lower()``, and
@@ -34,5 +42,6 @@ register(
             expert_linear_names=("gate_proj", "down_proj", "up_proj"),
             gate_up_pair=("gate_proj", "up_proj"),
         ),
+        solospec_spec=_QWEN3_5_MOE_SOLOSPEC_SPEC,
     )
 )

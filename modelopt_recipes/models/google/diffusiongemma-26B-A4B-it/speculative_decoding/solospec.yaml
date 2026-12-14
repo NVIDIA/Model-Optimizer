@@ -1,0 +1,76 @@
+# SoloSpec training: the base model plus a LoRA adapter is its own drafter. Every process holds
+# the whole BF16 base and trains the FP32 adapter with DDP.
+#
+# As the SoloSpec authors' DiffusionGemma-26B-A4B training (30K steps, rank 128, learning rate
+# 3e-5, thinking on for half of the prompts).
+# The target is DiffusionGemma decoding causally: Gemma-4-26B-A4B-it with the text decoder of
+# diffusiongemma-26B-A4B-it. Their online trainer also added anchor terms on row 0 (0.1 TV +
+# 0.1 CE) and pooled TV and CE over each forward's blocks, which this recipe leaves out
+# (solospec_anchor_weight, solospec_pool_windows).
+
+# modelopt-schema: modelopt.recipe.config.ModelOptSoloSpecRecipe
+metadata:
+  description: SoloSpec training of DiffusionGemma-26B-A4B, decoding causally, as its own drafter.
+
+model:
+  # google/gemma-4-26B-A4B-it@b2a81a03 with each model.language_model.* tensor taken from
+  # model.decoder.* of google/diffusiongemma-26B-A4B-it@0f28bc42, as the authors rewrapped it; see
+  # "Preparing the base and the corpus" in examples/speculative_decoding/doc/solospec.md.
+  model_name_or_path: <path to the rewrapped model>
+  trust_remote_code: false
+
+data:
+  # Pre-tokenized records whose completions, of 128 to 8192 tokens, the base model generated
+  # greedily with thinking on for half of the prompts, stop token kept as their last target, for
+  # prompts of 8 to 4096 tokens drawn with the authors' weights: 5% each from
+  # Nemotron-Post-Training-Dataset-v2's math, code, chat and STEM prompts and 40% each from
+  # Nemotron-Cascade-2's non-coding and coding prompts.
+  data_path: <JSONL file, glob or directory>
+  # A record trains on at most this many completion tokens.
+  max_completion_tokens: 8192
+
+training:
+  output_dir: <output dir>
+  # The learning-rate schedule's length; stop_step ends a job earlier. A shorter run sets
+  # max_steps, so that its cosine also ends at 0.
+  max_steps: 30000
+  stop_step: 0
+  per_device_train_batch_size: 1
+  # 64 sequences of 8 windows per update, as many as the authors' 512 blocks per step; a window
+  # drafts up to solospec_passes blocks. 64 / (world size x per_device_train_batch_size).
+  gradient_accumulation_steps: 1
+  learning_rate: 3.0e-5
+  # Cosine from the learning rate down to 0 on the last update, without warmup.
+  warmup_steps: 0
+  lr_scheduler_type: cosine_warmup_with_min_lr
+  lr_scheduler_kwargs: {min_lr_rate: 0.0}
+  optim: adamw_torch
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  # Seeds the LoRA initialization, the draws and their anchors.
+  seed: 20260827
+  # Autocast would run the FP32 LoRA and logits in BF16.
+  bf16: false
+  tf32: true
+  cp_size: 1
+  dp_shard_size: 1
+  ddp_find_unused_parameters: false
+  ddp_broadcast_buffers: false
+  ddp_timeout: 1800
+  remove_unused_columns: false
+  logging_steps: 1
+  save_strategy: steps
+  # Every checkpoint is kept, for acceptance-length curves; save_total_limit: N keeps the newest N.
+  save_steps: 500
+  disable_tqdm: true
+  report_to: none
+  do_eval: false
+
+solospec:
+  solospec_lora_rank: 128
+  solospec_lora_alpha: 256.0
+  solospec_mask_token_id: 4  # <mask>
+  # TV and CE on the full vocabulary, block row r weighing exp(-0.043 * r) in both means.
+  solospec_out_k:  # null
+  solospec_tv_pos_decay: 0.043
+  solospec_ce_pos_decay: 0.043
