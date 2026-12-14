@@ -36,9 +36,12 @@ from transformers.models.nemotron_h import modeling_nemotron_h
 from modelopt.torch.models.nemotron_h import modeling_solospec
 from modelopt.torch.speculative.plugins.solospec_draft import (
     MIN_TRANSFORMERS_VERSION,
+    DraftWeights,
+    MixerInputRecorder,
     clean_pass,
     draft_forward,
     nvfp4_fake_quant,
+    recurrent_mixers,
 )
 from modelopt.torch.speculative.plugins.solospec_families import family_of
 
@@ -189,3 +192,61 @@ def test_nvfp4_fake_quant_keeps_an_all_zero_weight():
     """Its global scale would be 0: the draft copy of an all-zero weight is zero, not NaN."""
     zeros = torch.zeros(4, 32, dtype=torch.bfloat16)
     assert torch.equal(nvfp4_fake_quant(zeros), zeros)
+
+
+@torch.no_grad()
+def test_recorded_chain_advances_unequal_lengths(input_ids):
+    model = TINY_FAMILY_MODELS["nemotron_h"]()
+    family = family_of(model.config)
+    anchors = torch.tensor(ANCHORS)
+    lengths = torch.tensor([0, 1, 3, BLOCK_LEN])
+    mixers = recurrent_mixers(model, family.recurrent.attr)
+    with family.serving_context(model):
+        initial = clean_pass(model, input_ids, anchors)
+        with MixerInputRecorder(mixers) as recorder:
+            model(input_ids, use_cache=False)
+        positions = anchors[:, None] + torch.arange(BLOCK_LEN)
+        chain = {i: h[0, positions] for i, h in recorder.inputs.items()}
+        conv, ssm = family.recurrent.advance(
+            mixers, initial.conv, initial.recurrent, chain, lengths
+        )
+        expected = clean_pass(model, input_ids, anchors + lengths)
+    for i in mixers:
+        torch.testing.assert_close(conv[i], expected.conv[i])
+        torch.testing.assert_close(ssm[i], expected.recurrent[i], atol=1e-5, rtol=1e-5)
+
+
+@torch.no_grad()
+def test_draft_weights_are_scoped_and_rebuilt_after_loading():
+    decoder = torch.nn.Sequential(torch.nn.Linear(32, 16, bias=False))
+    head = torch.nn.Linear(16, 16, bias=False)
+    x = torch.randn(2, 32)
+    verifier = head(decoder(x))
+    weights = DraftWeights(decoder, head)
+    reference = torch.nn.functional.linear(
+        torch.nn.functional.linear(x, nvfp4_fake_quant(decoder[0].weight)),
+        nvfp4_fake_quant(head.weight),
+    )
+    with weights.active():
+        torch.testing.assert_close(head(decoder(x)), reference)
+        assert not torch.allclose(reference, verifier)
+    torch.testing.assert_close(head(decoder(x)), verifier)
+    decoder.load_state_dict({"0.weight": torch.randn_like(decoder[0].weight)})
+    with weights.active():
+        torch.testing.assert_close(
+            decoder(x), torch.nn.functional.linear(x, nvfp4_fake_quant(decoder[0].weight))
+        )
+    torch.testing.assert_close(decoder(x), torch.nn.functional.linear(x, decoder[0].weight))
+
+
+@torch.no_grad()
+def test_reduced_routing_only_changes_the_draft(input_ids):
+    model = TINY_FAMILY_MODELS["nemotron_h"]()
+    family = family_of(model.config)
+    verifier = model(input_ids).logits
+    with family.draft_topk(model, 1):
+        assert not torch.allclose(model(input_ids).logits, verifier)
+    torch.testing.assert_close(model(input_ids).logits, verifier)
+    with pytest.raises(RuntimeError, match="interrupt"), family.draft_topk(model, 1):
+        raise RuntimeError("interrupt")
+    torch.testing.assert_close(model(input_ids).logits, verifier)
