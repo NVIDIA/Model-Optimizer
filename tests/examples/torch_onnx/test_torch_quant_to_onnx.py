@@ -25,6 +25,7 @@ import onnx
 import pytest
 import torch
 from _test_utils.examples.run_command import extend_cmd_parts, run_example_command
+from onnx.reference import ReferenceEvaluator
 
 import modelopt.torch.quantization as mtq
 from modelopt.recipe import load_recipe
@@ -50,6 +51,64 @@ _NIGHTLY_ONLY = {("swinv2_tiny", "int8"), ("swinv2_tiny", "mxfp8"), ("swinv2_tin
 def _import_torch_quant_to_onnx(monkeypatch):
     monkeypatch.syspath_prepend(str(_EXAMPLE_DIR))
     return importlib.import_module("torch_quant_to_onnx")
+
+
+@pytest.mark.parametrize(
+    ("config", "weights_dtype", "dynamo_export", "onnx_opset", "expected_opset"),
+    [
+        (None, "fp32", False, None, 20),
+        (None, "fp32", True, None, 23),
+        (None, "fp32", True, 24, 24),
+        (None, "fp16", False, 18, None),
+        ("FP8_DEFAULT_CFG", "fp32", False, 18, None),
+        ("INT8_WEIGHT_ONLY_CFG", "fp32", False, 12, None),
+        ("NVFP4_DEFAULT_CFG", "fp32", False, 22, None),
+    ],
+    ids=[
+        "legacy-default",
+        "dynamo-default",
+        "dynamo-explicit",
+        "fp16-needs-19",
+        "fp8-needs-19",
+        "int8-weight-only-needs-13",
+        "nvfp4-needs-23",
+    ],
+)
+def test_export_to_onnx_writes_requested_opset(
+    monkeypatch, tmp_path, config, weights_dtype, dynamo_export, onnx_opset, expected_opset
+):
+    torch_quant_to_onnx = _import_torch_quant_to_onnx(monkeypatch)
+    model = torch.nn.Linear(32, 32).eval()
+    inputs = torch.randn(1, 32)
+    if config is not None:
+        model = mtq.quantize(model, getattr(mtq, config), forward_loop=lambda m: m(inputs))
+    output = tmp_path / "model.onnx"
+
+    def export():
+        torch_quant_to_onnx.export_to_onnx(
+            model,
+            inputs.shape,
+            output,
+            torch.device("cpu"),
+            weights_dtype=weights_dtype,
+            dynamo_export=dynamo_export,
+            onnx_opset=onnx_opset,
+        )
+
+    if expected_opset is None:
+        with pytest.raises(ValueError):
+            export()
+        assert not output.exists()
+        return
+
+    export()
+    exported = onnx.load(output)
+    onnx.checker.check_model(exported, full_check=True)
+    assert next(item.version for item in exported.opset_import if not item.domain) == expected_opset
+    (actual,) = ReferenceEvaluator(exported).run(
+        None, {exported.graph.input[0].name: inputs.numpy()}
+    )
+    torch.testing.assert_close(torch.from_numpy(actual), model(inputs).detach())
 
 
 @pytest.mark.parametrize("num_convs", [1, 2])
@@ -129,8 +188,6 @@ def test_cli_rejects_unsupported_opset(monkeypatch, tmp_path, opset, dynamo_expo
     [
         ("int4_awq", ["--trt_build"]),
         ("fp8", ["--onnx_opset=18"]),
-        ("nvfp4", ["--onnx_opset=22"]),
-        ("int8", ["--onnx_opset=12"]),
     ],
 )
 def test_cli_rejects_incompatible_quantized_export(tmp_path, qformat, extra_args):

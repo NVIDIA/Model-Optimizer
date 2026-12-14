@@ -29,7 +29,7 @@ import timm
 import torch
 import torch.nn.functional as F
 from datasets import load_dataset
-from download_example_onnx import export_to_onnx
+from download_example_onnx import export_to_onnx, min_onnx_opset
 from evaluation import evaluate
 
 import modelopt.torch.quantization as mtq
@@ -38,9 +38,7 @@ from modelopt.recipe.presets import QUANT_CFG_CHOICES, RecipeSupersededAction
 from modelopt.torch._deploy.utils.torch_onnx import (
     DEFAULT_DYNAMO_ONNX_OPSET,
     DEFAULT_ONNX_OPSET,
-    is_fp8_quantized,
     is_int4_quantized,
-    is_int8_quantized,
 )
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.quantization.plugins.custom import CUSTOM_POST_CONVERSION_PLUGINS
@@ -503,22 +501,6 @@ def auto_quantize_model(
     return quantized_model, search_state
 
 
-def _min_onnx_opset(model):
-    """Return the lowest opset whose Q/DQ can represent the model's enabled quantizers, or None."""
-    if any(
-        isinstance(module, TensorQuantizer)
-        and module.is_enabled
-        and (module.block_sizes or {}).get("scale_bits") == (4, 3)
-        for module in model.modules()
-    ):
-        return 23  # NVFP4
-    if is_fp8_quantized(model):
-        return 19  # FP8 Q/DQ
-    if is_int8_quantized(model):
-        return 13  # Per-channel Q/DQ needs the axis attribute
-    return None
-
-
 def get_model_input_shape(model):
     """Get the input shape from timm model configuration."""
     data_config = timm.data.resolve_model_data_config(model)
@@ -773,7 +755,8 @@ def main():
             "--trt_build is not supported when the exported graph contains INT4 AWQ weights; "
             "export ONNX without --trt_build."
         )
-    min_opset = _min_onnx_opset(quantized_model)
+    # export_to_onnx also checks this; checking here exits before the export starts.
+    min_opset = min_onnx_opset(quantized_model)
     if args.onnx_opset is not None and min_opset is not None and args.onnx_opset < min_opset:
         parser.error(f"The quantized model needs --onnx_opset={min_opset} or newer.")
 

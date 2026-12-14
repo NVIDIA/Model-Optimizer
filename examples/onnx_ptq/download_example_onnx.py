@@ -16,10 +16,33 @@
 import argparse
 import os
 
+import onnx
 import timm
 import torch
 
 from modelopt.torch._deploy.utils import OnnxBytes, get_onnx_bytes_and_metadata
+from modelopt.torch.quantization.nn import TensorQuantizer
+
+# Lowest default-domain opsets whose standard Q/DQ can hold each format.
+NVFP4_MIN_ONNX_OPSET = 23
+FP8_MIN_ONNX_OPSET = 19
+PER_CHANNEL_MIN_ONNX_OPSET = 13  # Q/DQ gained the axis attribute in opset 13
+
+
+def min_onnx_opset(model):
+    """Return the lowest opset that can represent the model's enabled quantizers, or None."""
+    quantizers = [
+        module
+        for module in model.modules()
+        if isinstance(module, TensorQuantizer) and module.is_enabled
+    ]
+    if any(quantizer.is_nvfp4_static or quantizer.is_nvfp4_dynamic for quantizer in quantizers):
+        return NVFP4_MIN_ONNX_OPSET
+    if any(quantizer.num_bits == (4, 3) and not quantizer.block_sizes for quantizer in quantizers):
+        return FP8_MIN_ONNX_OPSET
+    if any(quantizer.num_bits == 8 and quantizer.axis is not None for quantizer in quantizers):
+        return PER_CHANNEL_MIN_ONNX_OPSET
+    return None
 
 
 def export_to_onnx(
@@ -31,7 +54,17 @@ def export_to_onnx(
     dynamo_export=False,
     onnx_opset=None,
 ):
-    """Export the torch model to ONNX format."""
+    """Export the torch model to ONNX format.
+
+    An explicit ``onnx_opset`` must be one the export can honor: the quantization format needs a
+    minimum opset, and the FP16 conversion may raise it. Raise rather than write another opset.
+    """
+    required_opset = min_onnx_opset(model)
+    if onnx_opset is not None and required_opset is not None and onnx_opset < required_opset:
+        raise ValueError(
+            f"The quantized model needs ONNX opset {required_opset} or newer, got {onnx_opset}."
+        )
+
     # Create input tensor with same precision as model's first parameter
     input_dtype = model.parameters().__next__().dtype
     input_tensor = torch.randn(input_shape, dtype=input_dtype).to(device)
@@ -46,6 +79,15 @@ def export_to_onnx(
         onnx_opset=onnx_opset,
     )
     onnx_bytes_obj = OnnxBytes.from_bytes(onnx_bytes)
+    if onnx_opset is not None:
+        exported = onnx.load_model_from_string(onnx_bytes_obj.get_onnx_model_file_bytes())
+        exported_opset = next(
+            item.version for item in exported.opset_import if item.domain in ("", "ai.onnx")
+        )
+        if exported_opset != onnx_opset:
+            raise ValueError(
+                f"Requested ONNX opset {onnx_opset}, but the export needs opset {exported_opset}."
+            )
 
     # Write the onnx model to the specified directory without cleaning the directory
     onnx_bytes_obj.write_to_disk(os.path.dirname(onnx_save_path), clean_dir=False)
