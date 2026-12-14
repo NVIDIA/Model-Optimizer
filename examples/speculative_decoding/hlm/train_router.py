@@ -27,7 +27,7 @@ import random
 from pathlib import Path
 
 import torch
-from common import load_tensor, shard_paths
+from common import load_rows, load_tensor, score_router, shard_paths
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
@@ -62,19 +62,6 @@ def num_rows(path):
     """Row count from the shard header, without reading the data."""
     with safe_open(path, framework="pt") as handle:
         return handle.get_slice("hidden_states").get_shape()[0]
-
-
-@torch.no_grad()
-def evaluate(router, rows, lm_head, top_ks, batch_rows):
-    totals: dict[str, float] = {}
-    count = 0
-    for start in range(0, rows.shape[0], batch_rows):
-        chunk = rows[start : start + batch_rows].float()
-        _, metrics = hierarchical_distillation_loss(router, chunk, lm_head, top_ks=top_ks)
-        for key, value in metrics.items():
-            totals[key] = totals.get(key, 0.0) + float(value) * chunk.shape[0]
-        count += chunk.shape[0]
-    return {key: value / count for key, value in totals.items()}
 
 
 def main():
@@ -118,8 +105,7 @@ def main():
     paths = shard_paths(args.data)
     if len(paths) <= args.val_shards:
         raise ValueError(f"need more than {args.val_shards} shards, found {len(paths)}")
-    val_rows = torch.cat([load_file(p)["hidden_states"] for p in paths[: args.val_shards]])
-    val_rows = val_rows[: args.max_val_rows].to(device)
+    val_rows = load_rows(paths[: args.val_shards], args.max_val_rows).to(device)
     train_paths = paths[args.val_shards :]
     train_rows = sum(num_rows(p) for p in train_paths)
     total_steps = args.epochs * (train_rows // args.batch_rows)
@@ -139,7 +125,7 @@ def main():
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_scale)
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    log = [{"step": 0, **evaluate(router, val_rows, lm_head, top_ks, args.batch_rows)}]
+    log = [{"step": 0, **score_router(router, val_rows, lm_head, top_ks, args.batch_rows)}]
     print(log[-1])
 
     step = 0
@@ -158,7 +144,7 @@ def main():
                     {
                         "step": step,
                         "train_loss": float(loss),
-                        **evaluate(router, val_rows, lm_head, top_ks, args.batch_rows),
+                        **score_router(router, val_rows, lm_head, top_ks, args.batch_rows),
                     }
                 )
                 print(log[-1])

@@ -24,15 +24,9 @@ import json
 from pathlib import Path
 
 import torch
-from common import load_tensor, shard_paths
-from safetensors.torch import load_file
+from common import load_rows, load_tensor, score_router, shard_paths
 
-from modelopt.torch.speculative.hlm import (
-    ROUTER_PREFIX,
-    HierarchicalRouter,
-    hierarchical_distillation_loss,
-    validate_hlm_draft,
-)
+from modelopt.torch.speculative.hlm import ROUTER_PREFIX, HierarchicalRouter, validate_hlm_draft
 
 
 def load_router(draft_dir: Path) -> HierarchicalRouter:
@@ -67,7 +61,7 @@ def main():
 
     lm_head = load_tensor(args.model, args.lm_head_key).to(args.device, torch.float32)
     paths = shard_paths(args.data)[: args.shards]
-    rows = torch.cat([load_file(p)["hidden_states"] for p in paths])[: args.max_rows]
+    rows = load_rows(paths, args.max_rows)
 
     results = {}
     for draft in args.draft:
@@ -79,13 +73,7 @@ def main():
                 raise ValueError(f"--top-ks {top_ks} outside [1, {num_clusters}] for {draft}")
         else:
             top_ks = tuple(k for k in (8, 16, 32, 64) if k <= num_clusters) or (num_clusters,)
-        totals: dict[str, float] = {}
-        for start in range(0, rows.shape[0], args.batch_rows):
-            chunk = rows[start : start + args.batch_rows].to(args.device).float()
-            _, metrics = hierarchical_distillation_loss(router, chunk, lm_head, top_ks=top_ks)
-            for key, value in metrics.items():
-                totals[key] = totals.get(key, 0.0) + float(value) * chunk.shape[0]
-        results[draft] = {key: value / rows.shape[0] for key, value in totals.items()}
+        results[draft] = score_router(router, rows, lm_head, top_ks, args.batch_rows)
         print(draft, json.dumps(results[draft], indent=2))
 
     if args.output:

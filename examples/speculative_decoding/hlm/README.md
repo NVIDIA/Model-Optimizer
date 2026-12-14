@@ -12,7 +12,8 @@ output is a draft checkpoint that vLLM serves directly
 
 | | |
 |---|---|
-| vLLM support | Gemma4 MTP, NemotronH MTP |
+| Validated | NemotronH MTP (Nemotron-3.5-Lightning) |
+| Not yet supported | Tied LM heads (no `lm_head.weight`) and logit softcapping, e.g. Gemma4: the teacher here is plain `hidden @ lm_head.T` |
 | Constraints (vLLM) | `vocab_size % num_clusters == 0`; unquantized LM head matching the draft dtype; NemotronH needs TP=1 |
 | Trainable parameters | 11M for NemotronH-3.5-Lightning at 4096 clusters |
 
@@ -47,7 +48,7 @@ Run vLLM with the model card's serving settings, both here and when serving
 the result. For Nemotron-3.5-Lightning those are the Mamba settings in
 `engine_args.json` above; without them most first draft tokens are rejected,
 so the dump records states the deployed draft never sees and acceptance is
-understated. Drop `--engine-args` for models such as Gemma4 that need none.
+understated.
 
 Two points matter here:
 
@@ -106,7 +107,7 @@ vllm serve $MODEL --tensor-parallel-size 1 --speculative-config '{
 ```
 
 The `--mamba-*` flags are the Nemotron-3.5-Lightning settings from
-`engine_args.json`; omit them for Gemma4.
+`engine_args.json`.
 
 The draft checkpoint holds the MTP layers, `masked_embedding.centroids.weight`,
 `masked_embedding.token_ordering`, and a `config.json` that sets
