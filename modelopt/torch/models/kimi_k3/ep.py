@@ -316,6 +316,12 @@ def prepare_sharded(
     require_transformers("5.13", "Kimi-K3 sharded loading")
     if _quantized(hf_config, ckpt_path) and not _onfly_decompress.is_marked(hf_config):
         raise ValueError("kimi_k3: a quantized checkpoint needs its compressed-tensors config.")
+    text_cfg = getattr(hf_config, "text_config", None) or hf_config
+    if getattr(text_cfg, "_experts_implementation", None) == "eager":
+        raise ValueError(
+            "kimi_k3: fused experts cannot run with experts_implementation='eager'. "
+            "Use 'grouped_mm' for whole-model FSDP2."
+        )
 
     # This checkpoint's revision of the code; every patch is idempotent.
     package = _force_load_remote_modeling(hf_config, ckpt_path, trust_remote_code).__module__
@@ -333,7 +339,6 @@ def prepare_sharded(
         keep_patched(f".{module.__name__.rpartition('.')[2]}", _patch_remote_module)
 
     _register_kimi_k3_conversions()
-    text_cfg = getattr(hf_config, "text_config", None) or hf_config
     text_cfg._experts_implementation = "grouped_mm"
     return hf_config
 

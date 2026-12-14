@@ -294,12 +294,22 @@ def test_sharded_preparation_registers_fusion_and_selects_the_experts_backend(
 
 
 @pytest.mark.usefixtures("private_conversion_registry")
-def test_whole_model_sharded_preparation_builds_grouped_experts(monkeypatch, tmp_path):
+@pytest.mark.parametrize("backend", [None, "eager"], ids=["default", "unsupported-eager"])
+def test_whole_model_sharded_preparation_selects_a_supported_backend(
+    monkeypatch, tmp_path, backend
+):
     monkeypatch.setattr(dmu, "get_cached_module_file", dmu.get_cached_module_file)
     _restore(monkeypatch, hf_generic, "OutputRecorder")
     shutil.copyfile(kimi_k3_tiny_modeling.__file__, tmp_path / "modeling_kimi_k3.py")
     config = kimi_k3_tiny_modeling.KimiK3Config(auto_map=_AUTO_MAP, name_or_path=str(tmp_path))
+    config._experts_implementation = backend
 
+    if backend == "eager":
+        with pytest.raises(ValueError, match="experts_implementation='eager'"):
+            prepare_sharded_model(
+                "kimi_k3", config, ckpt_path=str(tmp_path), trust_remote_code=True
+            )
+        return
     prepare_sharded_model("kimi_k3", config, ckpt_path=str(tmp_path), trust_remote_code=True)
     model = build_meta_causal_lm(str(tmp_path), True, None, hf_config=config)
 
