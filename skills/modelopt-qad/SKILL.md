@@ -76,9 +76,10 @@ For Megatron Bridge, before constructing commands, read:
    - integral DP/EDP, `num_experts % EP == 0`, and
      `GBS % (MBS * DP) == 0`
 
-   Static-block NVFP4 recipes require TP=1; use PP for memory. Where the bridge
-   has no PP (Gemma-4 dense), use TP with dynamic NVFP4 block scales. Keep a
-   multi-node job inside one NVL72 rack (`--segment`). With PP, balance
+   Recipes with static NVFP4 block scales (stored by MSE, GPTQ, or learned
+   scales) require TP=1; use PP for memory. If the model's bridge has no PP,
+   use TP with dynamic NVFP4 block scales. Keep a multi-node job inside one
+   NVL72 rack (`--segment`). With PP, balance
    stages with `--num_layers_in_{first,last}_pipeline_stage` (the first and last
    stages also hold the embedding and output layer) and recompute only where
    memory needs it (`--recompute_num_layers_per_stage`). In the first job's
@@ -117,17 +118,17 @@ For Megatron Bridge, before constructing commands, read:
 
 | Setting | Default |
 | --- | --- |
-| Sequence length | 16384 packed; longer only when the target needs it |
+| Sequence length | 16384 packed; longer only when long-context benchmarks fail by several points |
 | Peak / minimum LR | `1e-5` / `1e-6` |
 | LR schedule | cosine |
 | LR horizon (`train_iters`) | 200 iterations, 5 warmup |
 | Global batch size | about 0.25-1M tokens per update (16-64 packed 16K sequences) |
 | Dataset | `nvidia/Nemotron-Cascade-2-SFT-Data` by default |
 | Materialized token budget | cover `train_iters` at the chosen length |
-| Training validation | every 25 iterations; the same >= 32 holdout sequences each time, KL split by role |
+| Training validation | every 25 iterations on a fixed holdout of at least 32 packed sequences; log KL separately for prompt and generated tokens |
 | Checkpoint interval | 25 iterations; `--checkpoint_keep_last -1` (the default rotates) |
 | Loss logging | every 10 iterations |
-| Recovery benchmark | the last checkpoint (end of the LR decay), plus the knee if earlier |
+| Recovery benchmark | the knee first; the end of the LR decay if the knee fails |
 | Slurm duration exit | 220 minutes for a 4-hour allocation |
 
 ### Run policy
@@ -147,10 +148,11 @@ For Megatron Bridge, before constructing commands, read:
   the largest PTQ drops or that failed in earlier loops. Run the remaining
   original PTQ suite at that checkpoint once the targeted benchmarks are within
   run noise of 1%, or after recovery beyond run noise.
-- Evaluate the last checkpoint, plus the knee of the validation curve (the
-  first point improving by under 2%, from iteration 50 on) when it is earlier.
-  KD loss does not rank checkpoints; judge by benchmarks alone. Between near
-  ties, the benchmark most sensitive to quantization decides.
+- Evaluate the knee first: the first validation point, from iteration 50 on,
+  that improves on the previous one by under 2%. If the knee fails, evaluate
+  the last checkpoint (end of the LR decay). KD loss does not rank
+  checkpoints; judge by benchmarks alone. Between near ties, the benchmark
+  most sensitive to quantization decides.
 - Run noise is 2x the standard error of a benchmark's gap to BF16: paired per
   question when both sides score the same questions, otherwise from both
   sides' per-sample standard errors, and pooled across runs once repeats
@@ -165,12 +167,12 @@ For Megatron Bridge, before constructing commands, read:
   - **Pass:** every benchmark of the full original PTQ suite is within 1% of
     BF16, each at its compare-results run floor (such as SciCode's 8 runs per
     side), and its mean reasoning length, paired per question, is within +10%
-    of BF16 (+20% on long-context benchmarks such as AA-LCR); keep a
-    long-context benchmark in the suite. Keep the checkpoint and stop.
-  - **Miss:** the last checkpoint does not beat its own PTQ beyond run noise on
-    a failing benchmark, or adds length past the gate. Go to
+    of BF16 on every benchmark, long-context ones included (aim for +5%); keep
+    a long-context benchmark in the suite. Keep the checkpoint, cancel
+    training, and stop.
+  - **Knee fails:** evaluate the end of the LR decay, then decide.
+  - **Miss:** the end of the LR decay fails too. Go to
     [Knobs and when to give up](#knobs-and-when-to-give-up).
-  - **Otherwise** evaluate the remaining planned checkpoint, then decide.
 - After a duration exit, resume the latest QAD checkpoint in the same output
   directory with unchanged prepared data paths/cache, seed, topology, optimizer,
   scheduler, iteration, and consumed-sample state; do not restart from PTQ.
