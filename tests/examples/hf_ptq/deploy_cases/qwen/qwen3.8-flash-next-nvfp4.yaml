@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Source: https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4
+# Hybrid NVFP4 routed experts + FP8 PLE n-gram embedding (Qwen4ExpForConditionalGeneration).
+# Requires vLLM commit d4d703ca or later with Transformers >= 5.16.0.
+test_qwen:
+  - model_id: nvidia/Qwen3.8-Flash-Next-NVFP4
+    tensor_parallel_size: 8
+    mini_sm: 100
+    backends:
+      vllm:
+        template: modelopt

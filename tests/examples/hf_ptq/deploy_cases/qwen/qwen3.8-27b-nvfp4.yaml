@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Source: https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4
+# Mixed-precision checkpoint; omit quantization so engines auto-detect from config.json.
+test_qwen:
+  - model_id: nvidia/Qwen3.8-27B-NVFP4
+    tensor_parallel_size: 1
+    mini_sm: 100
+    backends:
+      vllm:
+        engine_kwargs:
+          trust_remote_code: true
+          max_model_len: 4096
+          kv_cache_dtype: fp8_e4m3
+          gpu_memory_utilization: 0.85
+          enable_chunked_prefill: true
+        sampling_kwargs:
+          temperature: 0.8
+          top_p: 0.9
+      sglang:
+        engine_kwargs:
+          trust_remote_code: true
+          context_length: 4096
+          kv_cache_dtype: fp8_e4m3
+          mem_fraction_static: 0.85
+          chunked_prefill_size: 2048
+          mamba_full_memory_ratio: 4.59
+          mamba_radix_cache_strategy: extra_buffer
+          mamba_ssm_dtype: float32
