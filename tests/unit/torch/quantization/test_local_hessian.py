@@ -351,6 +351,27 @@ def test_data_parallel_local_hessian_sums_hessians_over_ranks(cpu_dist_workers):
     cpu_dist_workers.run(_data_parallel_local_hessian_job)
 
 
+def _float64_default_local_hessian_job(rank, size):
+    # Only rank 0 routes tokens to the expert. The other ranks create its Hessian, which must be
+    # float32 like the one rank 0 captured, whatever the default dtype, or the ranks would stage
+    # different dtypes in the same collective.
+    torch.set_default_dtype(torch.float64)
+    try:
+        model, accs = _calibrate_routed(rank, expert_ranks={0})
+        for module, ranks in ((model.shared, range(size)), (model.expert, [0])):
+            acc, ref = accs[id(module.weight_quantizer)], _pooled_hessian(ranks)
+            assert acc.hessian_per_block.dtype == torch.float32
+            assert acc.num_samples == ref.num_samples
+            assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+    finally:
+        torch.set_default_dtype(torch.float32)
+
+
+def test_local_hessian_creates_a_missing_hessian_in_float32(cpu_dist_workers):
+    """A rank that never fed a weight joins the sum with a float32 Hessian under any default dtype."""
+    cpu_dist_workers.run(_float64_default_local_hessian_job)
+
+
 def _replica_group_local_hessian_job(rank, size):
     # new_group is collective over every rank, members or not.
     own = [torch.distributed.new_group([r]) for r in range(size)]

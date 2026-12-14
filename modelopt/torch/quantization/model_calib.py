@@ -1599,8 +1599,14 @@ def _sync_local_hessians(
                 if home is None and id(quantizer) in owners:
                     home = _quantizer_state_device(owners[id(quantizer)])
                 home = home or device
+                # float32 as accumulate() makes it, whatever the default dtype, so every rank
+                # stages the same dtype in the collectives below.
                 acc.hessian_per_block = torch.zeros(
-                    acc.num_blocks_per_cin, acc.block_size, acc.block_size, device=home
+                    acc.num_blocks_per_cin,
+                    acc.block_size,
+                    acc.block_size,
+                    dtype=torch.float32,
+                    device=home,
                 )
             ordered.append(acc)
 
