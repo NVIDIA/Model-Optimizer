@@ -119,11 +119,11 @@ class _QuantParamWrapper(QuantModule):
         pass
 
     def iter_weight_quantizers_calibrated_in_forward(self):
-        # _activate_lora quantizes the base parameter plus the adapters' delta with the base
-        # layer's quantizer.
-        quantizer = getattr(self.get_base_layer(), self.parameter_name + "_weight_quantizer", None)
-        if quantizer is not None:
-            yield quantizer
+        # The base layer's forward quantizes the base parameter plus the adapters' delta, with one
+        # quantizer or with per-expert ones. Keeping all of its weight quantizers covers either.
+        base_layer = self.get_base_layer()
+        if isinstance(base_layer, QuantModule):
+            yield from base_layer.iter_weight_quantizers_for_calibration()
 
     @contextmanager
     def _activate_lora(self, active_adapters: list[str]):

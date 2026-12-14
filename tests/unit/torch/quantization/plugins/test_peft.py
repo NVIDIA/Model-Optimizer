@@ -15,7 +15,12 @@
 
 import pytest
 import torch
-from _test_utils.torch.transformers_models import get_tiny_gpt_oss, get_tiny_llama, tf_output_tester
+from _test_utils.torch.transformers_models import (
+    get_tiny_gpt_oss,
+    get_tiny_llama,
+    get_tiny_mixtral,
+    tf_output_tester,
+)
 
 pytest.importorskip("peft")
 transformers = pytest.importorskip("transformers")
@@ -54,7 +59,9 @@ def test_convert_loralinear():
     tf_output_tester(model_ref, model_test)
 
 
-def test_lora_weight_amax_covers_the_adapter_delta():
+# gpt-oss experts have one weight quantizer per projection, generic fused experts one per expert.
+@pytest.mark.parametrize("get_model", [get_tiny_gpt_oss, get_tiny_mixtral])
+def test_lora_weight_amax_covers_the_adapter_delta(get_model):
     """LoRA quantizes the base weight plus the adapter delta, so its weight calibrates in the forward."""
     config = LoraConfig(
         r=4,
@@ -62,7 +69,7 @@ def test_lora_weight_amax_covers_the_adapter_delta():
         target_modules=["q_proj"],
         target_parameters=["0.mlp.experts.gate_up_proj"],
     )
-    model = get_peft_model(get_tiny_gpt_oss(num_hidden_layers=1), config)
+    model = get_peft_model(get_model(num_hidden_layers=1), config)
     lora_layers = [m for m in model.modules() if isinstance(m, (LoraLinear, ParamWrapper))]
     assert {type(m) for m in lora_layers} >= {LoraLinear, ParamWrapper}
     with torch.no_grad():
@@ -76,10 +83,14 @@ def test_lora_weight_amax_covers_the_adapter_delta():
             # The weight pass sees the base experts, the forward base plus delta: one amax per expert.
             base = module.get_param()
             merged = base + module.get_delta_weight("default")
-            name = f"{module.parameter_name}_weight_quantizer"
-            quantizer = getattr(module.get_base_layer(), name)
             expected = torch.maximum(base.abs(), merged.abs()).amax(dim=(1, 2))
-            torch.testing.assert_close(quantizer.amax.flatten(), expected)
+            experts, name = module.get_base_layer(), module.parameter_name
+            if hasattr(experts, f"{name}_weight_quantizer"):
+                amax = getattr(experts, f"{name}_weight_quantizer").amax.flatten()
+            else:
+                quantizers = getattr(experts, f"{name}_weight_quantizers")
+                amax = torch.stack([quantizer.amax.amax() for quantizer in quantizers])
+            torch.testing.assert_close(amax, expected)
             continue
         lora_b, lora_a = module.lora_B["default"].weight, module.lora_A["default"].weight
         weight = module.base_layer.weight

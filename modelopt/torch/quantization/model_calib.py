@@ -323,7 +323,8 @@ def _stop_weight_stats_after_weight_pass(model: nn.Module):
     The forward loop feeds them the same weights again, so collecting there would recompute the
     weight statistics for every calibration batch. Their calibrators keep the weight pass's, which
     :func:`finish_stats_collection` loads. Quantizers fed something else in the forward
-    (:meth:`QuantModule.iter_weight_quantizers_calibrated_in_forward`) keep collecting.
+    (:meth:`QuantModule.iter_weight_quantizers_calibrated_in_forward`) keep collecting, and so do
+    those of modules whose weights the pass could not read.
     """
     modules = [module for module in model.modules() if isinstance(module, QuantModule)]
     in_forward = {
@@ -333,6 +334,9 @@ def _stop_weight_stats_after_weight_pass(model: nn.Module):
         for leaf in _iter_leaf_quantizers(quantizer)
     }
     for module in modules:
+        # A ZeRO-3 partition is empty outside the forward, so the weight pass collected nothing.
+        if any(param.numel() == 0 for param in module.parameters(recurse=False)):
+            continue
         for quantizer in module.iter_weight_quantizers_for_calibration():
             for leaf in _iter_leaf_quantizers(quantizer):
                 if isinstance(leaf, TensorQuantizer) and id(leaf) not in in_forward:
