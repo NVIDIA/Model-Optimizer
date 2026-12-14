@@ -185,32 +185,28 @@ For Megatron Bridge, before constructing commands, read:
 
 ### Knobs and when to give up
 
-Start with the default policy as the control. On a miss, choose the next
-knob from what failed, not in a fixed order, and run it from the same PTQ
-checkpoint; repeat with the result:
+Start with the default policy as the control. On a miss, pick the next knob
+and run it from the same PTQ checkpoint:
 
-- **Loss mask:** all tokens (pre-tokenized blend) vs generated tokens only
-  (chat `.jsonl`, `--sft_loss_mode assistant`); try the other mask when length
-  moves or the KL-by-role breakdown puts most of the loss on prompt tokens.
-- **Freezing** (`--trainable_parameter_patterns`): the module group with the
-  largest relative weight update when length grows, or every unquantized
-  module.
+- **Loss mask:** all tokens (pre-tokenized blend) or generated tokens only
+  (chat `.jsonl`, `--sft_loss_mode assistant`).
+- **Freezing** (`--trainable_parameter_patterns`): one module group, or every
+  unquantized module.
 - **Data:** a blend matched to the failing benchmark, or teacher-generated
-  answers when instruction following fails.
+  answers.
 - **Learning rate:** a small change of the peak LR, at most 2x (`5e-6` to
-  `2e-5`); lower it when QAD falls below its PTQ or drifts in length, raise it
-  when checkpoints barely move from the PTQ.
+  `2e-5`).
 
 Run at most three knob rounds, then one variant combining the knobs that each
-helped.
-
-Compare each variant with the control at the same checkpoints, on benchmark
-scores and lengths pooled over fresh runs.
+helped. Compare each variant with the control at the same checkpoints, on
+benchmark scores and lengths pooled over fresh runs. If the knobs do not move
+accuracy or length, find out whether something specific causes the drop or
+the verbosity, or whether the recipe is simply compressed too much.
 
 Give up when the control, the knob rounds, and the combination all miss, or
 when the QAD budget is spent.
 Return the clear miss with the best checkpoint, its scores and lengths against
-BF16 and PTQ, and which benchmarks and module groups failed, so the caller can
+BF16 and PTQ, the failing benchmarks, and that finding, so the caller can
 change the recipe.
 
 ## Hugging Face execution and training policy
