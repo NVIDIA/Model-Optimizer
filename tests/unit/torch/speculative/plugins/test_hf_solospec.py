@@ -54,6 +54,7 @@ from modelopt.recipe.loader import load_recipe
 from modelopt.torch.speculative.plugins import hf_solospec, solospec_draft
 from modelopt.torch.speculative.plugins.hf_solospec import metric_names, metrics_row
 from modelopt.torch.speculative.plugins.solospec_draft import MIN_TRANSFORMERS_VERSION
+from modelopt.torch.speculative.plugins.solospec_families import family_of
 from modelopt.torch.speculative.plugins.solospec_lora import set_lora_enabled
 from modelopt.torch.speculative.solospec.data import collate_solospec
 
@@ -566,6 +567,25 @@ def test_draft_blocks_share_their_experts(input_ids):
     assert all("forward" not in vars(r) for r in routers[1:])
 
 
+@torch.no_grad()
+def test_pending_row_normalizes_over_the_shared_experts():
+    model = get_tiny_solospec_qwen3_5_moe()
+    router = _routers(model)[0]
+    router.weight.zero_()
+    router.weight[0, 0] = 120.0
+    hidden = router.weight.new_zeros((2, router.hidden_dim))
+    hidden[:, 0] = hidden.new_tensor([-1.0, 1.0])
+
+    # The pending row does not vote and assigns zero full-softmax mass to the winner.
+    with (
+        family_of(model.config).draft_shared_topk(model, 1, 2),
+        solospec_draft.drafting_rows(torch.tensor([2])),
+    ):
+        _, weights, experts = router(hidden)
+    assert torch.equal(experts, torch.zeros_like(experts))
+    torch.testing.assert_close(weights, torch.ones_like(weights))
+
+
 def _authors_nvfp4(weight):
     """The SoloSpec authors' draft weight fake quantization, restated."""
     w = weight.float()
@@ -594,10 +614,11 @@ def test_nvfp4_fake_quant_is_the_authors():
     assert torch.equal(got, _authors_nvfp4(weight))
 
 
-def test_draft_reads_fake_quantized_weights_and_the_verifier_its_own(input_ids):
-    """The decoder's linear layers and the output head, softcapped, get draft weights that the
-    draft passes read and the verifier does not; the LoRA keeps its own."""
-    model = _convert(get_tiny_solospec_gemma4(), solospec_draft_weight_quant="nvfp4")
+@pytest.mark.parametrize("family", ["nemotron_h", "gemma4"])
+def test_draft_reads_fake_quantized_weights_and_the_verifier_its_own(family, input_ids):
+    """Draft weights reach NemotronH's Mamba projections and Gemma-4's softcapped head."""
+    make_model = TINY_FAMILY_MODELS[family]
+    model = _convert(make_model(), solospec_draft_weight_quant="nvfp4")
     head = model.get_output_embeddings()
     lora = {
         id(m)
@@ -620,11 +641,13 @@ def test_draft_reads_fake_quantized_weights_and_the_verifier_its_own(input_ids):
         weight = module.solospec_draft_weight if drafting else module.weight
         torch.testing.assert_close(output, torch.nn.functional.linear(args[0], weight, module.bias))
     draft_head = hf_solospec._fp32_logits_fn(model, draft=True)(torch.eye(head.in_features))
-    softcap = model.config.get_text_config(decoder=True).final_logit_softcapping
-    expected = torch.tanh(head.solospec_draft_weight.float().T / softcap) * softcap
+    softcap = getattr(model.config.get_text_config(decoder=True), "final_logit_softcapping", None)
+    expected = head.solospec_draft_weight.float().T
+    if softcap is not None:
+        expected = torch.tanh(expected / softcap) * softcap
     torch.testing.assert_close(draft_head, expected)
     # Restoring converts a fresh model, here with other weights, and then loads the saved ones.
-    fresh = get_tiny_solospec_gemma4()
+    fresh = make_model()
     with torch.no_grad():
         for p in fresh.parameters():
             p.zero_()
