@@ -122,10 +122,16 @@ def test_draft_forward_refuses_attention_without_arbitrary_masks(input_ids):
         draft_forward(model, ctx, rows)
 
 
-def test_clean_pass_refuses_hub_kernels(model, input_ids, monkeypatch):
-    """Checked on every call: kernelizing the model can follow convert."""
-    monkeypatch.setattr(type(model), "use_kernels", property(lambda self: True))
-    with pytest.raises(ValueError, match="use_kernels"):
+@pytest.mark.parametrize("runtime", ["hub_kernels", "old_transformers"])
+def test_clean_pass_refuses_unsupported_runtime(model, input_ids, monkeypatch, runtime):
+    """Reject unsupported runtimes at the clean-pass entry, before constructing a cache."""
+    if runtime == "old_transformers":
+        monkeypatch.setattr(transformers, "__version__", "5.17.0")
+        error, match = RuntimeError, "SoloSpec needs transformers"
+    else:
+        monkeypatch.setattr(type(model), "use_kernels", property(lambda self: True))
+        error, match = ValueError, "use_kernels"
+    with pytest.raises(error, match=match):
         clean_pass(model, input_ids, torch.tensor(ANCHORS))
 
 

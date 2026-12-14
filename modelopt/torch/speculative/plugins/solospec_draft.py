@@ -131,6 +131,7 @@ def clean_pass(
     after each segment the stock cache holds the states of the windows anchored there. Attention K/V
     accumulate across segments. The caller must disable LoRA: this pass is the verifier.
     """
+    _check_transformers()
     _check_runtime(model)
     batch, width = input_ids.shape
     device = input_ids.device
