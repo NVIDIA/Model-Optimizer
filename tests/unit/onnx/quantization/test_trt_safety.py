@@ -45,16 +45,23 @@ def _run(model, feed):
 
 
 @pytest.mark.parametrize(
-    ("kernel", "pads", "rewritable"),
-    [(16, [0, 0, 0, 0], True), (17, [0, 0, 0, 0], False), (16, [1, 1, 1, 1], False)],
+    ("kernel", "pads", "bias", "rewritable"),
+    [
+        (16, [0, 0, 0, 0], True, True),
+        (16, [0, 0, 0, 0], False, True),
+        (17, [0, 0, 0, 0], True, False),
+        (16, [1, 1, 1, 1], True, False),
+    ],
 )
-def test_rewrite_strided_convs(kernel, pads, rewritable):
+def test_rewrite_strided_convs(kernel, pads, bias, rewritable):
     """A non-overlapping stride-16 Conv becomes an exact MatMul; any other stride-16 Conv raises."""
     x = gs.Variable("x", np.float32, [2, 3, 32, 48])
     graph = gs.Graph(inputs=[x], opset=17)
+    # ONNX marks an omitted optional input with an empty name.
+    b = _const("b", [8]) if bias else gs.Variable.empty()
     y = graph.layer(
         op="Conv",
-        inputs=[x, _const("w", [8, 3, kernel, kernel]), _const("b", [8])],
+        inputs=[x, _const("w", [8, 3, kernel, kernel]), b],
         outputs=["conv"],
         attrs={"strides": [16, 16], "pads": pads},
         name="patch_embed",
@@ -83,8 +90,8 @@ def _transformer_blocks(num_blocks=2, dim=16):
     """Post-norm residual blocks x = LayerNorm(x + fc(x)) on the graph input, then a head MatMul.
 
     The stream starts at a graph input, which has no producer, and reaches the first residual Add
-    through a Reshape whose runtime shape, Shape(x), the branch shares. The first block's output is
-    also a graph output, which ORT quantization renames.
+    through Identity and a Reshape whose runtime shape, Shape(x), the branch shares. The first
+    block's output is also a graph output, which ORT quantization renames.
     """
     x = gs.Variable("input", np.float32, [1, 8, dim])
     graph = gs.Graph(inputs=[x], opset=17)
@@ -97,7 +104,8 @@ def _transformer_blocks(num_blocks=2, dim=16):
         skip = x
         if i == 0:
             shape = graph.layer(op="Shape", inputs=[x], outputs=["x_shape"])[0]
-            skip = graph.layer(op="Reshape", inputs=[x, shape], outputs=["skip"])[0]
+            skip = graph.layer(op="Identity", inputs=[x], outputs=["x_copy"])[0]
+            skip = graph.layer(op="Reshape", inputs=[skip, shape], outputs=["skip"])[0]
             h = graph.layer(op="Reshape", inputs=[h, shape], outputs=["fc0_reshaped"])[0]
         h = graph.layer(op="Add", inputs=[skip, h], outputs=[f"resid{i}"], name=f"resid{i}")[0]
         scale = gs.Constant(f"ln{i}_scale", np.ones(dim, np.float32))
@@ -131,13 +139,18 @@ def test_safety_keeps_residual_stream_unquantized(tmp_path, trt_runtime):
     def reads_dq(node, idx=0):
         return any(p.op == "DequantizeLinear" for p in node.inputs[idx].inputs)
 
+    def skip_path_reads_dq(node):
+        tensor = node.inputs[0]
+        while tensor.inputs:
+            if tensor.inputs[0].op == "DequantizeLinear":
+                return True
+            tensor = tensor.inputs[0].inputs[0]
+        return False
+
+    # Quantization renames tensors but keeps node names.
     resid0, resid1 = (next(n for n in graph.nodes if n.name == f"resid{i}") for i in (0, 1))
-    reshape = resid0.inputs[0].inputs[0]  # quantization renames tensors; node names are kept
-    while reshape.op in ("QuantizeLinear", "DequantizeLinear"):
-        reshape = reshape.inputs[0].inputs[0]
-    assert reshape.op == "Reshape"
-    stream_reads = [reads_dq(reshape), reads_dq(resid1)]
-    # Safety: the residual stream is read unquantized, both through the Reshape of the graph input
+    stream_reads = [skip_path_reads_dq(resid0), reads_dq(resid1)]
+    # Safety: the residual stream is read unquantized, both on the path from the graph input
     # (resid0's skip) and from the renamed graph output (resid1's skip). General quantizes both.
     assert stream_reads == ([False, False] if trt_runtime == "safety" else [True, True])
     # Block GEMMs keep their INT8 activations either way (the output head is never quantized).
@@ -146,9 +159,7 @@ def test_safety_keeps_residual_stream_unquantized(tmp_path, trt_runtime):
     assert all(reads_dq(n) for n in fcs)
 
 
-@pytest.mark.parametrize("op_types_to_exclude", [None, ["Conv"]])
-def test_safety_quantize_patch_conv(tmp_path, op_types_to_exclude):
-    """The rewritten patch embedding is staged without touching other files and follows Conv exclusion."""
+def _patch_conv_model(path):
     x = gs.Variable("x", np.float32, [1, 3, 128, 128])
     graph = gs.Graph(inputs=[x], opset=17)
     y = graph.layer(
@@ -163,15 +174,24 @@ def test_safety_quantize_patch_conv(tmp_path, op_types_to_exclude):
     )[0]
     y.dtype = np.float32
     graph.outputs = [y]
+    _export(graph, path)
+
+
+_CALIBRATION = {"x": RNG.standard_normal([2, 3, 128, 128]).astype(np.float32)}
+
+
+@pytest.mark.parametrize("op_types_to_exclude", [None, ["Conv"]])
+def test_safety_quantize_patch_conv(tmp_path, op_types_to_exclude):
+    """The rewritten patch embedding is staged without touching other files and follows Conv exclusion."""
     source = tmp_path / "model.onnx"
-    _export(graph, source)
+    _patch_conv_model(source)
     unrelated = tmp_path / "model_safety.onnx"  # e.g. a saved baseline at the old staging name
     unrelated.write_bytes(b"keep me")
 
     moq.quantize(
         str(source),
         quantize_mode="int8",
-        calibration_data={"x": RNG.standard_normal([2, 3, 128, 128]).astype(np.float32)},
+        calibration_data=_CALIBRATION,
         calibration_eps=["cpu"],
         op_types_to_exclude=op_types_to_exclude,
         trt_runtime="safety",
@@ -185,3 +205,20 @@ def test_safety_quantize_patch_conv(tmp_path, op_types_to_exclude):
     assert patch.op == "MatMul"
     reads_dq = patch.inputs[0].inputs[0].op == "DequantizeLinear"
     assert reads_dq == (op_types_to_exclude is None)
+
+
+def test_safety_refusal_leaves_output_dir_unchanged(tmp_path):
+    """A calibration cache of the source model cannot cover the rewritten MatMul: refuse cleanly."""
+    source, cache = tmp_path / "model.onnx", tmp_path / "calib.cache"
+    _patch_conv_model(source)
+    cache.write_text("{}")
+    with pytest.raises(ValueError, match="calibration_cache_path"):
+        moq.quantize(
+            str(source),
+            quantize_mode="int8",
+            calibration_data=_CALIBRATION,
+            calibration_cache_path=str(cache),
+            calibration_eps=["cpu"],
+            trt_runtime="safety",
+        )
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["calib.cache", "model.onnx"]

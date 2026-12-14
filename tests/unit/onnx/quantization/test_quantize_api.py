@@ -560,6 +560,7 @@ def test_target_dla_api_rejects_non_boolean(target_dla):
         ({"trt_runtime": "rtx"}, "trt_runtime must be one of"),
         ({"trt_runtime": "safety", "quantize_mode": "fp8"}, "supports only int8"),
         ({"trt_runtime": "safety", "target_dla": True}, "conflicts"),
+        ({"trt_runtime": "safety", "autotune": True}, "Autotune"),
     ],
 )
 def test_trt_runtime_api_rejects_invalid(kwargs, match):

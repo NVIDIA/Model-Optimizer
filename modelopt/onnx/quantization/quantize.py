@@ -157,6 +157,18 @@ TRT_RUNTIMES = ("general", "safety", "dla")
 SAFETY_MAX_CONV_STRIDE = 8
 
 
+def _remove_intermediates(
+    intermediate_dir: str, intermediate_files: list[str], use_external_data_format: bool
+) -> None:
+    shutil.rmtree(intermediate_dir, ignore_errors=True)
+    # Some intermediates are written next to the input model or in the system temp directory.
+    for file in intermediate_files:
+        if os.path.exists(file):
+            os.remove(file)
+        if use_external_data_format and os.path.exists(file + "_data"):
+            os.remove(file + "_data")
+
+
 def _preprocess_onnx(
     onnx_path: str,
     use_external_data_format: bool,
@@ -815,9 +827,8 @@ def quantize(
             output_dir = os.path.dirname(os.path.join(os.getcwd(), output_path))
         assert os.path.exists(output_dir), f'output directory "{output_dir}" does not exist'
 
-    # A per-run directory keeps concurrent runs on models with the same stem from overwriting or
-    # deleting each other's intermediates. It sits in output_dir so that large external-data
-    # intermediates stay on the output's filesystem and are easy to find when kept.
+    # Per-run, so same-stem runs never clobber each other's intermediates; in output_dir, so large
+    # external-data intermediates stay on the output's filesystem.
     intermediate_dir = tempfile.mkdtemp(prefix=f"{model_name}_intermediates_", dir=output_dir)
 
     # We need to preprocess the model with naming, weight duplication etc.
@@ -856,14 +867,21 @@ def quantize(
 
     rewritten_convs: list[str] = []
     if trt_runtime == "safety":
-        onnx_model, rewritten_convs = rewrite_strided_convs(onnx_model, SAFETY_MAX_CONV_STRIDE)
+        try:
+            onnx_model, rewritten_convs = rewrite_strided_convs(onnx_model, SAFETY_MAX_CONV_STRIDE)
+            if rewritten_convs and calibration_cache_path:
+                raise ValueError(
+                    f"trt_runtime='safety' rewrote Conv(s) {rewritten_convs} into MatMul, whose "
+                    "inputs the calibration cache of the source model does not cover. Calibrate "
+                    "with calibration_data instead of calibration_cache_path."
+                )
+        except ValueError:
+            if not keep_intermediate_files:
+                _remove_intermediates(
+                    intermediate_dir, intermediate_generated_files, use_external_data_format
+                )
+            raise
     if rewritten_convs:
-        if calibration_cache_path:
-            raise ValueError(
-                f"trt_runtime='safety' rewrote Conv(s) {rewritten_convs} into MatMul, whose inputs "
-                "the calibration cache of the source model does not cover. Calibrate with "
-                "calibration_data instead of calibration_cache_path."
-            )
         onnx_path = os.path.join(intermediate_dir, f"{model_name}_safety.onnx")
         save_onnx(onnx_model, onnx_path, use_external_data_format)
         intermediate_generated_files.append(onnx_path)
@@ -1066,15 +1084,9 @@ def quantize(
     # Check if intermediate files should be deleted
     if not keep_intermediate_files:
         logger.info("Cleaning up intermediate files")
-        shutil.rmtree(intermediate_dir, ignore_errors=True)
-        # Some intermediates are written next to the input model or in the system temp directory.
-        for file in intermediate_generated_files:
-            if os.path.abspath(file) == os.path.abspath(output_path):
-                continue
-            if os.path.exists(file):
-                os.remove(file)
-            if use_external_data_format and os.path.exists(file + "_data"):
-                os.remove(file + "_data")
+        _remove_intermediates(
+            intermediate_dir, intermediate_generated_files, use_external_data_format
+        )
     else:
         logger.info(f"Intermediate files are kept in {intermediate_dir}")
 

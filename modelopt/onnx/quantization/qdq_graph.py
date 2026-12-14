@@ -544,7 +544,7 @@ def remove_partial_input_qdq(
 
 # Ops that only move data, followed back from a residual Add's skip input (Swin window partition).
 _RESIDUAL_STREAM_COPY_OPS = {
-    "Reshape", "Transpose", "Squeeze", "Unsqueeze", "Flatten", "Pad", "Slice", "Concat"
+    "Identity", "Reshape", "Transpose", "Squeeze", "Unsqueeze", "Flatten", "Pad", "Slice", "Concat"
 }  # fmt: skip
 
 
@@ -579,9 +579,8 @@ def _residual_skip_input(add: Node) -> gs.Tensor | None:
         lca, dist0, dist1 = find_lowest_common_ancestor(add.i(0), add.i(1))
         if lca is not None and dist0 != dist1:
             return a if dist0 < dist1 else b
-    # The lowest common ancestor only sees nodes, so it misses a stream rooted at a graph input,
-    # or ties on a shared side input such as Shape(x): then the skip input is (a copy of) a graph
-    # input that the other input is computed from.
+    # The LCA misses a stream rooted at a graph input and ties on a shared Shape(x); then the skip
+    # input is (a copy of) a graph input that the other input is computed from.
     for skip, branch in ((a, b), (b, a)):
         root = _copy_root(skip)
         if not root.inputs and _copy_root(branch) is not root and _depends_on(branch, root):
@@ -590,13 +589,10 @@ def _residual_skip_input(add: Node) -> gs.Tensor | None:
 
 
 def find_residual_stream_tensors(graph: Graph) -> tuple[set[str], set[str]]:
-    """Find the tensors that carry a residual stream, in the unquantized graph.
+    """Find the residual stream of the unquantized graph: residual-Add skip inputs and outputs.
 
-    A residual Add sums a branch with a skip input whose path from the two inputs' lowest common
-    ancestor is shorter. The skip input, followed back through data-movement ops, and the Add's
-    output are the residual stream. Adds that TensorRT fuses into the epilogue of the Conv
-    producing their other input (see :func:`build_non_residual_input_map`) are left out: their
-    INT8 skip input is part of the fusion.
+    Adds that TensorRT fuses into a Conv epilogue (see :func:`build_non_residual_input_map`) are
+    left out, since their INT8 skip input is part of the fusion.
 
     Returns:
         The residual stream tensor names, and the names of the Conv-fused Adds, whose inputs must

@@ -378,7 +378,7 @@ def _rewrite_patch_conv(graph: gs.Graph, conv: Node, max_stride: int, taken: set
     t = graph.layer(op="MatMul", inputs=[t, w_mat], outputs=[unique(f"{name}_matmul")], name=name)[
         0
     ]
-    if len(conv.inputs) > 2:
+    if len(conv.inputs) > 2 and conv.inputs[2].name:  # "" marks an omitted bias
         t = layer("Add", [t, conv.inputs[2]], "bias")
     # Back to the Conv's NCHW output so every consumer stays unchanged.
     t = layer("Reshape", [t, shape("nhwc", [batch, hp, wp, c_out])], "nhwc")
