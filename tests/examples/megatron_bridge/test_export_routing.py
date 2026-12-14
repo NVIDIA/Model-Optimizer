@@ -949,11 +949,9 @@ def test_bridge_dtype_api_streams_trained_values_from_encoded_reference(
         "hc": "layers.0.hc_ffn_scale",
         "routing": "layers.0.ffn.gate.tid2eid",
         "learned_weight": "layers.0.learned.weight",
-        "learned_scale": "layers.0.learned.scale",
+        # DSV4 reserves `.scale` for encoding metadata; learned HC scales use underscores.
+        "learned_scale": "layers.0.hc_attn_scale",
     }
-    if not preserves_dtype:
-        # Legacy V4 reserves `.scale` for encoded weights; retain its existing float layout.
-        names["learned_scale"] = "layers.0.learned_scale"
     v3 = source_format == "deepseek-v3-fp8"
     if v3:
         names = {
