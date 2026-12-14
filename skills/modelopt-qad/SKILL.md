@@ -29,10 +29,10 @@ their own sub-agents; the decisions below use their results.
 ## Confirm the gap
 
 For both frameworks, reuse only validated, comparable BF16/PTQ results and
-the exact benchmark configuration from preceding evaluation or recipe
-search; run missing, invalid, or non-comparable baselines. Confirm the target
-benchmarks and their context-length needs. Stop if the PTQ already passes
-(the [Pass](#run-policy) rule below).
+the exact benchmark configuration from preceding evaluation or recipe search;
+run missing, invalid, or non-comparable baselines once, and reuse them for
+every QAD run and knob. Confirm the target benchmarks and their context-length
+needs. Stop if the PTQ already passes (the [Pass](#run-policy) rule below).
 
 ## Follow the supported workflow
 
@@ -81,13 +81,12 @@ For Megatron Bridge, before constructing commands, read:
 
    Recipes with static NVFP4 block scales (stored by MSE, GPTQ, or learned
    scales) require TP=1; use PP for memory. If the model's bridge has no PP,
-   use TP with dynamic NVFP4 block scales. Keep a multi-node job inside one
-   NVL72 rack (`--segment`). With PP, balance
-   stages with `--num_layers_in_{first,last}_pipeline_stage` (the first and last
-   stages also hold the embedding and output layer) and recompute only where
-   memory needs it (`--recompute_num_layers_per_stage`). In the first job's
-   allocation, time a few iterations of each candidate layout with short
-   launches before the run starts, and keep the fastest. Give each timing
+   use TP with dynamic NVFP4 block scales. With PP, balance stages to maximize
+   iteration speed with `--num_layers_in_{first,last}_pipeline_stage` (the
+   first and last stages also hold the embedding and output layer) and
+   recompute only where memory needs it (`--recompute_num_layers_per_stage`).
+   In the first job's allocation, time a few iterations of each candidate
+   layout with short launches before the run starts, and keep the fastest. Give each timing
    launch a scratch `--output_dir`: `distill.py` resumes from
    `<output_dir>/checkpoints`, so a timing checkpoint there would become the
    run's starting point.
@@ -173,7 +172,11 @@ For Megatron Bridge, before constructing commands, read:
     of BF16 on every benchmark, long-context ones included (aim for +5%); keep
     a long-context benchmark in the suite. Keep the checkpoint, cancel
     training, and stop.
-  - **Knee fails:** evaluate the end of the LR decay, then decide.
+  - **Close:** a failing benchmark is within run noise of the gate. Add
+    repeats to resolve it, let training continue, and evaluate the next save;
+    cancel training once a save drifts away in accuracy or length beyond run
+    noise.
+  - **Knee fails clearly:** evaluate the end of the LR decay, then decide.
   - **Miss:** the end of the LR decay fails too. Go to
     [Knobs and when to give up](#knobs-and-when-to-give-up).
 - After a duration exit, resume the latest QAD checkpoint in the same output
@@ -186,7 +189,9 @@ For Megatron Bridge, before constructing commands, read:
 ### Knobs and when to give up
 
 Start with the default policy as the control. On a miss, pick the next knob
-and run it from the same PTQ checkpoint:
+and run it from the same PTQ checkpoint. On a near miss, try small changes
+first: a little more training, a slightly different LR, or a blend targeting
+the failing benchmark.
 
 - **Loss mask:** all tokens (pre-tokenized blend) or generated tokens only
   (chat `.jsonl`, `--sft_loss_mode assistant`).
