@@ -114,6 +114,23 @@ def _training_args():
     return types.SimpleNamespace(training_seq_len=128, device=torch.device("cpu"), cp_size=1)
 
 
+def test_solospec_recipe_allows_ordered_workers(main_mod, tmp_path):
+    recipe = load_recipe(
+        "models/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/speculative_decoding/solospec",
+        overrides=[
+            f"training.output_dir={tmp_path}",
+            "training.use_cpu=true",
+            "training.tf32=false",
+            "training.report_to=[]",
+            "training.dataloader_num_workers=2",
+            "training.dataloader_in_order=true",
+        ],
+    )
+    args = main_mod.HfTrainingArguments(**recipe.training.model_dump())
+    assert args.dataloader_num_workers == 2 and args.dataloader_in_order
+    main_mod.SoloSpecTrainer.check_args(args)
+
+
 @pytest.fixture
 def native_setup(main_mod, tmp_path, monkeypatch):
     monkeypatch.setitem(adapter_registry._ADAPTERS, TinyMTPAdapter.name, TinyMTPAdapter)

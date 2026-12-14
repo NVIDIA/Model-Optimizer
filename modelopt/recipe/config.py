@@ -665,7 +665,7 @@ class ModelOptSoloSpecRecipe(ModelOptSpeculativeRecipeBase):
     def _reject_unused_fields(self) -> Self:
         # SoloSpec trains with the base model in the loop and reads only these speculative training
         # fields; HF's own training fields are extras, not model_fields.
-        used = ("cp_size", "dp_shard_size", "stop_step")
+        used = ("cp_size", "dp_shard_size", "stop_step", "dataloader_in_order")
         unused = [
             f"training.{name}"
             for name, field in SpecTrainingArgs.model_fields.items()
