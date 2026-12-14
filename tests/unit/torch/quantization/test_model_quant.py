@@ -209,3 +209,185 @@ def test_initialize_mixed_weights_with_cache(initialize_children):
         torch.testing.assert_close(model(inputs), baseline, rtol=0, atol=0)
     for layer, weight in zip(model, expected):
         torch.testing.assert_close(layer.weight, weight, rtol=0, atol=0)
+
+
+def _external_attention(q, k, v):
+    return torch.nn.functional.scaled_dot_product_attention(q, k, v)
+
+
+class ExternalAttention(nn.Module):
+    """Attention that dispatches to an external function, so the class body has no matmul."""
+
+    def forward(self, hidden_states):
+        return _external_attention(hidden_states, hidden_states, hidden_states)
+
+
+class SDPAAttention(nn.Module):
+    def forward(self, hidden_states):
+        return torch.nn.functional.scaled_dot_product_attention(
+            hidden_states, hidden_states, hidden_states
+        )
+
+
+class ModelWithAttention(nn.Module):
+    def __init__(self, attention_cls):
+        super().__init__()
+        self.proj = nn.Linear(8, 8)
+        self.attention = attention_cls()
+
+    def forward(self, x):
+        return self.attention(self.proj(x))
+
+
+def test_attention_check_warns_when_attention_stays_unquantized(recwarn):
+    model = ModelWithAttention(ExternalAttention)
+    inputs = torch.randn(1, 4, 8)
+    mtq.quantize(model, copy.deepcopy(mtq.NVFP4_FP8_MHA_CONFIG), lambda m: m(inputs))
+
+    messages = [str(w.message) for w in recwarn]
+    assert any(
+        "attention quantizers" in message and "unquantized" in message for message in messages
+    )
+
+
+def test_attention_check_quiet_for_registered_attention(recwarn):
+    mtq.plugins.register_attention_for_kv_quant(SDPAAttention)
+    try:
+        model = ModelWithAttention(SDPAAttention)
+        inputs = torch.randn(1, 4, 8)
+        mtq.quantize(model, copy.deepcopy(mtq.NVFP4_FP8_MHA_CONFIG), lambda m: m(inputs))
+    finally:
+        mtq.unregister(SDPAAttention)
+
+    assert not any("attention quantizers" in str(w.message) for w in recwarn)
+
+
+_FP8_ATTENTION_CFG = {"num_bits": (4, 3), "axis": None}
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        mtq.FP8_DEFAULT_CFG,
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {"quantizer_name": "*weight_quantizer", "cfg": _FP8_ATTENTION_CFG, "enable": True},
+                # output_quantizer is not an attention quantizer name.
+                {"quantizer_name": "*output_quantizer", "cfg": _FP8_ATTENTION_CFG, "enable": True},
+            ],
+        },
+    ],
+)
+def test_attention_check_quiet_without_attention_patterns(recwarn, config):
+    model = ModelWithAttention(ExternalAttention)
+    inputs = torch.randn(1, 4, 8)
+    mtq.quantize(model, copy.deepcopy(config), lambda m: m(inputs))
+
+    assert not any("attention quantizers" in str(w.message) for w in recwarn)
+
+
+def test_attention_check_warns_on_scoped_character_class_pattern(recwarn):
+    model = ModelWithAttention(ExternalAttention)
+    config = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*weight_quantizer", "cfg": _FP8_ATTENTION_CFG, "enable": True},
+            {
+                "quantizer_name": "*block.*[kv]_bmm_quantizer",
+                "cfg": _FP8_ATTENTION_CFG,
+                "enable": True,
+            },
+        ],
+    }
+    inputs = torch.randn(1, 4, 8)
+    mtq.quantize(model, config, lambda m: m(inputs))
+
+    messages = [str(w.message) for w in recwarn]
+    assert any(
+        "attention quantizers" in message and "*block.*[kv]_bmm_quantizer" in message
+        for message in messages
+    )
+
+
+class MLAGatheredAttention(nn.Module):
+    """vLLM-MLA-style attention: its bmm quantizers exist but only via plugin registration."""
+
+    def __init__(self):
+        super().__init__()
+        self.q_bmm_quantizer = quantizer_module.TensorQuantizer()
+        self.kv_c_bmm_quantizer = quantizer_module.TensorQuantizer()
+        self.k_pe_bmm_quantizer = quantizer_module.TensorQuantizer()
+
+    def forward(self, hidden_states):
+        return hidden_states
+
+
+def test_attention_check_quiet_when_mla_quantizers_enabled(recwarn):
+    model = MLAGatheredAttention()
+    config = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*kv_c_bmm_quantizer", "cfg": _FP8_ATTENTION_CFG, "enable": True},
+            {"quantizer_name": "*k_pe_bmm_quantizer", "cfg": _FP8_ATTENTION_CFG, "enable": True},
+        ],
+    }
+    inputs = torch.randn(1, 4, 8)
+    mtq.quantize(model, config, lambda m: m(inputs))
+
+    assert not any("attention quantizers" in str(w.message) for w in recwarn)
+
+
+class SoftmaxOnlyAttention(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.softmax_quantizer = quantizer_module.TensorQuantizer()
+
+    def forward(self, hidden_states):
+        return hidden_states
+
+
+def test_attention_check_warns_when_attention_quantizers_disabled(recwarn):
+    model = SoftmaxOnlyAttention()
+    config = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*[qkv]_bmm_quantizer", "cfg": _FP8_ATTENTION_CFG, "enable": True},
+        ],
+    }
+    inputs = torch.randn(1, 4, 8)
+    mtq.quantize(model, config, lambda m: m(inputs))
+
+    messages = [str(w.message) for w in recwarn]
+    assert any("attention quantizers" in message and "disabled" in message for message in messages)
+
+
+class SequentialAttention(nn.Module):
+    """Attention whose k_bmm_quantizer is a SequentialQuantizer (list-valued cfg)."""
+
+    def __init__(self):
+        super().__init__()
+        self.k_bmm_quantizer = quantizer_module.SequentialQuantizer(
+            quantizer_module.TensorQuantizer(),
+            quantizer_module.TensorQuantizer(),
+        )
+
+    def forward(self, hidden_states):
+        return hidden_states
+
+
+def test_attention_check_quiet_when_sequential_member_enabled(recwarn):
+    model = SequentialAttention()
+    config = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*k_bmm_quantizer.1", "cfg": _FP8_ATTENTION_CFG, "enable": True},
+        ],
+    }
+    inputs = torch.randn(1, 4, 8)
+    mtq.quantize(model, config, lambda m: m(inputs))
+
+    assert isinstance(model.k_bmm_quantizer, quantizer_module.SequentialQuantizer)
+    assert not model.k_bmm_quantizer[0].is_enabled
+    assert model.k_bmm_quantizer[1].is_enabled
+    assert not any("attention quantizers" in str(w.message) for w in recwarn)
