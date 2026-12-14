@@ -49,7 +49,7 @@ def test_onnx_simplification(tmp_path):
         quantize(f.name, simplify=True, keep_intermediate_files=True)
 
         # Output model should be produced in the same tmp_path
-        simplified_onnx_path = f.name.replace(".onnx", "_simp.onnx")
+        (simplified_onnx_path,) = tmp_path.glob("model_non_simplified_intermediates_*/*_simp.onnx")
         output_onnx_path = f.name.replace(".onnx", ".quant.onnx")
 
         # Check that the simplified and quantized explicit models are generated

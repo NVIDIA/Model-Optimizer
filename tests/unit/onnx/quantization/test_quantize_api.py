@@ -20,6 +20,7 @@ import importlib
 import os
 import tempfile
 
+import numpy as np
 import onnx
 import onnxruntime
 import pytest
@@ -565,3 +566,56 @@ def test_trt_runtime_api_rejects_invalid(kwargs, match):
     """Reject an unknown runtime and Safety combinations before loading the input model."""
     with pytest.raises(ValueError, match=match):
         moq.quantize("missing.onnx", **kwargs)
+
+
+def test_concurrent_runs_with_same_stem_keep_their_own_intermediates(monkeypatch, tmp_path):
+    """A run that starts while another is mid-way must not overwrite or delete its intermediates."""
+    quantize_module = importlib.import_module("modelopt.onnx.quantization.quantize")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    def make_model(name, num_matmuls):
+        # Unnamed nodes at opset 13 make preprocessing stage `_opset19` and `_named` intermediates.
+        nodes = [
+            helper.make_node("MatMul", [f"x{i}", f"w{i}"], [f"x{i + 1}"])
+            for i in range(num_matmuls)
+        ]
+        weights = [
+            onnx.numpy_helper.from_array(np.eye(8, dtype=np.float32), f"w{i}")
+            for i in range(num_matmuls)
+        ]
+        graph = helper.make_graph(
+            nodes,
+            name,
+            [helper.make_tensor_value_info("x0", TensorProto.FLOAT, [4, 8])],
+            [helper.make_tensor_value_info(f"x{num_matmuls}", TensorProto.FLOAT, [4, 8])],
+            initializer=weights,
+        )
+        path = tmp_path / name / "model.onnx"
+        path.parent.mkdir()
+        onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)]), path)
+        return str(path)
+
+    run_a = (make_model("a", 1), str(output_dir / "a.quant.onnx"))
+    run_b = (make_model("b", 2), str(output_dir / "b.quant.onnx"))
+
+    def run(onnx_path, output_path):
+        moq.quantize(onnx_path, output_path=output_path, calibration_eps=["cpu"])
+
+    # Run B from start to finish while run A has its preprocessed model staged on disk.
+    validate_op_types_spelling = quantize_module.validate_op_types_spelling
+
+    def start_run_b_once(*args):
+        monkeypatch.setattr(
+            quantize_module, "validate_op_types_spelling", validate_op_types_spelling
+        )
+        run(*run_b)
+        return validate_op_types_spelling(*args)
+
+    monkeypatch.setattr(quantize_module, "validate_op_types_spelling", start_run_b_once)
+    run(*run_a)
+
+    for (_, output_path), num_matmuls in ((run_a, 1), (run_b, 2)):
+        ops = [node.op_type for node in onnx.load(output_path).graph.node]
+        assert ops.count("MatMul") == num_matmuls
+    assert sorted(os.listdir(output_dir)) == ["a.quant.onnx", "b.quant.onnx"]
