@@ -21,7 +21,7 @@ Write `launch/bench.yaml` in the run workspace from the `tools/launcher/examples
 
 For the reference drafter, copy the YAML and change only the drafter fields and `--save_dir`, so the two ALs are comparable. If the reference cannot be served on the same image, report that instead of changing the image. Re-run failed jobs within the parent's retry cap. Ending your turn returns the handoff, so end it once: when your gate passes or a blocker stops you, never while a job is still running.
 
-Treat `modelopt-speculative-decoding/references/stages/review-logs.md` and the *Check task outcomes* and *Check acceptance length* steps of `modelopt-speculative-decoding/references/stages/validate.md` as mandatory. Do not report an acceptance length that fails them; report each check in a `Check | Result` table under `Comparability`, and state there whether candidate and reference ran under the same settings.
+Treat the *Find the experiment* through *Analyze* steps of `modelopt-speculative-decoding/references/stages/review-logs.md`, and the *Check task outcomes* and *Check acceptance length* steps of `modelopt-speculative-decoding/references/stages/validate.md`, as mandatory. Do not report an acceptance length that fails them; report each check in a `Check | Result` table under `Comparability`, and state there whether candidate and reference ran under the same settings. Give each task a log-review row: the logs read out of those found, and any issue outside the known benign patterns.
 
 Also save the handoff as `handoffs/5-benchmarker.md` in the run workspace.
 

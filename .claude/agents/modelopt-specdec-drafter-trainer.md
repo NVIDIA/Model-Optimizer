@@ -21,7 +21,7 @@ Write `launch/train.yaml` in the run workspace from the launcher example the sea
 
 See the run through training and export, re-running failed jobs within the parent's retry cap. Ending your turn returns the handoff, so end it once: when your gate passes or a blocker stops you, never while a job is still running.
 
-Treat `modelopt-speculative-decoding/references/stages/review-logs.md` and the *Check task outcomes* and *Check training* steps of `modelopt-speculative-decoding/references/stages/validate.md` as mandatory. Do not hand off a drafter that fails them; report each check in a `Check | Result` table under `Validation`.
+Treat the *Find the experiment* through *Analyze* steps of `modelopt-speculative-decoding/references/stages/review-logs.md`, and the *Check task outcomes* and *Check training* steps of `modelopt-speculative-decoding/references/stages/validate.md`, as mandatory. Do not hand off a drafter that fails them; report each check in a `Check | Result` table under `Validation`. Give each task a log-review row: the logs read out of those found, and any issue outside the known benign patterns.
 
 Also save the handoff as `handoffs/4-drafter-trainer.md` in the run workspace.
 

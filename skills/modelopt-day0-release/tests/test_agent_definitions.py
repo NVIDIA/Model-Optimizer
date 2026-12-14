@@ -26,6 +26,10 @@ _PLUGIN_MANIFEST = _ROOT / ".claude-plugin" / "plugin.json"
 _REFERENCED_DOC = re.compile(
     r"`((?:[\w-]+/SKILL|common/[\w-]+|(?:[\w-]+/)?references/(?:[\w-]+/)*[\w-]+)\.md)`"
 )
+# Roles name skill steps as "*A* and *B* steps of `<skill>/references/<file>.md`".
+_NAMED_STEPS = re.compile(
+    r"((?:\*[^*]+\*(?:,? and |, | through )?)+) steps? of `([\w-]+/references/[\w/-]+\.md)`"
+)
 
 
 def _load_claude_agent(path: Path) -> tuple[str, str]:
@@ -58,6 +62,16 @@ def _assert_references_exist(instructions: str, source: Path) -> None:
             assert target.is_file(), f"{source} references missing file {target.relative_to(_ROOT)}"
 
 
+def _assert_named_steps_exist(instructions: str, source: Path) -> int:
+    matches = list(_NAMED_STEPS.finditer(instructions))
+    for match in matches:
+        doc = (_ROOT / "skills" / match.group(2)).read_text()
+        steps = re.findall(r"^## Step \w+ — (.+)$", doc, re.MULTILINE)
+        for title in re.findall(r"\*([^*]+)\*", match.group(1)):
+            assert title in steps, f"{source} names a missing step of {match.group(2)}: {title}"
+    return len(matches)
+
+
 def test_agent_definitions_are_synchronized():
     codex = {}
     for path in _CODEX_AGENTS.glob("*.toml"):
@@ -83,11 +97,14 @@ def test_agent_definitions_are_synchronized():
         f"./{path.relative_to(_ROOT)}" for path, _ in claude.values()
     ), f"{_PLUGIN_MANIFEST} must list every agent in {_CLAUDE_AGENTS}"
 
+    named_steps = 0
     for name, (codex_path, codex_instructions) in codex.items():
         claude_path, claude_instructions = claude[name]
         assert codex_instructions == claude_instructions, (
             f"Core instructions differ between {codex_path} and {claude_path}"
         )
         _assert_references_exist(codex_instructions, codex_path)
+        named_steps += _assert_named_steps_exist(codex_instructions, codex_path)
 
         assert not claude_path.is_symlink(), f"{claude_path} must be canonical content"
+    assert named_steps, "no agent names a skill step; update _NAMED_STEPS"
