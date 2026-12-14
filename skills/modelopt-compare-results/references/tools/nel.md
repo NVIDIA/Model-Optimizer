@@ -8,5 +8,5 @@
   output-limit accounting in `modelopt-evaluation/references/run-validation.md`.
 - **Score field:** the matching task recipe's **Score Extraction** section
   (`modelopt-evaluation/recipes/tasks/<task>.md`).
-- **SciCode:** see the NEL recipe `modelopt-evaluation/recipes/tasks/aa/scicode.md`; it runs as several separate
-  submissions of one repeat each, so count one run per submission.
+- **SciCode:** one score is one submission with `num_repeats: 1`, as the NEL recipe
+  `modelopt-evaluation/recipes/tasks/aa/scicode.md` runs it; run at least 8 per side.

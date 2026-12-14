@@ -1,6 +1,6 @@
 ---
 name: modelopt-compare-results
-description: Establish baseline-vs-candidate evaluation plans, delegate missing evaluations, compare validated results, and decide quantization feasibility. Use when the user asks to compare baseline vs quantized runs, explain an accuracy drop/regression, verify whether a quantized checkpoint is acceptable, or compare evaluation outputs (from result files or MLflow). Do NOT use for generic single-model evaluation without comparison intent (use modelopt-evaluation), live evaluation status/debugging (use the tool's own skills), or generic MLflow browsing without a comparison goal (use modelopt-accessing-mlflow).
+description: Establish baseline-vs-candidate evaluation plans, delegate missing evaluations, compare validated results, and decide quantization feasibility. Use when the user asks to compare baseline vs quantized runs, explain an accuracy drop/regression, verify whether a quantized checkpoint is acceptable, or compare evaluation outputs (from result files or MLflow). Do NOT use for generic single-model evaluation without comparison intent (use modelopt-eval-guidance, which picks the tool), live evaluation status/debugging (use the tool's own skills), or generic MLflow browsing without a comparison goal (use modelopt-accessing-mlflow).
 license: Apache-2.0
 ---
 
@@ -16,8 +16,9 @@ change is being measured, typically a further quantized version of the baseline.
    baseline from the PTQ source model/checkpoint in the workspace or config used
    to create the candidate. If it cannot be inferred, ask the user for the
    baseline checkpoint or an existing baseline invocation/run path.
-2. If a required baseline or candidate evaluation is missing, delegate to the
-   evaluation skill to create, run, and verify it. The companion evaluation
+2. If a required baseline or candidate evaluation is missing, delegate it through
+   `modelopt-eval-guidance` with the same evaluation tool as the run you have, to
+   create, run, and verify it. The companion evaluation
    config should match benchmark versions, task configs, serving args, token
    limits, dataset setup, credentials, cluster, and container as closely as
    possible; change only the model/checkpoint and checkpoint-specific serving or
@@ -28,9 +29,9 @@ change is being measured, typically a further quantized version of the baseline.
    configs and artifacts, and the metrics and tags to use, as the tool's reference in
    `references/tools/` says.
 4. Confirm each run passed the tool's own validity step (its reference under
-   `references/tools/` says where) before comparing scores. If not, validate logs, server health,
-   judge/code-execution status, sample accounting, and reasoning parsing before
-   computing deltas.
+   `references/tools/` says where) before comparing scores. If a run has no verdict
+   yet, run that step; if it does not pass, report the run as incomplete or invalid
+   and compute no delta.
 5. For each task, use the score field the evaluation tool defines for the benchmark:
    the tool's reference under `references/tools/` says where it is.
 6. Use the tool's baseline check (its reference under `references/tools/` says where) to
@@ -78,10 +79,9 @@ the validated runs are comparable:
    If the requested gate is relative to BF16 and no BF16 baseline is available,
    report that gate as inconclusive; do not reinterpret it as an FP8/INT4 gate.
 
-For SciCode, keep `num_repeats: 1` and require **at least 8 runs per side**, comparing
-the two means; the tool's reference under `references/tools/` says how a run maps to repeats (confirm what a run
-contains before counting runs per side). Fewer
-than 8 valid runs on a side is `INDETERMINATE`, not a delta.
+For SciCode, require **at least 8 independent scores per side** and compare the two
+means; the tool's reference under `references/tools/` says what one score is. Fewer
+than 8 valid scores on a side is `INDETERMINATE`, not a delta.
 
 If any item differs, either rerun with matched settings or label the result as
 not an apples-to-apples quantization comparison.

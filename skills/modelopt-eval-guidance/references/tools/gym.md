@@ -19,15 +19,28 @@ trials are unknown, not healthy).
 
 ## Which metric is the headline
 
-A run's headline in the tool's summary is `<agent>/mean/reward`, but for some benchmarks that is not the metric the vendor or NEL report. Compare like with like, on the metric's own scale (a signed index stays signed; do not rescale it), and say which metric you used:
+A run's headline in the tool's summary is `<agent>/mean/reward`, but for some benchmarks that is not the metric the
+vendor or NEL report. Report the metric below, on its own scale, and say which one you used:
 
 | Benchmark | `mean/reward` is | The vendor and NEL headline | Gym metric to use for it |
 |---|---|---|---|
-| IFBench | the strict share of each prompt's instructions followed (Gym's default `grading_mode: fraction`), neither prompt-level number | prompt-level loose | `<agent>/mean/follow_all_instructions_loose` (a full run: `mean/reward` 74.7, prompt-level strict 71.1, loose 78.9; NEL 78.7 to 80.1, vendor 79.5) |
-| SciCode | whole-problem accuracy | subtask accuracy | `<agent>/mean/subtask_accuracy` (a full run: problem 12.7 to 14.0, subtask 44.1 to 46.6, NEL subtask 44 to 49) |
-| AA-LCR | the judged accuracy of the config that ran | depends on the config: `bench.yaml` uses the same Qwen 235B judge and dataset as NEL; the v1.1 files use a corrected dataset and a different judge and give a different number | the config you ran; do not compare v1.1 with NEL's score |
+| IFBench | the strict share of each prompt's instructions followed (Gym's default `grading_mode: fraction`) | prompt-level loose | `<agent>/mean/follow_all_instructions_loose` |
+| SciCode | whole-problem accuracy | subtask accuracy | `<agent>/subtask_accuracy`, pooled over every subtask of every repeat (Gym's own headline); `mean/subtask_accuracy` weights each problem attempt equally and reads about 1 point lower, so never mix the two |
+| AA-Omniscience | the share of correct answers | the signed Omniscience index (−100 to 100) | `<agent>/pass@1[avg-of-<k>]/judge_omni_index`, kept signed; do not rescale it to 0–100 |
+| AA-LCR | the judged accuracy of the config that ran | depends on the config: `bench.yaml` uses the same Qwen 235B judge and dataset as NEL; the v1.1 files use a corrected dataset and a different judge | the config you ran; do not compare v1.1 with NEL's score |
 
-A baseline and its candidate always use the same metric, so a delta is unaffected; the choice matters when a score is compared with a vendor number or with another tool. So do the judge and user-simulator models, which two configs of the same benchmark can set differently: name them with the score.
+Use the same metric, aggregated the same way, on both sides of a comparison and for the published-score check: a
+different metric gives a different delta on the same runs. Name the judge and user-simulator models with the score,
+since two configs of one benchmark can set them differently.
+
+To compare with a NEL score, some benchmarks need a particular config:
+
+| Benchmark | Comparable with NEL | Not comparable |
+|---|---|---|
+| LiveCodeBench v6 | `benchmarks/livecodebench/v6_2408_2505/config.yaml` with NEL's repeats (8) | `cascade.yaml`: a different prompt, for vendor numbers that used it |
+| Tau2-Bench Telecom | NEL's user simulator, Qwen3-235B-A22B-Instruct | the config's default GPT simulator |
+| HLE | the same external judge model on both sides | the plain config, which judges with the policy model |
+| MMMU-Pro | none: Gym runs the screenshot and image-plus-text formats 3 times each (10,380 attempts), NEL the screenshot format once (1,730) | compare only with a Gym run or a vendor number from the same protocol |
 
 ## Doom loops
 
@@ -41,11 +54,10 @@ policy_model.responses_api_models.vllm_model.sampling_overrides:
 
 Larger sizes cut more escaped loops at more scheduler CPU; AA-LCR loops restate paragraphs up to about 4K tokens, so for AA-LCR alone use `max_pattern_size: 1024`.
 Under the benchmark's `run` block of the submit document this key is the literal dotted mapping key. It is forced onto
-every outbound request after the request body is merged. A forced-loop canary (vLLM 0.26) confirmed it end to end:
-the engine stopped every request with `repetition_detected`, Gym recorded the native stop reason, normalized the
-finish reason to `stop` (so no client remap is needed, unlike a client that rejects `repetition`), and counted
-the stops. The saved model-call capture records the request before the override, so to see the engine-bound body
-set `NEMO_GYM_VLLM_TRANSPORT_LOG` to a mounted path before submitting.
+every outbound request after the request body is merged; a stopped loop ends with finish reason `stop`, its native stop
+reason `repetition_detected` is recorded, and the stops are counted. The saved model-call capture records the request
+before the override, so to see the engine-bound body set `NEMO_GYM_VLLM_TRANSPORT_LOG` to a mounted path before
+submitting.
 
 ## MLflow
 
@@ -61,7 +73,9 @@ set `NEMO_GYM_VLLM_TRANSPORT_LOG` to a mounted path before submitting.
 
 ## Publishing a run's eval config
 
-Before the first run, ask the user whether they want the eval config published as a recipe for the model. If they do:
+The user-facing agent asks the user before the first run whether to publish the eval config as a recipe for the model,
+and gives a delegated evaluator the answer up front. A delegated evaluator does not ask or publish: it sets up the
+mounts and returns the resolved configs to its parent. If the answer is yes:
 
 - In the run, mount working directories at neutral container paths (such as `/trial`); otherwise the container side of
   each mount keeps the host path and the leak check fails.

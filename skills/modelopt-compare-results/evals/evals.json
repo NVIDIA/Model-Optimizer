@@ -55,5 +55,28 @@
       "Runs the external baseline check from modelopt-eval-guidance before applying the candidate-delta gate",
       "Reports per-task timeout and output-limit counts for both runs"
     ]
+  },
+  {
+    "name": "missing-baseline-gym",
+    "skills": ["modelopt-compare-results", "modelopt-eval-guidance"],
+    "query": "I only have the NVFP4 candidate's NeMo Gym run on GPQA. Is the quantized checkpoint good enough?",
+    "files": [],
+    "expected_behavior": [
+      "Does not treat a standalone quantized score as a release-ready delta",
+      "Establishes the matching baseline from the PTQ source model or asks the user for one",
+      "Delegates the missing baseline through modelopt-eval-guidance with NeMo Gym, the tool of the existing run, not the default NEL",
+      "Matches the baseline's config to the candidate's except for the checkpoint and quantization-specific serving flags"
+    ]
+  },
+  {
+    "name": "gym-scicode-one-submission-per-side",
+    "skills": ["modelopt-compare-results"],
+    "query": "Compare the baseline and NVFP4 SciCode runs from NeMo Gym. Each side is one submission with 8 repeats.",
+    "files": [],
+    "expected_behavior": [
+      "Reports each side's subtask accuracy as a point estimate from one submission",
+      "Says uncertainty is unavailable, because one submission is one score and a SciCode comparison needs at least 8 per side",
+      "Labels the comparison INDETERMINATE rather than giving a delta verdict"
+    ]
   }
 ]
