@@ -295,12 +295,13 @@ def _pooled_hessian(ranks):
     return ref
 
 
-def _calibrate_routed(rank, expert_ranks, expert_group=None):
+def _calibrate_routed(rank, expert_ranks, expert_group=None, shared_group=None):
     torch.manual_seed(0)
     model = _RoutedLinears()
     mtq.quantize(model, INT8_WEIGHT_CFG, forward_loop=lambda m: m(torch.randn(8, 16)))
-    if expert_group is not None:
-        model.expert.parallel_state = ParallelState(data_parallel_group=expert_group)
+    for module, group in ((model.expert, expert_group), (model.shared, shared_group)):
+        if group is not None:
+            module.parallel_state = ParallelState(data_parallel_group=group)
 
     def forward_loop(m):
         m.route = rank in expert_ranks
@@ -410,8 +411,8 @@ def _one_replica_group_short_job(rank, size):
         # Ranks 0 and 1 feed their pair's expert, so ranks 2 and 3 create its Hessian, 1024 bytes,
         # and every rank stages a sum through a 1024-byte buffer. Only rank 2 is short, by a byte.
         model_calib._free_bytes = lambda device: (1024, 1024, 2047, 2048)[rank]
-        # Ranks 1 and 3 share no Hessian with the short rank and refuse all the same, instead of
-        # going on to wait for it in a later collective.
+        # Rank 2 says so in the first group it sums over, the shared weight's, which every rank is
+        # in: ranks 1 and 3 refuse too, before any Hessian is created or summed.
         with pytest.raises(RuntimeError, match="1 MiB short"):
             _calibrate_routed(rank, expert_ranks={0, 1}, expert_group=pairs[rank % 2])
         model_calib._free_bytes = lambda device: (1024, 1024, 2048, 2048)[rank]
@@ -428,16 +429,91 @@ def _one_replica_group_short_job(rank, size):
 
 
 def test_local_hessian_refuses_on_every_rank_when_one_replica_group_is_short(cpu_dist_workers_x4):
-    """A shortfall in one group of replicas refuses the ranks of the other groups too."""
+    """A rank short for its replicas' Hessians refuses every rank of a group they all sum over."""
     cpu_dist_workers_x4.run(_one_replica_group_short_job)
 
 
-def test_free_bytes_counts_what_pytorch_holds_unused(monkeypatch):
-    """A CUDA device's room is its free memory plus PyTorch's unused reserve; the CPU's is unknown."""
+def _overlapping_groups_short_job(rank, size):
+    # The shared weight is pooled over ranks 0 and 1, the expert over ranks 0 and 2; elsewhere each
+    # is the rank's own. Rank 0 sums over both groups, the first before the second, and rank 3
+    # over none. new_group is collective over every rank, members or not.
+    own = [torch.distributed.new_group([r]) for r in range(size)]
+    first, second = torch.distributed.new_group([0, 1]), torch.distributed.new_group([0, 2])
+    groups = {
+        "shared_group": first if rank in (0, 1) else own[rank],
+        "expert_group": second if rank in (0, 2) else own[rank],
+    }
+    probe = model_calib._free_bytes
+    try:
+        # Every rank feeds both weights, so no Hessian is created: a rank needs the 1024-byte
+        # staging buffer, and rank 3, which sums over no group, nothing.
+        for short, refusing in ((1, {0, 1, 2}), (2, {0, 2})):
+            # Rank 1 short: rank 0 refuses with it in the first group and says so in the second,
+            # so rank 2 refuses too instead of waiting for rank 0 in the expert's sum. Rank 2
+            # short: ranks 0 and 2 refuse in the second group, after the first summed, and rank 1
+            # calibrates on. Rank 3 joins no verdict.
+            model_calib._free_bytes = lambda device, short=short: 1023 if rank == short else 1024
+            if rank in refusing:
+                with pytest.raises(RuntimeError, match="1 MiB short"):
+                    _calibrate_routed(rank, set(range(size)), **groups)
+                continue
+            model, accs = _calibrate_routed(rank, set(range(size)), **groups)
+            pooled = [0, 1] if rank == 1 else [rank]
+            for module, ranks in ((model.shared, pooled), (model.expert, [rank])):
+                acc, ref = accs[id(module.weight_quantizer)], _pooled_hessian(ranks)
+                assert acc.num_samples == ref.num_samples
+                assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+    finally:
+        model_calib._free_bytes = probe
+        for group in [*own, first, second]:
+            if isinstance(group, torch.distributed.ProcessGroup):
+                torch.distributed.destroy_process_group(group)
+
+
+def test_local_hessian_refuses_only_the_ranks_sharing_a_group_left_to_sum(cpu_dist_workers_x4):
+    """A refusal reaches the ranks of every group the refusing ranks have left to sum, no others."""
+    cpu_dist_workers_x4.run(_overlapping_groups_short_job)
+
+
+def _one_rank_calibrates_job(rank, size):
+    own = [torch.distributed.new_group([r]) for r in range(size)]
+    try:
+        torch.manual_seed(0)
+        model = _RoutedLinears()
+        # Set up in step on every rank; each rank's weights are then its own, as a pipeline stage's.
+        mtq.quantize(model, INT8_WEIGHT_CFG, forward_loop=lambda m: m(torch.randn(8, 16)))
+        for module in (model.shared, model.expert):
+            module.parallel_state = ParallelState(data_parallel_group=own[rank])
+        if rank != 0:
+            return  # runs no calibration, so joins no collective rank 0 might wait in
+        local_hessian_calibrate(
+            model, lambda m: [m(x) for x in _rank_batches(rank)], fp8_scale_sweep=False, debug=True
+        )
+        acc = model._local_hessian_accumulators[id(model.shared.weight_quantizer)]
+        ref = _pooled_hessian([rank])
+        assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+    finally:
+        for group in own:
+            if isinstance(group, torch.distributed.ProcessGroup):
+                torch.distributed.destroy_process_group(group)
+
+
+def test_local_hessian_calibration_on_one_rank_waits_for_no_other(cpu_dist_workers, monkeypatch):
+    """A calibration only one rank runs, over weights of its own, joins no collective of the job."""
+    monkeypatch.setattr(cpu_dist_workers, "job_timeout", 60)  # fails here instead of hanging
+    cpu_dist_workers.run(_one_rank_calibrates_job)
+
+
+def test_free_bytes_leaves_out_what_a_new_tensor_cannot_take(monkeypatch):
+    """A CUDA device's room leaves out the free pieces of partly used blocks; the CPU's is unknown."""
+    stats = {
+        "reserved_bytes.all.current": 500,
+        "allocated_bytes.all.current": 200,
+        "inactive_split_bytes.all.current": 120,
+    }
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1000, 8000))
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 500)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 200)
-    assert model_calib._free_bytes(torch.device("cuda", 0)) == 1300
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda device: stats)
+    assert model_calib._free_bytes(torch.device("cuda", 0)) == 1180
     assert model_calib._free_bytes(torch.device("cpu")) is None
 
 
