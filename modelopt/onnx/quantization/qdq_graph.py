@@ -47,6 +47,7 @@ __all__ = [
     "classify_partition_nodes",
     "filter_quantizable_kgen_heads",
     "find_conv_to_layernorm_nodes",
+    "find_residual_stream_tensors",
     "get_concat_eliminated_tensors",
     "get_layer_info",
     "get_layer_precision_mapping",
@@ -54,6 +55,7 @@ __all__ = [
     "group_scale_sharing_tensors",
     "print_stat",
     "remove_partial_input_qdq",
+    "remove_residual_stream_qdq",
     "remove_scalar_input_qdq",
     "should_quantize_to_8bit",
     "validate_8bit_layers",
@@ -606,6 +608,11 @@ def find_residual_stream_tensors(graph: Graph) -> tuple[set[str], set[str]]:
             continue
         tensor = _residual_skip_input(node)
         if tensor is None:
+            continue
+        # build_non_residual_input_map skips Adds on a graph input; apply its Conv test here.
+        branch = node.inputs[1] if tensor is node.inputs[0] else node.inputs[0]
+        if not _copy_root(tensor).inputs and get_fusible_backbone(branch.inputs[0], graph):
+            conv_fused_adds.add(node.name)
             continue
         stream.add(node.outputs[0].name)
         while tensor.name not in stream:

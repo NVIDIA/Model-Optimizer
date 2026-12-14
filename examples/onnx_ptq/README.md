@@ -198,7 +198,7 @@ See the [DLA deployment guide](https://nvidia.github.io/Model-Optimizer/guides/_
 
 Use `--trt_runtime safety` (Python: `trt_runtime="safety"`) to export an INT8 Q/DQ model for the TensorRT Safety runtime (`kSAFETY` engine capability). Safety mode is INT8-only. It changes two things:
 
-- **Convs outside the Safety stride limit:** the Safety runtime accepts Conv strides of 1 to 8 only. A Conv with a larger stride whose kernel equals its stride, with no padding, such as the stride-16 ViT patch embedding, is rewritten into an equivalent Reshape → Transpose → Reshape → MatMul before calibration. Any other Conv with a stride above 8 is rejected with an error.
+- **Convs outside the Safety stride limit:** the Safety runtime accepts Conv strides of 1 to 8 only. A Conv with a larger stride whose kernel equals its stride, with no padding, such as the stride-16 ViT patch embedding, is rewritten into an equivalent Reshape → Transpose → Reshape → MatMul before calibration. The MatMul keeps the Conv's name, so `--nodes_to_exclude` still matches it, but op-type options such as `--op_types_to_exclude Conv` now see a MatMul. Any other Conv with a stride above 8 is rejected with an error.
 - **Residual stream:** in transformer blocks, the LayerNorm and residual-Add inputs on the residual stream stay unquantized. On the Safety runtime, quantizing them costs accuracy without a speedup. Residual Adds that TensorRT fuses into a Conv, as in ResNets, keep their INT8 input.
 
 ```bash

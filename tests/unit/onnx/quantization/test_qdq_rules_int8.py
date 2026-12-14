@@ -77,10 +77,10 @@ def test_bias_add_rule(tmp_path):
     assert assert_nodes_are_not_quantized(other_nodes)
 
 
-def _check_resnet_residual_connection(onnx_path):
+def _check_resnet_residual_connection(onnx_path, trt_runtime="general"):
     # Quantize the input model
     output_onnx_path = onnx_path.replace(".onnx", ".quant.onnx")
-    quantize(onnx_path)
+    quantize(onnx_path, trt_runtime=trt_runtime)
 
     # Check that quantized explicit model is generated
     assert os.path.isfile(output_onnx_path)
@@ -107,11 +107,13 @@ def _check_resnet_residual_connection(onnx_path):
     assert assert_nodes_are_not_quantized(other_nodes)
 
 
-def test_resnet_residual_connections(tmp_path):
+# Safety keeps the INT8 skip input of a Conv-fused residual Add, like General.
+@pytest.mark.parametrize("trt_runtime", ["general", "safety"])
+def test_resnet_residual_connections(tmp_path, trt_runtime):
     model_torch, input_tensor = build_resnet_block()
     onnx_path = os.path.join(tmp_path, "model.onnx")
     export_as_onnx(model_torch, input_tensor, onnx_filename=onnx_path)
-    _check_resnet_residual_connection(onnx_path)
+    _check_resnet_residual_connection(onnx_path, trt_runtime)
 
 
 def test_resnet_residual_connection_with_downsample(tmp_path):
