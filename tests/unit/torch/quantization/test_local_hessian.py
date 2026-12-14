@@ -373,15 +373,21 @@ def test_local_hessian_creates_a_missing_hessian_in_float32(cpu_dist_workers):
 
 
 def _hessians_that_do_not_fit_job(rank, size):
-    # Only rank 0 feeds the expert, so the other ranks must create its Hessian: one 16 x 16 block
-    # of float32, 1024 bytes. The memory probe is None on the CPU, so stand in for a device's.
+    # Only rank 0 feeds the expert, so the other ranks must create its Hessian. Each of the two
+    # Hessians is one 16 x 16 block of float32, 1024 bytes, and their sum is staged through a
+    # buffer of both: rank 0 needs 2048 bytes, the others 3072. The memory probe is None on the
+    # CPU, so stand in for a device's.
     probe = model_calib._free_bytes
     try:
-        model_calib._free_bytes = lambda device: None if rank == 0 else 1023
-        # Every rank refuses, the one with room included, instead of waiting in the sum.
-        with pytest.raises(RuntimeError, match="1 MiB short"):
-            _calibrate_routed(rank, expert_ranks={0})
-        model_calib._free_bytes = lambda device: None if rank == 0 else 1024
+        # Every rank refuses, those with room included, instead of waiting in the sum: when a
+        # rank is short for the Hessian it creates, and when one that creates none is short for
+        # the buffer.
+        for first, others in ((2048, 3071), (2047, 3072)):
+            free = first if rank == 0 else others
+            model_calib._free_bytes = lambda device, free=free: free
+            with pytest.raises(RuntimeError, match="1 MiB short"):
+                _calibrate_routed(rank, expert_ranks={0})
+        model_calib._free_bytes = lambda device: 2048 if rank == 0 else 3072
         model, accs = _calibrate_routed(rank, expert_ranks={0})
         acc, ref = accs[id(model.expert.weight_quantizer)], _pooled_hessian([0])
         assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
@@ -390,7 +396,7 @@ def _hessians_that_do_not_fit_job(rank, size):
 
 
 def test_local_hessian_refuses_together_hessians_that_do_not_fit(cpu_dist_workers):
-    """If a rank has no room for the Hessians only its peers accumulated, every rank refuses."""
+    """If a rank has no room for its peers' Hessians or the staging buffer, every rank refuses."""
     cpu_dist_workers.run(_hessians_that_do_not_fit_job)
 
 
