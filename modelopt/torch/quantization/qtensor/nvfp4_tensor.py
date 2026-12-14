@@ -267,7 +267,7 @@ class NVFP4QTensor(BaseQuantizedTensor):
         device = weight.device
 
         # Extract sign and compute absolute values in one pass
-        sign_bit = (weight < 0).to(torch.uint8)
+        sign_bit = torch.signbit(weight).to(torch.uint8)
         weight_abs = weight.abs_()
 
         # Get bounds and compute ordinal values
