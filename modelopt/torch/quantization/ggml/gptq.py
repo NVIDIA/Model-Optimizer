@@ -54,9 +54,12 @@ _GAIN_ROWS = 4096
 def post_update_hook(hook: Callable[..., None]) -> Iterator[None]:
     """Call ``hook`` after each GGML GPTQ update in this context.
 
-    It receives ``(helper, weight, hessian, payload, perc_damp)``: the weight before the update, the
-    Hessian it used, and the payload just pinned. Updates run on the calling thread while a hook is
-    set, since worker threads do not see it. Hooks do not nest.
+    It receives ``(helper, weight, hessian, payload, perc_damp, compensated, search_scales)``: the
+    weight before the update, the Hessian it used, the payload just pinned, the weight GPTQ encoded
+    after its error compensation and before rounding, and the FP16 super-block scales the payload's
+    codes were chosen at, before the row gain raised them. The last two are ``None`` for formats
+    without payload scales. Updates run on the calling thread while a hook is set, since worker
+    threads do not see it. Hooks do not nest.
     """
     if _POST_UPDATE_HOOK.get() is not None:
         raise ValueError("GGML GPTQ post-update hooks cannot be nested.")
@@ -251,7 +254,17 @@ class GGMLGPTQHelper(GPTQHelper):
             search_scales=search_scales,
         )
         if hook is not None:
-            hook(self, original, hessian, self._packed.to(weight.device), perc_damp)
+            hook(
+                self,
+                original,
+                hessian,
+                self._packed.to(weight.device),
+                perc_damp,
+                None
+                if self._unrounded is None
+                else self._unrounded.reshape(weight.shape).to(weight.device),
+                search_scales,
+            )
         target = weight.device if device is None else torch.device(device)
         if target.type == "cuda" and target != weight.device:
             # The weight's GPU's allocator does not see the copies into it running on this
