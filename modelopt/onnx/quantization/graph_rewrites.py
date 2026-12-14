@@ -375,9 +375,8 @@ def _rewrite_patch_conv(graph: gs.Graph, conv: Node, max_stride: int) -> None:
     w_mat = gs.Constant(
         f"{weight.name}_matmul", np.ascontiguousarray(weight.values.reshape(c_out, -1).T)
     )
-    t = graph.layer(
-        op="MatMul", inputs=[t, w_mat], outputs=[f"{name}_matmul"], name=f"{name}_matmul"
-    )[0]
+    # The MatMul keeps the Conv's name so nodes_to_exclude/nodes_to_quantize patterns still match.
+    t = graph.layer(op="MatMul", inputs=[t, w_mat], outputs=[f"{name}_matmul"], name=name)[0]
     if len(conv.inputs) > 2:
         t = graph.layer(
             op="Add", inputs=[t, conv.inputs[2]], outputs=[f"{name}_bias"], name=f"{name}_bias"

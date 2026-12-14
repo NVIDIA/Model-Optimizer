@@ -70,32 +70,39 @@ def test_rewrite_strided_convs(kernel, pads, rewritable):
     rewritten, count = rewrite_strided_convs(model, max_stride=8)
     assert count == 1
     assert "Conv" not in {n.op_type for n in rewritten.graph.node}
+    # The MatMul keeps the Conv's name, so node exclusion patterns still match it.
+    assert "patch_embed" in {n.name for n in rewritten.graph.node if n.op_type == "MatMul"}
     feed = {"x": RNG.standard_normal([2, 3, 32, 48]).astype(np.float32)}
     np.testing.assert_allclose(_run(rewritten, feed), _run(model, feed), rtol=1e-5, atol=1e-5)
 
 
 def _transformer_blocks(num_blocks=2, dim=16):
-    """Embedding MatMul, then pre-norm residual blocks x = x + fc(LayerNorm(x)), then a head MatMul."""
-    inp = gs.Variable("input", np.float32, [1, 8, dim])
-    graph = gs.Graph(inputs=[inp], opset=17)
-    x = graph.layer(op="MatMul", inputs=[inp, _const("embed_w", [dim, dim])], outputs=["embed"])[0]
+    """Post-norm residual blocks x = LayerNorm(x + fc(x)) on the graph input, then a head MatMul.
+
+    The stream starts at a graph input, which has no producer, and the first block's output is
+    also a graph output, which ORT quantization renames.
+    """
+    x = gs.Variable("input", np.float32, [1, 8, dim])
+    graph = gs.Graph(inputs=[x], opset=17)
+    hidden = []
     for i in range(num_blocks):
-        scale = gs.Constant(f"ln{i}_scale", np.ones(dim, np.float32))
-        h = graph.layer(op="LayerNormalization", inputs=[x, scale], outputs=[f"ln{i}"])[0]
         h = graph.layer(
-            op="MatMul", inputs=[h, _const(f"fc{i}_w", [dim, dim])], outputs=[f"fc{i}"]
+            op="MatMul", inputs=[x, _const(f"fc{i}_w", [dim, dim])], outputs=[f"fc{i}"]
         )[0]
         h = graph.layer(op="Add", inputs=[h, _const(f"fc{i}_b", [dim])], outputs=[f"fc{i}_bias"])[0]
-        x = graph.layer(op="Add", inputs=[x, h], outputs=[f"resid{i}"], name=f"resid{i}")[0]
+        h = graph.layer(op="Add", inputs=[x, h], outputs=[f"resid{i}"], name=f"resid{i}")[0]
+        scale = gs.Constant(f"ln{i}_scale", np.ones(dim, np.float32))
+        x = graph.layer(op="LayerNormalization", inputs=[h, scale], outputs=[f"ln{i}"])[0]
+        hidden.append(x)
     out = graph.layer(op="MatMul", inputs=[x, _const("head_w", [dim, 4])], outputs=["logits"])[0]
-    out.dtype = np.float32
-    graph.outputs = [out]
+    out.dtype = hidden[0].dtype = np.float32
+    graph.outputs = [out, hidden[0]]
     return graph
 
 
 @pytest.mark.parametrize("trt_runtime", ["general", "safety"])
 def test_safety_keeps_residual_stream_unquantized(tmp_path, trt_runtime):
-    """Safety: LayerNorm and residual-Add inputs on the residual stream read it without Q/DQ."""
+    """Safety: residual-Add skip inputs read the residual stream without Q/DQ; GEMMs keep INT8."""
     source, output = tmp_path / "source.onnx", tmp_path / "quantized.onnx"
     _export(_transformer_blocks(), source)
     moq.quantize(
@@ -107,17 +114,15 @@ def test_safety_keeps_residual_stream_unquantized(tmp_path, trt_runtime):
         trt_runtime=trt_runtime,
     )
     graph = gs.import_onnx(onnx.load(output))
-    nodes = {n.name: n for n in graph.nodes}
 
     def reads_dq(node, idx=0):
         return any(p.op == "DequantizeLinear" for p in node.inputs[idx].inputs)
 
-    stream_reads = [reads_dq(n) for n in graph.nodes if n.op == "LayerNormalization"]
-    stream_reads.append(reads_dq(nodes["resid1"], 0))
-    if trt_runtime == "safety":
-        assert not any(stream_reads)
-    else:
-        assert any(stream_reads)
+    skip_reads = [reads_dq(n) for n in graph.nodes if n.name in ("resid0", "resid1")]
+    assert len(skip_reads) == 2
+    # Safety: every skip input is unquantized, including the graph input (resid0) and the
+    # renamed graph output (resid1). General quantizes them.
+    assert skip_reads == ([False, False] if trt_runtime == "safety" else [True, True])
     # Block GEMMs keep their INT8 activations either way (the output head is never quantized).
     fcs = [n for n in graph.nodes if n.op == "MatMul" and n.outputs[0].name.startswith("fc")]
     assert len(fcs) == 2

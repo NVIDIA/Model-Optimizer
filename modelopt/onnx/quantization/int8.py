@@ -176,8 +176,10 @@ def quantize(
         return onnx_model
 
     # Safety runtime: found on the unquantized graph, applied after ORT quantization
-    residual_stream = (
-        find_residual_stream_tensors(graph) if kwargs.get("trt_runtime") == "safety" else set()
+    residual_stream, conv_fused_adds = (
+        find_residual_stream_tensors(graph)
+        if kwargs.get("trt_runtime") == "safety"
+        else (set(), set())
     )
 
     enable_gemv_detection_for_trt = kwargs.get("enable_gemv_detection_for_trt", True)
@@ -315,7 +317,7 @@ def quantize(
         remove_partial_input_qdq(graph, no_quantize_inputs)
         remove_scalar_input_qdq(graph, target_dla=kwargs.get("target_dla", False))
         if residual_stream:
-            remove_residual_stream_qdq(graph, residual_stream)
+            remove_residual_stream_qdq(graph, residual_stream, conv_fused_adds)
         onnx_model = export_onnx(graph)
 
         if calibration_cache_path:

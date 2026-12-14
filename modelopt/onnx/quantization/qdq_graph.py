@@ -546,56 +546,94 @@ _RESIDUAL_STREAM_COPY_OPS = {
 }  # fmt: skip
 
 
-def find_residual_stream_tensors(graph: Graph) -> set[str]:
-    """Return the names of the tensors that carry a residual stream, in the unquantized graph.
+def _depends_on(tensor: gs.Tensor, root: gs.Tensor) -> bool:
+    """Return True if ``tensor`` is computed from ``root``."""
+    seen: set[str] = set()
+    stack = [tensor]
+    while stack:
+        t = stack.pop()
+        if t is root:
+            return True
+        if t.name in seen or not t.inputs:
+            continue
+        seen.add(t.name)
+        stack.extend(t.inputs[0].inputs)
+    return False
+
+
+def _residual_skip_input(add: Node) -> gs.Tensor | None:
+    """Return the skip input of a residual Add, or None if ``add`` is not a residual Add."""
+    a, b = add.inputs
+    if isinstance(a, gs.Constant) or isinstance(b, gs.Constant):
+        return None
+    # A graph input has no producer, so the lowest common ancestor cannot see it.
+    if not a.inputs or not b.inputs:
+        skip, branch = (a, b) if not a.inputs else (b, a)
+        return skip if branch.inputs and _depends_on(branch, skip) else None
+    lca, dist0, dist1 = find_lowest_common_ancestor(add.i(0), add.i(1))
+    if lca is None or dist0 == dist1:
+        return None
+    return a if dist0 < dist1 else b
+
+
+def find_residual_stream_tensors(graph: Graph) -> tuple[set[str], set[str]]:
+    """Find the tensors that carry a residual stream, in the unquantized graph.
 
     A residual Add sums a branch with a skip input whose path from the two inputs' lowest common
-    ancestor is shorter. The skip input, followed back through data-movement ops, is the residual
-    stream. Adds that TensorRT fuses into the epilogue of the Conv producing their other input
-    (see :func:`build_non_residual_input_map`) are left out: their INT8 skip input is part of the
-    fusion.
+    ancestor is shorter. The skip input, followed back through data-movement ops, and the Add's
+    output are the residual stream. Adds that TensorRT fuses into the epilogue of the Conv
+    producing their other input (see :func:`build_non_residual_input_map`) are left out: their
+    INT8 skip input is part of the fusion.
+
+    Returns:
+        The residual stream tensor names, and the names of the Conv-fused Adds, whose inputs must
+        keep their Q/DQ even when another consumer reads the same tensor unquantized.
     """
     conv_fused_adds = {name for name, nr in build_non_residual_input_map(graph)[0].items() if nr}
     stream: set[str] = set()
     for node in graph.nodes:
         if node.op != "Add" or node.name in conv_fused_adds or len(node.inputs) != 2:
             continue
-        if any(isinstance(t, gs.Constant) or not t.inputs for t in node.inputs):
+        tensor = _residual_skip_input(node)
+        if tensor is None:
             continue
-        lca, dist0, dist1 = find_lowest_common_ancestor(node.i(0), node.i(1))
-        if lca is None or dist0 == dist1:
-            continue
-        tensor = node.inputs[0 if dist0 < dist1 else 1]
+        stream.add(node.outputs[0].name)
         while tensor.name not in stream:
             stream.add(tensor.name)
             if not tensor.inputs or tensor.inputs[0].op not in _RESIDUAL_STREAM_COPY_OPS:
                 break
             tensor = tensor.inputs[0].inputs[0]
-    return stream
+    return stream, conv_fused_adds
 
 
-def remove_residual_stream_qdq(graph: Graph, residual_stream: set[str]) -> None:
+def remove_residual_stream_qdq(
+    graph: Graph, residual_stream: set[str], conv_fused_adds: set[str]
+) -> None:
     """Make non-GEMM consumers of the residual stream read it unquantized (TensorRT Safety runtime).
 
     On the Safety runtime, Q/DQ on the residual stream (the LayerNorm and residual Add inputs of a
     transformer) costs accuracy and gives no speedup. Conv, ConvTranspose, MatMul and Gemm
-    consumers keep their INT8 input. Q/DQ pairs left without consumers are removed.
+    consumers, and Conv-fused Adds, keep their INT8 input. Q/DQ pairs left without consumers are
+    removed.
 
     Args:
         graph: Quantized onnx model graph.
         residual_stream: Tensor names from :func:`find_residual_stream_tensors` on the unquantized graph.
+        conv_fused_adds: Add names from :func:`find_residual_stream_tensors` that keep their Q/DQ.
     """
     num_bypassed = 0
     for q_node in [n for n in graph.nodes if n.op == "QuantizeLinear"]:
         source = q_node.inputs[0]
-        if source.name not in residual_stream:
+        dq_nodes = [n for n in q_node.outputs[0].outputs if n.op == "DequantizeLinear"]
+        # ORT renames a quantized graph output's producer and gives the DQ output the original name.
+        if source.name not in residual_stream and not any(
+            dq.outputs[0].name in residual_stream for dq in dq_nodes
+        ):
             continue
-        for dq_node in list(q_node.outputs[0].outputs):
-            if dq_node.op != "DequantizeLinear":
-                continue
+        for dq_node in dq_nodes:
             dq_output = dq_node.outputs[0]
             for consumer in list(dq_output.outputs):
-                if is_linear_op(consumer.op):
+                if is_linear_op(consumer.op) or consumer.name in conv_fused_adds:
                     continue
                 for idx, inp in enumerate(consumer.inputs):
                     if inp is dq_output:

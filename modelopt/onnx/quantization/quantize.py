@@ -524,7 +524,6 @@ def quantize(
     trust_remote_code: bool = False,
     direct_io_types: bool = False,
     opset: int | None = None,
-    trt_runtime: str = "general",
     target_dla: bool = False,
     autotune: bool = False,
     autotune_output_dir: str | None = None,
@@ -541,6 +540,7 @@ def quantize(
     autotune_trtexec_args: str | None = None,
     autotune_remote_model_path: str | None = None,
     trt_rtx_backend: str = "legacy",
+    trt_runtime: str = "general",
     **kwargs: Any,
 ) -> None:
     """Quantizes the provided ONNX model.
@@ -1033,6 +1033,8 @@ def quantize(
     if not keep_intermediate_files:
         logger.info("Cleaning up intermediate files")
         for file in intermediate_generated_files:
+            if os.path.abspath(file) == os.path.abspath(output_path):
+                continue
             if os.path.exists(file):
                 os.remove(file)
             if use_external_data_format and os.path.exists(file + "_data"):
