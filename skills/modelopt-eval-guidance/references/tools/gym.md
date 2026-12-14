@@ -68,8 +68,8 @@ submitting.
   named there instead. Token averages are `<agent>/mean/output_tokens`; sample counts are
   `coverage/expected` and `coverage/scored` (a re-export of saved rollouts writes `health/metric_coverage/expected`
   and `.../trials` instead); evaluation health is under `health/*` and `coverage/*`.
-- One run is one benchmark of one submission, so a combined score averages equal-repeat runs, and the task status
-  comes from the tool's verdict (a benchmark's run can be `FINISHED` while its submission failed overall).
+- Combine runs and take the task status as "Reading results from MLflow" in
+  [run-validity.md](../run-validity.md) says.
 
 ## Publishing a run's eval config
 

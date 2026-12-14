@@ -30,8 +30,7 @@ needs) are in the tool's reference; if the tool cannot pass the field, say so in
 
   SGLang and TRT-LLM do not support it: tell the user and do not add the field.
 - **Matched and recorded.** Identical values for the baseline and the candidate, recorded in the run description.
-- **Report scores as detector-on.** Ending the request also cuts loops a damaged model would have escaped: IQ1 lost
-  up to 0.75 points per benchmark at 512 (1.5 points on AA-LCR at 4096), IQ2 at most 0.13, BF16 nothing. Published
-  scores ran without it.
+- **Report scores as detector-on**, a different protocol from published scores (which ran without it): ending the
+  request also cuts loops a damaged model would have escaped.
 - Ending only the reasoning (an unmerged vLLM PR) lets the model still answer but can inflate damaged-model
   scores: use it only when the user asks, matched on both sides.

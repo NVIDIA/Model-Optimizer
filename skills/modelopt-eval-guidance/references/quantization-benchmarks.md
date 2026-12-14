@@ -44,8 +44,9 @@ the full suite.
 
 ## Notes for quantized-checkpoint runs
 
-- **AA-LCR** is the most sensitive task in the set. Include it whenever the checkpoint supports the required
-  context length (a maximum model length of 131072).
+- **AA-LCR** is the most sensitive task in the set. Include it when the checkpoint's context holds the selected
+  protocol's longest rendered input (about 120K tokens) plus its output budget; 131072 does not hold a 65536-token
+  budget. If it does not fit, follow "Context length" in `modelopt-deployment` step 5c before lowering the budget.
 - **Judge and user-simulator endpoints** (AA-LCR, HLE, AA-Omniscience, Tau2-Bench Telecom) must stay fixed
   across the baseline and quantized runs. A judge that is retired or replaced
   makes earlier scores from the old judge unusable as a baseline: rerun both sides with the new judge, and treat the

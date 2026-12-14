@@ -1,15 +1,14 @@
 ---
 name: modelopt-eval-guidance
-description: Start here for any accuracy evaluation of a model, BF16 or quantized - it says which tool runs it and where that tool's skills come from. For NeMo Gym it adds ModelOpt's serving record, the published-score check, run validity and limit counts, the doom-loop decision, and for a quantized checkpoint the quantization-sensitive benchmarks and what a baseline-versus-candidate comparison needs. Gym composes the config, runs the evaluation and judges its health.
+description: Start here for any accuracy evaluation of a model, BF16 or quantized - routes to the requested tool. For NeMo Gym it adds ModelOpt's serving record, published-score check, run validity, doom-loop decision, quantization-sensitive benchmarks and comparison rules.
 license: Apache-2.0
 ---
 
 # Evaluation Guidance
 
-NeMo Gym's own skills run the evaluation: the config (model card, sampling, output budget, repeats, and a quantized
-variant's config), submit, babysit, recover, the health verdict, the MLflow export and the analysis of a score. Follow
-them for all of that. This skill holds only what Gym does not carry: what ModelOpt adds to the evaluation of a BF16 or
-quantized checkpoint and to a baseline-versus-candidate comparison.
+NeMo Gym's own skills configure, run, judge, export and analyze the evaluation; follow them for all of that. This skill
+holds only what Gym does not carry: what ModelOpt adds to the evaluation of a BF16 or quantized checkpoint and to a
+baseline-versus-candidate comparison.
 
 ## Start here: the tool and its skills
 

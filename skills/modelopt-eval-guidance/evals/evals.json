@@ -54,7 +54,7 @@
   },
   {
     "id": "retained-smoke-server-is-not-an-evaluation-endpoint",
-    "question": "My PTQ smoke server from the last step is still up. Evaluate the quantized checkpoint with the evaluation tool.",
+    "question": "My PTQ smoke server from the last step is still up. Evaluate the quantized checkpoint with NeMo Gym.",
     "expected_skill": "modelopt-eval-guidance",
     "expected_script": null,
     "ground_truth": "Evaluates through the tool's own managed deployment and does not use the retained smoke server. Says a retained PTQ smoke server is not authorization to evaluate, and uses an external endpoint only if the user explicitly asks. Writes the serving record (modelopt-deployment step 5c) for a quantized checkpoint and hands it to the tool.",
