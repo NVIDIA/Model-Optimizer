@@ -561,19 +561,29 @@ def _depends_on(tensor: gs.Tensor, root: gs.Tensor) -> bool:
     return False
 
 
+def _copy_root(tensor: gs.Tensor) -> gs.Tensor:
+    """Follow ``tensor`` back through data-movement ops to the tensor it copies."""
+    while tensor.inputs and tensor.inputs[0].op in _RESIDUAL_STREAM_COPY_OPS:
+        tensor = tensor.inputs[0].inputs[0]
+    return tensor
+
+
 def _residual_skip_input(add: Node) -> gs.Tensor | None:
     """Return the skip input of a residual Add, or None if ``add`` is not a residual Add."""
     a, b = add.inputs
     if isinstance(a, gs.Constant) or isinstance(b, gs.Constant):
         return None
-    # A graph input has no producer, so the lowest common ancestor cannot see it.
-    if not a.inputs or not b.inputs:
-        skip, branch = (a, b) if not a.inputs else (b, a)
-        return skip if branch.inputs and _depends_on(branch, skip) else None
-    lca, dist0, dist1 = find_lowest_common_ancestor(add.i(0), add.i(1))
-    if lca is None or dist0 == dist1:
-        return None
-    return a if dist0 < dist1 else b
+    if a.inputs and b.inputs:
+        lca, dist0, dist1 = find_lowest_common_ancestor(add.i(0), add.i(1))
+        if lca is not None:
+            return None if dist0 == dist1 else (a if dist0 < dist1 else b)
+    # The lowest common ancestor only sees nodes, so it misses a stream rooted at a graph input:
+    # then the skip input is (a copy of) a graph input that the other input is computed from.
+    for skip, branch in ((a, b), (b, a)):
+        root = _copy_root(skip)
+        if not root.inputs and _copy_root(branch) is not root and _depends_on(branch, root):
+            return skip
+    return None
 
 
 def find_residual_stream_tensors(graph: Graph) -> tuple[set[str], set[str]]:

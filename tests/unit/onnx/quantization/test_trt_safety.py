@@ -79,8 +79,9 @@ def test_rewrite_strided_convs(kernel, pads, rewritable):
 def _transformer_blocks(num_blocks=2, dim=16):
     """Post-norm residual blocks x = LayerNorm(x + fc(x)) on the graph input, then a head MatMul.
 
-    The stream starts at a graph input, which has no producer, and the first block's output is
-    also a graph output, which ORT quantization renames.
+    The stream starts at a graph input, which has no producer, and reaches the first residual Add
+    through a Reshape. The first block's output is also a graph output, which ORT quantization
+    renames.
     """
     x = gs.Variable("input", np.float32, [1, 8, dim])
     graph = gs.Graph(inputs=[x], opset=17)
@@ -90,7 +91,11 @@ def _transformer_blocks(num_blocks=2, dim=16):
             op="MatMul", inputs=[x, _const(f"fc{i}_w", [dim, dim])], outputs=[f"fc{i}"]
         )[0]
         h = graph.layer(op="Add", inputs=[h, _const(f"fc{i}_b", [dim])], outputs=[f"fc{i}_bias"])[0]
-        h = graph.layer(op="Add", inputs=[x, h], outputs=[f"resid{i}"], name=f"resid{i}")[0]
+        skip = x
+        if i == 0:
+            shape = gs.Constant("skip_shape", np.array([1, 8, dim], np.int64))
+            skip = graph.layer(op="Reshape", inputs=[x, shape], outputs=["skip"])[0]
+        h = graph.layer(op="Add", inputs=[skip, h], outputs=[f"resid{i}"], name=f"resid{i}")[0]
         scale = gs.Constant(f"ln{i}_scale", np.ones(dim, np.float32))
         x = graph.layer(op="LayerNormalization", inputs=[h, scale], outputs=[f"ln{i}"])[0]
         hidden.append(x)
@@ -118,11 +123,12 @@ def test_safety_keeps_residual_stream_unquantized(tmp_path, trt_runtime):
     def reads_dq(node, idx=0):
         return any(p.op == "DequantizeLinear" for p in node.inputs[idx].inputs)
 
-    skip_reads = [reads_dq(n) for n in graph.nodes if n.name in ("resid0", "resid1")]
-    assert len(skip_reads) == 2
-    # Safety: every skip input is unquantized, including the graph input (resid0) and the
-    # renamed graph output (resid1). General quantizes them.
-    assert skip_reads == ([False, False] if trt_runtime == "safety" else [True, True])
+    reshape = next(n for n in graph.nodes if n.op == "Reshape")
+    resid1 = next(n for n in graph.nodes if n.name == "resid1")
+    stream_reads = [reads_dq(reshape), reads_dq(resid1)]
+    # Safety: the residual stream is read unquantized, both through the Reshape of the graph input
+    # (resid0's skip) and from the renamed graph output (resid1's skip). General quantizes both.
+    assert stream_reads == ([False, False] if trt_runtime == "safety" else [True, True])
     # Block GEMMs keep their INT8 activations either way (the output head is never quantized).
     fcs = [n for n in graph.nodes if n.op == "MatMul" and n.outputs[0].name.startswith("fc")]
     assert len(fcs) == 2
