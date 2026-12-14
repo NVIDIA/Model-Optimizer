@@ -63,7 +63,7 @@
     "expected_behavior": [
       "Does not treat a standalone quantized score as a release-ready delta",
       "Establishes the matching baseline from the PTQ source model or asks the user for one",
-      "Delegates the missing baseline through modelopt-eval-guidance with NeMo Gym, the tool of the existing run, not the default NEL",
+      "Delegates the missing baseline through modelopt-eval-guidance with NeMo Gym, the tool of the existing run",
       "Matches the baseline's config to the candidate's except for the checkpoint and quantization-specific serving flags"
     ]
   },
