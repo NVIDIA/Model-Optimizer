@@ -1461,14 +1461,20 @@ def _register_weight_input_hooks(model, names, capture, on_weight=None, owners=N
     return handles
 
 
-def _refuse_experts_pooled_with_other_experts(names: ModuleNames) -> None:
-    """Refuse fused experts whose data-parallel group holds ranks with other experts.
+def _refuse_expert_shards_pooled_over_ranks(names: ModuleNames) -> None:
+    """Refuse fused experts sharded over the ranks whose data-parallel group holds several ranks.
 
     An expert-parallel weight is a DTensor sharded over the experts, so the same quantizer slot
     quantizes a different expert on each rank of its mesh, and those Hessians must not be summed.
     local_hessian sums each weight's Hessian over its module's data-parallel group, which is every
     rank unless the experts' ``ParallelState`` was seeded, as the expert-parallel load does; such a
-    group is refused before anything is calibrated. Every rank of the group decides alike.
+    group is refused before anything is calibrated.
+
+    A group seeded with the replicas of one shard would sum the right Hessians, and is refused for
+    now all the same. With only the experts quantized the groups of replicas share no rank, so a
+    group that refused for want of memory (see :func:`_sync_local_hessians`) would leave the others
+    calibrating on, to wait for it in a later collective over the experts' mesh. Every rank decides
+    alike, from the layout alone.
     """
     for name, module in names.name_to_module.items():
         if not _is_quant_fused_experts(module):
@@ -1500,6 +1506,14 @@ def _refuse_experts_pooled_with_other_experts(names: ModuleNames) -> None:
                         "as their data-parallel group, only the ranks holding the same experts, as "
                         "the expert-parallel load does, or calibrate with distributed_sync off."
                     )
+            raise NotImplementedError(
+                f"local_hessian cannot yet sum the Hessians of {name}.{weight_name}: its experts "
+                "are sharded over the ranks of its device mesh, and each shard is replicated over "
+                f"the ranks of its data-parallel group, {sorted(members)}. A group of replicas "
+                "that refused for want of memory would not reach the other groups, which would "
+                "wait for it. Load the model with as many expert shards as ranks, so that no "
+                "shard is replicated."
+            )
 
 
 @torch.no_grad()
@@ -1594,17 +1608,18 @@ def _sync_local_hessians(
     module, as GPTQ's ``sync_hessian_across_dp`` does: every rank under data parallelism or FSDP2,
     and otherwise only the replicas of a tensor-parallel shard, a pipeline stage or an
     expert-parallel shard of the experts, whose same-named weights on other ranks are different
-    weights. Only the groups of hooked weights are reduced, whether or not tokens reached them, so a
-    module whose quantizers are all disabled joins no collective, as in max calibration's amax sync,
-    and no Hessian sum leaves one pipeline stage waiting for another. Groups are reduced in the
-    order of their ranks, so every rank issues them alike. Within a group, the ranks agree on the
-    weights and their order through quantizer names gathered with tensor collectives (loaded
-    ``weights_only``); a rank that never fed a weight (an expert none of its tokens reached) adds a
-    zero Hessian, so every rank issues the same collectives. Hessians are summed through a staging
-    buffer of at most ``buffer_numel`` floats on the group's collective device (see
-    :func:`_all_reduce_through`); a rank keeps each Hessian where it accumulated it, and creates a
-    missing one where the weight quantizer's calibrated amax lives, the device its weight search
-    runs on.
+    weights (fused experts sharded as a DTensor are refused before this while a shard has replicas,
+    see :func:`_refuse_expert_shards_pooled_over_ranks`). Only the groups of hooked weights are
+    reduced, whether or not tokens reached them, so a module whose quantizers are all disabled joins
+    no collective, as in max calibration's amax sync, and no Hessian sum leaves one pipeline stage
+    waiting for another. Groups are reduced in the order of their ranks, so every rank issues them
+    alike. Within a group, the ranks agree on the weights and their order through quantizer names
+    gathered with tensor collectives (loaded ``weights_only``); a rank that never fed a weight (an
+    expert none of its tokens reached) adds a zero Hessian, so every rank issues the same
+    collectives. Hessians are summed through a staging buffer of at most ``buffer_numel`` floats on
+    the group's collective device (see :func:`_all_reduce_through`); a rank keeps each Hessian where
+    it accumulated it, and creates a missing one where the weight quantizer's calibrated amax lives,
+    the device its weight search runs on.
 
     Every group is planned before any Hessian is created or summed, so a rank knows whether it has
     room for the Hessians it creates and the buffers over all its groups (see
@@ -1767,7 +1782,7 @@ def local_hessian_calibrate(
 
     names = module_name_maps(model)
     if distributed_sync and dist_is_initialized() and dist_size() > 1:
-        _refuse_experts_pooled_with_other_experts(names)
+        _refuse_expert_shards_pooled_over_ranks(names)
     encoded_modules, encoders = _encoder_targets(
         names, _LOCAL_HESSIAN_ENCODER_REGISTRY, "local_hessian"
     )

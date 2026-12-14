@@ -64,7 +64,7 @@ from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.ggml.common import pinned_packed_weight
 from modelopt.torch.quantization.model_calib import (
     _expert_slices,
-    _refuse_experts_pooled_with_other_experts,
+    _refuse_expert_shards_pooled_over_ranks,
     _register_weight_input_hooks,
     enable_stats_collection,
     finish_stats_collection,
@@ -3333,7 +3333,7 @@ def _ep_local_hessian_group_job(rank, size):
     own = [dist.new_group([r]) for r in range(size)]  # collective over every rank, members or not
     try:
         model.experts.parallel_state = ParallelState(data_parallel_group=own[rank])
-        _refuse_experts_pooled_with_other_experts(module_name_maps(model))
+        _refuse_expert_shards_pooled_over_ranks(module_name_maps(model))
     finally:
         for group in own:
             if isinstance(group, dist.ProcessGroup):
@@ -3343,8 +3343,33 @@ def _ep_local_hessian_group_job(rank, size):
 def test_ep_local_hessian_refuses_a_data_parallel_group_holding_other_experts(cpu_dist_workers):
     """local_hessian sums each expert's Hessian over its data-parallel group: experts sharded over
     the experts are refused, before anything is calibrated, while that group holds ranks with other
-    experts, and accepted once it names only this rank's replicas."""
+    experts, and accepted once it names this rank alone."""
     cpu_dist_workers.run(_ep_local_hessian_group_job)
+
+
+def _ep_local_hessian_replicated_shards_job(rank, size):
+    # Two shards of the experts, each on two ranks, as an expert-parallel load with fewer shards
+    # than ranks seeds them: ranks 0 and 1 hold different experts, ranks 0 and 2 the same ones.
+    config = _ep_experts_config()
+    torch.manual_seed(0)
+    whole = _experts_with_distinct_scales(config)
+    mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp", "ep"))
+    model = _ExpertsHolder(_sharded_like_transformers(whole, config, mesh["ep"], 2))
+    mtq.quantize(model, _WEIGHT_ONLY_INT8_EXPERTS_CFG)
+    model.experts.parallel_state = ParallelState(data_parallel_group=mesh["dp"].get_group())
+    quantizers = list(model.experts.gate_up_proj_weight_quantizers)
+    amaxes = [q.amax.clone() for q in quantizers]
+    # Only the experts are quantized, so no weight is pooled over every rank and the two groups of
+    # replicas share none: every rank refuses, from the layout alone.
+    with pytest.raises(NotImplementedError, match="replicated"):
+        local_hessian_calibrate(model, lambda m: None, fp8_scale_sweep=False)
+    assert all(torch.equal(q.amax, a) for q, a in zip(quantizers, amaxes))  # nothing calibrated
+
+
+def test_ep_local_hessian_refuses_replicated_expert_shards(cpu_dist_workers_x4):
+    """Expert shards replicated over ranks are refused on every rank before anything is calibrated:
+    a group of replicas refusing for memory would not reach the other groups."""
+    cpu_dist_workers_x4.run(_ep_local_hessian_replicated_shards_job)
 
 
 def _ep_gptq_helpers_take_local_experts_job(rank, size):
