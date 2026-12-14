@@ -24,7 +24,7 @@ import torch.nn as nn
 from _test_utils.torch.quantization.models import SimpleConv, SimpleLinear
 
 import modelopt.torch.quantization as mtq
-from modelopt.torch.quantization import calib
+from modelopt.torch.quantization import calib, model_calib
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.model_calib import (
     _FP8_SWEEP_CALIBRATOR_REGISTRY,
@@ -370,6 +370,37 @@ def _float64_default_local_hessian_job(rank, size):
 def test_local_hessian_creates_a_missing_hessian_in_float32(cpu_dist_workers):
     """A rank that never fed a weight joins the sum with a float32 Hessian under any default dtype."""
     cpu_dist_workers.run(_float64_default_local_hessian_job)
+
+
+def _hessians_that_do_not_fit_job(rank, size):
+    # Only rank 0 feeds the expert, so the other ranks must create its Hessian: one 16 x 16 block
+    # of float32, 1024 bytes. The memory probe is None on the CPU, so stand in for a device's.
+    probe = model_calib._free_bytes
+    try:
+        model_calib._free_bytes = lambda device: None if rank == 0 else 1023
+        # Every rank refuses, the one with room included, instead of waiting in the sum.
+        with pytest.raises(RuntimeError, match="1 MiB short"):
+            _calibrate_routed(rank, expert_ranks={0})
+        model_calib._free_bytes = lambda device: None if rank == 0 else 1024
+        model, accs = _calibrate_routed(rank, expert_ranks={0})
+        acc, ref = accs[id(model.expert.weight_quantizer)], _pooled_hessian([0])
+        assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+    finally:
+        model_calib._free_bytes = probe
+
+
+def test_local_hessian_refuses_together_hessians_that_do_not_fit(cpu_dist_workers):
+    """If a rank has no room for the Hessians only its peers accumulated, every rank refuses."""
+    cpu_dist_workers.run(_hessians_that_do_not_fit_job)
+
+
+def test_free_bytes_counts_what_pytorch_holds_unused(monkeypatch):
+    """A CUDA device's room is its free memory plus PyTorch's unused reserve; the CPU's is unknown."""
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1000, 8000))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 500)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 200)
+    assert model_calib._free_bytes(torch.device("cuda", 0)) == 1300
+    assert model_calib._free_bytes(torch.device("cpu")) is None
 
 
 def _replica_group_local_hessian_job(rank, size):

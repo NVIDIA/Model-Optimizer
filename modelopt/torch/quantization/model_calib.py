@@ -1535,6 +1535,50 @@ def _all_reduce_through(
         flush()
 
 
+def _free_bytes(device: torch.device) -> int | None:
+    """Bytes a new tensor can take on ``device``, or ``None`` where that is not known (the CPU).
+
+    On a CUDA device: what the device has free plus what PyTorch holds of it without using.
+    """
+    if device.type != "cuda":
+        return None
+    free, _ = torch.cuda.mem_get_info(device)
+    return free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+
+
+def _refuse_hessians_that_do_not_fit(
+    missing: list[tuple[_LocalHessianAccumulator, torch.device]], group, device: torch.device
+) -> None:
+    """Raise on every rank of ``group`` if one of them cannot hold the Hessians it must create.
+
+    ``missing`` lists this rank's weights that only other ranks fed, each with the device its
+    Hessian goes to. A rank creates all of them before the first sum and keeps each until its
+    weight is encoded or searched, on top of the Hessians it captured: with sparsely routed experts
+    that can be most of the model's. The ranks agree with one collective, joined by every rank of
+    the group, so they refuse together instead of one running out of memory while the others wait
+    for it in the sum.
+    """
+    needed: dict[torch.device, int] = defaultdict(int)
+    for acc, home in missing:
+        needed[home] += 4 * acc.num_blocks_per_cin * acc.block_size**2
+    short = 0
+    for home, size in needed.items():
+        free = _free_bytes(home)
+        if free is not None:
+            short = max(short, size - free)
+    worst = torch.tensor([float(short)], dtype=torch.float64, device=device)
+    dist.all_reduce(worst, op=dist.ReduceOp.MAX, group=group)
+    if worst.item() > 0:
+        raise RuntimeError(
+            f"local_hessian: a rank is {math.ceil(worst.item() / 2**20)} MiB short of the memory "
+            "for the Hessians of the weights only other ranks' calibration data reached. Every "
+            "rank holds the Hessian of each weight a rank of its data-parallel group fed, until "
+            f"that weight is encoded or searched; this rank has to create {len(missing)} of them, "
+            f"{math.ceil(sum(needed.values()) / 2**20)} MiB. Enable layerwise calibration to hold "
+            "one layer's Hessians at a time, or give each rank more memory."
+        )
+
+
 @torch.no_grad()
 def _sync_local_hessians(
     names: ModuleNames,
@@ -1556,10 +1600,12 @@ def _sync_local_hessians(
     their ranks, so every rank issues them alike. Within a group, the ranks agree on the weights and
     their order through quantizer names gathered with tensor collectives (loaded ``weights_only``);
     a rank that never fed a weight (an expert none of its tokens reached) adds a zero Hessian, so
-    every rank issues the same collectives. Hessians are summed through a staging buffer of at most
-    ``buffer_numel`` floats on the group's collective device (see :func:`_all_reduce_through`); a
-    rank keeps each Hessian where it accumulated it, and creates a missing one where the weight
-    quantizer's calibrated amax lives, the device its weight search runs on.
+    every rank issues the same collectives, and the group refuses together if a rank has no room
+    for those (see :func:`_refuse_hessians_that_do_not_fit`). Hessians are summed through a staging
+    buffer of at most ``buffer_numel`` floats on the group's collective device (see
+    :func:`_all_reduce_through`); a rank keeps each Hessian where it accumulated it, and creates a
+    missing one where the weight quantizer's calibrated amax lives, the device its weight search
+    runs on.
     """
     groups: dict[tuple[int, ...], DistributedProcessGroup] = {}
     owner_keys: dict[int, tuple[int, ...] | None] = {}  # id(owner) -> its group's key
@@ -1587,6 +1633,7 @@ def _sync_local_hessians(
         if not shapes:
             continue
         ordered = []
+        missing: list[tuple[_LocalHessianAccumulator, torch.device]] = []
         for name in sorted(shapes):
             quantizer = names.name_to_module[name]
             acc = accumulators.get(id(quantizer))
@@ -1598,17 +1645,19 @@ def _sync_local_hessians(
                 home = amax.device if isinstance(amax, torch.Tensor) else None
                 if home is None and id(quantizer) in owners:
                     home = _quantizer_state_device(owners[id(quantizer)])
-                home = home or device
-                # float32 as accumulate() makes it, whatever the default dtype, so every rank
-                # stages the same dtype in the collectives below.
-                acc.hessian_per_block = torch.zeros(
-                    acc.num_blocks_per_cin,
-                    acc.block_size,
-                    acc.block_size,
-                    dtype=torch.float32,
-                    device=home,
-                )
+                missing.append((acc, home or device))
             ordered.append(acc)
+        _refuse_hessians_that_do_not_fit(missing, group.group, device)
+        for acc, home in missing:
+            # float32 as accumulate() makes it, whatever the default dtype, so every rank
+            # stages the same dtype in the collectives below.
+            acc.hessian_per_block = torch.zeros(
+                acc.num_blocks_per_cin,
+                acc.block_size,
+                acc.block_size,
+                dtype=torch.float32,
+                device=home,
+            )
 
         _all_reduce_through(
             [a.hessian_per_block for a in ordered], group.group, device, buffer_numel
