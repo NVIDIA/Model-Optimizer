@@ -25,6 +25,7 @@ from _test_utils.torch.quantization.quantize_common import quantize_model_and_fo
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization import tensor_quant
 from modelopt.torch.quantization.conversion import set_quantizer_attributes_partial
 from modelopt.torch.quantization.extensions import get_cuda_ext_mx
 from modelopt.torch.quantization.nn import GroupedQuantizer, QuantModule
@@ -151,6 +152,44 @@ def _assert_experts_quantize_their_weights(model, x):
     finally:
         for hook in hooks:
             hook.remove()
+
+
+@pytest.mark.skipif(
+    not tensor_quant._nvfp4_triton_kernel_enabled(), reason="needs the Triton NVFP4 kernel"
+)
+def test_grouped_nvfp4_stacked_fake_quant(monkeypatch):
+    """One launch must preserve per-expert scales and weight gradients."""
+    model = TEGroupedLinearNoBias().cuda()
+    x = model.get_input().cuda()
+    weights = [getattr(model.net, f"weight{i}") for i in range(model.num_gemms)]
+    with torch.no_grad():
+        for i, weight in enumerate(weights):
+            weight.mul_(i + 1)
+    mtq.quantize(model, mtq.NVFP4_DEFAULT_CFG, lambda m: m(x))
+    quantizers = model.net.weight_quantizer
+    calls, seen = [], []
+    stacked = tensor_quant.stacked_nvfp4_fake_quant
+    monkeypatch.setattr(
+        tensor_quant, "stacked_nvfp4_fake_quant", lambda *args: calls.append(1) or stacked(*args)
+    )
+
+    def forward_backward():
+        out = model(x)
+        return out, torch.autograd.grad(out.sum(), weights)
+
+    actual = forward_backward()
+    assert len(calls) == 1
+    # A user hook on one expert forces the whole projection through the per-expert loop.
+    with quantizers[-1].register_forward_pre_hook(lambda q, args: seen.append(q)):
+        torch.testing.assert_close(forward_backward(), actual, rtol=0, atol=0)
+    assert seen == [quantizers[-1]]
+
+    mtq.utils.enable_weight_cache(model)
+    with mtq.utils.weight_cache_scope(model) as stats:
+        first = model(x)
+        assert torch.equal(model(x), first)
+        assert stats.hits == model.num_gemms
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("pinned_per_channel", [False, True])
