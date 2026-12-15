@@ -20,8 +20,9 @@ needs) are in the tool's reference; if the tool cannot pass the field, say so in
   the serving record). For an external endpoint run this probe, where `logit_bias` forces one token every step.
   `$API_KEY` is the endpoint's key, if it has one: curl reads it from stdin, not its command line; send it only to
   an `https://` URL or a local or tunnelled port, never plain `http://` across a network.
-  `"stop":"repetition_detected"` means the field works; `"finish":"length"` with `"stop":null` means it was
-  ignored. Anything else is no verdict: an `error` (such as a rejected key) means fix the request and rerun;
+  `"stop":"repetition_detected"` means the field works; `"finish":"length"` with `"stop":null` (the field present
+  and null) means it was ignored. Anything else is no verdict: `"stop":"absent"` means the response has no
+  `stop_reason`, so the probe cannot tell; an `error` (such as a rejected key) means fix the request and rerun;
   `"finish":"stop"` with `"stop":null` means token 1000 is this model's EOS, so pick another id. With speculative
   decoding vLLM rejects `logit_bias`, so the probe cannot decide: ask the endpoint owner for the vLLM version.
 
@@ -31,7 +32,8 @@ needs) are in the tool's reference; if the tool cannot pass the field, say so in
     "model": "<served_model_name>", "prompt": "Hi", "max_tokens": 16,
     "temperature": 0, "logit_bias": {"1000": 100}, "repetition_detection":
       {"max_pattern_size": 4, "min_pattern_size": 1, "min_count": 2}}' \
-    | jq -c '{finish: .choices[0].finish_reason, stop: .choices[0].stop_reason, error}'
+    | jq -c '{finish: .choices[0].finish_reason, error, stop: (.choices[0] // {}
+        | if has("stop_reason") then .stop_reason else "absent" end)}'
   ```
 
   SGLang and TRT-LLM do not support it: tell the user and do not add the field.
