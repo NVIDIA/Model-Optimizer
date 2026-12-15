@@ -1461,11 +1461,41 @@ def _register_weight_input_hooks(model, names, capture, on_weight=None, owners=N
     return handles
 
 
+def _ranks_holding_other_experts(module: nn.Module, weight: torch.Tensor):
+    """The ranks holding other experts than this rank's shard of ``weight``, and what names them.
+
+    Transformers 5.16 and later keep an expert-parallel weight as a DTensor sharded over the
+    experts, whose mesh names those ranks. Earlier releases keep a plain tensor of this rank's
+    experts, which only a seeded expert-parallel group tells from a whole weight: its other ranks
+    hold the other shards. ``None`` for a weight holding every expert, which has nothing to mix up.
+    """
+    if isinstance(weight, DTensor):
+        if weight.shape[0] == module.num_experts:  # every expert, as FSDP2 shards them
+            return None
+        mesh, here = weight.device_mesh.mesh, weight.device_mesh.get_coordinate()
+        sharded = [
+            dim
+            for dim, placement in enumerate(weight.placements)
+            if isinstance(placement, Shard) and placement.dim == 0
+        ]
+        others = {
+            rank
+            for rank in mesh.flatten().tolist()
+            if any((mesh == rank).nonzero()[0].tolist()[dim] != here[dim] for dim in sharded)
+        }
+        return others, "its device mesh"
+    group = module.parallel_state.expert_model_parallel_group
+    if not group.is_initialized() or group.world_size() == 1:
+        return None
+    return set(_group_ranks(group)) - {dist.get_rank()}, "its expert-parallel group"
+
+
 def _refuse_expert_shards_pooled_over_ranks(names: ModuleNames) -> None:
     """Refuse fused experts sharded over the ranks whose data-parallel group holds several ranks.
 
-    An expert-parallel weight is a DTensor sharded over the experts, so the same quantizer slot
-    quantizes a different expert on each rank of its mesh, and those Hessians must not be summed.
+    Under expert parallelism each rank holds a shard of the experts, so the same quantizer slot
+    quantizes a different expert on each rank holding another shard, and those Hessians must not be
+    summed; :func:`_ranks_holding_other_experts` names those ranks for either form a shard takes.
     local_hessian sums each weight's Hessian over its module's data-parallel group, which is every
     rank unless the experts' ``ParallelState`` was seeded, as the expert-parallel load does; such a
     group is refused before anything is calibrated.
@@ -1484,35 +1514,28 @@ def _refuse_expert_shards_pooled_over_ranks(names: ModuleNames) -> None:
             continue
         members = set(_group_ranks(group))
         for weight_name, weight, quantizers, _ in _fused_expert_projections(module):
-            # A DTensor holding every expert (FSDP2) has nothing to mix up.
-            if not isinstance(weight, DTensor) or weight.shape[0] == module.num_experts:
-                continue
             if not any(q.is_enabled for q in quantizers):
                 continue
-            mesh, here = weight.device_mesh.mesh, weight.device_mesh.get_coordinate()
-            sharded = [
-                dim
-                for dim, placement in enumerate(weight.placements)
-                if isinstance(placement, Shard) and placement.dim == 0
-            ]
-            for rank in sorted(members.intersection(mesh.flatten().tolist())):
-                there = (mesh == rank).nonzero()[0].tolist()
-                if any(there[dim] != here[dim] for dim in sharded):
-                    raise NotImplementedError(
-                        f"local_hessian cannot sum the Hessians of {name}.{weight_name}: its experts "
-                        "are sharded over the ranks of its device mesh, and its data-parallel group, "
-                        "over which each weight's Hessian is summed, holds rank "
-                        f"{rank}, which holds other experts. Set the experts' ParallelState to name, "
-                        "as their data-parallel group, only the ranks holding the same experts, as "
-                        "the expert-parallel load does, or calibrate with distributed_sync off."
-                    )
+            shards = _ranks_holding_other_experts(module, weight)
+            if shards is None:
+                continue
+            others, where = shards
+            sharded = f"its experts are sharded over the ranks of {where}"
+            if pooled := sorted(members & others):
+                raise NotImplementedError(
+                    f"local_hessian cannot sum the Hessians of {name}.{weight_name}: {sharded}, "
+                    "and its data-parallel group, over which each weight's Hessian is summed, "
+                    f"holds rank {pooled[0]}, which holds other experts. Set the experts' "
+                    "ParallelState to name, as their data-parallel group, only the ranks holding "
+                    "the same experts, as the expert-parallel load does, or calibrate with "
+                    "distributed_sync off."
+                )
             raise NotImplementedError(
-                f"local_hessian cannot yet sum the Hessians of {name}.{weight_name}: its experts "
-                "are sharded over the ranks of its device mesh, and each shard is replicated over "
-                f"the ranks of its data-parallel group, {sorted(members)}. A group of replicas "
-                "that refused for want of memory would not reach the other groups, which would "
-                "wait for it. Load the model with as many expert shards as ranks, so that no "
-                "shard is replicated."
+                f"local_hessian cannot yet sum the Hessians of {name}.{weight_name}: {sharded}, "
+                "and each shard is replicated over the ranks of its data-parallel group, "
+                f"{sorted(members)}. A group of replicas that refused for want of memory would "
+                "not reach the other groups, which would wait for it. Load the model with as many "
+                "expert shards as ranks, so that no shard is replicated."
             )
 
 
@@ -1608,7 +1631,7 @@ def _sync_local_hessians(
     module, as GPTQ's ``sync_hessian_across_dp`` does: every rank under data parallelism or FSDP2,
     and otherwise only the replicas of a tensor-parallel shard, a pipeline stage or an
     expert-parallel shard of the experts, whose same-named weights on other ranks are different
-    weights (fused experts sharded as a DTensor are refused before this while a shard has replicas,
+    weights (fused experts so sharded are refused before this while a shard has replicas,
     see :func:`_refuse_expert_shards_pooled_over_ranks`). Only the groups of hooked weights are
     reduced, whether or not tokens reached them, so a module whose quantizers are all disabled joins
     no collective, as in max calibration's amax sync, and no Hessian sum leaves one pipeline stage

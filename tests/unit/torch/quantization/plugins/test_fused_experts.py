@@ -3172,6 +3172,18 @@ def _sharded_like_transformers(whole, config, mesh, size):
     return experts
 
 
+def _plain_shard_like_older_transformers(whole, config, index, shards):
+    """``whole``'s experts as transformers before 5.16 keeps them under expert parallelism: a plain
+    tensor of shard ``index``'s experts, ``num_experts`` set to the local count."""
+    experts = Qwen3MoeExperts(config)
+    n_local = _EP_EXPERTS // shards
+    experts.num_experts = n_local
+    for name in ("gate_up_proj", "down_proj"):
+        owned = getattr(whole, name).detach()[index * n_local : (index + 1) * n_local]
+        experts._parameters[name] = nn.Parameter(owned.clone())
+    return experts
+
+
 def _ep_sharded_experts_use_their_own_weights_job(rank, size, layout):
     """Each rank's per-expert quantizers must calibrate on, and fold into, the rank's own experts, as
     in the whole module -- not on the global experts their local index names. ``fsdp2-dense`` is the
@@ -3319,21 +3331,38 @@ def _ep_local_hessian_group_job(rank, size):
     config = _ep_experts_config()
     torch.manual_seed(0)
     whole = _experts_with_distinct_scales(config)
-    model = _ExpertsHolder(
-        _sharded_like_transformers(whole, config, init_device_mesh("cpu", (size,)), size)
-    )
-    mtq.quantize(model, _WEIGHT_ONLY_INT8_EXPERTS_CFG)
-    quantizers = list(model.experts.gate_up_proj_weight_quantizers)
-    amaxes = [q.amax.clone() for q in quantizers]
-    # Not seeded, the experts' data-parallel group is every rank, each holding other experts.
-    with pytest.raises(NotImplementedError, match="holds rank"):
-        local_hessian_calibrate(model, lambda m: None, fp8_scale_sweep=False)
-    assert all(torch.equal(q.amax, a) for q, a in zip(quantizers, amaxes))  # nothing calibrated
-
+    world = dist.group.WORLD
     own = [dist.new_group([r]) for r in range(size)]  # collective over every rank, members or not
     try:
-        model.experts.parallel_state = ParallelState(data_parallel_group=own[rank])
-        _refuse_expert_shards_pooled_over_ranks(module_name_maps(model))
+        for shards in ("dtensor", "plain"):
+            if shards == "dtensor":
+                experts = _sharded_like_transformers(
+                    whole, config, init_device_mesh("cpu", (size,)), size
+                )
+            else:
+                experts = _plain_shard_like_older_transformers(whole, config, rank, size)
+            model = _ExpertsHolder(experts)
+            mtq.quantize(model, _WEIGHT_ONLY_INT8_EXPERTS_CFG)
+            names = module_name_maps(model)
+            # The expert-parallel group the load seeds: a DTensor's mesh names the ranks holding
+            # other experts without it, a plain tensor of this rank's experts shows nothing.
+            ep_group = -1
+            if shards == "plain":
+                _refuse_expert_shards_pooled_over_ranks(names)  # taken for a whole weight
+                ep_group = world
+                model.experts.parallel_state = ParallelState(expert_model_parallel_group=ep_group)
+            quantizers = list(model.experts.gate_up_proj_weight_quantizers)
+            amaxes = [q.amax.clone() for q in quantizers]
+            # The experts' data-parallel group is every rank, each holding other experts.
+            with pytest.raises(NotImplementedError, match="holds rank"):
+                local_hessian_calibrate(model, lambda m: None, fp8_scale_sweep=False)
+            # Nothing calibrated.
+            assert all(torch.equal(q.amax, a) for q, a in zip(quantizers, amaxes)), shards
+
+            model.experts.parallel_state = ParallelState(
+                data_parallel_group=own[rank], expert_model_parallel_group=ep_group
+            )
+            _refuse_expert_shards_pooled_over_ranks(names)
     finally:
         for group in own:
             if isinstance(group, dist.ProcessGroup):
@@ -3342,8 +3371,9 @@ def _ep_local_hessian_group_job(rank, size):
 
 def test_ep_local_hessian_refuses_a_data_parallel_group_holding_other_experts(cpu_dist_workers):
     """local_hessian sums each expert's Hessian over its data-parallel group: experts sharded over
-    the experts are refused, before anything is calibrated, while that group holds ranks with other
-    experts, and accepted once it names this rank alone."""
+    the ranks are refused, before anything is calibrated, while that group holds ranks with other
+    experts, and accepted once it names this rank alone. A shard is a DTensor (transformers 5.16
+    on) or a plain tensor of the rank's experts, which the seeded expert-parallel group tells."""
     cpu_dist_workers.run(_ep_local_hessian_group_job)
 
 
@@ -3354,21 +3384,36 @@ def _ep_local_hessian_replicated_shards_job(rank, size):
     torch.manual_seed(0)
     whole = _experts_with_distinct_scales(config)
     mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp", "ep"))
-    model = _ExpertsHolder(_sharded_like_transformers(whole, config, mesh["ep"], 2))
-    mtq.quantize(model, _WEIGHT_ONLY_INT8_EXPERTS_CFG)
-    model.experts.parallel_state = ParallelState(data_parallel_group=mesh["dp"].get_group())
-    quantizers = list(model.experts.gate_up_proj_weight_quantizers)
-    amaxes = [q.amax.clone() for q in quantizers]
-    # Only the experts are quantized, so no weight is pooled over every rank and the two groups of
-    # replicas share none: every rank refuses, from the layout alone.
-    with pytest.raises(NotImplementedError, match="replicated"):
-        local_hessian_calibrate(model, lambda m: None, fp8_scale_sweep=False)
-    assert all(torch.equal(q.amax, a) for q, a in zip(quantizers, amaxes))  # nothing calibrated
+    replicas, shard_ranks = mesh["dp"].get_group(), mesh["ep"].get_group()
+    for shards in ("dtensor", "plain"):
+        if shards == "dtensor":
+            experts = _sharded_like_transformers(whole, config, mesh["ep"], 2)
+            state = ParallelState(data_parallel_group=replicas)
+        else:
+            # Transformers before 5.16: only the seeded expert-parallel group shows the shards.
+            experts = _plain_shard_like_older_transformers(
+                whole, config, mesh.get_local_rank("ep"), 2
+            )
+            state = ParallelState(
+                data_parallel_group=replicas, expert_model_parallel_group=shard_ranks
+            )
+        model = _ExpertsHolder(experts)
+        mtq.quantize(model, _WEIGHT_ONLY_INT8_EXPERTS_CFG)
+        model.experts.parallel_state = state
+        quantizers = list(model.experts.gate_up_proj_weight_quantizers)
+        amaxes = [q.amax.clone() for q in quantizers]
+        # Only the experts are quantized, so no weight is pooled over every rank and the two groups
+        # of replicas share none: every rank refuses, from the layout alone.
+        with pytest.raises(NotImplementedError, match="replicated"):
+            local_hessian_calibrate(model, lambda m: None, fp8_scale_sweep=False)
+        # Nothing calibrated.
+        assert all(torch.equal(q.amax, a) for q, a in zip(quantizers, amaxes)), shards
 
 
 def test_ep_local_hessian_refuses_replicated_expert_shards(cpu_dist_workers_x4):
     """Expert shards replicated over ranks are refused on every rank before anything is calibrated:
-    a group of replicas refusing for memory would not reach the other groups."""
+    a group of replicas refusing for memory would not reach the other groups. Both forms a shard
+    takes are refused, a DTensor and the plain tensor of transformers before 5.16."""
     cpu_dist_workers_x4.run(_ep_local_hessian_replicated_shards_job)
 
 
