@@ -643,8 +643,9 @@ class _SolverSession:
                     mip_abs_gap=0.0,
                     # Check native warm starts against the returned assignment.
                     presolve="choose",
-                    # HiGHS 1.15 and 1.16 can loop in the node queue after a root restart
-                    # and then never return, whatever the time limit.
+                    # HiGHS before 1.16.1 can loop in the node queue after a root restart
+                    # and never return. Restarts stay off on 1.16.1: with them on, the
+                    # search has not been compared at calibration size.
                     mip_allow_restart=False,
                 )
                 self._highs_solver._disable_starts = self._highs_cold

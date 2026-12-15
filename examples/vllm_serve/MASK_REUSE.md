@@ -159,8 +159,8 @@ assignment for a matching compact capture. Omit it to measure a fresh refit.
 Where the platform can fork, each HiGHS solve runs in a child process. A solve
 still running 300 seconds after its time limit is stopped. Its stage is reported
 unfinished with `native_time_limit_ignored: true`, and the search continues from
-the policy it already held. HiGHS 1.16.0 can loop like this in presolve; builds
-of HiGHS that include its commit `829579b7` do not.
+the policy it already held. HiGHS 1.16.0 can loop like this in presolve; the
+`mask-reuse` extra requires 1.16.1, which does not.
 
 The report records available primal and dual bounds, completed stages, and
 the policy's recounted risk and work. A feasible policy can be exported on a
