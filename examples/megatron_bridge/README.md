@@ -130,9 +130,8 @@ Set `--megatron_path` to the PTQ checkpoint or saved QAD iteration, including it
 ModelOpt reconstruction state and tensor shards.
 For MoE models, keep the iteration's `run_config.yaml` when copying a checkpoint.
 Megatron can save grouped and sequential expert weights under identical names.
-If an older sequential checkpoint lacks this file, pass `--no_moe_grouped_gemm` to
-QAD or export. Upgrade both readers before producing grouped checkpoints with a
-newer PTQ script, or use `--no_moe_grouped_gemm` during PTQ until then.
+If a sequential checkpoint lacks this file and the expert names are ambiguous,
+pass `--no_moe_grouped_gemm` to QAD or export.
 
 Packed deployment uses `AutoBridge.save_hf_pretrained_modelopt()` when the installed
 Megatron-Bridge supports the checkpoint. ModelOpt's deprecated native exporter remains
