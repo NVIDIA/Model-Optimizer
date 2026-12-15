@@ -17,6 +17,7 @@ import argparse
 import copy
 import os
 import random
+import re
 import time
 import warnings
 from contextlib import contextmanager, nullcontext
@@ -57,6 +58,7 @@ from transformers import (
     PreTrainedTokenizerFast,
     ProcessorMixin,
 )
+from transformers.dynamic_module_utils import custom_object_save
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
@@ -702,19 +704,29 @@ def _run_auto_quantize_recipe(
 def _tokenizer_files(source: Path, tokenizer: PreTrainedTokenizerBase | None) -> set[str]:
     """Check before calibration that the copier can carry the original tokenizer settings."""
     if tokenizer is None:
-        return set()
+        raise ValueError("--save_pretrained_path requires a text tokenizer.")
     # Transformers also discovers versioned tokenizers, fallback vocabularies and templates
     # outside the tokenizer class's declared vocabulary files.
     names = {
         *tokenizer.vocab_files_names.values(),
+        "tokenizer.json",
         "tokenizer_config.json",
+        "tokenizer.model",
         "tekken.json",
         "tiktoken.model",
         "special_tokens_map.json",
         "added_tokens.json",
         "chat_template.jinja",
     }
-    names.update(p.name for p in source.glob("tokenizer.*"))
+    # A different Transformers version may select a different declared tokenizer on reload.
+    names.update(
+        name
+        for name in tokenizer.init_kwargs.get("fast_tokenizer_files", [])
+        if re.fullmatch(r"tokenizer\.\d[\w.+-]*\.json", name)
+    )
+    # MistralCommonBackend selects its vocabulary (e.g. tokenizer.model.v3) at load time.
+    if path := getattr(tokenizer, "_tokenizer_path", None):
+        names.add(Path(path).name)
     names.update(p.relative_to(source).as_posix() for p in source.glob("chat_templates/*.jinja"))
     files = {name for name in names if name and (source / name).is_file()}
     for name in files:
@@ -755,7 +767,10 @@ def _generation_config_for_save(model: torch.nn.Module, directory: str):
 
 
 def _save_pretrained(
-    args: argparse.Namespace, model: torch.nn.Module, tokenizer_files: set[str]
+    args: argparse.Namespace,
+    model: torch.nn.Module,
+    tokenizer: PreTrainedTokenizerBase,
+    tokenizer_files: set[str],
 ) -> None:
     # The HF hook writes the weights before checking the state. Reject an unusable save up front.
     try:
@@ -769,7 +784,13 @@ def _save_pretrained(
 
     with _generation_config_for_save(model, args.save_pretrained_path):
         model.save_pretrained(args.save_pretrained_path)
-    copied = copy_non_model_files(args.local_checkpoint_path, args.save_pretrained_path)
+    # Keep custom tokenizer code without serializing the padding changes made for calibration.
+    if tokenizer._auto_class is not None:
+        custom_object_save(tokenizer, args.save_pretrained_path)
+    # The source directory can also contain private calibration data.
+    copied = copy_non_model_files(
+        args.local_checkpoint_path, args.save_pretrained_path, include_files=tokenizer_files
+    )
     if missing := tokenizer_files.difference(copied):
         raise OSError(f"Failed to save required tokenizer files: {sorted(missing)}")
     if args.skip_export:
@@ -1379,7 +1400,7 @@ def quantize_main(
 
     # Export packs the calibrated weights in place. Save before scoring and the generation preview.
     if args.save_pretrained_path and args.dist_state.is_main:
-        _save_pretrained(args, full_model, tokenizer_files)
+        _save_pretrained(args, full_model, tokenizer, tokenizer_files)
 
     kld_failure = None
     if kld_reference is not None:

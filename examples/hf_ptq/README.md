@@ -887,6 +887,11 @@ ModelOpt settings in `modelopt_state.pth`, the model configuration and tokenizer
 Allow space for a full copy of the model. Algorithms such as GPTQ can change the weights
 during calibration. For a checkpoint produced by AutoQuantize, use a PTQ recipe to re-export.
 
+The intermediate save omits unrelated source files. If you retry export and need extra
+files such as a custom reasoning parser, provide them from the original checkpoint.
+Direct deployment export still copies other source files, so keep private calibration
+data outside the source directory when exporting.
+
 Saving supports single-process text models, including models spread over multiple GPUs.
 It excludes offload, low-memory mode, layerwise export, sparsity, speculative decoding,
 pre-quantized sources and checkpoints with MTP or other weights the model did not load.

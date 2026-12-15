@@ -856,6 +856,7 @@ def test_save_pretrained_rejects_unusable_flags(monkeypatch, tmp_path, destinati
     [
         "off_index",
         "external_tokenizer",
+        "no_tokenizer",
         "unplaced",
         "multimodal",
         "quantized",
@@ -864,7 +865,7 @@ def test_save_pretrained_rejects_unusable_flags(monkeypatch, tmp_path, destinati
     ],
 )
 def test_save_pretrained_refuses_before_calibrating(monkeypatch, tmp_path, unsupported):
-    source = create_tiny_qwen3_dir(tmp_path, with_tokenizer=unsupported == "external_tokenizer")
+    source = create_tiny_qwen3_dir(tmp_path, with_tokenizer=unsupported != "no_tokenizer")
     saved = tmp_path / "saved"
     recipe = {
         "auto_quantize": "general/auto_quantize/nvfp4_fp8_at_5p4bits",
@@ -882,11 +883,10 @@ def test_save_pretrained_refuses_before_calibrating(monkeypatch, tmp_path, unsup
         with pytest.raises(ValueError):
             hf_ptq.load_model(args)
     else:
-        tokenizer = None
         if unsupported == "external_tokenizer":
             asset = source / "tokenizer.json"
             asset.symlink_to(asset.rename(tmp_path / "tokenizer.json"))
-            tokenizer = hf_ptq.get_tokenizer(str(source))
+        tokenizer = None if unsupported == "no_tokenizer" else hf_ptq.get_tokenizer(str(source))
         if unsupported == "unplaced":
             shard = source / "model.safetensors"
             save_file({**load_file(shard), "mtp.weight": torch.ones(1)}, shard)
@@ -917,6 +917,10 @@ def test_save_pretrained_before_export(monkeypatch, tmp_path, fake_mlflow, skip_
     """The calibrated model retains its unrounded weights even when export packs them in place."""
     monkeypatch.chdir(tmp_path)
     source = create_tiny_qwen3_dir(tmp_path, with_tokenizer=True)
+    (source / "calibration.jsonl").write_text('{"text": "private sample"}\n')
+    (source / "tokenizer.log").write_text("private notes")
+    (source / "chat_templates").mkdir(exist_ok=True)
+    (source / "chat_templates/tool_use.jinja").write_text("{{ messages }}")
     saved = tmp_path / "saved"
     hf_ptq, args = _parse_hf_ptq_args(
         monkeypatch,
@@ -935,8 +939,11 @@ def test_save_pretrained_before_export(monkeypatch, tmp_path, fake_mlflow, skip_
         hf_ptq.quantize_main(args, model, model, "qwen3", False, None, tokenizer, model.device)
 
     assert (saved / "modelopt_state.pth").is_file()
+    assert not (saved / "calibration.jsonl").exists()
+    assert not (saved / "tokenizer.log").exists()
     saved_tokenizer = hf_ptq.get_tokenizer(str(saved))
     assert saved_tokenizer.get_vocab() == tokenizer.get_vocab()
+    assert saved_tokenizer.chat_template == tokenizer.chat_template
     restored = AutoModelForCausalLM.from_pretrained(saved, dtype=torch.bfloat16)
     for name, value in generation.items():
         assert getattr(restored.generation_config, name) == value
