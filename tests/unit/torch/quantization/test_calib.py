@@ -713,6 +713,27 @@ def test_max_calib_skips_forward_when_all_activations_constant():
     assert float(lin.input_quantizer._amax) == 127.0  # constant amax preserved
 
 
+def _max_calib_skip_decided_together_job(rank, size):
+    # Rank 0 is like a pipeline stage without attention: alone it could skip the forward that
+    # rank 1's data-driven quantizer needs, and rank 1 would wait on it.
+    constant = {"constant_amax": 127.0} if rank == 0 else {}
+    lin = _make_quant_linear(QuantizerAttributeConfig(num_bits=8, **constant))
+    calls = []
+
+    max_calibrate(
+        lin,
+        lambda m: calls.append(m(torch.randn(4, 16))),
+        distributed_sync=False,
+        skip_forward_without_activation_calib=True,
+    )
+
+    assert len(calls) == 1
+
+
+def test_max_calib_skips_the_forward_only_if_every_rank_can(cpu_dist_workers):
+    cpu_dist_workers.run(_max_calib_skip_decided_together_job)
+
+
 def test_max_calib_runs_forward_when_activation_needs_data():
     """A normal (non-constant) input quantizer still triggers the calibration forward."""
     lin = _make_quant_linear(QuantizerAttributeConfig(num_bits=8))

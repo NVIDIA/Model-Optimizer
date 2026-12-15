@@ -1928,13 +1928,18 @@ choices: set[str] = {
 def need_calibration(config: QuantizeConfig | Mapping[str, Any]) -> bool:
     """Check if calibration is needed for the given config."""
     algorithm = config["algorithm"]
-    if algorithm == {"method": "max", "skip_forward_without_activation_calib": True}:
-        algorithm = "max"
-    if algorithm is not None and algorithm != "max":
+    # Forward-skipping max calibrates neither dynamic nor constant-amax activation quantizers.
+    skip_constant = algorithm == {"method": "max", "skip_forward_without_activation_calib": True}
+    if algorithm is not None and algorithm != "max" and not skip_constant:
         return True
 
     def _not_dynamic(cfg):
-        return cfg.get("enable", True) and cfg.get("type", "") != "dynamic"
+        constant = cfg.get("use_constant_amax") or cfg.get("constant_amax") is not None
+        return (
+            cfg.get("enable", True)
+            and cfg.get("type", "") != "dynamic"
+            and not (skip_constant and constant)
+        )
 
     raw_quant_cfg: RawQuantizeQuantCfgType | DeprecatedQuantCfgType = config.get("quant_cfg") or []
     quant_cfg: list[QuantizerCfgEntry] = normalize_quant_cfg_list(raw_quant_cfg)
