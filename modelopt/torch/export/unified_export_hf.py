@@ -115,6 +115,7 @@ from modelopt.torch.quantization.utils.core_utils import (
 from modelopt.torch.utils import print_rank_0
 from modelopt.torch.utils.dataset_utils import _disable_use_cache
 from modelopt.torch.utils.distributed import (
+    DistributionPlan,
     all_reduce,
     broadcast_from,
     distribution_plan,
@@ -1032,7 +1033,7 @@ def _process_quantized_modules(
     model: nn.Module,
     dtype: torch.dtype,
     is_modelopt_qlora: bool = False,
-    keep_fused_experts: bool = False,
+    sharded_by: DistributionPlan | None = None,
 ) -> None:
     """Process all quantized modules in model, export weights in-place.
 
@@ -1044,14 +1045,17 @@ def _process_quantized_modules(
         dtype: The data type for weight conversion.
         is_modelopt_qlora: Whether the model is a modelopt-trained QLoRA model.
             If True, modules with base_layer attribute are skipped.
+        sharded_by: For the no-gather export, which packs the model while it is sharded, the plan
+            it is distributed by. The handlers then keep fused MoE experts fused
+            (``ExportContext.keep_fused_experts``). ``None`` packs whole weights.
     """
     # No per-module dedup cache: tied duplicates are dropped by name in postprocess_state_dict.
     # The handlers pack whatever weight they are handed, and nothing here materializes a shard --
     # FSDP2 models go through collect_export_tensors instead, which packs inside a gather window.
     # The no-gather writer is the deliberate exception: it packs each rank's LOCAL shard and never
-    # materializes a full tensor, and the experts stay fused for that, so keep_fused_experts, which
-    # only the no-gather writer passes, is what allows a sharded model here.
-    if is_fsdp2_model(model) and not keep_fused_experts:
+    # materializes a full tensor, and the experts stay fused for that, so sharded_by, which only
+    # the no-gather writer passes, is what allows a sharded model here.
+    if is_fsdp2_model(model) and sharded_by is None:
         raise RuntimeError(
             "_process_quantized_modules cannot pack an FSDP2-sharded model: pack it in "
             "collect_export_tensors' gather windows, or export it with the no-gather writer."
@@ -1061,7 +1065,7 @@ def _process_quantized_modules(
         dtype=dtype,
         is_modelopt_qlora=is_modelopt_qlora,
         model_type=hf_model_type(model),
-        keep_fused_experts=keep_fused_experts,
+        keep_fused_experts=sharded_by is not None,
     )
 
     # The no-gather export sets keep_fused_experts on this context, which lets a sharded model past
@@ -1272,14 +1276,14 @@ def _check_export_offload(model, *, whole_state=False):
         )
 
 
-def _prepare_model_for_export(model, dtype, is_modelopt_qlora, keep_fused_experts=False):
+def _prepare_model_for_export(model, dtype, is_modelopt_qlora, sharded_by=None):
     """Run the shared export setup. Packing the weights is a separate step.
 
     Both export paths call this so they cannot drift. Returns the dtype, the tied-weight map and
     the quant config.
     """
     _check_export_offload(model, whole_state=True)
-    assert_prq_exportable(model, keep_fused_experts)
+    assert_prq_exportable(model, sharded_by)
 
     _convert_custom_backends(model)
     dtype = _resolve_export_dtype(model, dtype)
@@ -1317,55 +1321,41 @@ def _prepare_model_for_export(model, dtype, is_modelopt_qlora, keep_fused_expert
 
 
 def pack_quantized_weights(
-    model, dtype, is_modelopt_qlora: bool = False, keep_fused_experts: bool = False
+    model, dtype, is_modelopt_qlora: bool = False, sharded_by: DistributionPlan | None = None
 ) -> None:
     """Quantize every module's weight in place, then rebuild the fused MoE linears.
 
-    ``keep_fused_experts`` is for the no-gather distributed FSDP2 export: it leaves MoE experts
-    fused and sharded through the fold, so each rank materializes only its LOCAL experts instead
-    of all N on every rank. The per-expert split happens later, in the writer.
+    ``sharded_by`` is for the no-gather distributed export, which packs the model while it is
+    sharded: the plan it is distributed by. MoE experts then stay fused and sharded through the
+    fold, so each rank materializes only its LOCAL experts instead of all N on every rank. The
+    per-expert split happens later, in the writer.
     """
     # Deferred: modelopt.torch.quantization imports modelopt.torch.export, so importing the
     # per-model PTQ module at module scope here would risk an import cycle.
     from modelopt.torch.models.step3p5.modeling_ptq import _reconstruct_fused_moe_linear
 
-    _process_quantized_modules(
-        model, dtype, is_modelopt_qlora, keep_fused_experts=keep_fused_experts
-    )
+    _process_quantized_modules(model, dtype, is_modelopt_qlora, sharded_by=sharded_by)
     _reconstruct_fused_moe_linear(model)
 
 
-def _hf_shard_flags(model: nn.Module) -> tuple[bool, bool]:
-    """Return ``(fsdp2_sharded, ep_sharded)`` for an HF model about to be exported, from its plan.
-
-    Expert parallelism shards the experts too, just not by FSDP2: transformers pre-slices the expert
-    params across the EP group. The two are reported separately because a model can be both at once,
-    FSDP2-dense with expert-parallel experts. A diffusers pipeline is not a module, and nothing here
-    distributes one.
-    """
-    if not isinstance(model, nn.Module):
-        return False, False
-    plan = distribution_plan(model)
-    return plan.is_fsdp_dense, plan.is_expert_parallel
-
-
 def _process_hf_model_for_export(
-    model: nn.Module, dtype: torch.dtype | None = None, is_modelopt_qlora: bool = False
+    model: nn.Module,
+    dtype: torch.dtype | None,
+    is_modelopt_qlora: bool,
+    plan: DistributionPlan,
 ) -> dict[str, Any]:
     """Fold a quantized HF model's quantizers into its weights in place; return its quant config.
 
     The processing half of an export, for a caller that serializes the model itself: the no-gather
     writer, which writes each rank's shard. Afterwards the model's own state dict holds the
-    deployment weights. Nothing is gathered, so it runs on a live FSDP2 or expert-parallel model;
-    there the fused MoE experts stay fused, since each rank folds only its local shard, and the
-    writer then splits each rank's experts into per-expert tensors.
+    deployment weights. Nothing is gathered, so it runs on a live FSDP2 or expert-parallel model,
+    distributed by ``plan``; there the fused MoE experts stay fused, since each rank folds only its
+    local shard, and the writer then splits each rank's experts into per-expert tensors.
     """
     dtype, _, quant_config = _prepare_model_for_export(
-        model, dtype, is_modelopt_qlora, keep_fused_experts=True
+        model, dtype, is_modelopt_qlora, sharded_by=plan
     )
-    # Only the no-gather writer calls this, and only for a sharded model, so the experts stay fused
-    # without reading the plan a second time.
-    pack_quantized_weights(model, dtype, is_modelopt_qlora, keep_fused_experts=True)
+    pack_quantized_weights(model, dtype, is_modelopt_qlora, sharded_by=plan)
     return quant_config
 
 
@@ -2436,6 +2426,9 @@ def export_hf_checkpoint(
             runtime compatibility; other diffusion components omit them.
             Transformers components always retain them for KV-cache scales.
     """
+    # How the model is distributed, read off it once, here: the steps below are handed what they
+    # need of it. A diffusers pipeline is not a module, and nothing distributes one.
+    plan = distribution_plan(model) if isinstance(model, nn.Module) else DistributionPlan()
     # Weights the model never loaded (MTP head, auxiliary tower, ...) are copied straight from the
     # source so the exported checkpoint is the complete model. Merged here, ahead of the path
     # dispatch, so the gather and no-gather writers behave identically. An explicit extra_state_dict
@@ -2445,10 +2438,11 @@ def export_hf_checkpoint(
     # away -- and the carried set is the large stuff. The KEY list is still resolved everywhere,
     # because get_quant_config runs per rank and the configs have to agree.
     # Expert parallelism shards the experts too, just not by FSDP2 -- transformers pre-slices the
-    # expert params across the EP group. Computed here rather than with the other predicates below
-    # because the carry-over gate needs it and runs ahead of them (the layerwise and diffusers paths
-    # return before those are reached).
-    _fsdp2_sharded, _ep_sharded = _hf_shard_flags(model)
+    # expert params across the EP group. The two are separate because a model can be both at once,
+    # FSDP2-dense with expert-parallel experts. Computed here rather than with the other predicates
+    # below because the carry-over gate needs it and runs ahead of them (the layerwise and diffusers
+    # paths return before those are reached).
+    _fsdp2_sharded, _ep_sharded = plan.is_fsdp_dense, plan.is_expert_parallel
     # Under expert parallelism each rank holds only its own experts' ModelOpt state, so the
     # rank-0 save would write an incomplete one. Refused before any collective, alike on every rank.
     if _ep_sharded and save_modelopt_state:
@@ -2457,7 +2451,6 @@ def export_hf_checkpoint(
             "holds only its own experts' ModelOpt state."
         )
     if _fsdp2_sharded and _ep_sharded:
-        plan = distribution_plan(model)
         # With fewer expert-parallel ranks than the world, FSDP2 shards the dense part within each
         # expert-parallel group and replicates it across them, and the no-gather writer every
         # expert-parallel export takes assembles a dense tensor only from a dim-0 shard over the
@@ -2612,7 +2605,7 @@ def export_hf_checkpoint(
             # Folds in place; the model is sharded here, so the MoE experts stay fused and each rank
             # folds only its local experts. The writer then splits each rank's experts into
             # per-expert tensors.
-            hf_quant_config = _process_together(model, dtype, _qlora)
+            hf_quant_config = _process_together(model, dtype, _qlora, plan)
             if getattr(model, "hf_quantizer", None) is not None:
                 model.hf_quantizer = None
             reverted = distributed_save_hf_checkpoint(
@@ -2826,7 +2819,7 @@ def _agree_on_fused_expert_quantization(model: nn.Module) -> None:
 
 
 def _process_together(
-    model: nn.Module, dtype: torch.dtype | None, is_modelopt_qlora: bool
+    model: nn.Module, dtype: torch.dtype | None, is_modelopt_qlora: bool, plan: DistributionPlan
 ) -> dict[str, Any]:
     """:func:`_process_hf_model_for_export` on every rank, raising on all of them if any failed.
 
@@ -2837,7 +2830,7 @@ def _process_together(
     quant_config: list[dict[str, Any]] = []
 
     def processed() -> bool:
-        quant_config.append(_process_hf_model_for_export(model, dtype, is_modelopt_qlora))
+        quant_config.append(_process_hf_model_for_export(model, dtype, is_modelopt_qlora, plan))
         return True
 
     all_reduce("export processed", processed, all)
