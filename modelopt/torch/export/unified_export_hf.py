@@ -2615,6 +2615,7 @@ def export_hf_checkpoint(
                 kv_cache_format=_get_kv_cache_postprocess_config(
                     (hf_quant_config or {}).get("quantization", {})
                 ),
+                plan=plan,
                 max_shard_size=max_shard_size,
                 is_modelopt_qlora=_qlora,
                 extra_state_dict=extra_state_dict,
