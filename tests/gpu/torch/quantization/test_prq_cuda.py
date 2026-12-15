@@ -128,6 +128,9 @@ def test_max_calibration_pins_codes_that_forwards_and_export_reuse(fmt):
             packed[name].reshape(-1).view(torch.uint8), tensor.reshape(-1).view(torch.uint8)
         )
     assert prq.pinned_encoding(quantizer, linear.weight, 2 * float(quantizer.amax)) is None
+    quantizer.num_bits = "prq1" if fmt == "prq3" else "prq3"  # a pin of another format
+    assert prq.pinned_encoding(quantizer, linear.weight, float(quantizer.amax)) is None
+    quantizer.num_bits = fmt
 
     model.float().bfloat16()
     buffer = io.BytesIO()

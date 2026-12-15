@@ -31,6 +31,7 @@ import torch
 from ..ggml.common import _row_keys
 from ..utils.calib_utils import MaxEncoder, register_max_encoder
 from .backend import is_prq_quantizer, scale_anchor
+from .codebook import get_format
 from .packing import check_packable, encode_weight
 
 __all__ = ["pin_weight", "pinned_encoding"]
@@ -105,6 +106,14 @@ def pinned_encoding(
     rows = weight.shape[:-1].numel()
     if keys.numel() != rows or keys.device != weight.device:
         return None
+    # A pin encoded under another format or block size (the quantizer was reconfigured).
+    fmt, block = get_format(quantizer.num_bits), quantizer.block_sizes[-1]
+    blocks = -(-weight.shape[-1] // block)
+    if (
+        pin["weight"].numel() != rows * blocks * block // fmt.vector_size * fmt.seed_bits // 8
+        or pin["weight_scale"].numel() != rows * blocks
+    ):
+        return None
     if not torch.equal(keys, _weight_keys(weight).reshape(keys.shape)):
         return None
     if global_amax is None:
@@ -137,7 +146,10 @@ class _PRQMaxEncoder(MaxEncoder):
             check_packable(quantizer.num_bits, weight.shape[-1], quantizer.block_sizes[-1])
         except ValueError:
             return
-        pin_weight(weight, quantizer)
+        try:
+            pin_weight(weight, quantizer)
+        except ValueError:  # e.g. a non-finite weight, which its fake quantizer still searches
+            return
 
 
 register_max_encoder("prq", _PRQMaxEncoder())

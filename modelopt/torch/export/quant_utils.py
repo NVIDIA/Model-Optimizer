@@ -1225,6 +1225,8 @@ _BASE_SKIP_KEYS: tuple[str, ...] = (
     "_ggml_pinned_",
     # The importance that payload's search used, which only re-encoding during QAD needs.
     "_ggml_importance_",
+    # The PRQ codes max calibration pins to a weight quantizer; the packed weight already holds them.
+    "_prq_pinned_",
 )
 
 
