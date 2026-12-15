@@ -70,6 +70,7 @@ Changelog
 - New ``modelopt.torch.opt.plugins.megatron_hooks``: a small, stable API (``restore_sharded``, ``forget_checkpoint_layout``, ``strip_per_module_state``) for Megatron-LM to restore and save ModelOpt state in its distributed checkpoints with ModelOpt's own logic, e.g. restoring quantizer state at another tensor-parallel size.
 - Add ``--exclude_mtp`` for main-model HF export while preferring Megatron-Bridge's packed deployment writer. Fake-quantized evaluation uses stock Megatron-Bridge with a matching floating-point HF reference; explicitly encoded reference formats are rejected before loading weights. The native writer remains a packed-export fallback only.
 - Add ``modelopt.torch.export.export_megatron_speculative_draft``, which exports a Megatron-trained EAGLE-3 draft (BF16 or quantized) at any tensor, pipeline or expert parallelism in the Hugging Face draft format of drafts trained with Hugging Face, replacing ``export_mcore_gpt_to_hf(..., export_extra_modules=True)``. ``examples/megatron_bridge/export_quantized_megatron_to_hf.py --export_extra_modules`` now uses it, so it writes the draft at any ``--tp_size`` / ``--pp_size``.
+- Add ``examples/megatron_lm/quantize.py`` for fixed PTQ on native Megatron-LM checkpoints. The output contains ModelOpt state and can initialize further training.
 
 *Sparsity*
 
