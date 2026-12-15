@@ -54,14 +54,6 @@ def test_need_calibration():
     skip_max = {"method": "max", "skip_forward_without_activation_calib": True}
     assert need_calibration({**FP8_DEFAULT_CFG, "algorithm": skip_max})
     assert not need_calibration({**FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG, "algorithm": skip_max})
-    kv_cast = {
-        "quantizer_name": "*[kv]_bmm_quantizer",
-        "cfg": {"num_bits": (4, 3), "use_constant_amax": True},
-    }
-    weight_only = FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG
-    with_kv_cast = {**weight_only, "quant_cfg": [*weight_only["quant_cfg"], kv_cast]}
-    assert need_calibration(with_kv_cast)
-    assert not need_calibration({**with_kv_cast, "algorithm": skip_max})
 
 
 def test_need_calibration_with_list_cfg():

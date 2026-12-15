@@ -47,7 +47,6 @@ from modelopt.torch.utils import clear_cuda_cache, print_rank_0, warn_rank_0
 from modelopt.torch.utils.distributed import (
     DistributedProcessGroup,
     ParallelState,
-    all_reduce,
     fail_together,
     is_master,
     recorded_distribution_plan,
@@ -538,14 +537,9 @@ def max_calibrate(
     enable_stats_collection(model)
     weight_only_quantize(model)
     if forward_loop is not None:
-        needs_forward = True
-        if skip_forward_without_activation_calib:
-            needs_forward = _needs_activation_forward_for_max_calib(model)
-            if dist_is_initialized():
-                # Skip only if every rank can: a pipeline stage without activation quantizers
-                # must still run the forward a later stage's quantizers wait on.
-                needs_forward = all_reduce("max_calibrate forward", lambda: needs_forward, any)
-        if not needs_forward:
+        if skip_forward_without_activation_calib and not _needs_activation_forward_for_max_calib(
+            model
+        ):
             print_rank_0(
                 "max_calibrate: all enabled activation quantizers use constant/dynamic amax; "
                 "skipping the calibration forward pass (weight-only calibration)."
