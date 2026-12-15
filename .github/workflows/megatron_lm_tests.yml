@@ -1,0 +1,185 @@
+name: Native Megatron-LM tests
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      megatron_lm_sha:
+        description: Candidate full Megatron-LM commit SHA. Leave empty to use the pinned SHA.
+        type: string
+      nemo_tag:
+        description: Candidate nvcr.io/nvidia/nemo tag for a pre-upgrade run.
+        type: string
+      collect_qad_loss:
+        description: Run the 100-step QAD test twice and collect held-out LM loss.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  configure:
+    if: github.event_name == 'workflow_dispatch' || vars.RUN_NATIVE_MEGATRON_LM_NIGHTLY == 'true'
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.config.outputs.matrix }}
+      image: ${{ steps.config.outputs.image }}
+    steps:
+      - name: Resolve source and image pins
+        id: config
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PIN_SHA: ${{ vars.NATIVE_MEGATRON_LM_PIN_SHA }}
+          NIGHTLY_CANDIDATE_SHA: ${{ vars.NATIVE_MEGATRON_LM_NIGHTLY_CANDIDATE_SHA }}
+          MANUAL_SHA: ${{ inputs.megatron_lm_sha }}
+          MANUAL_COLLECT_LOSS: ${{ inputs.collect_qad_loss || false }}
+          NEMO_TAG: ${{ inputs.nemo_tag || '26.10.01' }}
+        run: |
+          source_sha=${MANUAL_SHA:-$PIN_SHA}
+          if [[ ! "$source_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Set NATIVE_MEGATRON_LM_PIN_SHA or supply megatron_lm_sha with a full Megatron-LM commit SHA containing the native distillation forward step."
+            exit 1
+          fi
+          if [[ ! "$NEMO_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::nemo_tag must be a valid NeMo container tag."
+            exit 1
+          fi
+
+          track=pinned
+          collect_loss=$MANUAL_COLLECT_LOSS
+          candidate_sha=
+          if [[ "$EVENT_NAME" == schedule ]]; then
+            collect_loss=true
+            candidate_sha=$NIGHTLY_CANDIDATE_SHA
+            if [[ -n "$candidate_sha" && ! "$candidate_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::NATIVE_MEGATRON_LM_NIGHTLY_CANDIDATE_SHA must be a full commit SHA."
+              exit 1
+            fi
+          elif [[ -n "$MANUAL_SHA" ]]; then
+            track=candidate
+          fi
+
+          matrix=$(jq -cn --arg track "$track" --arg sha "$source_sha" \
+            --argjson collect_loss "$collect_loss" --arg candidate "$candidate_sha" '
+            {include: [{track: $track, sha: $sha, collect_loss: $collect_loss}]}
+            | if $candidate != "" and $candidate != $sha
+              then .include += [{track: "candidate", sha: $candidate, collect_loss: false}]
+              else .
+              end')
+          {
+            echo "matrix=$matrix"
+            echo "image=nvcr.io/nvidia/nemo:$NEMO_TAG"
+          } >> "$GITHUB_OUTPUT"
+
+  ptq-qad:
+    name: PTQ and QAD (${{ matrix.track }})
+    needs: configure
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.configure.outputs.matrix) }}
+    runs-on: linux-amd64-gpu-rtxpro6000-latest-1
+    timeout-minutes: 45
+    container:
+      image: ${{ needs.configure.outputs.image }}
+      options: --shm-size=2gb
+      env:
+        HF_HUB_OFFLINE: "1"
+        HF_DATASETS_OFFLINE: "1"
+        PIP_CONSTRAINT: ""
+        TORCH_CUDA_ARCH_LIST: "12.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check out Megatron-LM
+        uses: actions/checkout@v7
+        with:
+          repository: NVIDIA/Megatron-LM
+          ref: ${{ matrix.sha }}
+          path: .megatron-lm
+          persist-credentials: false
+      - name: Verify Megatron-LM source and required runtime
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ matrix.sha }}
+          SOURCE_TRACK: ${{ matrix.track }}
+          NEMO_IMAGE: ${{ needs.configure.outputs.image }}
+        run: |
+          source_sha=$(git -C .megatron-lm rev-parse HEAD)
+          test "$source_sha" = "$EXPECTED_SHA"
+          mkdir -p native-qad-evidence
+          printf 'Track: %s\nModelOpt: %s\nMegatron-LM: %s\nNeMo: %s\n' \
+            "$SOURCE_TRACK" "$(git rev-parse HEAD)" "$source_sha" "$NEMO_IMAGE" |
+            tee native-qad-evidence/runtime.txt
+          if ! grep -q '^def distillation_forward_step(' \
+            .megatron-lm/megatron/training/forward_steps/llm_step.py; then
+            echo "::error::Megatron-LM $source_sha lacks distillation_forward_step. Set the source pin or candidate SHA to a public Megatron-LM commit containing the native online QAD runtime."
+            exit 1
+          fi
+      - name: Install ModelOpt and native Megatron-LM
+        shell: bash
+        run: |
+          python -m pip uninstall -y nvidia-modelopt tensorrt_llm
+          python -m pip install -e './.megatron-lm[bridge,training]' -e '.[hf,dev-test]'
+          echo "PYTHONPATH=$GITHUB_WORKSPACE/.megatron-lm${PYTHONPATH:+:$PYTHONPATH}" >> "$GITHUB_ENV"
+      - name: Verify runtime provenance
+        shell: bash
+        run: |
+          python - <<'PY' | tee -a native-qad-evidence/runtime.txt
+          import sys
+          from importlib.util import find_spec
+          from pathlib import Path
+
+          import torch
+
+          assert torch.cuda.is_available(), "The native Megatron test requires CUDA"
+          print(f"Python: {sys.version.split()[0]}")
+          print(f"PyTorch: {torch.__version__}")
+          print(f"CUDA: {torch.version.cuda}")
+          print(f"GPU: {torch.cuda.get_device_name(0)}")
+          source = Path(".megatron-lm").resolve()
+          for name in ("megatron.bridge", "megatron.core", "megatron.training"):
+              spec = find_spec(name)
+              assert spec and spec.origin and Path(spec.origin).resolve().is_relative_to(source), spec
+          PY
+      - name: Fixed PTQ, AutoQuant, and QAD through ModelOpt CLI
+        env:
+          NATIVE_QAD_EVIDENCE_DIR: ${{ github.workspace }}/native-qad-evidence
+        run: python -m pytest -s tests/examples/megatron_lm/test_ptq_qad.py -k 'not held_out'
+      - name: Hash the synthetic fixture for downstream restore
+        id: fixture
+        working-directory: native-qad-evidence/autoquant-fixture
+        shell: bash
+        run: find student teacher -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+      - name: Observe 100-step held-out loss
+        if: matrix.collect_loss
+        env:
+          NATIVE_QAD_EVIDENCE_DIR: ${{ github.workspace }}/native-qad-evidence
+        run: python -m pytest -s tests/examples/megatron_lm/test_ptq_qad.py -k held_out --run-nightly
+      - name: Upload synthetic checkpoint fixture and loss observations
+        if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-megatron-qad-${{ matrix.track }}-${{ github.run_attempt }}
+          path: native-qad-evidence/
+          retention-days: 14
+          include-hidden-files: true
+          if-no-files-found: error
+
+  notify:
+    needs: [configure, ptq-qad]
+    if: >-
+      failure() && github.event_name == 'schedule' &&
+      vars.NOTIFY_NATIVE_MEGATRON_LM_FAILURE == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Send nightly failure notification
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/send-slack-alert@209ac7913b0419a5ccbac47b02d00fbea4939243
+        with:
+          webhook: ${{ secrets.NATIVE_MEGATRON_LM_CI_WEBHOOK }}
+          message: |
+            Native Megatron-LM PTQ and QAD regression failed.
+            Run: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
