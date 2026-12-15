@@ -485,8 +485,8 @@ def _matches_any_pattern(file_name: str, patterns: tuple[str, ...]) -> bool:
 #
 # Both sets must reach ``quantization_config.ignore``, or a deployment framework reads the
 # top-level ``quant_algo`` and tries to load an original-precision weight as a quantized one
-# (NVBug 5718750). ``_modelopt_carried_over_names`` is their union, recorded by the export once it
-# knows what it actually wrote.
+# (NVBug 5718750). The export hands their union to ``get_quant_config`` as ``carried_over_names``
+# once it knows what it actually wrote.
 
 # --- HF checkpoint layout: what counts as a file inside a checkpoint -------------------
 # A hub snapshot stores every entry as a symlink into a sibling ``blobs/`` directory, so

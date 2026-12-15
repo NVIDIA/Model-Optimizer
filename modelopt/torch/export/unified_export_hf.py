@@ -1277,7 +1277,7 @@ def _check_export_offload(model, *, whole_state=False):
         )
 
 
-def _prepare_model_for_export(model, dtype, is_modelopt_qlora, sharded_by=None):
+def _prepare_model_for_export(model, dtype, is_modelopt_qlora, carried_over_names, sharded_by=None):
     """Run the shared export setup. Packing the weights is a separate step.
 
     Both export paths call this so they cannot drift. Returns the dtype, the tied-weight map and
@@ -1305,7 +1305,9 @@ def _prepare_model_for_export(model, dtype, is_modelopt_qlora, sharded_by=None):
     except ImportError:
         pass  # no accelerate installed → no offload hooks exist to remove
 
-    quant_config = get_quant_config(model, is_modelopt_qlora=is_modelopt_qlora)
+    quant_config = get_quant_config(
+        model, is_modelopt_qlora=is_modelopt_qlora, carried_over_names=carried_over_names
+    )
 
     _warn_on_unsynced_moe_gate_up(model)
 
@@ -1344,6 +1346,7 @@ def _process_hf_model_for_export(
     dtype: torch.dtype | None,
     is_modelopt_qlora: bool,
     plan: DistributionPlan,
+    carried_over_names: list[str],
 ) -> dict[str, Any]:
     """Fold a quantized HF model's quantizers into its weights in place; return its quant config.
 
@@ -1354,7 +1357,7 @@ def _process_hf_model_for_export(
     local shard, and the writer then splits each rank's experts into per-expert tensors.
     """
     dtype, _, quant_config = _prepare_model_for_export(
-        model, dtype, is_modelopt_qlora, sharded_by=plan
+        model, dtype, is_modelopt_qlora, carried_over_names, sharded_by=plan
     )
     pack_quantized_weights(model, dtype, is_modelopt_qlora, sharded_by=plan)
     return quant_config
@@ -1377,6 +1380,8 @@ def _export_transformers_checkpoint(
     model: nn.Module,
     dtype: torch.dtype | None = None,
     is_modelopt_qlora: bool = False,
+    *,
+    carried_over_names: list[str] | None = None,
     **kwargs,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Exports the torch model to the packed checkpoint with original HF naming.
@@ -1397,6 +1402,8 @@ def _export_transformers_checkpoint(
     Args:
         model: the full torch model to export. The actual quantized model may be a submodule.
         dtype: the weights data type to export the unquantized layers or the default model data type if None.
+        carried_over_names: The tensors the export writes straight from the source checkpoint, or
+            ``None`` for those the load could not place (:func:`get_quant_config`).
 
     Returns:
         post_state_dict: Dict containing quantized weights. Under FSDP2 this is populated on
@@ -1409,7 +1416,9 @@ def _export_transformers_checkpoint(
             the converters run, or a converter rebinds a weight that FSDP2 gathered for it or
             changes the weight's shape, strides or dtype.
     """
-    dtype, tied_map, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
+    dtype, tied_map, quant_config = _prepare_model_for_export(
+        model, dtype, is_modelopt_qlora, carried_over_names
+    )
 
     if is_fsdp2_model(model):
         # Imported here rather than at module scope: the streaming exporter imports the
@@ -2485,26 +2494,24 @@ def export_hf_checkpoint(
     # A sharded export reads and hands over the carried weights on rank 0 alone, since both sharded
     # writers take extra_state_dict from that one sender: on any other rank, reading them (889
     # tensors on GLM-5.3-Flash, its MTP layer) would be host memory spent for nothing. This gates
-    # the tensors only. Every rank still resolves their names, which _modelopt_carried_over_names
-    # below records alike on every rank for the quant config.
+    # the tensors only. Every rank still resolves their names alike, for the quant config.
     _writes_extra = not _sharded_export or torch.distributed.get_rank() == 0
     _carried: dict = {}
 
     def carried_over_names() -> list[str]:
         # Everything the export writes in original precision straight from the source, by either
         # mechanism: tensors carried here, and the off-index weight files copied verbatim alongside.
-        # get_quant_config reads this to seed exclude_modules; recorded here because it runs before
-        # that, and because only this point knows what was actually written rather than what was
-        # merely unplaced.
+        # get_quant_config seeds exclude_modules with these; only this point knows what was
+        # actually written rather than what was merely unplaced.
         _carried.update(read_unplaced_weights(model, keys_only=not _writes_extra))
         return sorted({*_carried, *off_index_tensor_names(model)})
 
     if _sharded_export:
         # Rank 0 reads the source here and sends every rank its names, so a failure of that read
         # fails every rank rather than leave the others waiting in the export's first collective.
-        model._modelopt_carried_over_names = broadcast_from("carried weights", carried_over_names)
+        carried_names = broadcast_from("carried weights", carried_over_names)
     else:
-        model._modelopt_carried_over_names = carried_over_names()
+        carried_names = carried_over_names()
     if _writes_extra and _carried:
         extra_state_dict = {**_carried, **(extra_state_dict or {})}
 
@@ -2518,7 +2525,7 @@ def export_hf_checkpoint(
                 "path and will be ignored."
             )
         # Per-layer export wrote the shards during calibration; this writes the rest.
-        exporter.finalize(extra_state_dict=extra_state_dict)
+        exporter.finalize(extra_state_dict=extra_state_dict, carried_over_names=carried_names)
         # Into the exporter's directory, which is where finalize() wrote: export_dir may differ
         # when the recipe's layerwise.export_dir chose it.
         if _writes_extra:
@@ -2587,6 +2594,7 @@ def export_hf_checkpoint(
                 export_dir=export_dir,
                 max_shard_size=max_shard_size,
                 extra_state_dict=extra_state_dict,
+                carried_over_names=carried_names,
                 **kwargs,
             )
             if getattr(model, "hf_quantizer", None) is not None:
@@ -2608,7 +2616,7 @@ def export_hf_checkpoint(
             # Folds in place; the model is sharded here, so the MoE experts stay fused and each rank
             # folds only its local experts. The writer then splits each rank's experts into
             # per-expert tensors.
-            hf_quant_config = _process_together(model, dtype, _qlora, plan)
+            hf_quant_config = _process_together(model, dtype, _qlora, plan, carried_names)
             if getattr(model, "hf_quantizer", None) is not None:
                 model.hf_quantizer = None
             reverted = distributed_save_hf_checkpoint(
@@ -2645,6 +2653,7 @@ def export_hf_checkpoint(
                 export_dir=export_dir,
                 max_shard_size=max_shard_size,
                 extra_state_dict=extra_state_dict,
+                carried_over_names=carried_names,
                 **kwargs,
             )
             if getattr(model, "hf_quantizer", None) is not None:
@@ -2655,7 +2664,7 @@ def export_hf_checkpoint(
                 hf_quant_config = _revert_quant_config_names_best_effort(model, hf_quant_config)
         else:
             post_state_dict, hf_quant_config = _export_transformers_checkpoint(
-                model, dtype, **kwargs
+                model, dtype, carried_over_names=carried_names, **kwargs
             )
 
             # Remove hf_quantizer from model so post_state_dict can be exported.
@@ -2824,7 +2833,11 @@ def _agree_on_fused_expert_quantization(model: nn.Module) -> None:
 
 
 def _process_together(
-    model: nn.Module, dtype: torch.dtype | None, is_modelopt_qlora: bool, plan: DistributionPlan
+    model: nn.Module,
+    dtype: torch.dtype | None,
+    is_modelopt_qlora: bool,
+    plan: DistributionPlan,
+    carried_over_names: list[str],
 ) -> dict[str, Any]:
     """:func:`_process_hf_model_for_export` on every rank, raising on all of them if any failed.
 
@@ -2835,7 +2848,9 @@ def _process_together(
     quant_config: list[dict[str, Any]] = []
 
     def processed() -> bool:
-        quant_config.append(_process_hf_model_for_export(model, dtype, is_modelopt_qlora, plan))
+        quant_config.append(
+            _process_hf_model_for_export(model, dtype, is_modelopt_qlora, plan, carried_over_names)
+        )
         return True
 
     all_reduce("export processed", processed, all)
