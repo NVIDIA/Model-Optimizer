@@ -154,7 +154,7 @@ def test_vllm_record_round_trips(tmp_path):
     assert got == {3: {5: 0.7, 7: 0.3}, 4: {9: 0.6, 4: 0.4}}
 
 
-@pytest.mark.parametrize("temperature", [0.6, 0.0])
+@pytest.mark.parametrize("temperature", [0.6, 0.0, math.nan])
 def test_vllm_samples_at_the_given_temperature(tmp_path, monkeypatch, temperature):
     """The policy is recorded at --temperature; at 0 vLLM would skip top-k and top-p."""
     sampling = {}

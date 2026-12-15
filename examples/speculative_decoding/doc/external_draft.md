@@ -103,7 +103,7 @@ a deployment temperature other than 1 the draft learns the temperature-1 distrib
 the one the server samples from. `compute_sparse_policy_vllm.py --temperature T` saves the target's
 policy at `T`, and the draft learns it as its own temperature-1 distribution: serve the draft at
 temperature 1 to propose from it. A draft sampled at `T` as well proposes from a sharper
-distribution than the target's.
+distribution than the target's when `T < 1`, and a flatter one when `T > 1`.
 
 For a simple first attempt at draft training we tend to use 100-200k training samples taken from `nvidia/Nemotron-Post-Training-Dataset-v2`, we recommend initially trying an even split of datasets. If a user has a specific deployment use case then training data should be specialized toward that, however, we do still recommend maintaining a mix of subjects in the training data. Ideally some component of the training data should also match the context size that you intend to deploy the draft-target pair at.
 

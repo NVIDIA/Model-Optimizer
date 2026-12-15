@@ -141,9 +141,10 @@ def main(args: argparse.Namespace) -> None:
     # Import lazily so --help and the unit tests work without vLLM installed.
     from vllm import LLM, SamplingParams
 
-    # At 0 vLLM samples greedily and returns logprobs without top-k/top-p.
-    if args.temperature <= 0:
-        raise ValueError(f"--temperature must be above 0, got {args.temperature}")
+    # At 0 vLLM samples greedily and returns logprobs without top-k/top-p; NaN or inf
+    # would scale every logit to NaN or 0.
+    if not 0 < args.temperature < math.inf:
+        raise ValueError(f"--temperature must be finite and above 0, got {args.temperature}")
     if args.top_k < 1:
         raise ValueError(f"--top-k must be at least 1, got {args.top_k}")
     if args.chunk_size < 1:
