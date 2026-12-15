@@ -28,7 +28,7 @@ supported combinations.
 ### The shipped recipes
 
 <details>
-<summary>All 40 <code>general/ptq/</code> recipes (click to expand)</summary>
+<summary>All 41 <code>general/ptq/</code> recipes (click to expand)</summary>
 
 | Recipe | Model body | KV cache | Calibration |
 |--------|-----------|----------|-------------|
@@ -40,6 +40,7 @@ supported combinations.
 | `nvfp4_default-kv_nvfp4_cast` | NVFP4 W4A4, all linears | NVFP4 (constant amax) | max |
 | `nvfp4_default-kv_none-local_hessian` | NVFP4 W4A4 (static W), all linears | none | local Hessian + FP8 sweep |
 | `nvfp4_default-kv_none-gptq` | NVFP4 W4A4 (static W), all linears | none | GPTQ (layerwise) |
+| `nvfp4_default-kv_none-training_grid` | NVFP4 W4A4 (static W), all linears | none | NVFP4 training grid |
 | `nvfp4_mlp_only-kv_fp8` | NVFP4 W4A4, MLP + MoE experts | FP8 (calibrated) | max |
 | `nvfp4_mlp_only-novit-kv_fp8` | NVFP4 W4A4, MLP + MoE experts (VL vision tower excluded) | FP8 (calibrated) | max |
 | `nvfp4_mlp_only-kv_fp8_cast` | NVFP4 W4A4, MLP + MoE experts | FP8 (constant amax) | max |
@@ -254,6 +255,11 @@ How the quantization scales are searched. The default (no suffix) is `max`.
   Hessian approximation, with an FP8-scale sweep. It can recover accuracy when
   plain max calibration regresses, but currently supports only single-rank
   calibration.
+- **`nvfp4_training_grid`** (`nvfp4_default-kv_none-training_grid`) — for
+  models trained in NVFP4 with Transformer Engine's default recipe: exports the
+  16x16-block weight grid the model was trained on instead of re-rounding the
+  weights in 1x16 blocks. For models trained at tensor-parallel size 1, quantized
+  at tensor-parallel size 1.
 - **`input_scale1`** (`nvfp4_experts_only_input_scale1-kv_fp8_cast`) — pins the
   expert **activation** per-tensor amax to a constant `2688.0`
   (= E2M1_MAX × E4M3_MAX = 6 × 448) via `constant_amax`, so the exported NVFP4
