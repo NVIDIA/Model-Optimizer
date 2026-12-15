@@ -163,11 +163,24 @@ def test_bridge_only_moe_keeps_provider_layout(bridge_only_moe, grouped):
 
 
 @pytest.mark.parametrize(
+    ("targets", "expected"),
+    [
+        (["*.linear_qkv", "*.linear_proj", "*.linear_fc1", "*.linear_fc2"], False),
+        (["*.local_experts.*.linear_fc[12]"], False),
+        (["*.linear_qkv", "*.linear_proj"], None),
+    ],
+)
+def test_bridge_only_moe_lora_layout(bridge_only_moe, targets, expected):
+    assert mbridge.use_moe_grouped_gemm(bridge_only_moe, lora_target_modules=targets) is expected
+
+
+@pytest.mark.parametrize(
     ("key", "config", "grouped"),
     [
         ("mlp.experts.local_experts.0.linear_fc1.weight", None, False),
         ("mlp.experts.linear_fc1.weight0", {"moe_grouped_gemm": False}, True),
         ("mlp.experts.experts.0.linear_fc2.weight", {"moe_grouped_gemm": False}, False),
+        ("mlp.experts.experts.0.linear_fc2.weight", None, None),
         (
             "mlp.experts.experts.0.linear_fc2.weight",
             {"transformer": {"moe_grouped_gemm": True}},
@@ -184,6 +197,14 @@ def test_saved_moe_layout_takes_precedence(tmp_path, bridge_only_moe, key, confi
     _, layout = mbridge.resolve_megatron_moe_layout(str(checkpoint))
     assert layout is grouped
     assert mbridge.use_moe_grouped_gemm(bridge_only_moe, checkpoint_layout=layout) is grouped
+    # A full-precision student defaults to grouped when the layout is unknown.
+    assert mbridge.use_moe_grouped_gemm(
+        bridge_only_moe, checkpoint_layout=layout, quantized=False
+    ) is (True if grouped is None else grouped)
+    if ".experts.experts." in key:
+        assert not mbridge.use_moe_grouped_gemm(
+            bridge_only_moe, force_sequential=True, checkpoint_layout=layout, quantized=False
+        )
     if grouped:
         with pytest.raises(ValueError):
             mbridge.use_moe_grouped_gemm(

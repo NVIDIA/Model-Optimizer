@@ -695,17 +695,12 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
         raise ValueError("--fake_quant_weight_cache needs a quantized --student_megatron_path.")
     if args.fake_quant_weight_cache and "callbacks" not in inspect.signature(distill).parameters:
         raise ValueError("--fake_quant_weight_cache needs a newer Megatron-Bridge; see the README.")
-    # A quantized student may predate the current layout default. Unquantized students
-    # export via Megatron-Bridge, which reads either layout.
-    moe_grouped_gemm = (
-        use_moe_grouped_gemm(
-            args.student_local_checkpoint_path,
-            trust_remote_code=args.trust_remote_code,
-            force_sequential=args.no_moe_grouped_gemm,
-            checkpoint_layout=checkpoint_layout,
-        )
-        if student_has_modelopt_state
-        else not args.no_moe_grouped_gemm
+    moe_grouped_gemm = use_moe_grouped_gemm(
+        args.student_local_checkpoint_path,
+        trust_remote_code=args.trust_remote_code,
+        force_sequential=args.no_moe_grouped_gemm,
+        checkpoint_layout=checkpoint_layout,
+        quantized=student_has_modelopt_state,
     )
     checkpoint_dir = os.path.join(args.output_dir, "checkpoints")
     tensorboard_dir = os.path.join(args.output_dir, "tb_logs")
@@ -748,7 +743,6 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
     # The student structure is always built from --student_hf_path. When --student_megatron_path is
     # given, the HF weights are skipped (they are overwritten by the Megatron checkpoint, loaded into
     # the built student inside the patched provide() below).
-    # Only the student's layout is pinned -- it must match --student_megatron_path (see quantize.py).
     student_provider = _build_model_provider(
         args.student_local_checkpoint_path,
         load_weights=args.student_megatron_path is None,

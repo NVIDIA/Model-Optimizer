@@ -153,12 +153,17 @@ def use_moe_grouped_gemm(
     force_sequential: bool = False,
     *,
     checkpoint_layout: bool | None = None,
+    quantized: bool = True,
+    lora_target_modules: list[str] | None = None,
 ) -> bool | None:
     """Use the saved expert layout when known, otherwise choose one for HF export.
 
     Architectures without a ModelOpt export mapping rely on Megatron-Bridge for export.
-    Return ``None`` for those MoEs to keep the provider's native layout and layer spec.
+    Return ``None`` to keep the provider's native layout and layer spec. Full-precision
+    students can override the layout when Megatron saves interchangeable expert weights.
     """
+    if not quantized:
+        return not force_sequential and checkpoint_layout is not False
     if checkpoint_layout is not None:
         if force_sequential and checkpoint_layout:
             raise ValueError(
@@ -180,6 +185,12 @@ def use_moe_grouped_gemm(
     architectures = getattr(config, "architectures", None) or [""]
     mapping = all_mcore_hf_export_mapping.get(architectures[0])
     if mapping is None:
+        # Grouped experts have no single weight for LoRA. Before the model exists,
+        # a wildcard in the final component could match a routed projection.
+        for target in lora_target_modules or ():
+            leaf = target.rsplit(".", 1)[-1]
+            if leaf in ("linear_fc1", "linear_fc2") or any(c in leaf for c in "*?[]"):
+                return False
         return None
     exportable = "experts.linear_fc1" in mapping
     if not exportable:
