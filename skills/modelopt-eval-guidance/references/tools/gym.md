@@ -52,7 +52,9 @@ policy_model.responses_api_models.vllm_model.sampling_overrides:
   repetition_detection: {max_pattern_size: 256, min_pattern_size: 32, min_count: 3}
 ```
 
-Larger sizes cut more escaped loops at more scheduler CPU; AA-LCR loops restate paragraphs up to about 4K tokens, so for AA-LCR alone use `max_pattern_size: 1024`.
+Larger sizes cut more escaped loops at more scheduler CPU. AA-LCR loops restate paragraphs up to about 4K tokens; for
+AA-LCR alone use `max_pattern_size: 1024`, which stops loops of up to 1024 tokens and lets longer ones run to the output
+limit. Raise it further only if the user accepts the CPU cost (about 1 ms per request per decode step at 4096).
 Under the benchmark's `run` block of the submit document this key is the literal dotted mapping key. It is forced onto
 every outbound request after the request body is merged; a stopped loop ends with finish reason `stop`, its native stop
 reason `repetition_detected` is recorded, and the stops are counted. The saved model-call capture records the request

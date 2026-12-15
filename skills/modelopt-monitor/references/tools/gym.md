@@ -1,5 +1,7 @@
 # NeMo Gym evaluation jobs (`type: gym`)
 
+- **Recent runs when no ID is given:** `gym job list` (read-only, no scheduler call) prints the `gym-job-...` ids
+  this machine submitted. A run submitted from another machine is not listed: ask the user for its id.
 - **Register** the Gym run id (the invocation id the Gym skill prints, `gym-job-<timestamp>-<hash>`)
   as one `type: gym` entry, and each Slurm job id of its chain as a `type: slurm` entry so the
   terminal check below applies.

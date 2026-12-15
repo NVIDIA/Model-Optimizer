@@ -17,15 +17,17 @@ needs) are in the tool's reference; if the tool cannot pass the field, say so in
 ## Guards
 
 - **Backend.** vLLM older than 0.17.0 silently ignores the field: check the serving image's version (it is part of
-  the serving record). For an external endpoint run this probe, where `logit_bias` forces one token every step;
-  `repetition_detected` means the field works, `null` means it was ignored.
+  the serving record). For an external endpoint run this probe, where `logit_bias` forces one token every step
+  (`$API_KEY` is the endpoint's key, if it has one); `repetition_detected` means the field works, `null` means it
+  was ignored, and `probe failed` (an error body such as a rejected key) is no verdict: fix the request and rerun.
 
   ```bash
-  curl -s "$BASE_URL/v1/completions" -H 'Content-Type: application/json' -d '{
+  curl -s "$BASE_URL/v1/completions" -H 'Content-Type: application/json' \
+    -H "Authorization: Bearer $API_KEY" -d '{
     "model": "<served_model_name>", "prompt": "Hi", "max_tokens": 16,
     "temperature": 0, "logit_bias": {"1000": 100}, "repetition_detection":
       {"max_pattern_size": 4, "min_pattern_size": 1, "min_count": 2}}' \
-    | jq -r '.choices[0].stop_reason'
+    | jq -r 'if .choices then .choices[0].stop_reason else "probe failed: \(.error // .)" end'
   ```
 
   SGLang and TRT-LLM do not support it: tell the user and do not add the field.
