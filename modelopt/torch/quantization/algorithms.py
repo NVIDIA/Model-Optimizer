@@ -3586,9 +3586,15 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
         candidate_stat = search_state["candidate_stats"][hparam_name]
         if candidate_stat.get("is_fixed", False):
             continue
-        if recipe == QuantRecipe(quant_cfg=None):
-            continue
         module_names = candidate_stat["module_names"]
+        if recipe == QuantRecipe(quant_cfg=None):
+            # A BF16 choice must also disable any quantizers enabled by the fixed baseline.
+            per_module_entries.extend(
+                {"quantizer_name": f"{module_name}.{attr}", "enable": False}
+                for module_name in module_names
+                for attr in _get_replay_quantizer_attrs(candidate_stat, module_name)
+            )
+            continue
         for module_name in module_names:
             for quantizer_attr in _get_replay_quantizer_attrs(candidate_stat, module_name):
                 matched_cfg, matched_enable = _match_quantizer_cfg(
