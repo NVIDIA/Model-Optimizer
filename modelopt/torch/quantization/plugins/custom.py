@@ -19,10 +19,12 @@ import warnings
 from collections.abc import Callable, Iterator
 from functools import partial
 from types import ModuleType
+from typing import Any
 
 import torch
 
 from modelopt.torch.utils.distributed import ParallelState
+from modelopt.torch.utils.network import _call_plugins
 
 from ..ggml.common import PINNED_IMPORTANCE_PREFIX, PINNED_PAYLOAD_PREFIX
 from ..nn import (
@@ -41,16 +43,19 @@ CUSTOM_POST_CONVERSION_PLUGINS = set()
 
 # TODO: This is a temporary solution
 # In future implement a decorator to register methods updating QUANT_MODULE on the fly
-def register_custom_model_plugins_on_the_fly(model):
-    """Registers custom modules as QUANT_MODULE on the fly."""
-    for callback in CUSTOM_MODEL_PLUGINS:
-        callback(model)
+def register_custom_model_plugins_on_the_fly(model, **facts: Any):
+    """Registers custom modules as QUANT_MODULE on the fly.
+
+    Each callback gets those of the ``facts`` it names a parameter for, the facts
+    :func:`replace_quant_module <modelopt.torch.quantization.conversion.replace_quant_module>`
+    passes.
+    """
+    _call_plugins(CUSTOM_MODEL_PLUGINS, model, facts)
 
 
-def register_custom_post_conversion_plugins(model):
-    """Registers custom modules as QUANT_MODULE after conversion."""
-    for callback in CUSTOM_POST_CONVERSION_PLUGINS:
-        callback(model)
+def register_custom_post_conversion_plugins(model, **facts: Any):
+    """Registers custom modules as QUANT_MODULE after conversion; ``facts`` as above."""
+    _call_plugins(CUSTOM_POST_CONVERSION_PLUGINS, model, facts)
 
 
 class _QuantFunctionalMixin(QuantModule):

@@ -35,6 +35,7 @@ from torch.distributed.tensor import DTensor, Shard
 import modelopt.torch.quantization as mtq
 import modelopt.torch.utils.distributed as dist
 from modelopt import env
+from modelopt.torch.models import hf_model_type
 from modelopt.torch.opt import apply_mode
 from modelopt.torch.opt.searcher import ConstraintsDict, ForwardLoop
 from modelopt.torch.opt.utils import forward_with_reshard
@@ -774,12 +775,18 @@ def quantize(
     Returns: A pytorch model which has been quantized and calibrated.
     """
     plan = dist.recorded_distribution_plan(model)
+    model_type = hf_model_type(model)
     quantize_config = QuantizeConfig(**dict(config))
     _refuse_awq_on_a_sharded_fsdp2_model(model, config.get("algorithm"))
     _refuse_unsupported_distributed_calibration(model, config.get("algorithm"), plan)
     _refuse_a_malformed_variable()
     if not is_quantized(model):
-        model = apply_mode(model, mode=[("quantize", dict(config))], registry=QuantizeModeRegistry)
+        model = apply_mode(
+            model,
+            mode=[("quantize", dict(config))],
+            registry=QuantizeModeRegistry,
+            mode_kwargs={"model_type": model_type},
+        )
     else:
         with dist.fail_together("ModelOpt router weighting placement"):
             _validate_router_weighting(model, bool(_router_weighting(model)))
@@ -960,8 +967,12 @@ def _auto_quantize_kv_cache(
     checkpoint: str | None,
     module_search_spaces: list[dict[str, Any]] | None,
     fixed_quantization_config: dict[str, Any] | str | None,
+    model_type: str | None,
 ):
-    """Run the KV-cache-specific AutoQuantize validation and search lifecycle."""
+    """Run the KV-cache-specific AutoQuantize validation and search lifecycle.
+
+    ``model_type`` is the fact :func:`auto_quantize` read off the model.
+    """
     plan = dist.recorded_distribution_plan(model)
     ep_mesh = None
 
@@ -1078,7 +1089,12 @@ def _auto_quantize_kv_cache(
         num_score_steps,
     )
     if converted_for_search:
-        model = apply_mode(model, mode="auto_quantize", registry=QuantizeModeRegistry)
+        model = apply_mode(
+            model,
+            mode="auto_quantize",
+            registry=QuantizeModeRegistry,
+            mode_kwargs={"model_type": model_type},
+        )
         set_quantizer_by_cfg(model, [{"quantizer_name": "*", "enable": False}])
     # Quantizer insertion, this search's or an earlier one without a forward loop, dropped the
     # routed experts' all-to-all forwards, which the search's forwards need.
@@ -1495,6 +1511,7 @@ def auto_quantize(
             raise TypeError("`quantization_formats` must be a sequence of formats.")
         quantization_formats = list(quantization_formats)
     plan = dist.recorded_distribution_plan(model)
+    model_type = hf_model_type(model)
     _refuse_a_malformed_variable()
 
     method_name, method_config = _parse_auto_quantize_method(method)
@@ -1522,6 +1539,7 @@ def auto_quantize(
             checkpoint=checkpoint,
             module_search_spaces=module_search_spaces,
             fixed_quantization_config=fixed_quantization_config,
+            model_type=model_type,
         )
 
     method_name = method_name or "gradient"
@@ -1657,11 +1675,18 @@ def auto_quantize(
             model,
             mode="auto_quantize",
             registry=QuantizeModeRegistry,
-            mode_kwargs=(
-                {"_post_fc2": bool(searcher._preloaded_state.get("moe_router_weight_after_fc2"))}
-                if searcher._preloaded_state
-                else None
-            ),
+            mode_kwargs={
+                "model_type": model_type,
+                **(
+                    {
+                        "_post_fc2": bool(
+                            searcher._preloaded_state.get("moe_router_weight_after_fc2")
+                        )
+                    }
+                    if searcher._preloaded_state
+                    else {}
+                ),
+            },
         )
         # Quantizer insertion dropped the routed experts' all-to-all forwards, which the search's
         # calibration and scoring forwards need.

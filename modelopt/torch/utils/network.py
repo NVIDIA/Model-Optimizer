@@ -611,6 +611,17 @@ def run_forward_loop(
 
 
 @torch.enable_grad()
+def _call_plugins(callbacks: Iterable[Callable], model: nn.Module, facts: dict[str, Any]) -> None:
+    """Call each of ``callbacks`` on ``model`` with those of the ``facts`` it names a parameter for.
+
+    A callback that takes only the model, as one registered outside ModelOpt may, gets none. The
+    conversion plugin dispatchers of quantization, PEFT and sparse attention all dispatch this way.
+    """
+    for callback in callbacks:
+        params = inspect.signature(callback).parameters
+        callback(model, **{name: fact for name, fact in facts.items() if name in params})
+
+
 def create_param_grad_clear_hook(param):
     """Create a hook to clear gradients for a parameter.
 

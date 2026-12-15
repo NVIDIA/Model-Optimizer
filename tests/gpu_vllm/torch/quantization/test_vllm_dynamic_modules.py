@@ -668,7 +668,8 @@ if kept == "kimi_k3_mlp_preparation":
     mlp.gate_up_proj = Mock()
     mlp.down_proj = down_proj
     mlp.gemm_rs_ar = Mock()
-    register_custom_model_plugins_on_the_fly(mlp)
+    # The facts replace_quant_module reads off a bare module, for the callbacks that name them.
+    register_custom_model_plugins_on_the_fly(mlp, model_type=None)
     guard = type(mlp.gemm_rs_ar).__name__
     assert guard == "_KimiGemmRsArFakeQuantGuard", f"conversion left Kimi-K3's MLP unprepared: {guard}"
 elif kept == "kimi_k3_callback":
