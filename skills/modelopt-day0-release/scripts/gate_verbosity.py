@@ -44,7 +44,6 @@ import urllib.request
 
 import gym_adapter
 import nel_adapter
-from nel_adapter import _matches_exclude, _task_from_metadata, harvest  # noqa: F401
 
 # Below this, a few tokens of difference is a large percentage. Flagged, not failed.
 _SHORT_OUTPUT_TOKENS = 1000
@@ -318,10 +317,13 @@ def _mlflow_http(uri):
     token = os.environ.get("MLFLOW_TRACKING_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
+        if urllib.parse.urlparse(base).scheme == "http":
+            print("warning: MLFLOW_TRACKING_TOKEN goes unencrypted over http://", file=sys.stderr)
 
     def _get(path):
         req = urllib.request.Request(base + path, headers=headers)
-        with urllib.request.urlopen(req, timeout=30) as r:
+        # main() admits only http:// and https:// tracking URIs, so no file: or custom scheme
+        with urllib.request.urlopen(req, timeout=30) as r:  # nosec B310
             return json.load(r)
 
     def get_run(run_id):
@@ -459,13 +461,14 @@ def main(argv=None):
                     )
                 )
                 return 2
-        if not args.mlflow_uri:
+        if urllib.parse.urlparse(args.mlflow_uri).scheme not in ("http", "https"):
             print(
                 json.dumps(
                     {
                         "pass": False,
                         "failure_class": "USER_CONFIG_ERROR",
-                        "detail": "no MLflow server: pass --mlflow-uri or set MLFLOW_TRACKING_URI",
+                        "detail": "no MLflow server: pass --mlflow-uri or set MLFLOW_TRACKING_URI "
+                        "to an http:// or https:// URL",
                     }
                 )
             )

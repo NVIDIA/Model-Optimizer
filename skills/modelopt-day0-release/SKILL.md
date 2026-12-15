@@ -252,7 +252,9 @@ python "$SKILL_DIR/scripts/gate_verbosity.py" \
 
 The gate uses a run only when its status is `FINISHED` and a token count exists, and lists every
 run it did not use, with the reason, under `harvest_diagnostics.runs_not_used`. Metric names are
-per tool, in its adapter (`scripts/<tool>_adapter.py`) and reference.
+per tool, in its adapter (`scripts/<tool>_adapter.py`) and reference. `--glob` and `--exclude` filter result
+directories only and are rejected with MLflow files: there, list only runs of the required reasoning effort, and
+a `2` points at the run-ID files or `--mlflow-uri`.
 
 Exit codes follow the other gates: `0` pass, `1` the gate failed, `2` it could not read its input.
 A `2` means fix the invocation, not the checkpoint — check `--baseline`/`--candidate`, `--glob`

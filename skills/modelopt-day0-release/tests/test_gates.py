@@ -24,6 +24,7 @@ decision functions that the gates rest on. Run with:
 import json
 import re
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -32,20 +33,14 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
 
 import gate_verbosity
+from _metric_util import _matches_exclude
 from gate_compare import evaluate_comparison, scores_from_run_summary
 from gate_compare import main as compare_main
 from gate_ptq import _recipe_bits, evaluate_checkpoint
 from gate_run import evaluate_run
-from gate_verbosity import (
-    _matches_exclude,
-    _task_from_metadata,
-    evaluate_verbosity,
-    harvest,
-    harvest_dirs,
-    harvest_mlflow,
-    tokens_from_mlflow_run,
-)
+from gate_verbosity import evaluate_verbosity, harvest_dirs, harvest_mlflow, tokens_from_mlflow_run
 from gate_verbosity import main as verbosity_main
+from nel_adapter import _task_from_metadata, harvest
 
 # ── gate_compare ──────────────────────────────────────────────────────
 
@@ -1020,6 +1015,18 @@ def test_verbosity_cli_rejects_mixed_or_missing_sources(tmp_path, capsys):
     assert "no MLflow server" in capsys.readouterr().out
 
 
+def test_verbosity_cli_opens_only_http_mlflow_uris(tmp_path, monkeypatch):
+    (tmp_path / "b.json").write_text(json.dumps({"t": ["run1"]}))
+    opened = []
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: opened.append(req))
+    b = str(tmp_path / "b.json")
+    code = verbosity_main(
+        ["--baseline-mlflow", b, "--candidate-mlflow", b, "--mlflow-uri", "file:///"]
+    )
+    assert code == 2
+    assert opened == []
+
+
 def test_gate_run_classes_assigned_by_variable_have_triage_rows():
     """gate_run picks its class with ``fc = "..."``, which the literal-key scan above does not see."""
     scripts = Path(__file__).resolve().parent.parent
@@ -1176,7 +1183,7 @@ def test_mlflow_http_builds_encoded_urls_and_sends_the_token(monkeypatch):
             body = {"response_stats": {"avg_completion_tokens": 1.0, "successful_count": 1}}
         return _Resp(json.dumps(body).encode())
 
-    monkeypatch.setattr(gate_verbosity.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     monkeypatch.setenv("MLFLOW_TRACKING_TOKEN", "secret-token")
     get_run, get_artifact = gate_verbosity._mlflow_http("http://mlflow.invalid/")
     assert get_run("abc 123")["status"] == "FINISHED"
