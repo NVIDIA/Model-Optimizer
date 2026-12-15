@@ -938,12 +938,8 @@ def test_save_pretrained_before_export(monkeypatch, tmp_path, fake_mlflow, skip_
     saved_tokenizer = hf_ptq.get_tokenizer(str(saved))
     assert saved_tokenizer.get_vocab() == tokenizer.get_vocab()
     restored = AutoModelForCausalLM.from_pretrained(saved, dtype=torch.bfloat16)
-    assert restored.generation_config.do_sample is generation["do_sample"]
-    if generation["do_sample"]:
-        assert restored.generation_config.top_p == 0.8
-    if "penalty_alpha" in generation:
-        assert restored.generation_config.penalty_alpha == 0.6
-        assert restored.generation_config.top_k == 4
+    for name, value in generation.items():
+        assert getattr(restored.generation_config, name) == value
     state = restored.state_dict()
     assert any(key.endswith("._amax") for key in state)
     for name, weight in load_file(source / "model.safetensors").items():

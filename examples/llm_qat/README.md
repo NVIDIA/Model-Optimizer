@@ -67,11 +67,14 @@ ls modelopt_recipes/general/ptq/
 
 See [custom calibration](https://nvidia.github.io/Model-Optimizer/guides/_pytorch_quantization.html#advanced-configuration-creation) for creating your own recipe.
 
-If you already calibrated a text-only model with [`hf_ptq.py`](../hf_ptq/README.md#exporting-checkpoints)
-and `--save_pretrained_path DIR`, skip step 1 below and pass `--model_name_or_path DIR`
-to `train.py`. Add `--skip_export` to the PTQ command if you only need the training checkpoint.
-
 ### QAT
+
+If you saved a supported text-only causal LM with [`hf_ptq.py`](../hf_ptq/README.md#save-the-calibrated-model-before-export)
+and `--save_pretrained_path DIR`, skip step 1 below and pass `--model_name_or_path DIR` to `train.py`.
+Add `--skip_export` to the PTQ command if you only need the training checkpoint.
+
+For unattended training, both the model and tokenizer must load without `trust_remote_code=True`.
+The `--trust_remote_code` flag from PTQ does not carry over to `train.py`.
 
 Quantize, fine-tune on labeled data, and export. Start from the repository root:
 

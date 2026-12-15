@@ -749,12 +749,9 @@ def _generation_config_for_save(model: torch.nn.Module, directory: str):
     finally:
         model.generation_config = config
 
-    # With penalty_alpha, top_k controls whether contrastive search is active. Strict save
-    # treats it as sampling-only, so write the original settings after saving the weights.
-    if config.penalty_alpha and config.top_k is not None:
-        config.to_json_file(
-            Path(directory) / "generation_config.json", keys_to_pop=["compile_config"]
-        )
+    # QAT can re-enable sampling, and contrastive search uses top_k even with sampling off.
+    # The temporary settings are only for validation while saving the weights.
+    config.to_json_file(Path(directory) / "generation_config.json", keys_to_pop=["compile_config"])
 
 
 def _save_pretrained(
