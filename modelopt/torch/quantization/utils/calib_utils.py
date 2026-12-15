@@ -732,7 +732,13 @@ class MaxEncoder(_WeightEncoder):
     For formats whose fake quantizer searches codes on every forward: the ``max`` algorithm calls
     :meth:`encode` on every weight whose quantizer an encoder accepts, so later forwards and export
     read the codes instead of searching again.
+
+    With ``share_fused_amax``, weights that take the same input in the calibration forward (q/k/v,
+    gate/up) get one per-tensor amax before they are encoded, as export would give them for a
+    serving engine that fuses them; their codes then serve both the fake quantizer and export.
     """
+
+    share_fused_amax = False
 
     def encode(self, weight: torch.Tensor, quantizer) -> None:
         """Encode ``weight`` as ``quantizer`` quantizes it and keep the encoding on ``quantizer``."""

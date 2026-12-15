@@ -757,14 +757,61 @@ def max_calibrate_and_encode(model: nn.Module, forward_loop: ForwardLoop | None 
     codes on its quantizer for later forwards and export. Algorithms that run ``max_calibrate`` as
     their first step choose their own codes, so they do not encode here.
     """
-    max_calibrate(model, forward_loop, **kwargs)
     names = module_name_maps(model)
     target_modules, encoders = _encoder_target_modules(names, _MAX_ENCODER_REGISTRY)
+    fused = [
+        module
+        for _, module in target_modules
+        if isinstance(quantizer := getattr(module, "weight_quantizer", None), TensorQuantizer)
+        and getattr(encoders.get(id(quantizer)), "share_fused_amax", False)
+    ]
+    groups, handles = _shared_input_groups(fused) if forward_loop is not None else ([], [])
+    try:
+        max_calibrate(model, forward_loop, **kwargs)
+    finally:
+        for handle in handles:
+            handle.remove()
+    _share_weight_amax(groups)
     if encoders:
         encoded = _encode_weights(
             model, names, target_modules, encoders, lambda w, q: encoders[id(q)].encode(w, q)
         )
         print_rank_0(f"max: encoded {encoded} weights")
+
+
+def _shared_input_groups(modules: list[nn.Module]):
+    """Hooks grouping ``modules`` by the input tensor of their first forward; returns the groups.
+
+    Weights that take one input are the ones a serving engine fuses (q/k/v, gate/up). A group is
+    keyed by its live input tensor, so a later tensor that reuses a freed one's id starts a new group.
+    """
+    groups: list[list[nn.Module]] = []
+    latest: dict[int, tuple[weakref.ref, list[nn.Module]]] = {}
+    seen: set[int] = set()
+
+    def hook(module, args):
+        if id(module) in seen or not args or not isinstance(args[0], torch.Tensor):
+            return
+        seen.add(id(module))
+        entry = latest.get(id(args[0]))
+        if entry is None or entry[0]() is not args[0]:
+            entry = latest[id(args[0])] = (weakref.ref(args[0]), [])
+            groups.append(entry[1])
+        entry[1].append(module)
+
+    return groups, [module.register_forward_pre_hook(hook) for module in modules]
+
+
+def _share_weight_amax(groups: list[list[nn.Module]]) -> None:
+    """Give the weight quantizers of each group their largest per-tensor amax, as export does."""
+    for group in groups:
+        quantizers = [module.weight_quantizer for module in group]
+        amaxes = [quantizer.amax for quantizer in quantizers]
+        if len(group) < 2 or any(a is None or a.numel() != 1 for a in amaxes):
+            continue
+        shared = max(float(a) for a in amaxes)
+        for quantizer, amax in zip(quantizers, amaxes):
+            quantizer.amax = torch.full_like(amax, shared)
 
 
 def _is_nvfp4_dynamic_activation_quantizer(module: nn.Module) -> bool:
