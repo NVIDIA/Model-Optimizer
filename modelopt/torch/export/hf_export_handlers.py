@@ -32,7 +32,6 @@ from modelopt.torch.quantization.utils import (
     quantizer_attr_names,
 )
 from modelopt.torch.quantization.utils.core_utils import ModuleNames, _get_enclosing_fsdp_module
-from modelopt.torch.utils.distributed import distribution_plan
 
 from .layer_utils import get_expert_linear_names, is_quantlinear, set_expert_quantizer_amax
 from .moe_utils import _export_fused_experts, _export_fused_experts_keep_fused
@@ -144,7 +143,7 @@ def _export_weight(
 
     # The no-gather export packs a still-sharded model: an FSDP2-owned weight goes in its unit's
     # weight-update window, or the unit's next reshard puts FSDP2's unquantized shard back.
-    if ctx.keep_fused_experts and distribution_plan(ctx.model).is_fsdp_dense:
+    if ctx.sharded_by is not None and ctx.sharded_by.is_fsdp_dense:
         with _fsdp2_weight_window(ctx, module):
             _export_quantized_weight(module, ctx.dtype, weight_name)
         return
@@ -241,20 +240,20 @@ def _export_fused_experts_module(name: str, module: nn.Module, ctx: ExportContex
     Tied experts are packed independently and their duplicate keys are dropped by name
     in postprocess_state_dict; no per-module dedup cache is used.
 
-    Distributed no-gather export (``ctx.keep_fused_experts``) folds the quantizers into the fused
+    Distributed no-gather export (``ctx.sharded_by``) folds the quantizers into the fused
     weight IN PLACE, quantizing only this rank's local experts and keeping the result ``Shard(0)`` --
     the per-expert split happens later on the sharded weight (``split_fused_experts_state_dict``).
     Otherwise (single process, or gather export) it splits into full per-expert submodules here.
     """
     attr = name.rpartition(".")[2]
-    if ctx.keep_fused_experts and attr != "experts":
+    if ctx.sharded_by is not None and attr != "experts":
         # The split into per-expert keys finds a fused weight by its ``experts.<proj>`` key, as the
         # writer does, so one named otherwise would be written fused and fail only at load.
         raise NotImplementedError(
             f"{name}: the keep-fused export splits fused experts into per-expert keys by their "
             f"`experts` attribute name, and this module is named {attr!r}."
         )
-    if ctx.keep_fused_experts and distribution_plan(ctx.model).is_fsdp_dense:
+    if ctx.sharded_by is not None and ctx.sharded_by.is_fsdp_dense:
         # FSDP2 owns the fused weights here: fold them inside a weight-update window, which hands
         # FSDP2 the packed weights. Replaced behind its back, they would be overwritten with its
         # original shards the next time the layer reshards, and exported unquantized. The window
@@ -263,7 +262,7 @@ def _export_fused_experts_module(name: str, module: nn.Module, ctx: ExportContex
         # parallelism keeps them, stay sharded over the experts, and each rank folds its own.
         with _fsdp2_weight_window(ctx, module):
             _export_fused_experts_keep_fused(module, ctx.dtype)
-    elif ctx.keep_fused_experts:
+    elif ctx.sharded_by is not None:
         # No-gather distributed export: fold each rank's LOCAL experts and leave the weight
         # fused + sharded; the per-expert split happens after consolidation.
         _export_fused_experts_keep_fused(module, ctx.dtype)
@@ -464,7 +463,7 @@ def _export_bmm_experts(name: str, module: nn.Module, ctx: ExportContext) -> Non
     Their weight quantizer has one amax covering all experts. The keep-fused export refuses them,
     since they store their experts transposed.
     """
-    if ctx.keep_fused_experts:
+    if ctx.sharded_by is not None:
         # The keep-fused export leaves fused experts for the writer to split by their
         # ``experts.<proj>`` key, as ``(num_experts, out_dim, in_dim)`` weights. These store theirs
         # transposed (GPT-OSS also interleaves gate and up, and keeps biases), so the split would cut

@@ -56,6 +56,7 @@ from modelopt.torch.export.registry import ExportContext, ExportModuleRegistry
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.nn import QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
+from modelopt.torch.utils.distributed import DistributionPlan
 
 NUM_EXPERTS = 4
 HIDDEN_DIM = 32
@@ -772,8 +773,11 @@ def test_fused_experts_handler_keeps_experts_fused_only_when_asked(keep_fused):
     experts = _quantized_experts(_KeepFusedGatedExperts, mtq.FP8_DEFAULT_CFG)
     container = nn.Module()
     container.experts = experts
-    assert ExportContext(model=container, dtype=torch.bfloat16).keep_fused_experts is False
-    ctx = ExportContext(model=container, dtype=torch.bfloat16, keep_fused_experts=keep_fused)
+    assert ExportContext(model=container, dtype=torch.bfloat16).sharded_by is None
+    ctx = ExportContext(
+        model=container, dtype=torch.bfloat16, sharded_by=DistributionPlan() if keep_fused else None
+    )
+    assert ctx.keep_fused_experts is keep_fused  # what handlers written before sharded_by read
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -795,7 +799,7 @@ def test_keep_fused_refuses_fused_experts_not_named_experts():
     container = nn.Module()
     container.moe = experts
     before = copy.deepcopy(experts.state_dict())
-    ctx = ExportContext(model=container, dtype=torch.bfloat16, keep_fused_experts=True)
+    ctx = ExportContext(model=container, dtype=torch.bfloat16, sharded_by=DistributionPlan())
 
     with pytest.raises(NotImplementedError, match="named 'moe'"):
         ExportModuleRegistry.match(experts)("model.layers.0.mlp.moe", experts, ctx)
@@ -814,7 +818,7 @@ def test_keep_fused_refuses_bmm_experts():
     experts = GptOssExperts()
     experts.gate_up_proj = nn.Parameter(torch.randn(NUM_EXPERTS, HIDDEN_DIM, 2 * INTERMEDIATE_DIM))
     before = copy.deepcopy(experts.state_dict())
-    ctx = ExportContext(model=experts, dtype=torch.bfloat16, keep_fused_experts=True)
+    ctx = ExportContext(model=experts, dtype=torch.bfloat16, sharded_by=DistributionPlan())
 
     with pytest.raises(NotImplementedError, match="stores its experts transposed"):
         ExportModuleRegistry.match(experts)(PREFIX, experts, ctx)

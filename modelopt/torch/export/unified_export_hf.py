@@ -1047,7 +1047,7 @@ def _process_quantized_modules(
             If True, modules with base_layer attribute are skipped.
         sharded_by: For the no-gather export, which packs the model while it is sharded, the plan
             it is distributed by. The handlers then keep fused MoE experts fused
-            (``ExportContext.keep_fused_experts``). ``None`` packs whole weights.
+            (``ExportContext.sharded_by``). ``None`` packs whole weights.
     """
     # No per-module dedup cache: tied duplicates are dropped by name in postprocess_state_dict.
     # The handlers pack whatever weight they are handed, and nothing here materializes a shard --
@@ -1065,10 +1065,10 @@ def _process_quantized_modules(
         dtype=dtype,
         is_modelopt_qlora=is_modelopt_qlora,
         model_type=hf_model_type(model),
-        keep_fused_experts=sharded_by is not None,
+        sharded_by=sharded_by,
     )
 
-    # The no-gather export sets keep_fused_experts on this context, which lets a sharded model past
+    # The no-gather export sets sharded_by on this context, which lets a sharded model past
     # the check above: each FSDP2 unit's modules are then packed in one weight window, held across
     # them.
     with _hf_export_handlers.held_fsdp2_weight_windows(ctx):
