@@ -903,8 +903,17 @@ def test_save_pretrained_refuses_before_calibrating(monkeypatch, tmp_path, unsup
     assert not saved.exists()
 
 
-@pytest.mark.parametrize(("skip_export", "do_sample"), [(False, True), (True, False)])
-def test_save_pretrained_before_export(monkeypatch, tmp_path, fake_mlflow, skip_export, do_sample):
+@pytest.mark.parametrize(
+    ("skip_export", "generation"),
+    [
+        (False, {"do_sample": True, "top_p": 0.8}),
+        (False, {"do_sample": False, "top_p": 0.8}),
+        (False, {"do_sample": False, "penalty_alpha": 0.6, "top_k": 4}),
+        (True, {"do_sample": False, "top_p": 0.8}),
+    ],
+    ids=["sampling", "greedy", "contrastive", "save-only"],
+)
+def test_save_pretrained_before_export(monkeypatch, tmp_path, fake_mlflow, skip_export, generation):
     """The calibrated model retains its unrounded weights even when export packs them in place."""
     monkeypatch.chdir(tmp_path)
     source = create_tiny_qwen3_dir(tmp_path, with_tokenizer=True)
@@ -919,8 +928,7 @@ def test_save_pretrained_before_export(monkeypatch, tmp_path, fake_mlflow, skip_
     args.local_checkpoint_path = str(source)
     model = hf_ptq.load_pretrained(str(source), dtype=torch.bfloat16)
     tokenizer = hf_ptq.get_tokenizer(str(source))
-    model.generation_config.do_sample = do_sample
-    model.generation_config.top_p = 0.8
+    model.generation_config.update(**generation)
     batch = {"input_ids": torch.tensor([[2, 3, 4, 5]])}
     monkeypatch.setattr(hf_ptq, "make_calib_dataloader", lambda *a, **kw: ([batch], None))
     with hf_ptq.mlflow_run(args):
@@ -930,9 +938,12 @@ def test_save_pretrained_before_export(monkeypatch, tmp_path, fake_mlflow, skip_
     saved_tokenizer = hf_ptq.get_tokenizer(str(saved))
     assert saved_tokenizer.get_vocab() == tokenizer.get_vocab()
     restored = AutoModelForCausalLM.from_pretrained(saved, dtype=torch.bfloat16)
-    assert restored.generation_config.do_sample is do_sample
-    if do_sample:
+    assert restored.generation_config.do_sample is generation["do_sample"]
+    if generation["do_sample"]:
         assert restored.generation_config.top_p == 0.8
+    if "penalty_alpha" in generation:
+        assert restored.generation_config.penalty_alpha == 0.6
+        assert restored.generation_config.top_k == 4
     state = restored.state_dict()
     assert any(key.endswith("._amax") for key in state)
     for name, weight in load_file(source / "model.safetensors").items():
@@ -966,6 +977,9 @@ def test_save_pretrained_before_export(monkeypatch, tmp_path, fake_mlflow, skip_
         assert json.loads((retry / "config.json").read_text()) == json.loads(
             (export / "config.json").read_text()
         )
+        saved_generation = json.loads((saved / "generation_config.json").read_text())
+        for path in (export, retry):
+            assert json.loads((path / "generation_config.json").read_text()) == saved_generation
         expected = load_file(export / "model.safetensors")
         actual = load_file(retry / "model.safetensors")
         assert expected.keys() == actual.keys()
