@@ -189,19 +189,15 @@ def scores_from_run_summary(obj):
     """Return ``{task: score}`` from a run summary (``{"tasks": {task: {"score": ...}}}``).
 
     A plain ``{task: score}`` mapping passes through unchanged, so either tool's output can
-    be given to the gate. Only tasks whose status is ``SUCCESS`` and whose score is numeric are
-    kept: an ``UNVERIFIED`` or failed task is not compared even if it carries a score. The
-    task-set check in ``evaluate_comparison`` then reports the missing task as a mismatch
-    instead of comparing a gap.
+    be given to the gate. Every task is kept; one whose status is not ``SUCCESS`` (``UNVERIFIED``,
+    failed) gets the score ``None`` even if it carries one, so ``evaluate_comparison`` reports it
+    as ANOMALOUS by name instead of comparing it or dropping it from both sides.
     """
     tasks = obj.get("tasks") if isinstance(obj, dict) else None
     if isinstance(tasks, dict) and tasks and all(isinstance(t, dict) for t in tasks.values()):
         return {
-            name: t["score"]
+            name: t.get("score") if t.get("status") == "SUCCESS" else None
             for name, t in tasks.items()
-            if t.get("status") == "SUCCESS"
-            and isinstance(t.get("score"), (int, float))
-            and not isinstance(t.get("score"), bool)
         }
     return obj
 
