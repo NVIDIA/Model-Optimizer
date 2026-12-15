@@ -30,12 +30,27 @@ with contextlib.suppress(ImportError):
     _hf_constants.HF_HUB_OFFLINE = True
 
 
-@pytest.fixture(scope="session")
-def _cpu_pools():
+def _pools_shut_down_at_teardown():
     pools = {}
     yield pools
     for pool in pools.values():
         pool.shutdown()
+
+
+@pytest.fixture(scope="session")
+def _cpu_pools():
+    yield from _pools_shut_down_at_teardown()
+
+
+@pytest.fixture(scope="module")
+def _cpu_pools_x4():
+    """The four-rank pool of one test module, shut down with it.
+
+    An idle rank keeps what its jobs imported and built, about 0.6 GB after one job. Four of them
+    kept to the end of the session, as the two ranks are, left the CI runner short of memory in
+    the tests that ran later.
+    """
+    yield from _pools_shut_down_at_teardown()
 
 
 def _cpu_pool(pools, world_size):
@@ -71,6 +86,9 @@ def cpu_dist_workers(_cpu_pools):
 
 
 @pytest.fixture
-def cpu_dist_workers_x4(_cpu_pools):
-    """Four such ranks, started on first use, for the tests that need two groups of replicas."""
-    return _cpu_pool(_cpu_pools, 4)
+def cpu_dist_workers_x4(_cpu_pools_x4):
+    """Four such ranks, for the tests that need two groups of replicas.
+
+    They start on the first use in a test module and stop when the module ends.
+    """
+    return _cpu_pool(_cpu_pools_x4, 4)
