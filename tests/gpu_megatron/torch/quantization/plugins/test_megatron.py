@@ -846,7 +846,7 @@ def test_te_grouped_process_quantizer_amax_preserves_per_expert_shape():
 def test_te_grouped_compiled_weight_quantizer_loop(
     distributed_setup_size_1, monkeypatch, compile_enabled
 ):
-    """The opt-in flag controls compilation and preserves per-expert backward."""
+    """The opt-in option controls compilation and preserves per-expert backward."""
     compile_kwargs = []
     compiled_calls = []
 
@@ -859,10 +859,6 @@ def test_te_grouped_compiled_weight_quantizer_loop(
 
         return compiled
 
-    if compile_enabled:
-        monkeypatch.setenv("MODELOPT_TEGROUPED_COMPILE_WEIGHT_LOOP", "1")
-    else:
-        monkeypatch.delenv("MODELOPT_TEGROUPED_COMPILE_WEIGHT_LOOP", raising=False)
     monkeypatch.setattr(torch, "compile", fake_compile)
     initialize_for_megatron(seed=SEED)
     model = _gpt_model_provider(
@@ -875,7 +871,8 @@ def test_te_grouped_compiled_weight_quantizer_loop(
     )
     forward = get_forward(model)
 
-    mtq.quantize(model, copy.deepcopy(mtq.INT8_DEFAULT_CFG), forward)
+    config = {**copy.deepcopy(mtq.INT8_DEFAULT_CFG), "compile_weight_quantizers": compile_enabled}
+    mtq.quantize(model, config, forward)
     grouped_modules = [
         module
         for module in model.modules()
@@ -891,7 +888,7 @@ def test_te_grouped_compiled_weight_quantizer_loop(
         kwargs == {"backend": "inductor", "fullgraph": False, "mode": "reduce-overhead"}
         for kwargs in compile_kwargs
     )
-    # Calibration mutates collector state and must stay eager even when the flag is enabled.
+    # Calibration mutates collector state and must stay eager even when the option is enabled.
     assert not compiled_calls
 
     loss = forward(model).sum()
@@ -909,7 +906,7 @@ def test_te_grouped_compiled_weight_quantizer_loop(
     destroy_model_parallel()
 
 
-def test_te_grouped_real_compile_weight_quantizer_loop(distributed_setup_size_1, monkeypatch):
+def test_te_grouped_real_compile_weight_quantizer_loop(distributed_setup_size_1):
     """Real (unpatched) torch.compile parity for the per-expert weight-quantizer loop.
 
     Complements test_te_grouped_compiled_weight_quantizer_loop, which fakes torch.compile to
@@ -937,11 +934,9 @@ def test_te_grouped_real_compile_weight_quantizer_loop(distributed_setup_size_1,
     # One cached input batch, shared across both models for an apples-to-apples compare.
     forward = get_forward(model_eager)
 
-    monkeypatch.delenv("MODELOPT_TEGROUPED_COMPILE_WEIGHT_LOOP", raising=False)
     mtq.quantize(model_eager, copy.deepcopy(mtq.INT8_DEFAULT_CFG), forward)
-
-    monkeypatch.setenv("MODELOPT_TEGROUPED_COMPILE_WEIGHT_LOOP", "1")
-    mtq.quantize(model_compiled, copy.deepcopy(mtq.INT8_DEFAULT_CFG), forward)
+    config = {**copy.deepcopy(mtq.INT8_DEFAULT_CFG), "compile_weight_quantizers": True}
+    mtq.quantize(model_compiled, config, forward)
 
     grouped_eager = [
         m

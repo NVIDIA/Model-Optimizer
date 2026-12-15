@@ -99,6 +99,7 @@ def convert_to_quantized_model(
         version=ModeloptStateManager(model).state_version,
         model_type=model_type,
         plan=plan,
+        compile_weight_quantizers=config.get("compile_weight_quantizers", False),
     )
     set_quantizer_by_cfg(model, config.get("quant_cfg", []))
     _set_router_weighting(model, _post_fc2)
@@ -293,12 +294,14 @@ def replace_quant_module(
     *,
     model_type: str | None = None,
     plan: DistributionPlan | None = None,
+    compile_weight_quantizers: bool = False,
 ):
     """Recursively replace the module with quantized module.
 
     The plugin callbacks get those of these facts about ``model`` they name a parameter for, each
     read off ``model`` when not given: ``model_type``, its HF model type, and ``plan``, the
-    distribution plan recorded on it.
+    distribution plan recorded on it. They get ``compile_weight_quantizers`` too, the
+    :class:`QuantizeConfig <modelopt.torch.quantization.config.QuantizeConfig>` option.
     """
     model_type = hf_model_type(model) if model_type is None else model_type
     plan = recorded_distribution_plan(model) if plan is None else plan
@@ -308,7 +311,11 @@ def replace_quant_module(
     )
 
     assert not is_quantized(model), "Model must not be quantized!"
-    facts = {"model_type": model_type, "plan": plan}
+    facts = {
+        "model_type": model_type,
+        "plan": plan,
+        "compile_weight_quantizers": compile_weight_quantizers,
+    }
     register_custom_model_plugins_on_the_fly(model, **facts)
 
     if type(model) in registry:

@@ -360,7 +360,7 @@ def _refuse_awq_on_a_sharded_fsdp2_model(
 def _refuse_a_malformed_variable() -> None:
     """Parse the ``MODELOPT_*`` variables quantizing reads, which raises on a malformed one.
 
-    Their readers (the weight check, module conversion, calibration) run once the model has begun
+    Their readers (the weight check, calibration) run once the model has begun
     to change, so the entry points call this before they change it. In a distributed run each rank
     parses its own environment, and every rank raises if one fails: a rank raising alone would
     leave the others waiting for it in calibration.
@@ -368,7 +368,6 @@ def _refuse_a_malformed_variable() -> None:
 
     def parse() -> None:
         env.skip_weight_quant_check()
-        env.tegrouped_compile_weight_loop()
         env.nvfp4_triton_sweep()
 
     # all_reduce refuses a distributed launch with no process group, where each rank quantizes on

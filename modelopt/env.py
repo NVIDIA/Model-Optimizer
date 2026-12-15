@@ -36,7 +36,6 @@ __all__ = [
     "fsdp_size",
     "nvfp4_triton_sweep",
     "skip_weight_quant_check",
-    "tegrouped_compile_weight_loop",
 ]
 
 _YES = ("1", "true", "yes", "on")
@@ -116,12 +115,3 @@ def skip_weight_quant_check() -> bool:
     The check raises when a config asks for weight quantization but enables no weight quantizer.
     """
     return _flag("MODELOPT_SKIP_WEIGHT_QUANT_CHECK", False)
-
-
-def tegrouped_compile_weight_loop() -> bool:
-    """``MODELOPT_TEGROUPED_COMPILE_WEIGHT_LOOP``: compile a weight-quantizer loop; off by default.
-
-    ``1`` runs the per-expert weight quantizers of a Transformer Engine grouped linear under
-    ``torch.compile``.
-    """
-    return _flag("MODELOPT_TEGROUPED_COMPILE_WEIGHT_LOOP", False)

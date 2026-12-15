@@ -1696,6 +1696,14 @@ class QuantizeConfig(ModeloptBaseConfig):
         ),
     )
 
+    compile_weight_quantizers: bool = ModeloptField(
+        default=False,
+        title="Compile the loop over per-expert weight quantizers.",
+        description="If True, run the loop over a module's per-expert weight quantizers under "
+        "torch.compile where the module supports it, today Transformer Engine's grouped linear; "
+        "the grouped GEMM stays eager.",
+    )
+
     @field_validator("effective_bits")
     @classmethod
     def _validate_effective_bits(cls, v: float | None) -> float | None:
