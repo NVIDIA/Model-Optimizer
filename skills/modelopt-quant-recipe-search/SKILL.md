@@ -55,11 +55,13 @@ If any of these are missing, ask for them. Do not silently default to FP8/W8A8
 or call a checkpoint "best" before evaluation.
 
 Default success rule: maximize the chosen performance objective while keeping
-each benchmark within 1 percentage point of the matching BF16/FP16 baseline and
-its mean reasoning length, paired per question, within +10% on every
-benchmark, long-context ones included (aim for +5%); keep a long-context
-benchmark in the set. Near-threshold or noisy regressions require reruns before
-making a decision.
+each benchmark within 1 percentage point of the matching BF16/FP16 baseline. A
+benchmark whose mean output length (`response_stats.avg_completion_tokens` in
+NEL's `eval_factory_metrics.json`) grows more than 10% over the baseline does
+not pass. Shorter output is fine, and missing length evidence is inconclusive,
+not a pass. If the user's benchmark set has no long-context task, recommend one
+rather than adding it. Near-threshold or noisy regressions require reruns
+before making a decision.
 
 ## Search Space
 
@@ -147,10 +149,11 @@ Do not collapse the search to one dimension such as numeric format only. Read
      families, try MSE/GPTQ, use AutoQuant sensitivity to choose overrides, or
      test first/last-layer BF16 exclusions when evidence points to boundary
      sensitivity.
-   - PTQ still fails and the user authorized QAD: hand the recipe and its
-     checkpoint to `modelopt-qad`, and evaluate its exported checkpoints like
-     any candidate. A QAD pass counts as a pass; after a clear miss, protect or
-     slice the added family, or drop it.
+   - PTQ still fails and the user authorized QAD: hand the recipe, its
+     checkpoint, the benchmark suite, and the accuracy-loss threshold to
+     `modelopt-qad`, which chooses its own knobs and returns a pass or a clear
+     miss. A QAD pass counts as a pass; after a clear miss, use the sensitive
+     module or other finding QAD reports to choose the next recipe.
    - Poor performance/cost: quantize the next high-cost active family or a
      slice (middle layers or some projections, possibly across families),
      adjust active-cost objective, or try a more aggressive format.
