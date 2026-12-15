@@ -52,6 +52,7 @@ for one, do **not** add it to a 0.2.6 `evaluation.tasks` list — instead:
 3. Run **`modelopttools:eval-config`** (Step 3b) to write the AWS-sandbox creds + harbor infra rows (`${NEL_NEXT_EVAL_IMAGE}`, `${HARBOR_*_ECR_REPOSITORY}`, `${HARBOR_ECS_REGION}`) into `.env`; always include the `output.export_config.mlflow` block.
 4. Dry-run → canary → full (`nel-next.sh eval run`), then **push to MLflow** — SLURM doesn't auto-export, so run `nel-next.sh mlflow-push -r <run_id> -c <cfg>` after (config-driven; see `references/nel-next.md`).
 5. Before reporting a full-run score, apply `references/run-validation.md`, including its benchmark-specific checks.
+6. Only if the user asks to use fewer GPU nodes: `references/gpu-efficient-agentic.md` (raises trial latency).
 
 Steps 1–9 below are currently validated with 0.2.6 — use them for everything else.
 
