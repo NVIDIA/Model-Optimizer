@@ -299,6 +299,9 @@ by the merged `ModelOpt PR #3812`_ and `Megatron-LM PR #10249`_. Install the
 The full step-500 test used ModelOpt ``23bf1640`` and Bridge ``4db20ccd``:
 all 34,223 tensors matched the accepted export in shape, dtype, and bytes.
 
+Install the pinned ModelOpt checkout with ``python -m pip install --no-deps -e .``
+and run the command below from that checkout on every node.
+
 .. code-block:: bash
 
    torchrun --nnodes 2 --nproc_per_node 4 \
