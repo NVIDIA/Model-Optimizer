@@ -21,6 +21,7 @@ change: the example lanes cover a fixed allowlist.
 
 import importlib.util
 import pickle
+import runpy
 import sys
 import types
 from pathlib import Path
@@ -30,6 +31,7 @@ import torch
 
 transformers = pytest.importorskip("transformers")
 
+from _test_utils.torch.speculative.dflash import get_dflash_config
 from _test_utils.torch.speculative.mtp import (
     TinyMTPAdapter,
     write_dsv4_mtp_checkpoint,
@@ -40,6 +42,7 @@ from _test_utils.torch.transformers_models import get_tiny_tokenizer
 import modelopt.torch.speculative as mtsp
 from modelopt.recipe import load_recipe
 from modelopt.recipe.config import ModelOptExternalDraftRecipe
+from modelopt.torch.opt import enable_huggingface_checkpointing
 from modelopt.torch.speculative.mtp import adapter as adapter_registry
 
 _EXAMPLE_DIR = Path(__file__).resolve().parents[3] / "examples" / "speculative_decoding"
@@ -292,6 +295,32 @@ def test_native_mtp_resume_requires_training_state(
         (checkpoint / name).touch()
     with pytest.raises(ValueError, match=missing):
         main_mod.setup_native_mtp(recipe, args, checkpoint=checkpoint)
+
+
+@pytest.mark.parametrize(
+    ("mode", "config"),
+    [("eagle", {"eagle_use_torch_compile": False}), ("dflash", get_dflash_config())],
+)
+def test_legacy_export_cli_accepts_linked_config(tmp_path, monkeypatch, mode, config):
+    enable_huggingface_checkpointing()
+    model = _tiny_causal_lm()
+    mtsp.convert(model, [(mode, config)])
+    checkpoint = tmp_path / "checkpoint"
+    model.save_pretrained(checkpoint)
+    config_path = checkpoint / "config.json"
+    config_path.symlink_to(config_path.rename(tmp_path / "legacy-config.json"))
+    output = tmp_path / "export"
+    script = _EXAMPLE_DIR / "scripts" / "export_hf_checkpoint.py"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [str(script), "--model_path", str(checkpoint), "--export_path", str(output)],
+    )
+
+    runpy.run_path(str(script), run_name="__main__")
+
+    assert (output / "model.safetensors").stat().st_size > 0
+    assert (output / "config.json").is_file()
 
 
 def test_resume_of_a_converted_checkpoint_does_not_reconvert(main_mod, stub_tokenizers, tmp_path):
