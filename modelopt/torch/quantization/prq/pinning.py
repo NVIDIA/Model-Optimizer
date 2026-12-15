@@ -36,7 +36,7 @@ from .packing import check_packable, encode_weight
 
 __all__ = ["pin_weight", "pinned_encoding"]
 
-_PREFIX = "_prq_pinned_"
+PINNED_PREFIX = "_prq_pinned_"
 _TENSORS = ("weight", "weight_scale", "weight_scale_2", "amax", "row_keys")
 
 
@@ -85,7 +85,7 @@ def pin_weight(weight: torch.Tensor, quantizer, packed: dict[str, torch.Tensor] 
         "row_keys": _weight_keys(weight),
     }
     for name, value in pin.items():
-        quantizer._set_buffer(_PREFIX + name, value)
+        quantizer._set_buffer(PINNED_PREFIX + name, value)
 
 
 def pinned_encoding(
@@ -98,7 +98,7 @@ def pinned_encoding(
     """
     pin: dict[str, torch.Tensor] = {}
     for name in _TENSORS:
-        value = getattr(quantizer, _PREFIX + name, None)
+        value = getattr(quantizer, PINNED_PREFIX + name, None)
         if value is None:
             return None
         pin[name] = value
@@ -114,11 +114,11 @@ def pinned_encoding(
         or pin["weight_scale"].numel() != rows * blocks
     ):
         return None
-    if not torch.equal(keys, _weight_keys(weight).reshape(keys.shape)):
-        return None
     if global_amax is None:
         global_amax = _anchor(quantizer, weight)
     if float(global_amax) != _bits_float(pin["amax"]):
+        return None
+    if not torch.equal(keys, _weight_keys(weight).reshape(keys.shape)):
         return None
     return {
         "weight": pin["weight"].reshape(*weight.shape[:-1], -1),
@@ -144,9 +144,6 @@ class _PRQMaxEncoder(MaxEncoder):
             return
         try:
             check_packable(quantizer.num_bits, weight.shape[-1], quantizer.block_sizes[-1])
-        except ValueError:
-            return
-        try:
             pin_weight(weight, quantizer)
         except ValueError:  # e.g. a non-finite weight, which its fake quantizer still searches
             return
