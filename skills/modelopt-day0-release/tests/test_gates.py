@@ -858,13 +858,12 @@ def test_run_summary_scores_feed_the_compare_gate(tmp_path, capsys):
             "tasks": {
                 "gpqa": {"status": gpqa_status, "score": gpqa_score, "errors": []},
                 "ifbench": {"status": "SUCCESS", "score": 75.0, "errors": []},
-                "scicode": {"status": "FAILED", "score": None, "errors": ["x"]},
             }
         }
 
     assert scores_from_run_summary(summary(50.0)) == {"gpqa": 50.0, "ifbench": 75.0}
     # an UNVERIFIED task keeps its score in the file but is not compared
-    assert scores_from_run_summary(summary(50.0, "UNVERIFIED")) == {"ifbench": 75.0}
+    assert scores_from_run_summary(summary(50.0, "UNVERIFIED")) == {"gpqa": None, "ifbench": 75.0}
     # a plain {task: score} mapping passes through unchanged
     assert scores_from_run_summary({"gpqa": 1.0}) == {"gpqa": 1.0}
     b, c, u = tmp_path / "b.json", tmp_path / "c.json", tmp_path / "u.json"
@@ -872,11 +871,12 @@ def test_run_summary_scores_feed_the_compare_gate(tmp_path, capsys):
     c.write_text(json.dumps(summary(90.4)))
     u.write_text(json.dumps(summary(90.4, "UNVERIFIED")))
     assert compare_main(["--baseline", str(b), "--candidate", str(c)]) == 0
-    # the unverified candidate is not silently compared: the task sets no longer match
-    assert compare_main(["--baseline", str(b), "--candidate", str(u)]) == 1
-    assert json.loads(capsys.readouterr().out.split("\n}\n")[-2] + "\n}")["failure_class"] == (
-        "SAMPLE_ACCOUNTING_FAILED"
-    )
+    capsys.readouterr()
+    # an unverified task is not compared, and not dropped when both sides lack it
+    for base in (b, u):
+        assert compare_main(["--baseline", str(base), "--candidate", str(u)]) == 1
+        r = json.loads(capsys.readouterr().out)
+        assert r["decision"] == "ANOMALOUS" and r["per_task"]["gpqa"]["candidate"] is None
 
 
 def test_mlflow_nel_nemo_skills_run_uses_largest_repeat_count():
