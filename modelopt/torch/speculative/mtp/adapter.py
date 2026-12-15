@@ -24,8 +24,6 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
-from modelopt.torch.utils.plugins.hf_checkpoint_utils import resolve_checkpoint_file
-
 from ..config import MTPConfig
 
 if TYPE_CHECKING:
@@ -184,6 +182,9 @@ def load_native_mtp_for_export(
 
     The module's exporter streams weights from the checkpoint and requantizes them on ``device``.
     """
+    # The checkpoint helper depends on the optional Hugging Face packages.
+    from modelopt.torch.utils.plugins.hf_checkpoint_utils import resolve_checkpoint_file
+
     checkpoint = Path(training_checkpoint).absolute()
     try:
         training_config_path = resolve_checkpoint_file(checkpoint, "config.json")
