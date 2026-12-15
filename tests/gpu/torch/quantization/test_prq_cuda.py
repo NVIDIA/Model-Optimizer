@@ -13,9 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
+import io
+
 import pytest
 import torch
+import torch.nn as nn
 
+import modelopt.torch.opt as mto
+import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization import prq
 from modelopt.torch.quantization.prq import PRQ_FORMATS, prq_encode, prq_fake_quant
 from modelopt.torch.quantization.prq.reference import prq_encode_reference, prq_fake_quant_reference
 
@@ -83,3 +90,53 @@ def test_prq_cuda_tiny_global_amax_gives_finite_scales():
     out = prq_fake_quant(x, "prq3", block_size=16)
     assert out.isfinite().all()
     assert torch.equal(out, prq_fake_quant_reference(x, "prq3", block_size=16))
+
+
+def _unpinned(model):
+    for module in model.modules():
+        for name in [n for n, _ in module.named_buffers(recurse=False) if "_prq_pinned_" in n]:
+            delattr(module, name)
+    return model
+
+
+@pytest.mark.parametrize("fmt", ["prq1", "prq3"])
+def test_max_calibration_pins_codes_that_forwards_and_export_reuse(fmt):
+    def net():
+        return nn.Sequential(nn.Linear(256, 512), nn.GELU(), nn.Linear(512, 256)).cuda().bfloat16()
+
+    torch.manual_seed(0)
+    weight_cfg = {"num_bits": fmt, "backend": "prq", "block_sizes": {-1: 128, "type": "dynamic"}}
+    config = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*weight_quantizer", "cfg": weight_cfg},
+        ],
+        "algorithm": "max",
+    }
+    x = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
+    model = mtq.quantize(net(), config, lambda m: m(x))
+    searched = _unpinned(copy.deepcopy(model))
+    linear, quantizer = model[0], model[0].weight_quantizer
+
+    pinned_out = model(x)
+    assert torch.equal(pinned_out, searched(x))
+    packed = prq.pack_weight(linear.weight, quantizer)
+    fresh = prq.encode_weight(linear.weight, fmt, 128, global_amax=float(quantizer.amax))
+    assert prq.pinned_encoding(quantizer, linear.weight, float(quantizer.amax)) is not None
+    for name, tensor in fresh.items():
+        assert torch.equal(
+            packed[name].reshape(-1).view(torch.uint8), tensor.reshape(-1).view(torch.uint8)
+        )
+    assert prq.pinned_encoding(quantizer, linear.weight, 2 * float(quantizer.amax)) is None
+
+    model.float().bfloat16()
+    buffer = io.BytesIO()
+    mto.save(model, buffer)
+    buffer.seek(0)
+    assert torch.equal(mto.restore(net(), buffer)(x), pinned_out)
+
+    with torch.no_grad():
+        linear.weight.mul_(1.01)
+        searched[0].weight.mul_(1.01)
+    assert prq.pinned_encoding(quantizer, linear.weight) is None
+    assert torch.equal(model(x), searched(x))

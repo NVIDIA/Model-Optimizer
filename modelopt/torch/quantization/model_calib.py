@@ -86,6 +86,7 @@ from .utils.calib_utils import (
     _GPTQ_HELPER_REGISTRY,
     _IMATRIX_ENCODER_REGISTRY,
     _LOCAL_HESSIAN_ENCODER_REGISTRY,
+    _MAX_ENCODER_REGISTRY,
     GPTQHelper,
     bfloat16_hessian_gemm,
     forward_and_gemm_input,
@@ -102,6 +103,7 @@ __all__ = [
     "local_hessian_calibrate",
     "lsq",
     "max_calibrate",
+    "max_calibrate_and_encode",
     "mse_calibrate",
     "nvfp4_act_headroom_calibrate",
     "smoothquant",
@@ -744,6 +746,25 @@ def max_calibrate(
 
     # _amax is now cross-rank consistent across ranks.
     _finalize_with_shared_state(model, weight_patterns)
+
+
+@torch.no_grad()
+def max_calibrate_and_encode(model: nn.Module, forward_loop: ForwardLoop | None = None, **kwargs):
+    """The ``max`` algorithm: :func:`max_calibrate`, then encode the weights a max encoder accepts.
+
+    Formats whose fake quantizer searches codes on every forward register a
+    :class:`~modelopt.torch.quantization.utils.calib_utils.MaxEncoder`, which keeps each weight's
+    codes on its quantizer for later forwards and export. Algorithms that run ``max_calibrate`` as
+    their first step choose their own codes, so they do not encode here.
+    """
+    max_calibrate(model, forward_loop, **kwargs)
+    names = module_name_maps(model)
+    target_modules, encoders = _encoder_target_modules(names, _MAX_ENCODER_REGISTRY)
+    if encoders:
+        encoded = _encode_weights(
+            model, names, target_modules, encoders, lambda w, q: encoders[id(q)].encode(w, q)
+        )
+        print_rank_0(f"max: encoded {encoded} weights")
 
 
 def _is_nvfp4_dynamic_activation_quantizer(module: nn.Module) -> bool:
