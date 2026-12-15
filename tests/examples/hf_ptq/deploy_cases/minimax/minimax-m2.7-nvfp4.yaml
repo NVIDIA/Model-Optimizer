@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Source: https://huggingface.co/nvidia/MiniMax-M2.7-NVFP4
+test_minimax:
+  - model_id: nvidia/MiniMax-M2.7-NVFP4
+    tensor_parallel_size: 8
+    mini_sm: 100
+    backends:
+      vllm:
+        template: modelopt_fp4
+      sglang:
+        template: modelopt_fp4
+        engine_kwargs:
+          moe_runner_backend: flashinfer_cutlass
+          attention_backend: flashinfer
+      trtllm:
+        template: pytorch

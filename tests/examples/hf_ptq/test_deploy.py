@@ -385,3 +385,7 @@ def test_mistral(command):
 def test_nemotron_dory(command):
     _skip_if_engine_older(command, {"vllm": "0.33.0"})
     command.run()
+
+
+def test_deepseek_v41_flash(command):
+    command.run()

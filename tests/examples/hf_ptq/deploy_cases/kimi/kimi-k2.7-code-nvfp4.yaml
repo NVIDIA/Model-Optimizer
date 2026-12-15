@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Source: https://huggingface.co/nvidia/Kimi-K2.7-Code-NVFP4
+test_kimi:
+  - model_id: nvidia/Kimi-K2.7-Code-NVFP4
+    tensor_parallel_size: 4
+    mini_sm: 100
+    backends:
+      vllm:
+        template: modelopt_fp4
+      sglang:
+        template: modelopt_fp4
+      trtllm:
+        template: pytorch

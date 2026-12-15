@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Source: https://huggingface.co/nvidia/DeepSeek-V4-Flash-0731-NVFP4
+# Mixed FP8 + NVFP4 routed-expert checkpoint; omit quantization so engines auto-detect from config.json.
+test_deepseek:
+  - model_id: nvidia/DeepSeek-V4-Flash-0731-NVFP4
+    tensor_parallel_size: 8
+    mini_sm: 100
+    backends:
+      vllm:
+        engine_kwargs:
+          trust_remote_code: true
+          max_model_len: 4096
+          kv_cache_dtype: fp8
+          enable_expert_parallel: true
+          block_size: 256
+          tokenizer_mode: deepseek_v4
+          attention_config:
+            use_fp4_indexer_cache: true
+        sampling_kwargs:
+          temperature: 0.8
+          top_p: 0.9
+      sglang:
+        engine_kwargs:
+          trust_remote_code: true
+          context_length: 4096
+          kv_cache_dtype: fp8_e4m3
+          moe_runner_backend: flashinfer_trtllm_routed
+          chunked_prefill_size: 4096
+          swa_full_tokens_ratio: 0.1
+      trtllm:
+        template: pytorch
