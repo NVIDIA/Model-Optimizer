@@ -22,6 +22,7 @@ import torch.nn as nn
 from _test_utils.torch.export.utils import ToyModel, partial_fp8_config, partial_w4a8_config
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.export.convert_hf_config import convert_hf_quant_config_format
 from modelopt.torch.export.quant_utils import postprocess_state_dict
 from modelopt.torch.export.unified_export_hf import (
     _export_quantized_weight,
@@ -196,6 +197,47 @@ def test_prq_export_shares_weight_scale_2_across_fused_weights():
                 in_features=32,
             )
             assert torch.equal(decoded.bfloat16(), expected), p
+
+
+@pytest.mark.parametrize("output_quantized", [False, True])
+def test_prq_export_carries_nvfp4_input_scales(output_quantized):
+    """NVFP4 inputs export a per-tensor input_scale and descriptor; other activations refuse."""
+    pytest.importorskip("transformers")
+    from _test_utils.torch.transformers_models import get_tiny_llama
+
+    model = get_tiny_llama(num_hidden_layers=1)
+    nvfp4 = {
+        "num_bits": (2, 1),
+        "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
+    }
+    prq = {"num_bits": "prq3", "block_sizes": {-1: 16, "type": "dynamic"}, "backend": "prq"}
+    quant_cfg = [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "*layers*weight_quantizer", "cfg": prq},
+        {"quantizer_name": "*layers*input_quantizer", "cfg": nvfp4},
+    ]
+    if output_quantized:
+        quant_cfg.append({"quantizer_name": "*layers*output_quantizer", "cfg": nvfp4})
+    mtq.quantize(
+        model,
+        {"quant_cfg": quant_cfg, "algorithm": "max"},
+        lambda m: m(torch.randint(0, 32, (2, 8))),
+    )
+
+    if output_quantized:
+        with pytest.raises(NotImplementedError, match="NVFP4 inputs"):
+            _export_transformers_checkpoint(model)
+        return
+    state_dict, quant_config = _export_transformers_checkpoint(model)
+
+    prefix = "model.layers.0.self_attn"
+    scales = {float(state_dict[f"{prefix}.{p}_proj.input_scale"]) for p in "qkv"}
+    amax = float(model.model.layers[0].self_attn.q_proj.input_quantizer.amax)
+    assert len(scales) == 1
+    assert scales.pop() == pytest.approx(amax / (6 * 448))
+    assert quant_config["quantization"]["input_quant_algo"] == "NVFP4"
+    hf_config = convert_hf_quant_config_format(quant_config)
+    assert hf_config["input_activations"]["group_size"] == 16
 
 
 def _without_search(monkeypatch, num_bits):

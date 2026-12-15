@@ -715,14 +715,18 @@ def _export_quantized_weight(
 
     if quantization_format in PRQ_FORMATS:
         # Encode the module's own weight on its fusion group's amax.
+        input_quantizer = getattr(sub_module, quantizer_attrs.input_quantizer, None)
         packed = prq.pack_weight(
-            weight,
-            getattr(sub_module, quantizer_attrs.weight_quantizer),
-            getattr(sub_module, quantizer_attrs.input_quantizer, None),
+            weight, getattr(sub_module, quantizer_attrs.weight_quantizer), input_quantizer
         )
         setattr(sub_module, weight_name, nn.Parameter(packed["weight"], requires_grad=False))
         sub_module.register_buffer(quantizer_attrs.weight_scale, packed["weight_scale"])
         sub_module.register_buffer(quantizer_attrs.weight_scale_2, packed["weight_scale_2"])
+        if input_quantizer is not None and input_quantizer.is_enabled:
+            sub_module.register_buffer(
+                quantizer_attrs.input_scale,
+                NVFP4QTensor.get_activation_scaling_factor(input_quantizer).squeeze(),
+            )
         maybe_clear_cuda_cache()
         return
 

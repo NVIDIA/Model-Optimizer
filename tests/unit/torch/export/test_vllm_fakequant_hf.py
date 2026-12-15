@@ -169,7 +169,7 @@ _PRQ = {"num_bits": "prq3", "backend": "prq"}
             "max",
             [{"quantizer_name": "*input_quantizer", "cfg": [{"num_bits": 8, "axis": None}] * 2}],
             NotImplementedError,
-            "weight-only",
+            "NVFP4 inputs",
         ),
         (
             16,
@@ -177,7 +177,7 @@ _PRQ = {"num_bits": "prq3", "backend": "prq"}
             "max",
             [*_WEIGHT_ONLY, {"quantizer_name": "*output_quantizer", "cfg": {"num_bits": 8}}],
             NotImplementedError,
-            "weight-only",
+            "NVFP4 inputs",
         ),
         (
             16,
@@ -185,7 +185,7 @@ _PRQ = {"num_bits": "prq3", "backend": "prq"}
             "max",
             [*_WEIGHT_ONLY, {"quantizer_name": "*output_quantizer", "cfg": [{"num_bits": 8}] * 2}],
             NotImplementedError,
-            "weight-only",
+            "NVFP4 inputs",
         ),
         (
             16,

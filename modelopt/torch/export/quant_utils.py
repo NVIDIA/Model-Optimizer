@@ -874,7 +874,7 @@ def process_layer_quant_config(
     exclude_modules = []
 
     for k, v in layer_config_dict.items():
-        if "awq_block_size" in k or k.endswith(".pre_quant_scale"):
+        if "awq_block_size" in k or k.endswith((".pre_quant_scale", ".input_quant_algo")):
             continue
 
         # Get layer name for constructing quantized_layers dictionary under per_layer_config
@@ -959,6 +959,8 @@ def process_layer_quant_config(
                 "quant_algo": v.upper(),
                 "group_size": block_size_value,
             }
+            if prefix + ".input_quant_algo" in layer_config_dict:
+                layer_config["input_quant_algo"] = layer_config_dict[prefix + ".input_quant_algo"]
         elif v in GGML_FORMATS:
             ggml_format = GGML_FORMAT_REGISTRY[v]
             block_size, payload_bytes = ggml_format.block_size, ggml_format.block_bytes
@@ -2154,6 +2156,13 @@ def get_quant_config(
             # Construct per layer config dictionary
             layer_config_dict[name + ".quantization"] = quantization_format
             layer_config_dict[name + ".awq_block_size"] = block_size
+            # check_weight_packable admits only NVFP4 inputs on PRQ layers.
+            if quantization_format in PRQ_FORMATS and any(
+                attr.endswith("input_quantizer") and q.is_enabled
+                for attr, q in module.named_children()
+                if isinstance(q, TensorQuantizer)
+            ):
+                layer_config_dict[name + ".input_quant_algo"] = "NVFP4"
             if quantization_format in (
                 QUANTIZATION_INT4_AWQ,
                 QUANTIZATION_W4A8_AWQ,

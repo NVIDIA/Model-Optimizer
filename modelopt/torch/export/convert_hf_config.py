@@ -64,12 +64,15 @@ def exclude_mtp_from_hf_config(config) -> None:
                 setattr(target, field, 0)
 
 
-def _quant_algo_to_group_config(quant_algo: str, group_size: int | None = None) -> dict[str, Any]:
+def _quant_algo_to_group_config(
+    quant_algo: str, group_size: int | None = None, input_quant_algo: str | None = None
+) -> dict[str, Any]:
     """Map a per-layer quant_algo string to compressed-tensors config group details.
 
     Args:
         quant_algo: The quantization algorithm name (e.g. "FP8", "NVFP4").
         group_size: Optional group size for block-wise quantization algorithms.
+        input_quant_algo: The activation format of a weight-format algorithm (PRQ), if any.
 
     Returns:
         Dictionary with ``input_activations`` and ``weights`` entries suitable for
@@ -228,7 +231,12 @@ def _quant_algo_to_group_config(quant_algo: str, group_size: int | None = None) 
             "block_payload_bytes": payload_bytes,
         }
     elif quant_algo.lower() in PRQ_FORMATS:
-        return {"quant_algo": quant_algo, "group_size": group_size}
+        config = {"quant_algo": quant_algo, "group_size": group_size}
+        if input_quant_algo is not None:
+            config["input_activations"] = _quant_algo_to_group_config(input_quant_algo)[
+                "input_activations"
+            ]
+        return config
     else:
         warnings.warn(
             f"Unsupported quantization algorithm '{quant_algo}' in "
@@ -339,7 +347,9 @@ def convert_hf_quant_config_format(
         # keep the format marker outside a ``weights`` scheme, as GGML does.
         new_config.update(
             _quant_algo_to_group_config(
-                quant_algo_value, original_quantization_details.get("group_size")
+                quant_algo_value,
+                original_quantization_details.get("group_size"),
+                original_quantization_details.get("input_quant_algo"),
             )
         )
     elif quant_algo_value == "NVFP4_SVD":
@@ -397,7 +407,9 @@ def convert_hf_quant_config_format(
             algo = layer_cfg.get("quant_algo", "")
             layer_group_size = layer_cfg.get("group_size")
 
-            group_config = _quant_algo_to_group_config(algo, layer_group_size)
+            group_config = _quant_algo_to_group_config(
+                algo, layer_group_size, layer_cfg.get("input_quant_algo")
+            )
             group_config["targets"] = sorted(layer_names)
             config_groups[f"group_{idx}"] = group_config
 
