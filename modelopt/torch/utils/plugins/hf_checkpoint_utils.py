@@ -1060,13 +1060,18 @@ def ensure_local_checkpoint(
     return hub_model_id, local_checkpoint_path
 
 
-def copy_non_model_files(source: str | os.PathLike, export_dir: str | os.PathLike) -> list[str]:
+def copy_non_model_files(
+    source: str | os.PathLike,
+    export_dir: str | os.PathLike,
+    *,
+    include_files: set[str] | None = None,
+) -> list[str]:
     """Copy the source checkpoint's non-model files into an export, verbatim.
 
     See "Model files vs non-model files" at the top of this module: the export writes the model
     files (weights and the metadata describing them); this carries over everything else --
     tokenizer and processor files, remote code, chat templates, README, subdirectory assets. It
-    copies every file under ``source`` except:
+    copies every selected file under ``source`` except:
 
     * model files: weight files in any format (``_WEIGHT_FILE_PATTERNS``) and top-level export
       metadata (``_EXPORT_OWNED_FILES``);
@@ -1082,6 +1087,8 @@ def copy_non_model_files(source: str | os.PathLike, export_dir: str | os.PathLik
         source: Local checkpoint directory. Download a Hub model first with
             :func:`ensure_local_checkpoint`.
         export_dir: Export directory; created if missing.
+        include_files: Restrict copying to these exact ``/``-separated paths relative to
+            ``source``. By default all non-model files are selected.
 
     Returns:
         The copied paths, relative to the checkpoint root and ``/``-separated on every platform.
@@ -1097,6 +1104,8 @@ def copy_non_model_files(source: str | os.PathLike, export_dir: str | os.PathLik
     copied = []
     for src in sorted(source_dir.rglob("*")):
         rel = src.relative_to(source_dir)
+        if include_files is not None and rel.as_posix() not in include_files:
+            continue
         if (
             src.is_dir()
             or (source_root / rel).is_relative_to(export_root)
