@@ -81,6 +81,7 @@ from ..nn import (
     TensorQuantizer,
 )
 from ..nn.modules.quant_linear import RealQuantLinear
+from ..prq.pinning import PINNED_PREFIX as PRQ_PINNED_PREFIX
 from ..qtensor import QTensorWrapper
 from ..utils import sync_moe_expert_amax
 from ..utils.layerwise_calib import LayerActivationCollector
@@ -905,7 +906,7 @@ class _MegatronParallelLinear(_ParallelLinear):
 
         quantizer_state_dict = {}
         for k, v in self.state_dict(prefix="", keep_vars=True).items():
-            if _PRQ_PIN_PREFIX in k:
+            if PRQ_PINNED_PREFIX in k:
                 continue  # Not saved: the restored model searches its PRQ codes again.
             if "_quantizer" in k and "_amax" in k:
                 self._process_quantizer_amax(k, v, quantizer_state_dict)
@@ -941,7 +942,7 @@ class _MegatronParallelLinear(_ParallelLinear):
         # The restore recreated the PRQ pins that sharded_state_dict leaves out; drop them.
         for name, quantizer in self.named_modules():
             if isinstance(quantizer, TensorQuantizer):
-                for pin in [b for b in quantizer._buffers if b.startswith(_PRQ_PIN_PREFIX)]:
+                for pin in [b for b in quantizer._buffers if b.startswith(PRQ_PINNED_PREFIX)]:
                     if f"{prefix}{name}.{pin}" not in state_dict:
                         delattr(quantizer, pin)
         for k in list(state_dict.keys()):
@@ -1045,9 +1046,6 @@ class _MegatronRowParallelLinear(_MegatronParallelLinear):
                 shard_axis_dict[k] = 0
         return shard_axis_dict
 
-
-# Codes max calibration pins to PRQ weight quantizers (see prq.pinning); not checkpointed.
-_PRQ_PIN_PREFIX = "_prq_pinned_"
 
 # A gated linear_fc1's own per-row weight quantizer state, by checkpoint key.
 _PER_ROW_STATE = re.compile(r".*linear_fc1\.weight_quantizer\.(\d+\.)*_(amax|scale)$")
@@ -1835,7 +1833,7 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
         # Collect the quantizer buffers exactly like _MegatronParallelLinear.sharded_state_dict.
         quantizer_state_dict = {}
         for k, v in self.state_dict(prefix="", keep_vars=True).items():
-            if _PRQ_PIN_PREFIX in k:
+            if PRQ_PINNED_PREFIX in k:
                 continue  # Not saved: the restored model searches its PRQ codes again.
             if "_quantizer" in k and "_amax" in k:
                 self._process_quantizer_amax(k, v, quantizer_state_dict)
