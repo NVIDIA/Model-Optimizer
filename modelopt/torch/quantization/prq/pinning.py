@@ -95,9 +95,12 @@ def pinned_encoding(
     ``None`` unless ``weight`` is the weight the pin was encoded from and ``global_amax``, by
     default the fake quantizer's anchor, is the amax it is anchored at.
     """
-    pin = {name: getattr(quantizer, _PREFIX + name, None) for name in _TENSORS}
-    if any(value is None for value in pin.values()):
-        return None
+    pin: dict[str, torch.Tensor] = {}
+    for name in _TENSORS:
+        value = getattr(quantizer, _PREFIX + name, None)
+        if value is None:
+            return None
+        pin[name] = value
     keys = pin["row_keys"]
     rows = weight.shape[:-1].numel()
     if keys.numel() != rows or keys.device != weight.device:
