@@ -14,10 +14,11 @@ Then find the experiment and its logs as in `review-logs.md` Step 0.
 
 ## Step 1 — Fetch logs for the failed task
 
-Read the task logs as in `review-logs.md` Step 1.
-
-Find the first task with a non-zero exit code or an error message. Later tasks
-usually fail only because an upstream artifact is missing, so fix the first one.
+Find the first failed task from final states and outputs, as in `validate.md` Step 1, not
+from error lines: a task that succeeded can still log errors from a requeued attempt or
+one it handled, such as `query.py`'s context-length 400. Report those as warnings. Later
+tasks usually fail only because an upstream artifact is missing, so fix the first one,
+reading its logs as in `review-logs.md` Step 1.
 
 ## Step 2 — Diagnose
 

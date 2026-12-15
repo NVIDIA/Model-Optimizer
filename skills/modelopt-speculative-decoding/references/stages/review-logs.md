@@ -6,9 +6,9 @@ go to `triage.md` instead.
 
 ## Step 0 — Find the experiment
 
-Use the experiment ID from the launch output. Without it, list recent experiments under
-`<home>`: `NEMORUN_HOME`, or else the directory `launch.py` ran from (usually
-`tools/launcher`), which may not be the current one.
+Use the experiment ID from the launch output. Without it, list recent experiments on the
+machine that ran `launch.py`, under `<home>`: `NEMORUN_HOME`, else the directory it ran
+from (usually `tools/launcher`).
 
 ```bash
 ls -td <home>/experiments/cicd/cicd_* | head -10
@@ -17,26 +17,25 @@ ls -td <home>/experiments/cicd/cicd_* | head -10
 If there are none, ask the user for the ID. Each task logs to `<exp_dir>/<task>/`, and some
 tasks write their own logs (such as `vllm_serve*.log`) to `/scratchspace`:
 
-- **Slurm:** `<exp_dir>` is `<job_dir>/cicd/<exp_id>` on the cluster, where `<job_dir>` is
-  the launch's `job_dir=`, else `SLURM_JOB_DIR`, else `~/experiments`. It is also
-  `/scratchspace`. Each array task writes `sbatch_*.out` and `log-*.out`, and each requeue
-  another `log-*.out`. The experiment's local copy holds no logs.
+- **Slurm:** `<exp_dir>` is `<job_dir>/cicd/<exp_id>` on the launch's `SLURM_HOST`
+  (`localhost` is the launching machine), and is also `/scratchspace`. `<job_dir>` is the
+  launch's `job_dir=`, else `SLURM_JOB_DIR`, else `~/experiments` as expanded on the
+  launching machine. If the host or path is unknown, ask the user. Each array task writes
+  `sbatch_*.out` and `log-*.out`, and each requeue another `log-*.out`. The experiment's
+  copy under `<home>` holds no logs.
 - **Local Docker:** `<exp_dir>` is `<home>/experiments/cicd/<exp_id>`, with `log_*.out`.
   `/scratchspace` is `local_experiments/cicd/<exp_id>` in the directory `launch.py` ran from.
 
 ## Step 1 — Read all task logs
 
-Read the tail of every log in one call, on the host that holds them (for Slurm, through
-`remote_run` from `common/remote-execution.md`); errors surface at the end. For local
-Docker, also pass `find` the `/scratchspace` directory:
+Tail each log and scan the whole file for Step 2's patterns, in one call on the logs'
+host: directly if you are on it, else through `remote_run` (`common/remote-execution.md`).
+For local Docker, add the `/scratchspace` directory to `find`:
 
 ```bash
 find <exp_dir> -maxdepth 2 -type f \( -name 'sbatch_*.out' -o -name 'log[-_]*.out' -o -name '*.log' \) |
   sort | while read -r f; do echo "=== $f ==="; tail -200 "$f"; echo; done
 ```
-
-A tail misses errors a task survived, such as failed requests or restarted workers, so
-also search each whole log for Step 2's patterns.
 
 ## Step 2 — Analyze
 
