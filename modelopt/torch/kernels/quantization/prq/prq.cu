@@ -244,12 +244,13 @@ __global__ void prq_exhaustive_kernel(T *dst, const T *src, const int64_t num_ve
     __syncthreads();
   }
 
-  // The chosen codewords, unscaled; the refit scale is applied on output.
+  // The chosen codewords, unscaled (zero if every error was inf/NaN); the refit scale is applied
+  // on output.
   float xb_pos[EPT], xb_neg[EPT], y[EPT];
 #pragma unroll
   for (int j = 0; j < EPT; j++) {
-    xb_pos[j] = values[ib_pos * VS + lane + TPV * j];
-    xb_neg[j] = -values[ib_neg * VS + lane + TPV * j];
+    xb_pos[j] = mm_pos < FLT_MAX ? values[ib_pos * VS + lane + TPV * j] : 0.0f;
+    xb_neg[j] = mm_neg < FLT_MAX ? -values[ib_neg * VS + lane + TPV * j] : 0.0f;
   }
   bool use_neg = false;
   if constexpr (SIGN) {
@@ -314,7 +315,8 @@ Launch check_and_plan(const at::Tensor &x, int64_t block_size, const at::Tensor 
               "global_amax must be a one-element float32 tensor on x's device");
   // The caller passes the codebook's max |value| so that no launch waits on a device reduction.
   TORCH_CHECK(dmax > 0.0, "dmax, the codebook's largest magnitude, must be positive");
-  return {(x.numel() / vs * threads_per_vector(vs) + kCta - 1) / kCta, vs, static_cast<float>(dmax)};
+  return {(x.numel() / vs * threads_per_vector(vs) + kCta - 1) / kCta, vs,
+          static_cast<float>(dmax)};
 }
 
 template <typename Fn> void dispatch_vs(int vs, Fn &&fn) {
@@ -405,8 +407,9 @@ at::Tensor prq_fake_quant_exhaustive(at::Tensor x, int64_t block_size, at::Tenso
                                               decltype(encode)::value>;
           kernel<<<plan.grid, kCta, smem_bytes, stream>>>(
               reinterpret_cast<T *>(y.data_ptr()), reinterpret_cast<const T *>(x.data_ptr()),
-              x.numel() / plan.vector_size, static_cast<int>(block_size), entries, values.data_ptr<float>(),
-              global_amax.data_ptr<float>(), plan.dmax, tile_size, enc.rows, enc.scales);
+              x.numel() / plan.vector_size, static_cast<int>(block_size), entries,
+              values.data_ptr<float>(), global_amax.data_ptr<float>(), plan.dmax, tile_size,
+              enc.rows, enc.scales);
         });
       });
     });
