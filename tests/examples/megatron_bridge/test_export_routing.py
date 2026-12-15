@@ -238,13 +238,15 @@ def _load_checkpoint(iterations, language_model_only, **arg_overrides):
         megatron_path=root, local_checkpoint_path="hf", vllm_fakequant_export=False, **arg_overrides
     )
     with (
+        patch.object(export, "resolve_megatron_moe_layout", lambda path: (resolve(path), None)),
         patch.object(export, "resolve_modelopt_megatron_checkpoint", resolve_checkpoint),
         # The real load resolves the path it gets, as here.
         patch.object(
             export, "load_modelopt_megatron_checkpoint", lambda m, p: loaded.append(resolve(p))
         ),
     ):
-        export.load_quantized_checkpoint(bridge, [_Vlm()], args)
+        path, _ = export.resolve_megatron_moe_layout(args.megatron_path)
+        export.load_quantized_checkpoint(bridge, [_Vlm()], args, path)
     return loaded, bool(preloaded)
 
 
@@ -293,7 +295,7 @@ def test_checkpoint_load_restores_selected_checkpoint_once():
         ),
         patch.object(export, "load_modelopt_megatron_checkpoint", side_effect=load),
     ):
-        export.load_quantized_checkpoint(_Bridge(), model, args)
+        export.load_quantized_checkpoint(_Bridge(), model, args, args.megatron_path)
 
     assert loads == [("trained/resolved", {})]
 
@@ -388,9 +390,14 @@ def test_native_mapping_accepts_explicit_main_model_topology(tmp_path, native_po
 
 
 @pytest.mark.parametrize(
-    "override", ["num_layers_in_first_pipeline_stage", "num_layers_in_last_pipeline_stage"]
+    "override",
+    [
+        "num_layers_in_first_pipeline_stage",
+        "num_layers_in_last_pipeline_stage",
+        "no_moe_grouped_gemm",
+    ],
 )
-def test_preflight_rejects_pipeline_layer_placement_disagreement(tmp_path, override):
+def test_preflight_rejects_model_layout_disagreement(tmp_path, override):
     export = _export_script()
     args = _export_args(
         tmp_path,
@@ -402,7 +409,7 @@ def test_preflight_rejects_pipeline_layer_placement_disagreement(tmp_path, overr
     def disagree(_label, inspect, combine):
         first = inspect()
         assert combine([first, first]) == first[0]
-        setattr(args, override, 2)
+        setattr(args, override, False if override == "no_moe_grouped_gemm" else 2)
         return combine([first, inspect()])
 
     with (
@@ -622,6 +629,7 @@ def test_main_routes_fake_export_through_dtype_preserving_bridge(tmp_path, case,
         ),
         patch.object(export, "is_safe_repo", return_value=False),
         patch.object(export, "is_vlm_config", return_value=False),
+        patch.object(export, "resolve_megatron_moe_layout", return_value=("trained", None)),
         patch.object(export, "use_moe_grouped_gemm", return_value=False),
         patch.object(
             export,
@@ -689,6 +697,7 @@ def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_polic
         ),
         patch.object(export, "is_safe_repo", return_value=False),
         patch.object(export, "is_vlm_config", return_value=False),
+        patch.object(export, "resolve_megatron_moe_layout", return_value=("trained", None)),
         patch.object(export, "use_moe_grouped_gemm", return_value=False),
         patch.object(
             export,
@@ -859,6 +868,7 @@ def test_fake_export_works_without_native_export_modules(tmp_path):
             patch.object(export, "ensure_local_checkpoint", return_value=(None, str(source))),
             patch.object(export, "is_safe_repo", return_value=False),
             patch.object(export, "is_vlm_config", return_value=False),
+            patch.object(export, "resolve_megatron_moe_layout", return_value=("trained", None)),
             patch.object(export, "use_moe_grouped_gemm", return_value=False),
             patch.object(export, "load_mbridge_model_from_hf",
                          return_value=(bridge, None, [model], model, None)),

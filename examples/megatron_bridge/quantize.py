@@ -136,8 +136,8 @@ def get_args() -> argparse.Namespace:
         action="store_true",
         help=(
             "Force SequentialMLP for MoE experts instead of the fused TEGroupedMLP (grouped GEMM). "
-            "By default grouped GEMM is used unless the architecture cannot export it to "
-            "HuggingFace, in which case SequentialMLP is selected automatically."
+            "By default ModelOpt uses grouped GEMM when its export mapping supports it. "
+            "Architectures without a mapping keep the Megatron-Bridge provider default."
         ),
     )
     parser.add_argument(
