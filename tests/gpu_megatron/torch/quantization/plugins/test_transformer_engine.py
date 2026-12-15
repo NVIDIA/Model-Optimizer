@@ -26,12 +26,15 @@ from _test_utils.torch.misc import set_seed
 from _test_utils.torch.quantization.quantize_common import quantize_model_and_forward
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.transformer import TransformerConfig
+from transformer_engine.common.recipe import NVFP4BlockScaling
+from transformer_engine.pytorch.quantization import RecipeState, check_nvfp4_support
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization import tensor_quant
 from modelopt.torch.quantization.conversion import set_quantizer_attributes_partial
 from modelopt.torch.quantization.extensions import get_cuda_ext_mx
+from modelopt.torch.quantization.model_calib import _nvfp4_16x16_grid
 from modelopt.torch.quantization.nn import GroupedQuantizer, QuantModule
 from modelopt.torch.quantization.utils.calib_utils import forward_and_gemm_input
 from modelopt.torch.quantization.utils.core_utils import apply_without_qdq
@@ -620,3 +623,46 @@ def test_save_restore(model_cls, quant_config):
     mto.restore_from_modelopt_state(model_ref, state_dict)
     model_ref.load_state_dict(model_quant.state_dict())
     assert torch.allclose(model_quant(calib_data[0]), model_ref(calib_data[0]))
+
+
+def _te_nvfp4_weight_quantizer():
+    """TE's NVFP4 forward weight quantizer (16x16 blocks), as a linear layer builds it."""
+    supported, reason = check_nvfp4_support()
+    if not supported:
+        pytest.skip(reason)
+    recipe_state = RecipeState.create(NVFP4BlockScaling(), mode="forward", num_quantizers=3)
+    quantizer = recipe_state.make_quantizers()[1]  # a linear's quantizers: input, weight, output
+    quantizer.set_usage(rowwise=True, columnwise=False)
+    return quantizer
+
+
+@pytest.mark.parametrize("shape", [(256, 512), (48, 2048), (4096, 1024)])
+def test_nvfp4_training_grid_matches_te(shape):
+    """The training grid is TE's 16x16 NVFP4 rounding of the weight, value for value."""
+    quantizer = _te_nvfp4_weight_quantizer()
+    set_seed()
+    weight = torch.randn(shape, device="cuda", dtype=torch.bfloat16) * 0.02
+    weight[0, :16] *= 1e5  # a large global amax makes many block scales subnormal or zero
+    expected = quantizer.quantize(weight).dequantize(dtype=torch.bfloat16)
+    grid, _ = _nvfp4_16x16_grid(weight, weight.float().abs().amax())
+    assert torch.equal(grid, expected)
+
+
+def test_nvfp4_training_grid_on_te_grouped_linear():
+    """Each expert of a TE grouped linear gets TE's 16x16 rounding of its own weight."""
+    quantizer = _te_nvfp4_weight_quantizer()
+    model = TEGroupedLinearNoBias().cuda().to(torch.bfloat16)
+    weights = [getattr(model.net, f"weight{i}").detach().clone() for i in range(model.num_gemms)]
+    static = {"num_bits": (2, 1), "block_sizes": {-1: 16, "type": "static", "scale_bits": (4, 3)}}
+    config = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*weight_quantizer", "cfg": static},
+        ],
+        "algorithm": "nvfp4_training_grid",
+    }
+    x = model.get_input().cuda().to(torch.bfloat16)
+    mtq.quantize(model, config, lambda m: m(x))
+    for i, weight in enumerate(weights):
+        expected = quantizer.quantize(weight).dequantize(dtype=torch.bfloat16)
+        assert torch.equal(getattr(model.net, f"weight{i}"), expected), i
