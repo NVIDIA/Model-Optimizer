@@ -34,28 +34,12 @@ __all__ = [
     "ep_degree",
     "fsdp2_export",
     "fsdp_size",
-    "skip_weight_quant_check",
 ]
-
-_YES = ("1", "true", "yes", "on")
-_NO = ("0", "false", "no", "off")
 
 
 def _text(name: str) -> str:
     """``name``'s value without surrounding whitespace; ``""`` when it is unset or blank."""
     return (os.environ.get(name) or "").strip()
-
-
-def _flag(name: str, default: bool) -> bool:
-    """``name`` as a yes/no switch in any case; blank or unset is ``default``."""
-    value = _text(name).lower()
-    if not value:
-        return default
-    if value not in _YES + _NO:
-        raise ValueError(
-            f"{name}={os.environ[name]!r}: expected 1 or 0 (or true/false, yes/no, on/off)."
-        )
-    return value in _YES
 
 
 def _choice(name: str, *choices: str) -> str:
@@ -95,14 +79,3 @@ def fsdp2_export() -> str:
     one rank that writes it.
     """
     return _choice("MODELOPT_FSDP2_EXPORT", "streaming", "nogather")
-
-
-# Quantization
-
-
-def skip_weight_quant_check() -> bool:
-    """``MODELOPT_SKIP_WEIGHT_QUANT_CHECK``: skip a check of ``mtq.quantize``; off by default.
-
-    The check raises when a config asks for weight quantization but enables no weight quantizer.
-    """
-    return _flag("MODELOPT_SKIP_WEIGHT_QUANT_CHECK", False)

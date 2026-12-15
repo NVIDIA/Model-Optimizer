@@ -16,8 +16,6 @@
 """High-level tests for quantization."""
 
 import copy
-import os
-from unittest import mock
 
 import pytest
 import torch
@@ -616,7 +614,7 @@ def test_overlapping_patterns_disabled_by_a_broader_later_one_still_raise():
         mtq.quantize(model, config, lambda m: m(m.get_input()))
 
 
-def test_skip_weight_quant_check_env_var_bypasses_the_guard():
+def test_check_weight_quantization_false_bypasses_the_guard():
     """Documented escape hatch for pipeline-parallel ranks whose local stage legitimately
     has none of the targeted modules (e.g. a pure-attention stage under an experts-only
     recipe): raising there while other ranks proceed into calibration is a collective hang,
@@ -630,63 +628,7 @@ def test_skip_weight_quant_check_env_var_bypasses_the_guard():
         ],
         "algorithm": "max",
     }
-    with mock.patch.dict(os.environ, {"MODELOPT_SKIP_WEIGHT_QUANT_CHECK": "1"}):
-        mtq.quantize(model, config, lambda m: m(m.get_input()))
-
-
-@pytest.mark.parametrize(
-    "variable",
-    [
-        "MODELOPT_SKIP_WEIGHT_QUANT_CHECK",
-    ],
-)
-def test_a_malformed_variable_refuses_before_the_model_changes(monkeypatch, variable):
-    """Quantizing reads it once the model has begun to change, so the entry points parse it first."""
-    model = SimpleLinear()
-    forward_loop = lambda m: m(m.get_input())  # noqa: E731
-    monkeypatch.setenv(variable, "enabled")
-    with pytest.raises(ValueError, match=variable):
-        mtq.quantize(model, mtq.INT8_DEFAULT_CFG, forward_loop)
-    with pytest.raises(ValueError, match=variable):
-        mtq.auto_quantize(
-            model,
-            constraints={"effective_bits": 8.0},
-            quantization_formats=[mtq.INT8_DEFAULT_CFG],
-            data_loader=[SimpleLinear.get_input()],
-            forward_step=lambda m, batch: m(batch),
-            loss_func=lambda output, batch: output.sum(),
-        )
-    assert not is_quantized(model)
-
-    monkeypatch.delenv(variable)
-    model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, forward_loop)
-    quantized = repr(model)
-    monkeypatch.setenv(variable, "enabled")
-    with pytest.raises(ValueError, match=variable):
-        # A config that would disable every quantizer.
-        mtq.quantize(model, {"quant_cfg": [{"quantizer_name": "*", "enable": False}]}, forward_loop)
-    with pytest.raises(ValueError, match=variable):
-        mtq.calibrate(model, "max", forward_loop)
-    assert repr(model) == quantized
-
-
-def _malformed_variable_on_one_rank_job(rank, size):
-    model = SimpleLinear()
-    malformed = {"MODELOPT_SKIP_WEIGHT_QUANT_CHECK": "enabled"} if rank == 1 else {}
-    # Rank 1 raises its own error; rank 0 one naming it.
-    error = ValueError if rank == 1 else RuntimeError
-    with (
-        bounded_collectives(),
-        mock.patch.dict(os.environ, malformed),
-        pytest.raises(error, match="MODELOPT_SKIP_WEIGHT_QUANT_CHECK='enabled'"),
-    ):
-        mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(m.get_input()))
-    assert not is_quantized(model)
-
-
-def test_a_malformed_variable_on_one_rank_refuses_on_every_rank(cpu_dist_workers):
-    """A rank refusing alone would leave the other waiting for it in calibration."""
-    cpu_dist_workers.run(_malformed_variable_on_one_rank_job)
+    mtq.quantize(model, config, lambda m: m(m.get_input()), check_weight_quantization=False)
 
 
 class _ToyIndexer(torch.nn.Module):

@@ -454,11 +454,15 @@ def test_helper_int8_scale_underflow_matches_eager_or_rejects(
     torch.testing.assert_close(actual, model(*inputs).to(actual.dtype))
 
 
-def test_helper_int8_pool_only_fp16_keeps_small_scale(tmp_path, monkeypatch):
+def test_helper_int8_pool_only_fp16_keeps_small_scale(tmp_path):
     # FP16 cannot hold 1e-6 / 127; the Q/DQ scale must stay FP32 to keep eager's clipping range.
-    monkeypatch.setenv("MODELOPT_SKIP_WEIGHT_QUANT_CHECK", "1")  # The model has no weights.
     calibration = (torch.full((1, 1, 2, 2), 1e-6),)
-    model = _quantize(nn.Sequential(nn.MaxPool2d(2)).eval(), calibration, mtq.INT8_DEFAULT_CFG)
+    model = mtq.quantize(
+        nn.Sequential(nn.MaxPool2d(2)).eval(),
+        copy.deepcopy(mtq.INT8_DEFAULT_CFG),
+        forward_loop=lambda candidate: candidate(*calibration),
+        check_weight_quantization=False,  # The model has no weights.
+    )
     ones = torch.ones(1, 1, 2, 2)
     exported = _helper_export(model, (ones,), 23, tmp_path, weights_dtype="fp16")
     graph_input = exported.graph.input[0]
