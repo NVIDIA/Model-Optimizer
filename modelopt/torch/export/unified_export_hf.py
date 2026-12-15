@@ -112,6 +112,7 @@ from modelopt.torch.quantization.utils.core_utils import (
     fsdp2_weight_access_and_writeback_context,
     has_accelerate_offload,
 )
+from modelopt.torch.utils import distributed as dist
 from modelopt.torch.utils import print_rank_0
 from modelopt.torch.utils.dataset_utils import _disable_use_cache
 from modelopt.torch.utils.distributed import (
@@ -2429,6 +2430,8 @@ def export_hf_checkpoint(
     # How the model is distributed, read off it once, here: the steps below are handed what they
     # need of it. A diffusers pipeline is not a module, and nothing distributes one.
     plan = distribution_plan(model) if isinstance(model, nn.Module) else DistributionPlan()
+    # Under expert parallelism, the routed experts' groups, which say which experts each rank writes.
+    experts_parallel_state = dist.experts_parallel_state(model) if plan.is_expert_parallel else None
     # Weights the model never loaded (MTP head, auxiliary tower, ...) are copied straight from the
     # source so the exported checkpoint is the complete model. Merged here, ahead of the path
     # dispatch, so the gather and no-gather writers behave identically. An explicit extra_state_dict
@@ -2616,6 +2619,7 @@ def export_hf_checkpoint(
                     (hf_quant_config or {}).get("quantization", {})
                 ),
                 plan=plan,
+                experts_parallel_state=experts_parallel_state,
                 max_shard_size=max_shard_size,
                 is_modelopt_qlora=_qlora,
                 extra_state_dict=extra_state_dict,
