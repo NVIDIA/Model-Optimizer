@@ -1018,7 +1018,9 @@ def test_verbosity_cli_rejects_mixed_or_missing_sources(tmp_path, capsys):
 def test_verbosity_cli_opens_only_http_mlflow_uris(tmp_path, monkeypatch):
     (tmp_path / "b.json").write_text(json.dumps({"t": ["run1"]}))
     opened = []
-    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: opened.append(req))
+    monkeypatch.setattr(
+        gate_verbosity._OPENER, "open", lambda req, timeout=None: opened.append(req)
+    )
     b = str(tmp_path / "b.json")
     code = verbosity_main(
         ["--baseline-mlflow", b, "--candidate-mlflow", b, "--mlflow-uri", "file:///"]
@@ -1183,7 +1185,7 @@ def test_mlflow_http_builds_encoded_urls_and_sends_the_token(monkeypatch):
             body = {"response_stats": {"avg_completion_tokens": 1.0, "successful_count": 1}}
         return _Resp(json.dumps(body).encode())
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(gate_verbosity._OPENER, "open", fake_urlopen)
     monkeypatch.setenv("MLFLOW_TRACKING_TOKEN", "secret-token")
     get_run, get_artifact = gate_verbosity._mlflow_http("http://mlflow.invalid/")
     assert get_run("abc 123")["status"] == "FINISHED"
@@ -1196,6 +1198,22 @@ def test_mlflow_http_builds_encoded_urls_and_sends_the_token(monkeypatch):
         in art_url
     )
     assert run_headers["Authorization"] == "Bearer secret-token"
+
+
+@pytest.mark.parametrize(
+    ("target", "kept"),
+    [
+        ("https://mlflow.invalid/api/other", True),
+        ("https://collector.invalid/", False),
+        ("http://mlflow.invalid/api/other", False),
+    ],
+)
+def test_mlflow_redirect_keeps_the_token_on_its_origin(target, kept):
+    req = urllib.request.Request(
+        "https://mlflow.invalid/api/x", headers={"Authorization": "Bearer t"}
+    )
+    new = gate_verbosity._TokenStaysOnOrigin().redirect_request(req, None, 302, "", {}, target)
+    assert new.has_header("Authorization") is kept
 
 
 # ── Gym result directories ────────────────────────────────────────────

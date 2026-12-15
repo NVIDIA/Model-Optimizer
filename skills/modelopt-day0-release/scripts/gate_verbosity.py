@@ -310,6 +310,21 @@ def harvest_mlflow(run_ids_by_task, get_run, get_artifact, diagnostics=None):
     return out
 
 
+class _TokenStaysOnOrigin(urllib.request.HTTPRedirectHandler):
+    """Drop ``Authorization`` on a redirect to another scheme or host; urllib would carry it over."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and (
+            urllib.parse.urlsplit(new.full_url)[:2] != urllib.parse.urlsplit(req.full_url)[:2]
+        ):
+            new.remove_header("Authorization")
+        return new
+
+
+_OPENER = urllib.request.build_opener(_TokenStaysOnOrigin)
+
+
 def _mlflow_http(uri):
     """Return ``(get_run, get_artifact)`` bound to an MLflow tracking server (read-only)."""
     base = uri.rstrip("/")
@@ -323,7 +338,7 @@ def _mlflow_http(uri):
     def _get(path):
         req = urllib.request.Request(base + path, headers=headers)
         # main() admits only http:// and https:// tracking URIs, so no file: or custom scheme
-        with urllib.request.urlopen(req, timeout=30) as r:  # nosec B310
+        with _OPENER.open(req, timeout=30) as r:  # nosec B310
             return json.load(r)
 
     def get_run(run_id):

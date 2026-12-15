@@ -263,8 +263,9 @@ A `2` means fix the invocation, not the checkpoint — check `--baseline`/`--can
 
 The gate is two-sided; a large drop in output length is also a change.
 
-Two filters are mandatory: same reasoning effort (pass `--exclude` explicitly — it is empty by
-default, since which tier is canonical is run-specific) and complete runs only —
+Two filters are mandatory: same reasoning effort (with result directories, pass `--exclude` explicitly — it
+is empty by default, since which tier is canonical is run-specific; with MLflow, list only those runs) and
+complete runs only —
 runs within 1% of the largest `successful_count` that **both** sides can match (exact equality
 would make one dropped sample unmeasurable). A task with no such count on both sides is
 `not_comparable`. When the matched count is below a run
