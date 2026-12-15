@@ -38,7 +38,7 @@ from safetensors.torch import save_file
 from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
 from torch.distributed.tensor import DTensor
 
-from modelopt.torch.utils.distributed import DistributionPlan, all_reduce, expert_parallel_state
+from modelopt.torch.utils.distributed import DistributionPlan, all_reduce, experts_parallel_state
 from modelopt.torch.utils.moe import EP_REPLICAS_ATTR, _num_experts_from_config
 
 from .model_utils import TiedWeightMap
@@ -820,7 +820,7 @@ def _distributed_save_hf_checkpoint_impl(
     # internal ``model._device_mesh``. An expert's data-parallel group is its expert-data-parallel one.
     ep_rank, dp_idx = 0, 0
     if plan.is_expert_parallel:
-        parallel_state = expert_parallel_state(model)
+        parallel_state = experts_parallel_state(model)
         if parallel_state is None:
             raise RuntimeError(
                 "The model's plan is expert-parallel, but no routed expert carries its expert-parallel "
