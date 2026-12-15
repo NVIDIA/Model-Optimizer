@@ -19,6 +19,7 @@ import os
 import random
 import time
 import warnings
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -721,6 +722,41 @@ def _tokenizer_files(source: Path, tokenizer: PreTrainedTokenizerBase | None) ->
     return files
 
 
+@contextmanager
+def _generation_config_for_save(model: torch.nn.Module, directory: str):
+    """Keep decoding defaults consistent across the calibrated checkpoint and HF exports."""
+    config = getattr(model, "generation_config", None)
+    if config is None or getattr(config, "do_sample", True):
+        yield
+        return
+
+    # Transformers validates sampling flags strictly on save, and the deployment exporter
+    # would otherwise turn on sampling when it sees top_k or top_p.
+    temporary = copy.copy(config)
+    temporary.update(
+        temperature=None,
+        top_k=None,
+        top_p=None,
+        min_p=None,
+        top_h=None,
+        typical_p=None,
+        epsilon_cutoff=None,
+        eta_cutoff=None,
+    )
+    model.generation_config = temporary
+    try:
+        yield
+    finally:
+        model.generation_config = config
+
+    # With penalty_alpha, top_k controls whether contrastive search is active. Strict save
+    # treats it as sampling-only, so write the original settings after saving the weights.
+    if config.penalty_alpha and config.top_k is not None:
+        config.to_json_file(
+            Path(directory) / "generation_config.json", keys_to_pop=["compile_config"]
+        )
+
+
 def _save_pretrained(
     args: argparse.Namespace, model: torch.nn.Module, tokenizer_files: set[str]
 ) -> None:
@@ -734,27 +770,8 @@ def _save_pretrained(
     if not converted or not is_quantized(model):
         raise ValueError("--save_pretrained_path requires a quantized model with ModelOpt state.")
 
-    generation_config = getattr(model, "generation_config", None)
-    try:
-        if generation_config is not None and not generation_config.do_sample:
-            # Transformers validates sampling-only options strictly on save. Keep greedy
-            # decoding on reload without changing the live model's preview settings.
-            model.generation_config = copy.copy(generation_config)
-            model.generation_config.update(
-                temperature=None,
-                # Contrastive search uses top_k even with sampling disabled.
-                top_k=generation_config.top_k if generation_config.penalty_alpha else None,
-                top_p=None,
-                min_p=None,
-                top_h=None,
-                typical_p=None,
-                epsilon_cutoff=None,
-                eta_cutoff=None,
-            )
+    with _generation_config_for_save(model, args.save_pretrained_path):
         model.save_pretrained(args.save_pretrained_path)
-    finally:
-        if generation_config is not None:
-            model.generation_config = generation_config
     copied = copy_non_model_files(args.local_checkpoint_path, args.save_pretrained_path)
     if missing := tokenizer_files.difference(copied):
         raise OSError(f"Failed to save required tokenizer files: {sorted(missing)}")
@@ -839,29 +856,24 @@ def export_quantized(
                     "They will be set at deployment time."
                 )
 
-            # Load any missing weights from non-standard safetensors (handled in get_model for non-low-memory mode)
-            # Store the MTP layer prefixes on the model for later exclusion from quantization
-            if args.vllm_fakequant_export:
-                # save_pretrained inside the exporter writes model-backed state only; weights
-                # the loader could not place (an MTP head, an auxiliary tower) are carried over
-                # as an extra shard afterward -- see _carry_over_unplaced_weights.
-                export_hf_vllm_fq_checkpoint(
-                    full_model, export_dir=export_path, inplace_mem_efficient=True
-                )
-            else:
-                # Weights the loader could not place (an MTP head, an auxiliary tower) are
-                # carried over by the exporter from the keys recorded at load time; nothing
-                # architecture-specific is needed here.
-                export_hf_checkpoint(
-                    full_model,
-                    export_dir=export_path,
-                )
-
-                if args.qformat == "w4a16_nvfp4":
-                    warnings.warn(
-                        "TensorRT-LLM and SGLang do not support this format. "
-                        "vLLM deployment support is in progress."
+            with (
+                _generation_config_for_save(full_model, export_path)
+                if plan.world_size == 1
+                else nullcontext()
+            ):
+                # Both exporters carry over weights the loader could not place as an extra shard.
+                if args.vllm_fakequant_export:
+                    export_hf_vllm_fq_checkpoint(
+                        full_model, export_dir=export_path, inplace_mem_efficient=True
                     )
+                else:
+                    export_hf_checkpoint(full_model, export_dir=export_path)
+
+                    if args.qformat == "w4a16_nvfp4":
+                        warnings.warn(
+                            "TensorRT-LLM and SGLang do not support this format. "
+                            "vLLM deployment support is in progress."
+                        )
 
         args.checkpoint_exported = True
         end_time = time.time()

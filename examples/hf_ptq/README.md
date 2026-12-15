@@ -857,8 +857,9 @@ python hf_ptq.py --pyt_ckpt_path <huggingface_model_card> --qformat fp8 --export
 
 Use `--save_pretrained_path DIR` to keep a Hugging Face checkpoint for [QAT](../llm_qat/README.md)
 or to retry deployment export without repeating calibration. Give each run its own new or empty
-directory, separate from the source and export directories. Keep it exclusive to that run until
-the command finishes. Tokenizer files must be readable within the checkpoint or its Hugging Face
+directory, separate from the source and export directories. Keep it exclusive to that run.
+Keep the source checkpoint unchanged until the command finishes because HF PTQ copies tokenizer
+files after calibration. These files must be readable within the checkpoint or its Hugging Face
 cache. For a local folder, replace links to external tokenizer files with local copies.
 
 ```bash
