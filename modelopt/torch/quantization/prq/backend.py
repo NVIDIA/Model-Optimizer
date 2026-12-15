@@ -37,12 +37,23 @@ class _StraightThrough(torch.autograd.Function):
         return grad_output, None
 
 
+class _PinnedStraightThrough(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inputs, values):
+        return values
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return grad_output, None
+
+
 def prq_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
     """Fake-quantize ``inputs`` to the PRQ format named by ``quantizer.num_bits``.
 
     The quantizer's ``block_sizes[-1]`` sets the E4M3 scale block; ``backend_extra_args`` may set
     ``sign_scale``. Scales are anchored at the tensor's own amax, so a weight sharded by tensor or
-    FSDP2 parallelism is anchored per shard, as the internal kernels do.
+    FSDP2 parallelism is anchored per shard, as the internal kernels do. A weight whose
+    encoding is pinned to ``quantizer`` (see :mod:`.pinning`) is decoded from the pin instead.
 
     Rows are zero-padded at their end to whole blocks, as the packed export pads them. With
     ``"type": "dynamic"`` block sizes, as NVFP4 uses, max calibration records the per-tensor amax
@@ -62,6 +73,14 @@ def prq_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
     kwargs.update(fmt=num_bits, block_size=block_size)
     # Static block sizes hand over whole blocks; dynamic ones whole rows.
     k = inputs.shape[-1]
+    # Local: the pinning module imports this one.
+    from .packing import decode_weight
+    from .pinning import pinned_encoding
+
+    pinned = pinned_encoding(quantizer, inputs)
+    if pinned is not None:
+        values = decode_weight(**pinned, fmt=num_bits, in_features=k).to(inputs.dtype)
+        return _PinnedStraightThrough.apply(inputs, values)
     pad = -k % block_size
     padded = torch.nn.functional.pad(inputs, (0, pad)) if pad else inputs
     return _StraightThrough.apply(padded, kwargs)[..., :k]

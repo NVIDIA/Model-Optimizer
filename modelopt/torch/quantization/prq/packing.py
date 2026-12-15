@@ -203,15 +203,22 @@ def pack_weight(
 ) -> dict[str, torch.Tensor]:
     """Encode ``weight`` as ``quantizer`` quantizes it, anchored at the quantizer's scalar amax.
 
-    Returns the tensors of :func:`encode_weight`. The amax is the one max calibration records,
-    which export shares across the weights a serving engine fuses (q/k/v, gate/up).
+    Returns the tensors of :func:`encode_weight`, from the quantizer's pin when it holds one for
+    ``weight`` at that amax. The amax is the one max calibration records, which export shares
+    across the weights a serving engine fuses (q/k/v, gate/up).
     """
+    # Local: the pinning module imports this one.
+    from .pinning import pinned_encoding
+
     check_weight_packable(weight.shape[-1], quantizer, input_quantizer)
     amax = quantizer.amax
     if amax is None or amax.numel() != 1:
         raise RuntimeError(
             "The PRQ weight quantizer has no per-tensor amax; calibrate it with max."
         )
+    pinned = pinned_encoding(quantizer, weight, float(amax))
+    if pinned is not None:
+        return pinned
     return encode_weight(
         weight,
         quantizer.num_bits,
