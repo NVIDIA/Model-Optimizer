@@ -1,3 +1,20 @@
+# Adapted from https://github.com/IST-DASLab/GSQ/tree/03fc16484c369e3127225615d5e03e8d3a6043e3
+# (src/quantization/gumbel_quantizer_int.py and src/trainer.py)
+
+# Copyright (c) IST-DASLab
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -13,7 +30,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GPTQ-initialized Gumbel-Softmax refinement of native IQ candidate bundles."""
+"""GPTQ-initialized Gumbel-Softmax refinement of native IQ candidate bundles.
+
+The method is GSQ, from Dadgarnia et al., "GSQ: Highly-Accurate Low-Precision Scalar Quantization
+for LLMs via Gumbel-Softmax Sampling" (https://arxiv.org/abs/2604.18556), whose reference
+implementation is https://github.com/IST-DASLab/GSQ. This module adapts it to llama.cpp's native IQ
+formats: instead of integer shifts around each GPTQ code, GSQ picks among whole native grid bundles,
+so every refined layer stays a packed IQ checkpoint.
+"""
 
 import hashlib
 import math
@@ -38,6 +62,9 @@ from .registry import IQ_FORMAT_REGISTRY
 
 __all__ = ["IQGSQResult", "quantize_iq_gsq"]
 
+# The reference implementation's defaults, except both learning rates (its 1e-4 and 5e-5). The
+# prior has its size (std x strength) but favors GPTQ's bundle, and scales are relative to GPTQ's:
+# https://github.com/IST-DASLab/GSQ/blob/03fc16484c369e3127225615d5e03e8d3a6043e3/src/config.py#L36-L57
 _SETTINGS: dict[str, Any] = {
     "logit_lr": 1e-3,
     "relative_scale_lr": 1e-3,

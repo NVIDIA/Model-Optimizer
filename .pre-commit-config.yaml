@@ -110,6 +110,7 @@ repos:
           (?x)^(
               modelopt/torch/quantization/utils/calib_utils.py|
               modelopt/torch/quantization/ggml/codebooks.py|
+              modelopt/torch/quantization/ggml/gsq.py|
               modelopt/onnx/quantization/operators.py|
               modelopt/onnx/quantization/ort_calibration.py|
               modelopt/onnx/quantization/ort_calibration_per_node.py|
