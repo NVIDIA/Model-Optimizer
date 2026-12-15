@@ -67,6 +67,10 @@ ls modelopt_recipes/general/ptq/
 
 See [custom calibration](https://nvidia.github.io/Model-Optimizer/guides/_pytorch_quantization.html#advanced-configuration-creation) for creating your own recipe.
 
+If you already calibrated a text-only model with [`hf_ptq.py`](../hf_ptq/README.md#exporting-checkpoints)
+and `--save_pretrained_path DIR`, skip step 1 below and pass `--model_name_or_path DIR`
+to `train.py`. Add `--skip_export` to the PTQ command if you only need the training checkpoint.
+
 ### QAT
 
 Quantize, fine-tune on labeled data, and export. Start from the repository root:

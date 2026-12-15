@@ -41,6 +41,7 @@ Changelog
 - Added shared checkpoint utilities for converting native DeepSeek-V4 FP8 weights with UE8M0 block scales to BF16 and back. The DeepSeek-V4 PTQ example now uses the shared decoder.
 - ``examples/hf_ptq/hf_ptq.py`` now quantizes Kimi-K3 expert-parallel: each rank decompresses only its own share of the packed MXFP4 routed experts to bf16 as they load, and the model is calibrated with the chosen recipe. It needs ``--trust_remote_code``, transformers 5.13 or newer and compressed-tensors 0.16 or newer; the calibration-free streaming converter in ``examples/kimi`` remains the way to reproduce ``nvidia/Kimi-K3-NVFP4``.
 - ``examples/hf_ptq/hf_ptq.py`` (``modelopt.torch.models.hf.prepare_model_for_calibration``) now calibrates a multi-token-prediction (MTP) head that the model's forward skips, so it can be exported quantized, for models whose decoder exposes ``get_mtp_hidden_states(input_ids, hidden_states, attention_mask)`` and whose model type has no calibration hook of its own. A recipe that quantizes the head re-enables its ``*mtp.*`` quantizers.
+- Use ``--save_pretrained_path DIR`` in ``examples/hf_ptq/hf_ptq.py`` to save a calibrated text model for QAT or later export without recalibration. Add ``--skip_export`` to write only that checkpoint.
 
 *Quantization - Recipes*
 

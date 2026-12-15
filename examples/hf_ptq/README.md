@@ -853,6 +853,36 @@ python hf_ptq.py --pyt_ckpt_path <huggingface_model_card> --qformat fp8 --export
 
 > *For exporting fake-quantized models for vLLM serving (e.g., for research or kernels not yet supported in real-quant), use the `--vllm_fakequant_export` flag. See [vllm_serve/README.md](../vllm_serve/README.md) for details. When every quantizer is a weight quantizer, as in the GGML recipes (IQ, Q8_0), the export is a plain BF16 checkpoint that a stock vLLM image serves directly.*
 
+### Save the calibrated model before export
+
+Use `--save_pretrained_path DIR` to keep a Hugging Face checkpoint for [QAT](../llm_qat/README.md)
+or to retry deployment export without repeating calibration. Choose a new or empty directory
+separate from the source and export directories.
+
+```bash
+python hf_ptq.py --pyt_ckpt_path Qwen/Qwen3-0.6B \
+    --recipe general/ptq/nvfp4_default-kv_fp8_cast \
+    --save_pretrained_path ./calibrated --export_path ./deployed
+```
+
+To save only the calibrated model, replace `--export_path ./deployed` with `--skip_export`.
+Use `--skip_generate` separately to skip the generation previews. To export later, run
+
+```bash
+python hf_ptq.py --pyt_ckpt_path ./calibrated \
+    --recipe general/ptq/nvfp4_default-kv_fp8_cast --export_path ./deployed
+```
+
+The folder holds the calibrated floating-point weights and quantizer buffers in safetensors,
+ModelOpt settings in `modelopt_state.pth`, the model configuration and tokenizer files.
+Allow space for a full copy of the model. Algorithms such as GPTQ can change the weights
+during calibration. For a checkpoint produced by AutoQuantize, use a PTQ recipe to re-export.
+
+Saving supports single-process text models, including models spread over multiple GPUs.
+It excludes offload, low-memory mode, layerwise export, sparsity, speculative decoding,
+pre-quantized sources and checkpoints with MTP or other weights the model did not load.
+AutoQuantize runs that only save scores or a format shard cannot write this checkpoint.
+
 ### Hugging Face framework [Script](./scripts/huggingface_example.sh)
 
 Alternatively, the framework script `huggingface_example.sh` also supports quantize and export:
@@ -985,7 +1015,7 @@ seconds rather than after a full calibration.
 | --- | --- |
 | `command.txt` | The full invocation, copy-pasteable, with credentials masked |
 | `version.txt` | The ModelOpt version that ran |
-| `experiment.json` | The experiment name, run id and run URL — the same file written into `--export_path` |
+| `experiment.json` | The experiment name, run id and run URL — the same file written into the output directory |
 | `recipe/resolved_recipe.yaml` | The `--recipe` with its `$import`s expanded, so it stands alone |
 | `logs/hf_ptq.log` | The run's Python stdout/stderr, including the traceback if it crashed |
 | `summary/quant_summary.txt` | The per-quantizer summary (unless `--no-verbose`) |
@@ -997,8 +1027,8 @@ Every command-line argument is also logged as a searchable param, alongside
 `user` / `hostname` / `modelopt_version` / `git_sha` tags. A run that fails is
 still recorded, with status `FAILED` and its log attached.
 
-A tracked run also drops `.experiment.json` into `--export_path`, so a checkpoint found on
-disk names the run that produced it:
+A tracked run writes `.experiment.json` and the summaries to `--export_path`, or to
+`--save_pretrained_path` with `--skip_export`. This lets you identify the run from the checkpoint.
 
 ```bash
 cat <quantized_ckpt_path>/.experiment.json
@@ -1006,9 +1036,8 @@ cat <quantized_ckpt_path>/.experiment.json
 #  "run_name": ..., "run_url": ...}
 ```
 
-The local file is written only once the export itself completes, so a run that fails
-earlier leaves whatever checkpoint is already in `--export_path` — and its pointer —
-untouched. The `experiment.json` artifact is uploaded for every run that opened, so a
+The local pointer is written only once the output checkpoint is complete.
+The `experiment.json` artifact is uploaded for every run that opened, so a
 failed run stays traceable from the server. An export that is *not* tracked removes any
 pointer it would otherwise inherit, from a reused `--export_path` or from a tracked source
 checkpoint.
