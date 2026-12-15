@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Apply fixed ModelOpt PTQ to a native Megatron-LM checkpoint."""
+"""Apply fixed ModelOpt PTQ to a native Megatron-LM checkpoint or a Hugging Face model."""
 
 import argparse
 from pathlib import Path
@@ -37,7 +37,14 @@ def get_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
-    parser.add_argument("--megatron_checkpoint", required=True, type=Path)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--megatron_checkpoint", type=Path, help="Unquantized Megatron checkpoint.")
+    source.add_argument("--hf_model_name_or_path", help="Hugging Face model ID or local directory.")
+    parser.add_argument(
+        "--hf_import_path",
+        type=Path,
+        help="Fresh path for the unquantized native checkpoint written for a Hugging Face source.",
+    )
     parser.add_argument("--export_megatron_path", required=True, type=Path)
     parser.add_argument(
         "--tokenizer_model", help="Hugging Face tokenizer directory or Hub ID overriding metadata."
@@ -65,6 +72,19 @@ def get_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--seq_length", type=int, default=4096)
 
     args = parser.parse_args(argv)
+    if args.hf_model_name_or_path is not None:
+        if args.hf_import_path is None:
+            parser.error("--hf_model_name_or_path requires --hf_import_path.")
+        imported = args.hf_import_path.expanduser().resolve()
+        output = args.export_megatron_path.resolve()
+        if imported.is_relative_to(output) or output.is_relative_to(imported):
+            parser.error(
+                "--hf_import_path and --export_megatron_path must be separate directories."
+            )
+        if output.exists():
+            parser.error(f"Choose a fresh --export_megatron_path: {output}")
+    elif args.hf_import_path is not None:
+        parser.error("--hf_import_path requires --hf_model_name_or_path.")
     if args.recipe is None and args.quant_cfg is None:
         parser.error("Specify --recipe or --quant_cfg.")
     if min(args.calib_num_samples, args.calib_batch_size, args.seq_length) <= 0:
@@ -112,13 +132,26 @@ def main(args: argparse.Namespace) -> None:
     print_rank_0(f"Saved trainable ModelOpt checkpoint to {args.export_megatron_path}")
 
 
-if __name__ == "__main__":
-    arguments = get_args()
+def run(args: argparse.Namespace) -> None:
+    """Prepare the selected source and run the native PTQ command."""
+    if args.hf_model_name_or_path is not None:
+        # Only the HF CLI path needs the checkpoint conversion helper.
+        from hf_import import import_hf_checkpoint
+
+        args.megatron_checkpoint = import_hf_checkpoint(
+            args.hf_model_name_or_path,
+            args.hf_import_path,
+            trust_remote_code=args.trust_remote_code,
+        )
     dist.setup()
     try:
-        main(arguments)
+        main(args)
     except BaseException:
         dist.abort()
         raise
     finally:
         dist.cleanup()
+
+
+if __name__ == "__main__":
+    run(get_args())

@@ -44,3 +44,76 @@ def test_native_ptq_recipe_controls_quantization():
         resolve_ptq_config(None, "INT8_DEFAULT_CFG", weight_only=True)["quant_cfg"]
         != (resolve_ptq_config(None, "INT8_DEFAULT_CFG")["quant_cfg"])
     )
+
+
+@pytest.mark.parametrize("use_hf", [False, True], ids=["native", "hf"])
+def test_checkpoint_sources_use_native_ptq(tmp_path, monkeypatch, use_hf):
+    monkeypatch.syspath_prepend(str(_SCRIPT.parent))
+    hf_import = importlib.import_module("hf_import")
+    source = tmp_path / "source"
+    output = tmp_path / "output"
+    tracker = source / "latest_checkpointed_iteration.txt"
+    if use_hf:
+        input_args = [
+            "--hf_model_name_or_path",
+            "synthetic/tiny-model",
+            "--hf_import_path",
+            str(source),
+        ]
+    else:
+        input_args = ["--megatron_checkpoint", str(source)]
+        source.mkdir()
+        tracker.write_text("0")
+
+    args = ptq.get_args(
+        [
+            *input_args,
+            "--export_megatron_path",
+            str(output),
+            "--quant_cfg",
+            "INT8_WEIGHT_ONLY_CFG",
+        ]
+    )
+
+    def import_checkpoint(model_id, checkpoint, *, trust_remote_code):
+        assert use_hf
+        assert model_id == "synthetic/tiny-model"
+        assert not trust_remote_code
+        checkpoint.mkdir()
+        tracker.write_text("0")
+        return checkpoint
+
+    def setup():
+        assert tracker.read_text() == "0"
+
+    def native_ptq(args):
+        assert args.megatron_checkpoint == source
+        assert args.quant_cfg == "INT8_WEIGHT_ONLY_CFG"
+        args.export_megatron_path.mkdir()
+
+    monkeypatch.setattr(hf_import, "import_hf_checkpoint", import_checkpoint)
+    monkeypatch.setattr(ptq.dist, "setup", setup)
+    monkeypatch.setattr(ptq.dist, "cleanup", lambda: None)
+    monkeypatch.setattr(ptq, "main", native_ptq)
+
+    ptq.run(args)
+
+    assert output.is_dir()
+
+
+def test_hf_import_and_export_paths_must_be_separate(tmp_path):
+    with pytest.raises(SystemExit) as error:
+        ptq.get_args(
+            [
+                "--hf_model_name_or_path",
+                "synthetic/tiny-model",
+                "--hf_import_path",
+                str(tmp_path / "output" / "source"),
+                "--export_megatron_path",
+                str(tmp_path / "output"),
+                "--quant_cfg",
+                "INT8_WEIGHT_ONLY_CFG",
+            ]
+        )
+
+    assert error.value.code == 2
