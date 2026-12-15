@@ -4,7 +4,7 @@ DeepSeek-V4-Flash at 2 Bits: IQ2_XXS PTQ Recipes and QAD
 ########################################################
 
 :Author: Model Optimizer Team
-:Date: December 10, 2026
+:Date: December 15, 2026
 :Tags: quantization, ggml, iq2, gptq, qad, megatron-bridge
 
 This post introduces the IQ2_XXS post-training quantization (PTQ) recipe and
@@ -289,14 +289,15 @@ vLLM/b12x runtime.
 ========================
 
 A fake-quantized HF export carries quantized weight values in floating-point
-tensors for evaluation. Direct export from the official HF reference requires
-`ModelOpt PR #3812`_ and `Megatron-LM PR #10249`_. Until they merge, install the
+tensors for evaluation. Direct export from the official HF reference is supported
+by the merged `ModelOpt PR #3812`_ and `Megatron-LM PR #10249`_. Install the
 `ModelOpt export revision`_ and `consolidated Bridge revision`_ in a separate
-`Bridge conversion environment`_ without the standalone ``megatron-bridge`` package.
-Bridge's ``weight_dtype="megatron"`` mode preserves folded weight values
-and each tensor's dtype.
-We validated this workflow on the step-500 checkpoint: all 34,223 tensors matched
-the accepted export in shape, dtype, and bytes.
+`Bridge conversion environment`_ with the ``bridge`` extra, without the standalone
+``megatron-bridge`` package. The export command selects Bridge's
+``weight_dtype="megatron"`` mode to preserve folded values and each tensor's dtype.
+
+The full step-500 test used ModelOpt ``23bf1640`` and Bridge ``4db20ccd``:
+all 34,223 tensors matched the accepted export in shape, dtype, and bytes.
 
 .. code-block:: bash
 
@@ -332,10 +333,10 @@ References
 .. _GGML metadata fix PR #3805: https://github.com/NVIDIA/Model-Optimizer/pull/3805
 .. _ModelOpt PR #3812: https://github.com/NVIDIA/Model-Optimizer/pull/3812
 .. _Megatron-LM PR #10249: https://github.com/NVIDIA/Megatron-LM/pull/10249
-.. _ModelOpt export revision: https://github.com/NVIDIA/Model-Optimizer/tree/247e51e8f400ec3e91ddb6f7b21f1f26dc7aedbc
-.. _consolidated Bridge revision: https://github.com/NVIDIA/Megatron-LM/tree/7c3860d53df3077dbe71d95896d7bb1c34392003
-.. _Bridge conversion environment: https://github.com/NVIDIA/Megatron-LM/blob/7c3860d53df3077dbe71d95896d7bb1c34392003/examples/bridge/README.md#environment
+.. _ModelOpt export revision: https://github.com/NVIDIA/Model-Optimizer/tree/7a500d7434a5dde7756ac19f490d461f66f3651d
+.. _consolidated Bridge revision: https://github.com/NVIDIA/Megatron-LM/tree/1730dad1ed072c9d547b91cdc0b1017175b20961
+.. _Bridge conversion environment: https://github.com/NVIDIA/Megatron-LM/blob/1730dad1ed072c9d547b91cdc0b1017175b20961/examples/bridge/README.md#environment
 .. _dataset preparation guide: https://github.com/NVIDIA/Model-Optimizer/blob/main/examples/dataset/MEGATRON_DATA_PREP.md#chat-jsonl-blends-for-assistant-only-loss
 .. _Nemotron-Cascade-2-SFT-Data: https://huggingface.co/datasets/nvidia/Nemotron-Cascade-2-SFT-Data
 .. _QDQ preparation documentation: https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge#qdq-weights-from-ptq
-.. _fake-quantized evaluation instructions: https://github.com/NVIDIA/Model-Optimizer/blob/247e51e8f400ec3e91ddb6f7b21f1f26dc7aedbc/examples/megatron_bridge/README.md#evaluating-a-qad-checkpoint-in-vllm-with-fake-quantization
+.. _fake-quantized evaluation instructions: https://github.com/NVIDIA/Model-Optimizer/blob/7a500d7434a5dde7756ac19f490d461f66f3651d/examples/megatron_bridge/README.md#evaluating-a-qad-checkpoint-in-vllm-with-fake-quantization
