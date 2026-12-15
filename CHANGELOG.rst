@@ -73,6 +73,7 @@ Changelog
 - Add ``modelopt.torch.export.export_megatron_speculative_draft``, which exports a Megatron-trained EAGLE-3 draft (BF16 or quantized) at any tensor, pipeline or expert parallelism in the Hugging Face draft format of drafts trained with Hugging Face, replacing ``export_mcore_gpt_to_hf(..., export_extra_modules=True)``. ``examples/megatron_bridge/export_quantized_megatron_to_hf.py --export_extra_modules`` now uses it, so it writes the draft at any ``--tp_size`` / ``--pp_size``.
 - Add ``examples/megatron_lm/quantize.py`` for fixed PTQ on native Megatron-LM checkpoints. The output contains ModelOpt state and can initialize further training.
 - The Megatron-LM PTQ example can import a Hugging Face model with ``--hf_model_name_or_path`` and save the unquantized native checkpoint to ``--hf_import_path`` before quantization.
+- The Megatron-LM PTQ example now supports AutoQuantize weight search for text models and can reuse scores to finalize GGML formats on the unquantized checkpoint for QAD.
 
 *Sparsity*
 

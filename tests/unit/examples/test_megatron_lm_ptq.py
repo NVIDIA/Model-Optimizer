@@ -16,6 +16,7 @@
 
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -116,4 +117,56 @@ def test_hf_import_and_export_paths_must_be_separate(tmp_path):
             ]
         )
 
+    assert error.value.code == 2
+
+
+def test_autoquant_checks_native_topology_before_build(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(_SCRIPT.parent))
+    args = ptq.get_args(
+        [
+            "--megatron_checkpoint",
+            str(tmp_path / "source"),
+            "--export_megatron_path",
+            str(tmp_path / "output"),
+            "--recipe",
+            "general/auto_quantize/nvfp4_fp8_at_5p4bits",
+            "--ep_size",
+            "2",
+        ]
+    )
+    config = SimpleNamespace(
+        transformer=SimpleNamespace(
+            pipeline_model_parallel_size=2,
+            context_parallel_size=1,
+            num_moe_experts=4,
+            moe_grouped_gemm=True,
+            moe_use_grouped_tensor=True,
+        )
+    )
+    with pytest.raises(ValueError, match="PP=1 and CP=1"):
+        ptq._configure_autoquant_model(config, args=args)
+    config.transformer.pipeline_model_parallel_size = 1
+    ptq._configure_autoquant_model(config, args=args)
+    assert config.transformer.expert_model_parallel_size == 2
+    assert not config.transformer.moe_grouped_gemm
+    assert not config.transformer.moe_use_grouped_tensor
+
+
+def test_hf_import_and_autoquant_scores_must_be_separate(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(_SCRIPT.parent))
+    with pytest.raises(SystemExit) as error:
+        ptq.get_args(
+            [
+                "--hf_model_name_or_path",
+                "synthetic/tiny-model",
+                "--hf_import_path",
+                str(tmp_path / "import"),
+                "--export_megatron_path",
+                str(tmp_path / "output"),
+                "--recipe",
+                "general/auto_quantize/nvfp4_fp8_at_5p4bits",
+                "--auto_quantize_checkpoint",
+                str(tmp_path / "import" / "scores"),
+            ]
+        )
     assert error.value.code == 2
