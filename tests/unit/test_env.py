@@ -43,6 +43,6 @@ def test_yes_no_variable_reads_each_spelling_and_blank_as_its_default(monkeypatc
 
 def test_yes_no_variable_refuses_any_other_value(monkeypatch):
     """A value the switch does not know raises, rather than quietly reading as on or off."""
-    monkeypatch.setenv("MODELOPT_NVFP4_TRITON_SWEEP", "enabled")
-    with pytest.raises(ValueError, match="MODELOPT_NVFP4_TRITON_SWEEP='enabled'"):
-        env.nvfp4_triton_sweep()
+    monkeypatch.setenv("MODELOPT_SKIP_WEIGHT_QUANT_CHECK", "enabled")
+    with pytest.raises(ValueError, match="MODELOPT_SKIP_WEIGHT_QUANT_CHECK='enabled'"):
+        env.skip_weight_quant_check()

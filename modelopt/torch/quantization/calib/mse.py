@@ -21,8 +21,6 @@ from collections.abc import Callable
 import torch
 import torch.nn.functional as F
 
-from modelopt import env
-
 from .. import utils as quant_utils
 from .calibrator import _Calibrator
 
@@ -184,8 +182,9 @@ class NVFP4MSECalibrator(MseCalibrator):
       ``dwᵀ H dw``. Wins over the plain path, so it fires even when ``error_func`` is also set.
     - **plain squared-error**: taken when ``hessian is None and error_func is None``.
 
-    Otherwise (CPU, non-blocked layout, Triton unavailable, or an ``error_func`` with no
-    ``hessian``) it runs the reference sweep, using ``error_func`` as the metric when set.
+    Otherwise (CPU, non-blocked layout, Triton unavailable, ``triton_sweep=False``, or an
+    ``error_func`` with no ``hessian``) it runs the reference sweep, using ``error_func`` as the
+    metric when set.
     The final amax is cached immediately, so this calibrator is one-shot between resets.
     """
 
@@ -197,16 +196,19 @@ class NVFP4MSECalibrator(MseCalibrator):
         quant_func: Callable | None = None,
         error_func: Callable | None = None,
         hessian: torch.Tensor | None = None,
+        triton_sweep: bool = True,
     ):
         """Initialize NVFP4 MSE calibrator with per-block and global amax.
 
         ``hessian`` (per-cin-block ``[cin // block_size, block_size, block_size]``) enables
         the Hessian-weighted Triton fast path (local_hessian); ``error_func`` carries the
         same metric for the reference fallback when the fast path is unavailable.
+        ``triton_sweep=False`` runs the reference sweep even where a fast path could run.
         """
         super().__init__(amax=amax, axis=axis, quant_func=quant_func, error_func=error_func)
         self._global_amax = global_amax.to(dtype=torch.float32)
         self._hessian = hessian
+        self._triton_sweep = triton_sweep
         # Set by collect() after either sweep path; consumed by compute_amax.
         self._best_amax: torch.Tensor | None = None
 
@@ -234,7 +236,7 @@ class NVFP4MSECalibrator(MseCalibrator):
         """
         if not x.is_cuda:
             return False
-        if not env.nvfp4_triton_sweep():
+        if not self._triton_sweep:
             return False
         if self._initial_amax is None:
             return False

@@ -945,12 +945,14 @@ def _make_weight_mse_calibrator(
     fp8_scale_sweep: bool,
     error_func: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     hessian: torch.Tensor | None = None,
+    triton_sweep: bool = True,
 ) -> _Calibrator | None:
     """Create the MSE calibrator for one eligible weight quantizer (``None`` if ineligible).
 
     ``error_func`` overrides the squared-error metric (local-Hessian's per-block weighting).
     ``hessian`` (the same per-cin-block metric as a raw tensor) enables NVFP4's Hessian-weighted
-    Triton fast path; ``error_func`` then serves only as the reference fallback.
+    Triton fast path; ``error_func`` then serves only as the reference fallback. ``triton_sweep``
+    is the NVFP4 calibrator's.
     """
     if (
         not isinstance(weight_quantizer, TensorQuantizer)
@@ -988,6 +990,7 @@ def _make_weight_mse_calibrator(
                 quant_func=quant_func,
                 error_func=error_func,
                 hessian=hessian,
+                triton_sweep=triton_sweep,
             )
         # fp8_scale_sweep applies only to registered backends and static NVFP4; skip others.
         return None
@@ -1014,6 +1017,7 @@ def mse_calibrate(
     stop_multiplier: float = 4.0,
     fp8_scale_sweep: bool = False,
     shared_states: Mapping[str, Mapping[str, Sequence[str]]] | None = None,
+    triton_sweep: bool = True,
 ):
     """Calibrate weight quantizers using MSE-based amax search.
 
@@ -1048,6 +1052,7 @@ def mse_calibrate(
         start_multiplier=start_multiplier,
         stop_multiplier=stop_multiplier,
         fp8_scale_sweep=fp8_scale_sweep,
+        triton_sweep=triton_sweep,
     )
 
 
@@ -1059,6 +1064,7 @@ def _mse_calibrate_weights(
     start_multiplier: float,
     stop_multiplier: float,
     fp8_scale_sweep: bool,
+    triton_sweep: bool,
     error_func_for: Callable[[TensorQuantizer], Callable | None] | None = None,
     hessian_for: Callable[[TensorQuantizer], torch.Tensor | None] | None = None,
     skip: Callable[[TensorQuantizer], bool] | None = None,
@@ -1091,6 +1097,7 @@ def _mse_calibrate_weights(
                     fp8_scale_sweep,
                     error_func=error_func,
                     hessian=hessian,
+                    triton_sweep=triton_sweep,
                 )
                 if cal is None:
                     continue
@@ -1460,6 +1467,7 @@ def local_hessian_calibrate(
     shared_states: Mapping[str, Mapping[str, Sequence[str]]] | None = None,
     hessian_input_dtype: str = "float32",
     perc_damp: float = 0.3,
+    triton_sweep: bool = True,
 ):
     """Calibrate weight quantizers by minimizing the Hessian-weighted error.
 
@@ -1503,6 +1511,8 @@ def local_hessian_calibrate(
             the activations in.
         perc_damp: Fraction of the mean Hessian diagonal added to the diagonal of the Hessian an
             encoder scores by (default: 0.3); unused by the amax search.
+        triton_sweep: If True, the FP8 scale sweep runs on the fused Triton kernels where they can
+            run (default: True); False runs the reference sweep.
 
     See :class:`LocalHessianCalibConfig <modelopt.torch.quantization.config.LocalHessianCalibConfig>`
     for details on the configuration options.
@@ -1603,6 +1613,7 @@ def local_hessian_calibrate(
         start_multiplier=start_multiplier,
         stop_multiplier=stop_multiplier,
         fp8_scale_sweep=fp8_scale_sweep,
+        triton_sweep=triton_sweep,
         error_func_for=lambda q: error_funcs.get(id(q)),
         hessian_for=lambda q: hessians.get(id(q)),
         skip=_has_local_hessian_encoder,

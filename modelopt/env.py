@@ -34,7 +34,6 @@ __all__ = [
     "ep_degree",
     "fsdp2_export",
     "fsdp_size",
-    "nvfp4_triton_sweep",
     "skip_weight_quant_check",
 ]
 
@@ -99,14 +98,6 @@ def fsdp2_export() -> str:
 
 
 # Quantization
-
-
-def nvfp4_triton_sweep() -> bool:
-    """``MODELOPT_NVFP4_TRITON_SWEEP``: use the fused Triton NVFP4 scale sweep; on by default.
-
-    ``0`` makes NVFP4 MSE calibration sweep the scales in PyTorch instead.
-    """
-    return _flag("MODELOPT_NVFP4_TRITON_SWEEP", True)
 
 
 def skip_weight_quant_check() -> bool:

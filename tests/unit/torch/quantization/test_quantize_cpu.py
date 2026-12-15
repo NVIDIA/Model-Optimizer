@@ -638,7 +638,6 @@ def test_skip_weight_quant_check_env_var_bypasses_the_guard():
     "variable",
     [
         "MODELOPT_SKIP_WEIGHT_QUANT_CHECK",
-        "MODELOPT_NVFP4_TRITON_SWEEP",
     ],
 )
 def test_a_malformed_variable_refuses_before_the_model_changes(monkeypatch, variable):
