@@ -14,9 +14,10 @@
 # limitations under the License.
 
 # Checkpoint-mirror recipe for nvidia/Kimi-K3-NVFP4. The source Kimi-K3 routed
-# experts are already packed as MXFP4, so examples/kimi/kimi_k3/quantize_to_nvfp4.py
-# applies this layout as a streaming checkpoint conversion rather than loading
-# the complete model through examples/hf_ptq/hf_ptq.py.
+# experts are already packed as MXFP4, and the mxfp4_cast algorithm keeps their
+# values exactly. examples/kimi/kimi_k3/quantize_to_nvfp4.py applies this layout as a
+# streaming checkpoint conversion rather than loading the complete model through
+# examples/hf_ptq/hf_ptq.py.
 
 # modelopt-schema: modelopt.recipe.config.ModelOptPTQRecipe
 imports:
@@ -24,6 +25,7 @@ imports:
   default_disabled_quantizers: configs/ptq/units/default_disabled_quantizers
   fp8: configs/numerics/fp8
   nvfp4: configs/numerics/nvfp4
+  nvfp4_static: configs/numerics/nvfp4_static
 
 metadata:
   description: >-
@@ -35,7 +37,7 @@ metadata:
 
 quantize:
   algorithm:
-    method: max
+    method: mxfp4_cast
     layerwise:
       enable: false
     skip_forward_without_activation_calib: true
@@ -44,7 +46,7 @@ quantize:
     # Routed experts are cast directly from the source MXFP4 representation.
     - quantizer_name: "*block_sparse_moe.experts.*weight_quantizer"
       cfg:
-        $import: nvfp4
+        $import: nvfp4_static
     - quantizer_name: "*block_sparse_moe.experts.*input_quantizer"
       cfg:
         $import: nvfp4

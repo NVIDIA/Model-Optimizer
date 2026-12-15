@@ -974,6 +974,28 @@ class MaxCalibConfig(_SharedStatesConfig, QuantizeAlgorithmConfig):
     )
 
 
+class MXFP4CastCalibConfig(MaxCalibConfig):
+    """The config for the ``mxfp4_cast`` calibration algorithm.
+
+    Max calibration, after which every static NVFP4 weight gets the scales MXFP4 would give it: a
+    power of two per 32-element block. Weights that hold MXFP4 values, such as a model loaded from
+    an MXFP4 checkpoint, then quantize to the same values, so the NVFP4 model equals the MXFP4 one.
+    All other quantizers are calibrated as by ``max``.
+    """
+
+    method: Literal["mxfp4_cast"] = ModeloptField("mxfp4_cast")
+
+    @field_validator("sync_expert_weight_amax")
+    @classmethod
+    def _validate_sync_expert_weight_amax(cls, v: bool) -> bool:
+        if v:
+            raise ValueError(
+                "mxfp4_cast needs each expert's own weight scales: set sync_expert_weight_amax to "
+                "False."
+            )
+        return v
+
+
 class MseCalibConfig(_SharedStatesConfig, QuantizeAlgorithmConfig):
     """Configuration for per-tensor MSE calibration.
 
@@ -1347,7 +1369,9 @@ class ImatrixCalibConfig(QuantizeAlgorithmConfig):
     method: Literal["imatrix"] = ModeloptField("imatrix")
 
 
-_ScaleCalibConfig: TypeAlias = MaxCalibConfig | MseCalibConfig | LocalHessianCalibConfig
+_ScaleCalibConfig: TypeAlias = (
+    MaxCalibConfig | MseCalibConfig | LocalHessianCalibConfig | MXFP4CastCalibConfig
+)
 
 
 class NVFP4ActHeadroomCalibConfig(QuantizeAlgorithmConfig):
@@ -1410,11 +1434,12 @@ class NVFP4ActHeadroomCalibConfig(QuantizeAlgorithmConfig):
         default={"method": "max"},
         title="Algorithm used to calibrate the weight scales.",
         description=(
-            "Weight scales are set by an independent algorithm -- ``max`` (default), ``mse`` or "
-            "``local_hessian`` -- because this algorithm only decides the NVFP4 *activation* "
-            "global scale. Give the chosen algorithm's own options alongside ``method`` (for "
-            "example ``{'method': 'mse', 'fp8_scale_sweep': true}``); ``distributed_sync`` and "
-            "``shared_states`` belong to that weight calibration pass and are set there."
+            "Weight scales are set by an independent algorithm -- ``max`` (default), ``mse``, "
+            "``local_hessian`` or ``mxfp4_cast`` -- because this algorithm only decides the NVFP4 "
+            "*activation* global scale. Give the chosen algorithm's own options alongside "
+            "``method`` (for example ``{'method': 'mse', 'fp8_scale_sweep': true}``); "
+            "``distributed_sync`` and ``shared_states`` belong to that weight calibration pass and "
+            "are set there."
         ),
         validate_default=True,
     )
@@ -1491,7 +1516,7 @@ class LSQConfig(QuantizeAlgorithmConfig):
         default=None,
         title="Scale calibration algorithm to run first.",
         description=(
-            "Dict with 'method' key: 'mse', 'local_hessian', or 'max'. "
+            "Dict with 'method' key: 'mse', 'local_hessian', 'max' or 'mxfp4_cast'. "
             "Optional keys include 'fp8_scale_sweep' for FP4 formats. "
             "Defaults to {'method': 'mse'} if None."
         ),

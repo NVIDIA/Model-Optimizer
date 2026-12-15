@@ -20,7 +20,8 @@ These helpers turn an MXFP4 source layer's E8M0 block scales into the per-tensor
 the cast reproduces the source MXFP4 weights bit-for-bit (see PR #1372 for the
 derivation). They are pure tensor math with no model or checkpoint dependencies,
 shared by the GPT-OSS (:mod:`.cast_mxfp4_to_nvfp4`) and DeepSeek-V4
-(``examples/deepseek``) PTQ cast paths.
+(``examples/deepseek``) PTQ cast paths. :func:`mxfp4_cast_amax` derives the same
+scales from the weights' own block amax, for the ``mxfp4_cast`` calibration algorithm.
 """
 
 import torch
@@ -31,6 +32,7 @@ __all__ = [
     "E4M3_KMIN",
     "E4M3_MAX",
     "E8M0_BIAS",
+    "mxfp4_cast_amax",
     "mxfp4_to_nvfp4_global_amax",
     "mxfp4_to_nvfp4_per_block_amax",
 ]
@@ -176,6 +178,41 @@ def mxfp4_to_nvfp4_per_block_amax(blocks: torch.Tensor, e8m0_scales: torch.Tenso
     per_block_amax_mxfp4 = torch.where(in_range, closed_form_ideal, data_derived)
     # Each MXFP4 block of 32 splits into two NVFP4 blocks of 16 sharing k_j.
     return per_block_amax_mxfp4.repeat_interleave(2, dim=-1)
+
+
+def mxfp4_cast_amax(
+    per_block_amax: torch.Tensor, global_amax: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Static NVFP4 amaxes whose scales are MXFP4's: one power of two per 32 elements.
+
+    The closed form of :func:`mxfp4_to_nvfp4_global_amax` and
+    :func:`mxfp4_to_nvfp4_per_block_amax`, with each block's exponent taken from its amax rather
+    than from stored E8M0 scales: ``k = ceil(log2(amax / 6))``, the scale
+    :meth:`MXFP4QTensor.quantize <modelopt.torch.quantization.qtensor.MXFP4QTensor.quantize>` gives
+    the block. For weights that hold MXFP4 values this is the smallest exact exponent, so NVFP4
+    reproduces every value; it can be one lower than a checkpoint's own (code 6 at ``2^(k-1)``
+    in place of code 3 at ``2^k``, the same value).
+
+    Args:
+        per_block_amax: one amax per 16-element NVFP4 block, ordered along the quantized axis
+            with an even number of blocks per row, so each consecutive pair is a 32-element block.
+        global_amax: the tensor's amax, or its fused group's when the group shares one.
+
+    Returns:
+        ``(per_block_amax, global_amax)``: ``6 * 2^k`` for each block within E4M3's 2^-9..2^8 of
+        the largest, whose scale is then exact, else the pair's amax; and ``6 * 448 * 2^(k_max - 8)``.
+        Zero blocks stay zero.
+    """
+    pair_amax = per_block_amax.float().reshape(-1, 2).amax(dim=-1)
+    k = torch.ceil(torch.log2(pair_amax / E2M1_MAX))
+    k_max = torch.ceil(torch.log2(global_amax.float() / E2M1_MAX))
+    delta = k - (k_max - E4M3_KMAX)
+    in_range = (pair_amax > 0) & (delta >= E4M3_KMIN) & (delta <= E4M3_KMAX)
+    pair_amax = torch.where(in_range, E2M1_MAX * torch.exp2(k), pair_amax)
+    return (
+        pair_amax.repeat_interleave(2).reshape(per_block_amax.shape).to(per_block_amax.dtype),
+        (E2M1_MAX * E4M3_MAX * torch.exp2(k_max - E4M3_KMAX)).to(global_amax.dtype),
+    )
 
 
 def fp8_max_for_normalization(quantizer) -> float:

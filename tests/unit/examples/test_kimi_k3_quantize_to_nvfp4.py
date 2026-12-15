@@ -167,14 +167,22 @@ def test_k31_pro_recipe_scopes_mxfp8_to_kda_layers_and_shared_experts():
                 "quantizer_name": "*block_sparse_moe.experts.*weight_quantizer",
                 "cfg": {"num_bits": (2, 1), "block_sizes": {**_NVFP4, "scale_bits": (8, 0)}},
             },
-            "plain block-16 NVFP4",
+            "routed experts must use",
+        ),
+        # mxfp4_cast casts static NVFP4 weights; dynamic ones would keep max's scales.
+        (
+            {
+                "quantizer_name": "*block_sparse_moe.experts.*weight_quantizer",
+                "cfg": {"num_bits": (2, 1), "block_sizes": _NVFP4},
+            },
+            "routed experts must use",
         ),
         (
             {
                 "quantizer_name": "*block_sparse_moe.experts.*input_quantizer",
                 "cfg": {"num_bits": (4, 3), "constant_amax": 448.0},
             },
-            "plain block-16 NVFP4",
+            "routed experts must use",
         ),
         (
             {"quantizer_name": "*.layers.1.self_attn.b_proj*", "enable": False},
@@ -203,7 +211,7 @@ def test_recipe_rejects_algorithm_drift():
     quantize = copy.deepcopy(k3_cast.load_recipe(k3_cast._PUBLISHED_RECIPE).quantize.model_dump())
     quantize["algorithm"]["method"] = "smoothquant"
 
-    with pytest.raises(ValueError, match="calibration-free max algorithm"):
+    with pytest.raises(ValueError, match="calibration-free mxfp4_cast algorithm"):
         k3_cast._conversion_settings_from_quantize_config(quantize)
 
 

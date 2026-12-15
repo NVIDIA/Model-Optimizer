@@ -43,6 +43,7 @@ from .config import (
     LSQConfig,
     MaxCalibConfig,
     MseCalibConfig,
+    MXFP4CastCalibConfig,
     NVFP4ActHeadroomCalibConfig,
     QuantizeAlgoCfgType,
     QuantizeAlgorithmConfig,
@@ -69,6 +70,7 @@ from .model_calib import (
     lsq,
     max_calibrate,
     mse_calibrate,
+    mxfp4_cast_calibrate,
     nvfp4_act_headroom_calibrate,
     smoothquant,
     svdquant,
@@ -476,6 +478,23 @@ class MaxCalibrateModeDescriptor(BaseCalibrateModeDescriptor):
         return MaxCalibConfig
 
     _calib_func = max_calibrate
+    _distributed_calibration = True
+
+
+@CalibrateModeRegistry.register_mode
+class MXFP4CastCalibrateModeDescriptor(BaseCalibrateModeDescriptor):
+    """Mode for the ``mxfp4_cast`` calibration algorithm.
+
+    Max calibration, then MXFP4's power-of-two scales for every static NVFP4 weight (see
+    :class:`MXFP4CastCalibConfig <modelopt.torch.quantization.config.MXFP4CastCalibConfig>`).
+    """
+
+    @property
+    def config_class(self) -> type[QuantizeAlgorithmConfig]:
+        """Specifies the config class for the mode."""
+        return MXFP4CastCalibConfig
+
+    _calib_func = mxfp4_cast_calibrate
     _distributed_calibration = True
 
 

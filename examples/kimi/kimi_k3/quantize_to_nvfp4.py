@@ -69,7 +69,8 @@ This script rewrites the 96-shard release in place-for-place fashion:
    attention projections, and MXFP8 (W8A8, dynamic) on attention projections
    and ``shared_experts.{gate,up,down}_proj``. Members of one fused runtime
    linear (``in_proj_qkvgfab``, ``fused_qkv_a_proj``, ``gate_up_proj``) must
-   resolve to one format.
+   resolve to one format. The recipe must use the ``mxfp4_cast`` algorithm,
+   which makes the same cast in memory, on static NVFP4 routed-expert weights.
 
 **No calibration anywhere.** Expert ``input_scale`` is pinned to
 ``--input_scale`` (default 1.0) rather than derived from an amax dump, so the
@@ -177,6 +178,7 @@ _FP8_MAX = 448.0
 _FP8_PB_BLOCK = 128
 _NVFP4_BLOCK = 16  # NVFP4 block size (elements)
 _NVFP4_BLOCK_SIZES = {-1: _NVFP4_BLOCK, "type": "dynamic", "scale_bits": (4, 3)}
+_NVFP4_STATIC_BLOCK_SIZES = {-1: _NVFP4_BLOCK, "type": "static", "scale_bits": (4, 3)}
 
 _PUBLISHED_RECIPE = "models/moonshotai/Kimi-K3/ptq/nvfp4_experts-fp8_pb_attention"
 _EXPERT_WEIGHT_QUANTIZER = "*block_sparse_moe.experts.*weight_quantizer"
@@ -228,12 +230,12 @@ def _conversion_settings_from_quantize_config(quantize: dict[str, Any]) -> dict[
     algorithm = quantize.get("algorithm")
     if (
         not isinstance(algorithm, dict)
-        or algorithm.get("method") != "max"
+        or algorithm.get("method") != "mxfp4_cast"
         or not isinstance(algorithm.get("layerwise"), dict)
         or algorithm["layerwise"].get("enable") is not False
         or algorithm.get("skip_forward_without_activation_calib") is not True
     ):
-        raise ValueError("recipe must use the calibration-free max algorithm")
+        raise ValueError("recipe must use the calibration-free mxfp4_cast algorithm")
 
     quant_cfg = quantize["quant_cfg"]
     if not any(
@@ -246,15 +248,20 @@ def _conversion_settings_from_quantize_config(quantize: dict[str, Any]) -> dict[
         raise ValueError("recipe must disable all quantizers by default")
 
     expert_weight, expert_input = _expert_cfgs(quant_cfg)
-    # The cast writes E2M1 weights with E4M3 block scales, and input_scale assumes
-    # the same layout for the inputs, so both must be exactly block-16 NVFP4.
+    # mxfp4_cast casts static NVFP4 weights, and input_scale assumes block-16 NVFP4
+    # inputs.
     if any(
-        cfg.get("num_bits") != (2, 1) or cfg.get("block_sizes") != _NVFP4_BLOCK_SIZES
-        for cfg in (expert_weight, expert_input)
+        cfg.get("num_bits") != (2, 1) or cfg.get("block_sizes") != block_sizes
+        for cfg, block_sizes in (
+            (expert_weight, _NVFP4_STATIC_BLOCK_SIZES),
+            (expert_input, _NVFP4_BLOCK_SIZES),
+        )
     ) or (
         _nondefault_numerics(expert_weight) or _nondefault_numerics(expert_input, "constant_amax")
     ):
-        raise ValueError("recipe routed experts must use plain block-16 NVFP4")
+        raise ValueError(
+            "recipe routed experts must use static NVFP4 weights and plain block-16 NVFP4 inputs"
+        )
 
     constant_amax = expert_input.get("constant_amax")
     if constant_amax is None:
