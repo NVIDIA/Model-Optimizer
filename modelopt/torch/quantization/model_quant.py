@@ -264,7 +264,7 @@ def _names_the_experts_groups(
 
 
 def _refuse_unsupported_distributed_calibration(
-    model: nn.Module, algorithm: QuantizeAlgoCfgType
+    model: nn.Module, algorithm: QuantizeAlgoCfgType, plan: dist.DistributionPlan | None
 ) -> None:
     """Refuse a calibration that would come out wrong on a model distributed over several ranks.
 
@@ -274,8 +274,8 @@ def _refuse_unsupported_distributed_calibration(
     holding the same experts, or calibration would merge different experts' scales. Called before
     anything changes, so the caller seeds the experts' ``ParallelState`` before quantizing, as the
     expert-parallel load does; their quantized modules are checked again before they calibrate.
+    ``plan`` is the one recorded on the model, or ``None`` if none was.
     """
-    plan = dist.recorded_distribution_plan(model)
     if plan is None or plan.world_size == 1:
         return
     refused = _rank_local_calibrations(algorithm)
@@ -407,9 +407,17 @@ def calibrate(
 
     Returns: The calibrated pytorch model.
     """
+    plan = dist.recorded_distribution_plan(model)
     _refuse_awq_on_a_sharded_fsdp2_model(model, algorithm)
-    _refuse_unsupported_distributed_calibration(model, algorithm)
+    _refuse_unsupported_distributed_calibration(model, algorithm, plan)
     _refuse_a_malformed_variable()
+    return _calibrate(model, algorithm, forward_loop)
+
+
+def _calibrate(
+    model: nn.Module, algorithm: QuantizeAlgoCfgType, forward_loop: ForwardLoop | None
+) -> nn.Module:
+    """:func:`calibrate`, once the caller has refused what the model's distribution does not support."""
     _refuse_packed_weights_in_calibration(model, algorithm)
     if forward_loop is not None:
         # get the number of arguments of forward_loop
@@ -765,9 +773,10 @@ def quantize(
 
     Returns: A pytorch model which has been quantized and calibrated.
     """
+    plan = dist.recorded_distribution_plan(model)
     quantize_config = QuantizeConfig(**dict(config))
     _refuse_awq_on_a_sharded_fsdp2_model(model, config.get("algorithm"))
-    _refuse_unsupported_distributed_calibration(model, config.get("algorithm"))
+    _refuse_unsupported_distributed_calibration(model, config.get("algorithm"), plan)
     _refuse_a_malformed_variable()
     if not is_quantized(model):
         model = apply_mode(model, mode=[("quantize", dict(config))], registry=QuantizeModeRegistry)
@@ -780,7 +789,9 @@ def quantize(
     # Fail before calibration rather than after exporting an unquantized checkpoint.
     _check_weight_quantization_took_effect(model, quantize_config)
     _check_plugin_quantization_took_effect(model, quantize_config)
-    return calibrate(model, config.get("algorithm"), forward_loop=forward_loop)
+    # Again once converted, for the routed experts' quantized modules.
+    _refuse_unsupported_distributed_calibration(model, config.get("algorithm"), plan)
+    return _calibrate(model, config.get("algorithm"), forward_loop)
 
 
 # TODO: create a config interface for auto_quantize and expose setting
@@ -1546,7 +1557,7 @@ def auto_quantize(
                 "Please run auto_quantize with 'max' or 'mse' calibration and use "
                 "get_auto_quantize_config() to obtain a config for mtq.quantize()."
             )
-        # Every candidate, before the search calibrates any: calibrate() would refuse mid-search.
+        # Every candidate, before the search calibrates any; the search does not check them again.
         _refuse_awq_on_a_sharded_fsdp2_model(model, algo, candidate=name)
         _refuse_layerwise_dirs(recipe, rewrites_weights)
 
@@ -1596,7 +1607,7 @@ def auto_quantize(
         # name are that rank's own.
         for quant_cfg, name in all_processed_formats:
             _refuse_unsupported_distributed_calibration(
-                model, QuantRecipe(quant_cfg, name=name).config.algorithm
+                model, QuantRecipe(quant_cfg, name=name).config.algorithm, plan
             )
         # Before anything converts the model: an expert-parallel plan without its mesh raises here.
         ep_mesh = (
@@ -1655,6 +1666,12 @@ def auto_quantize(
         # Quantizer insertion dropped the routed experts' all-to-all forwards, which the search's
         # calibration and scoring forwards need.
         dist.reinstall_a2a_forwards(model, ep_mesh)
+        # Again once converted, for the routed experts' quantized modules: the search calibrates
+        # each candidate without checking it again.
+        for quant_cfg, name in all_processed_formats:
+            _refuse_unsupported_distributed_calibration(
+                model, QuantRecipe(quant_cfg, name=name).config.algorithm, plan
+            )
         # Disable all quantizers; AutoQuantize will enable the needed ones
         set_quantizer_by_cfg(model, [{"quantizer_name": "*", "enable": False}])
         if processed_fixed_quantization_config is not None:

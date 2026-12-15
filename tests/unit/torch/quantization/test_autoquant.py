@@ -555,7 +555,7 @@ def test_auto_quantize_fixed_ptq_baseline_honors_full_model_disables():
 def test_auto_quantize_fixed_ptq_baseline_isolated_from_search_calibration(monkeypatch):
     model = TransformerBlock()
     calibration_states = []
-    original_calibrate = model_quant.calibrate
+    original_calibrate = model_quant._calibrate
 
     def recording_calibrate(model, algorithm="max", forward_loop=None):
         algorithm_name = algorithm.get("method") if isinstance(algorithm, dict) else algorithm
@@ -568,7 +568,7 @@ def test_auto_quantize_fixed_ptq_baseline_isolated_from_search_calibration(monke
         )
         return original_calibrate(model, algorithm=algorithm, forward_loop=forward_loop)
 
-    monkeypatch.setattr(model_quant, "calibrate", recording_calibrate)
+    monkeypatch.setattr(model_quant, "_calibrate", recording_calibrate)
 
     searched_model, _ = mtq.auto_quantize(
         model,
@@ -695,7 +695,7 @@ def test_gradient_search_config_none_score_func_does_not_warn():
 def test_auto_quantize_fixed_module_isolated_from_unrelated_calibration(monkeypatch):
     model = TransformerBlock()
     calibration_states = []
-    original_calibrate = model_quant.calibrate
+    original_calibrate = model_quant._calibrate
 
     def recording_calibrate(model, algorithm="max", forward_loop=None):
         algorithm_name = algorithm.get("method") if isinstance(algorithm, dict) else algorithm
@@ -710,7 +710,7 @@ def test_auto_quantize_fixed_module_isolated_from_unrelated_calibration(monkeypa
         )
         return original_calibrate(model, algorithm=algorithm, forward_loop=forward_loop)
 
-    monkeypatch.setattr(model_quant, "calibrate", recording_calibrate)
+    monkeypatch.setattr(model_quant, "_calibrate", recording_calibrate)
 
     searched_model, _ = mtq.auto_quantize(
         model,
@@ -746,7 +746,7 @@ def test_auto_quantize_rejects_infeasible_resolved_module_search_space(monkeypat
     def unexpected_calibration(*args, **kwargs):
         pytest.fail("infeasible search should fail before calibration")
 
-    monkeypatch.setattr(model_quant, "calibrate", unexpected_calibration)
+    monkeypatch.setattr(model_quant, "_calibrate", unexpected_calibration)
     model = TransformerBlock()
 
     with pytest.raises(ValueError, match=r"minimum achievable effective bits is 8\.0000"):
