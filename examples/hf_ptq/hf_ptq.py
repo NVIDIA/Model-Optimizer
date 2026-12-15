@@ -1431,8 +1431,13 @@ def parse_args() -> argparse.Namespace:
             "Run calibration under PyTorch FSDP2 (requires torchrun); takes precedence over "
             "--use_seq_device_map. Includes experimental weight and KV-cache AutoQuantize. "
             "Supports causal LMs and VLMs, calibrated on text or, with --calib_with_images, on "
-            "image-text samples (required for a VLM whose forward needs images). Not supported: "
-            "VILA / encoder-decoder / pack-quantized / speculative / sparsity / MTP."
+            "image-text samples (required for a VLM whose forward needs images). An MTP head that "
+            "the model class builds itself can be calibrated with the model when the quantization "
+            "config enables its quantizers (the default exclusions disable '*mtp.*'); a head that "
+            "the model's forward skips also needs a decoder exposing get_mtp_hidden_states. "
+            "Not supported: "
+            "VILA / encoder-decoder / pack-quantized / speculative / sparsity / an MTP head that "
+            "a model-specific loading hook has to construct."
         ),
     )
     parser.add_argument(
