@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import argparse
+import copy
 import os
 import random
 import time
@@ -82,10 +83,7 @@ from modelopt.torch.export.model_utils import (
     is_multimodal_model,
 )
 from modelopt.torch.export.trtllm import export_tensorrt_llm_checkpoint
-from modelopt.torch.export.unified_export_hf import (
-    _sanitize_generation_config_for_save,
-    unplaced_keys_for,
-)
+from modelopt.torch.export.unified_export_hf import unplaced_keys_for
 from modelopt.torch.models import get_ptq_spec, hf_model_type
 from modelopt.torch.models.hf import (
     calibration_sample_input,
@@ -134,6 +132,7 @@ from modelopt.torch.utils.moe import expert_parallel_mesh
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     copy_non_model_files,
     ensure_local_checkpoint,
+    resolve_checkpoint_file,
 )
 from modelopt.torch.utils.plugins.hf_generate import (
     generate_excludes_prompt,
@@ -517,7 +516,7 @@ def mono_quantize(
     language_model: torch.nn.Module,
     model_type: str | None,
     calibration_only: bool,
-    calib_dataloader: DataLoader,
+    calib_dataloader: DataLoader | None,
     vlm_wrapper: bool,
 ):
     """Plain quantization of the selected model target to one quantization configuration."""
@@ -699,7 +698,32 @@ def _run_auto_quantize_recipe(
     return True
 
 
-def _save_pretrained(args: argparse.Namespace, model: torch.nn.Module) -> None:
+def _tokenizer_files(source: Path, tokenizer: PreTrainedTokenizerBase | None) -> set[str]:
+    """Check before calibration that the copier can carry the original tokenizer settings."""
+    if tokenizer is None:
+        return set()
+    # Transformers also discovers versioned tokenizers, fallback vocabularies and templates
+    # outside the tokenizer class's declared vocabulary files.
+    names = {
+        *tokenizer.vocab_files_names.values(),
+        "tokenizer_config.json",
+        "tekken.json",
+        "tiktoken.model",
+        "special_tokens_map.json",
+        "added_tokens.json",
+        "chat_template.jinja",
+    }
+    names.update(p.name for p in source.glob("tokenizer.*"))
+    names.update(p.relative_to(source).as_posix() for p in source.glob("chat_templates/*.jinja"))
+    files = {name for name in names if name and (source / name).is_file()}
+    for name in files:
+        resolve_checkpoint_file(source, name, max_bytes=None)
+    return files
+
+
+def _save_pretrained(
+    args: argparse.Namespace, model: torch.nn.Module, tokenizer_files: set[str]
+) -> None:
     # The HF hook writes the weights before checking the state. Reject an unusable save up front.
     try:
         converted = ModeloptStateManager.is_converted(model, is_root=True)
@@ -711,16 +735,29 @@ def _save_pretrained(args: argparse.Namespace, model: torch.nn.Module) -> None:
         raise ValueError("--save_pretrained_path requires a quantized model with ModelOpt state.")
 
     generation_config = getattr(model, "generation_config", None)
-    if generation_config is not None:
-        do_sample = generation_config.do_sample
     try:
-        _sanitize_generation_config_for_save(model)
+        if generation_config is not None and not generation_config.do_sample:
+            # Transformers validates sampling-only options strictly on save. Keep greedy
+            # decoding on reload without changing the live model's preview settings.
+            model.generation_config = copy.copy(generation_config)
+            model.generation_config.update(
+                temperature=None,
+                # Contrastive search uses top_k even with sampling disabled.
+                top_k=generation_config.top_k if generation_config.penalty_alpha else None,
+                top_p=None,
+                min_p=None,
+                top_h=None,
+                typical_p=None,
+                epsilon_cutoff=None,
+                eta_cutoff=None,
+            )
         model.save_pretrained(args.save_pretrained_path)
     finally:
-        # The generation preview must use the same settings with and without the save.
         if generation_config is not None:
-            generation_config.do_sample = do_sample
-    copy_non_model_files(args.local_checkpoint_path, args.save_pretrained_path)
+            model.generation_config = generation_config
+    copied = copy_non_model_files(args.local_checkpoint_path, args.save_pretrained_path)
+    if missing := tokenizer_files.difference(copied):
+        raise OSError(f"Failed to save required tokenizer files: {sorted(missing)}")
     if args.skip_export:
         args.checkpoint_exported = True
     print(f"Calibrated model saved to {args.save_pretrained_path}")
@@ -905,7 +942,7 @@ def post_quantize(
     generated_ids_before_ptq: Any,
     vlm_wrapper: bool,
     preview_input_text: str | None,
-    calib_dataloader: DataLoader,
+    calib_dataloader: DataLoader | None,
 ):
     """
     Processing after the quantization, then export.
@@ -920,7 +957,6 @@ def post_quantize(
     if args.specdec_offline_dataset is not None:
         export_quantized(args, full_model, language_model, model_type)
         return
-    assert preview_input_ids is not None, "pre_quantize returns preview inputs for this path"
 
     if args.verbose and args.dist_state.is_main:
         try:
@@ -1001,6 +1037,7 @@ def post_quantize(
             raise ValueError("The processor or tokenizer must be set")
 
     if generated_ids_after_ptq is not None:
+        assert preview_input_ids is not None
         print("--------")
         if vlm_wrapper:
             # For VLM wrappers, generated_ids are text strings from model.chat()
@@ -1119,6 +1156,7 @@ def quantize_main(
         for what, refused in refusals.items():
             if refused:
                 raise ValueError(f"--save_pretrained_path does not support {what}.")
+        tokenizer_files = _tokenizer_files(Path(source), tokenizer)
 
     if args.kld_eval:
         # Refuse before calibrating, so a run that cannot be scored costs nothing.
@@ -1142,7 +1180,16 @@ def quantize_main(
             if refused:
                 raise ValueError(f"--kld_eval does not support {what}.")
 
-    if args.batch_size == 0:
+    # A restored PTQ model skips calibration. Only the preview would need a batch.
+    reexport_without_data = (
+        args.skip_generate
+        and aq_config is None
+        and not calibration_only
+        and args.specdec_offline_dataset is None
+        and not args.layerwise_export
+        and is_quantized(language_model)
+    )
+    if not reexport_without_data and args.batch_size == 0:
         # For VL models with image-text calibration, skip automatic batch size detection
         # since get_max_batch_size can't handle multimodal inputs
         # Under FSDP2 or on several ranks: a rank running out of memory while probing a batch
@@ -1205,25 +1252,26 @@ def quantize_main(
                 )
             args.batch_size = min(args.batch_size, sum(args.calib_size))
 
-    print(f"Use calib batch_size {args.batch_size}")
-
-    calib_dataloader, preview_input_text = make_calib_dataloader(
-        args,
-        language_model,
-        processor,
-        tokenizer,
-        device,
-        model_type,
-        autoquant_gradient_recipe=(
-            aq_config is not None and aq_config.auto_quantize_method == "gradient"
-        ),
-    )
-
     vlm_wrapper = get_ptq_spec(model_type).vlm_wrapper
-
-    preview_input_ids, preview_attention_mask, generated_ids_before_ptq = pre_quantize(
-        args, full_model, model_type, tokenizer, calib_dataloader, vlm_wrapper
-    )
+    if reexport_without_data:
+        calib_dataloader = preview_input_text = None
+        preview_input_ids = preview_attention_mask = generated_ids_before_ptq = None
+    else:
+        print(f"Use calib batch_size {args.batch_size}")
+        calib_dataloader, preview_input_text = make_calib_dataloader(
+            args,
+            language_model,
+            processor,
+            tokenizer,
+            device,
+            model_type,
+            autoquant_gradient_recipe=(
+                aq_config is not None and aq_config.auto_quantize_method == "gradient"
+            ),
+        )
+        preview_input_ids, preview_attention_mask, generated_ids_before_ptq = pre_quantize(
+            args, full_model, model_type, tokenizer, calib_dataloader, vlm_wrapper
+        )
 
     kld_reference = None
     if args.kld_eval:
@@ -1322,7 +1370,7 @@ def quantize_main(
 
     # Export packs the calibrated weights in place. Save before scoring and the generation preview.
     if args.save_pretrained_path and args.dist_state.is_main:
-        _save_pretrained(args, full_model)
+        _save_pretrained(args, full_model, tokenizer_files)
 
     kld_failure = None
     if kld_reference is not None:

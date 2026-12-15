@@ -856,8 +856,10 @@ python hf_ptq.py --pyt_ckpt_path <huggingface_model_card> --qformat fp8 --export
 ### Save the calibrated model before export
 
 Use `--save_pretrained_path DIR` to keep a Hugging Face checkpoint for [QAT](../llm_qat/README.md)
-or to retry deployment export without repeating calibration. Choose a new or empty directory
-separate from the source and export directories.
+or to retry deployment export without repeating calibration. Give each run its own new or empty
+directory, separate from the source and export directories. Keep it exclusive to that run until
+the command finishes. Tokenizer files must be readable within the checkpoint or its Hugging Face
+cache. For a local folder, replace links to external tokenizer files with local copies.
 
 ```bash
 python hf_ptq.py --pyt_ckpt_path Qwen/Qwen3-0.6B \
@@ -866,11 +868,12 @@ python hf_ptq.py --pyt_ckpt_path Qwen/Qwen3-0.6B \
 ```
 
 To save only the calibrated model, replace `--export_path ./deployed` with `--skip_export`.
-Use `--skip_generate` separately to skip the generation previews. To export later, run
+Use `--skip_generate` separately to skip the generation previews. To export later without access
+to the calibration dataset, skip previews on the retry as well.
 
 ```bash
 python hf_ptq.py --pyt_ckpt_path ./calibrated \
-    --recipe general/ptq/nvfp4_default-kv_fp8_cast --export_path ./deployed
+    --recipe general/ptq/nvfp4_default-kv_fp8_cast --skip_generate --export_path ./deployed
 ```
 
 The folder holds the calibrated floating-point weights and quantizer buffers in safetensors,
