@@ -126,6 +126,7 @@ from modelopt.torch.utils.distributed import (
 )
 from modelopt.torch.utils.distributed import rank as dist_rank
 from modelopt.torch.utils.fsdp2_utils import fsdp2_root_unsharded
+from modelopt.torch.utils.moe import _recorded_ep_replicas
 from modelopt.torch.utils.perf import maybe_clear_cuda_cache
 
 try:
@@ -2439,8 +2440,10 @@ def export_hf_checkpoint(
     # How the model is distributed, read off it once, here: the steps below are handed what they
     # need of it. A diffusers pipeline is not a module, and nothing distributes one.
     plan = distribution_plan(model) if isinstance(model, nn.Module) else DistributionPlan()
-    # Under expert parallelism, the routed experts' groups, which say which experts each rank writes.
+    # Under expert parallelism, the routed experts' groups, which say which experts each rank writes,
+    # and the tensors the load replicated whole under them, which one rank writes.
     experts_parallel_state = dist.experts_parallel_state(model) if plan.is_expert_parallel else None
+    ep_replicas = _recorded_ep_replicas(model) if plan.is_expert_parallel else {}
     # Weights the model never loaded (MTP head, auxiliary tower, ...) are copied straight from the
     # source so the exported checkpoint is the complete model. Merged here, ahead of the path
     # dispatch, so the gather and no-gather writers behave identically. An explicit extra_state_dict
@@ -2628,6 +2631,7 @@ def export_hf_checkpoint(
                 ),
                 plan=plan,
                 experts_parallel_state=experts_parallel_state,
+                ep_replicas=ep_replicas,
                 max_shard_size=max_shard_size,
                 is_modelopt_qlora=_qlora,
                 extra_state_dict=extra_state_dict,
