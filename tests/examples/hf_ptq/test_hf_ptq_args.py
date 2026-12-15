@@ -26,9 +26,11 @@ import pytest
 import torch
 import yaml
 from _test_utils.mlflow import clean_env  # noqa: F401
-from _test_utils.torch.transformers_models import get_tiny_qwen3
-from transformers import Qwen3_5MoeConfig, Qwen3MoeConfig
+from _test_utils.torch.transformers_models import create_tiny_qwen3_dir, get_tiny_qwen3
+from safetensors.torch import load_file, save_file
+from transformers import AutoModelForCausalLM, Qwen3_5MoeConfig, Qwen3MoeConfig
 
+import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 from modelopt.recipe import load_recipe
 from modelopt.recipe.config import (
@@ -124,8 +126,9 @@ def test_distributed_default_batch_size_is_limited_to_autoquant(
         raise RuntimeError("batch size selected")
 
     monkeypatch.setattr(hf_ptq, "make_calib_dataloader", stop_before_dataset_loading)
+    model = torch.nn.Module()
     with pytest.raises(RuntimeError, match="batch size selected"):
-        hf_ptq.quantize_main(args, None, None, None, False, None, None, torch.device("cpu"))
+        hf_ptq.quantize_main(args, model, model, None, False, None, None, torch.device("cpu"))
     assert args.batch_size == expected
 
 
@@ -350,23 +353,16 @@ def test_auto_quantize_format_shard_flags(monkeypatch):
         "--auto_quantize_checkpoint",
         "search.pth",
     ]
-    _, args = _parse_hf_ptq_args(
-        monkeypatch, *cli, "--auto_quantize_format_shard", "1/2", "--batch_size", "1"
-    )
+    shard = ["--auto_quantize_format_shard", "1/2", "--batch_size", "1"]
+    _, args = _parse_hf_ptq_args(monkeypatch, *cli, *shard)
     assert args.auto_quantize_format_shard == (1, 2)
 
     for bad in (
         ["--auto_quantize_format_shard", "1-2", "--batch_size", "1"],
         ["--auto_quantize_format_shard", "2/2", "--batch_size", "1"],  # before loading the model
         ["--auto_quantize_format_shard", "1/2"],  # a probed batch size can differ per shard
-        [
-            "--auto_quantize_format_shard",
-            "1/2",
-            "--batch_size",
-            "1",
-            "--auto_quantize_merge_shards",
-            "s0.pth",
-        ],
+        [*shard, "--save_pretrained_path", "out"],
+        [*shard, "--auto_quantize_merge_shards", "s0.pth"],
     ):
         with pytest.raises(SystemExit):
             _parse_hf_ptq_args(monkeypatch, *cli, *bad)
@@ -785,8 +781,9 @@ def test_a_finalizing_run_sizes_its_batch_for_the_finalize_algorithm(monkeypatch
         raise _DataloaderReachedError
 
     monkeypatch.setattr(hf_ptq, "make_calib_dataloader", make_calib_dataloader)
+    model = torch.nn.Module()
     with pytest.raises(_DataloaderReachedError):
-        hf_ptq.quantize_main(args, None, None, None, False, None, None, torch.device("cpu"))
+        hf_ptq.quantize_main(args, model, model, None, False, None, None, torch.device("cpu"))
     assert batch_sizes == [7 if scored else 3]
 
 
@@ -810,17 +807,131 @@ def test_kld_eval_rejects_unusable_flags(monkeypatch, flags):
         _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", *flags)
 
 
+@pytest.mark.parametrize("flags", [("--kld_eval",), ("--save_pretrained_path", "saved")])
 @pytest.mark.parametrize("world_size", ["1", "2"])
-def test_kld_eval_refuses_only_a_multi_process_launch(monkeypatch, world_size):
+def test_single_process_options_accept_a_one_rank_launch(monkeypatch, tmp_path, flags, world_size):
     # Slurm sets RANK and WORLD_SIZE even for a single process.
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("RANK", "0")
     monkeypatch.setenv("WORLD_SIZE", world_size)
-    args = ("--pyt_ckpt_path", "/models/Qwen3-0.6B", "--kld_eval")
+    args = ("--pyt_ckpt_path", "/models/Qwen3-0.6B", *flags)
     if world_size == "1":
         _parse_hf_ptq_args(monkeypatch, *args)
     else:
         with pytest.raises(SystemExit):
             _parse_hf_ptq_args(monkeypatch, *args)
+
+
+@pytest.mark.parametrize(
+    ("destination", "flags"),
+    [
+        ("source", []),
+        ("saved", ["--export_path", "./saved"]),
+        ("occupied", []),
+        ("occupied/file", []),
+        ("saved", ["--use_fsdp2"]),
+        ("saved", ["--low_memory_mode"]),
+        ("saved", ["--offload_folder", "offload"]),
+        ("saved", ["--sparsity_fmt", "sparsegpt"]),
+        ("saved", ["--specdec_offline_dataset", "data"]),
+        ("saved", ["--auto_quantize_checkpoint", "saved/modelopt_state.pth"]),
+        (None, ["--skip_export"]),
+        ("saved", ["--skip_export", "--vllm_fakequant_export"]),
+        ("saved", ["--skip_export", "--export_path", "other"]),
+    ],
+)
+def test_save_pretrained_rejects_unusable_flags(monkeypatch, tmp_path, destination, flags):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RANK", "0")  # A valid --use_fsdp2 launch by itself.
+    (tmp_path / "occupied").mkdir()
+    (tmp_path / "occupied/file").touch()
+    save = ["--save_pretrained_path", destination] if destination else []
+    with pytest.raises(SystemExit):
+        _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "source", *save, *flags)
+
+
+@pytest.mark.usefixtures("clean_env")
+@pytest.mark.parametrize(
+    "unsupported",
+    ["off_index", "unplaced", "multimodal", "quantized", "auto_quantize", "layerwise_export"],
+)
+def test_save_pretrained_refuses_before_calibrating(monkeypatch, tmp_path, unsupported):
+    source = create_tiny_qwen3_dir(tmp_path)
+    saved = tmp_path / "saved"
+    recipe = {
+        "auto_quantize": "general/auto_quantize/nvfp4_fp8_at_5p4bits",
+        "layerwise_export": "general/ptq/nvfp4_experts_only-kv_fp8_layerwise_export",
+    }.get(unsupported, "general/ptq/fp8_default-kv_fp8_cast")
+    hf_ptq, args = _parse_hf_ptq_args(
+        monkeypatch,
+        *("--pyt_ckpt_path", str(source), "--recipe", recipe, "--batch_size", "1"),
+        *("--save_pretrained_path", str(saved)),
+    )
+    args.local_checkpoint_path = str(source)
+    if unsupported == "off_index":
+        save_file({"mtp.weight": torch.ones(1)}, source / "mtp.safetensors")
+        monkeypatch.setattr(hf_ptq, "get_model", lambda *a, **kw: pytest.fail("loaded the model"))
+        with pytest.raises(ValueError):
+            hf_ptq.load_model(args)
+    else:
+        if unsupported == "unplaced":
+            shard = source / "model.safetensors"
+            save_file({**load_file(shard), "mtp.weight": torch.ones(1)}, shard)
+        model = hf_ptq.load_pretrained(str(source))
+        if unsupported == "multimodal":
+            model.config.vision_config = {}
+        elif unsupported in ("quantized", "auto_quantize"):
+            mtq.quantize(model, {**mtq.INT8_DEFAULT_CFG, "algorithm": None})
+        monkeypatch.setattr(
+            hf_ptq, "make_calib_dataloader", lambda *a, **kw: pytest.fail("requested data")
+        )
+        with pytest.raises(ValueError):
+            hf_ptq.quantize_main(args, model, model, "qwen3", False, None, None, model.device)
+    assert not saved.exists()
+
+
+@pytest.mark.parametrize("skip_export", [False, True])
+def test_save_pretrained_before_export(monkeypatch, tmp_path, fake_mlflow, skip_export):
+    """The calibrated model retains its unrounded weights even when export packs them in place."""
+    monkeypatch.chdir(tmp_path)
+    source = create_tiny_qwen3_dir(tmp_path, with_tokenizer=True)
+    saved = tmp_path / "saved"
+    hf_ptq, args = _parse_hf_ptq_args(
+        monkeypatch,
+        *("--pyt_ckpt_path", str(source), "--recipe", "general/ptq/fp8_default-kv_fp8_cast"),
+        *("--save_pretrained_path", str(saved), "--batch_size", "1", "--skip_generate"),
+        *("--mlflow", "https://mlflow.example.com"),
+        *(["--skip_export"] if skip_export else []),
+    )
+    args.local_checkpoint_path = str(source)
+    model = hf_ptq.load_pretrained(str(source), dtype=torch.bfloat16)
+    model.generation_config.do_sample = False
+    batch = {"input_ids": torch.tensor([[2, 3, 4, 5]])}
+    monkeypatch.setattr(hf_ptq, "make_calib_dataloader", lambda *a, **kw: ([batch], None))
+    with hf_ptq.mlflow_run(args):
+        hf_ptq.quantize_main(args, model, model, "qwen3", False, None, None, model.device)
+
+    assert (saved / "modelopt_state.pth").is_file()
+    assert (saved / "tokenizer.json").is_file()
+    restored = AutoModelForCausalLM.from_pretrained(saved, dtype=torch.bfloat16)
+    state = restored.state_dict()
+    assert any(key.endswith("._amax") for key in state)
+    for name, weight in load_file(source / "model.safetensors").items():
+        torch.testing.assert_close(state[name], weight, rtol=0, atol=0)
+
+    export = tmp_path / args.export_path
+    if skip_export:
+        assert not export.exists()
+        assert not model.generation_config.do_sample
+        assert mto.modelopt_state(model) == mto.modelopt_state(restored)
+        torch.testing.assert_close(state, model.state_dict(), rtol=0, atol=0)
+        torch.testing.assert_close(model(**batch).logits, restored(**batch).logits, rtol=0, atol=0)
+    else:
+        assert (export / "config.json").is_file()
+    output = saved if skip_export else export
+    assert fake_mlflow.tags["checkpoint_path"] == str(output)
+    assert (output / ".experiment.json").is_file()
+    assert (output / ".quant_summary.txt").is_file()
 
 
 def _stubbed_kld_quantize_main(monkeypatch, capsys, qformat="int8"):
