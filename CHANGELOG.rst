@@ -70,6 +70,10 @@ Changelog
 - Add ``--exclude_mtp`` for main-model HF export while preferring Megatron-Bridge's packed deployment writer. Fake-quantized evaluation uses stock Megatron-Bridge with a matching floating-point HF reference; explicitly encoded reference formats are rejected before loading weights. The native writer remains a packed-export fallback only.
 - Add ``modelopt.torch.export.export_megatron_speculative_draft``, which exports a Megatron-trained EAGLE-3 draft (BF16 or quantized) at any tensor, pipeline or expert parallelism in the Hugging Face draft format of drafts trained with Hugging Face, replacing ``export_mcore_gpt_to_hf(..., export_extra_modules=True)``. ``examples/megatron_bridge/export_quantized_megatron_to_hf.py --export_extra_modules`` now uses it, so it writes the draft at any ``--tp_size`` / ``--pp_size``.
 
+*Sparsity*
+
+- Add the training-free Sol-Attn sparse attention method (``method: "sol_attn"``, ``mtsa.SOL_ATTN_DEFAULT``) for image and video diffusion models. It replaces eligible BF16, head-dim-128 self-attention SDPA calls on SM80+ GPUs and requires the external ``sol_attn`` kernel package; see ``examples/diffusers/sparsity/wan22_sol_attn.py``.
+
 *Misc*
 
 - Add `Evaluating Models Efficiently During Optimization Experiments
@@ -169,6 +173,10 @@ Changelog
 - Fix a gated (SwiGLU) ``linear_fc1``'s 2D-block weight quantizer state (e.g. ``FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG``) silently loading on the wrong rows when a Megatron checkpoint is restored at another (expert) tensor-parallel size. Restore such checkpoints with ``restore_sharded_modelopt_state``.
 - Megatron calibration now refuses a quantizer whose calibrated state a Megatron distributed checkpoint wouldn't save, instead of saving a checkpoint whose restore (e.g. to resume QAD) fails on missing ``_amax`` keys; disable such quantizers in the quantization config. Checkpoints from ModelOpt 0.47 and earlier with a quantized Gated DeltaNet ``conv1d`` (quantized by default in 0.46) have this problem: re-run PTQ with ModelOpt 0.48 or later.
 - Fix ``examples/megatron_bridge/distill.py`` failing at startup with ``AttributeError: ... has no attribute 'language_model'`` when ``--recompute_num_layers_per_stage`` is used with a vision-language student (e.g. Qwen3.8-27B).
+
+*Sparsity*
+
+- Fix VSA (and other sparse attention methods that replace ``F.scaled_dot_product_attention``) leaving SDPA patched globally after an exception inside the attention forward, e.g. a missing kernel package.
 
 *Misc*
 
