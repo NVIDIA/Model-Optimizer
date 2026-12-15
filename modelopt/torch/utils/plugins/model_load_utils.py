@@ -75,7 +75,6 @@ from transformers.core_model_loading import (
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 from transformers.models.auto.modeling_auto import MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES
 
-from modelopt import env
 from modelopt.torch.export.model_utils import get_language_model_from_vl
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
 from modelopt.torch.speculative.utils import is_speculative_config
@@ -777,24 +776,17 @@ def _init_quantized_weights() -> bool:
     return getattr(AutoModelForCausalLM.from_pretrained, "_modelopt_init_quantized_weights", False)
 
 
-def _whole_instead(decided: bool, route: str = _FSDP2) -> str:
-    """How to have every rank load the model whole: the knob counts only for a decided plan.
+def _whole_instead(route: str = _FSDP2) -> str:
+    """How to have every rank load the model whole: a plan that replicates it.
 
-    Instead of the expert-parallel load it takes both knobs, as the plan decision refuses to
-    replicate an expert-parallel MoE unasked.
+    Instead of the expert-parallel load the plan spells its EP degree of 1 out.
     """
     if route == _EXPERT_PARALLEL:
-        plan = f"distribution=DistributionPlan({dist.size()}, 1, 'replicate')"
-        knobs = "MODELOPT_EP_DEGREE=1 with MODELOPT_FSDP_SIZE=1"
-    else:
-        plan = f"distribution=DistributionPlan({dist.size()}, dense='replicate')"
-        knobs = "MODELOPT_FSDP_SIZE=1"
-    return f"{knobs} or {plan}" if decided else plan
+        return f"distribution=DistributionPlan({dist.size()}, 1, 'replicate')"
+    return f"distribution=DistributionPlan({dist.size()}, dense='replicate')"
 
 
-def _refuse_sharded_load_options(
-    route, auto_class, kwargs, decided: bool, measured: bool = False
-) -> None:
+def _refuse_sharded_load_options(route, auto_class, kwargs, measured: bool = False) -> None:
     """Refuse what the sharded load ``route`` cannot honor; ``measured``: the decision chose it.
 
     By rank 0's GPU memory for the FSDP2 load, by the model's experts for the expert-parallel one.
@@ -814,15 +806,15 @@ def _refuse_sharded_load_options(
     if measured and refused:
         # Say so, rather than refuse the options below as if the caller had asked for this load.
         chose = (
-            "no plan or MODELOPT_EP_DEGREE asked for a layout, and the plan decision shards the "
-            "model's routed experts over the ranks"
+            "no plan asked for a layout, and the plan decision shards the model's routed experts "
+            "over the ranks"
             if route == _EXPERT_PARALLEL
-            else "no plan or MODELOPT_FSDP_SIZE asked for a layout, and by rank 0's GPU memory the "
-            f"model does not fit one GPU, so the {route} load shards it"
+            else "no plan asked for a layout, and by rank 0's GPU memory the model does not fit "
+            f"one GPU, so the {route} load shards it"
         )
         raise TypeError(
             f"{refused} do not apply to a sharded load, but {chose}. To load it whole on every "
-            f"rank: {_whole_instead(decided, route)}."
+            f"rank: {_whole_instead(route)}."
         )
     if _init_quantized_weights():
         how = (
@@ -833,8 +825,7 @@ def _refuse_sharded_load_options(
             "init_quantized_weights' quantization"
         )
         raise NotImplementedError(
-            f"The {route} load {how}; load the model whole on every rank: "
-            f"{_whole_instead(decided, route)}."
+            f"The {route} load {how}; load the model whole on every rank: {_whole_instead(route)}."
         )
     if auto_class not in (None, AutoModelForCausalLM):
         name = getattr(auto_class, "__name__", repr(auto_class))
@@ -846,7 +837,7 @@ def _refuse_sharded_load_options(
         raise NotImplementedError(
             f"The {route} load builds its model class itself, {builds}, so it takes no "
             f"auto_class={name}: leave it out to have the load pick, or load the model whole with "
-            f"it: {_whole_instead(decided, route)}."
+            f"it: {_whole_instead(route)}."
         )
     if dtypes:  # A sharded load keeps the checkpoint's dtype.
         name = dtypes[0]
@@ -873,7 +864,7 @@ def _refuse_sharded_load_options(
         raise TypeError(
             f"{unknown} do not apply to the {route} load, which places the model itself; it "
             f"takes {sorted(_SHARDED_LOAD_OPTIONS[route])}. To place the model yourself, have "
-            f"every rank load it whole: {_whole_instead(decided, route)}."
+            f"every rank load it whole: {_whole_instead(route)}."
         )
 
 
@@ -885,7 +876,6 @@ def _sharded_load_kwargs(
     model_type,
     kwargs,
     hub_options,
-    decided: bool,
     measured: bool,
     prepared: bool = False,
 ) -> dict:
@@ -898,19 +888,19 @@ def _sharded_load_kwargs(
     """
     from modelopt.torch.models.hf import checkpoint_has_mtp
 
-    _refuse_sharded_load_options(route, auto_class, kwargs, decided, measured)
+    _refuse_sharded_load_options(route, auto_class, kwargs, measured)
     # Past the refusal, anything else is a dtype the load keeps or an option at its default, None.
     kwargs = {k: v for k, v in kwargs.items() if k in _SHARDED_LOAD_OPTIONS[route]}
     if checkpoint_has_mtp(model_type, ckpt_path):
         # The head is built on a whole model only; carried over, it would export unquantized.
         raise NotImplementedError(
             f"The {route} load cannot build the MTP head this {model_type} checkpoint carries. To "
-            f"load it whole on every rank: {_whole_instead(decided, route)}."
+            f"load it whole on every rank: {_whole_instead(route)}."
         )
     trust_remote_code = kwargs.pop("trust_remote_code", False)
     hf_config = kwargs.pop("hf_config", None)
     if route == _EXPERT_PARALLEL:
-        _refuse_a_rank_without_its_gpu(route, decided)
+        _refuse_a_rank_without_its_gpu(route)
         if hf_config is None or not prepared:
             if hf_config is None:
                 hf_config = AutoConfig.from_pretrained(
@@ -941,7 +931,7 @@ def _sharded_load_kwargs(
         # Read as stored, quantized weights (a VLM's language model's too) would load as if not.
         raise NotImplementedError(
             f"The {route} load cannot dequantize this {model_type} checkpoint. To load it whole on "
-            f"every rank: {_whole_instead(decided)}."
+            f"every rank: {_whole_instead()}."
         )
     # As build_meta_causal_lm builds: AutoModelForCausalLM refuses most VLMs' configs, and builds
     # some as the language model alone, whose other towers the export would carry unquantized.
@@ -950,7 +940,7 @@ def _sharded_load_kwargs(
         raise NotImplementedError(
             f"The {route} load builds a causal LM or a vision-language model, which this "
             f"{model_type} checkpoint is not. To load it whole on every rank, pass its model class "
-            f"as auto_class, with {_whole_instead(decided)}."
+            f"as auto_class, with {_whole_instead()}."
         )
     if not dist.is_initialized() and "RANK" not in os.environ:
         # FSDP2 shards through a process group even on one rank.
@@ -958,11 +948,11 @@ def _sharded_load_kwargs(
             f"The {route} load shards through a process group, even on one rank, which a process "
             "started without a launcher cannot set up; launch it with `torchrun --nproc_per_node=1`."
         )
-    _refuse_a_rank_without_its_gpu(route, decided)
+    _refuse_a_rank_without_its_gpu(route)
     return {"trust_remote_code": trust_remote_code, "hf_config": hf_config, **kwargs}
 
 
-def _refuse_a_rank_without_its_gpu(route, decided: bool) -> None:
+def _refuse_a_rank_without_its_gpu(route) -> None:
     """Refuse a rank without a GPU of its own before the ``route`` load, with the other ranks.
 
     Inside the FSDP2 load, the others would wait for this rank in its collectives; the
@@ -973,7 +963,7 @@ def _refuse_a_rank_without_its_gpu(route, decided: bool) -> None:
         raise RuntimeError(
             f"The {route} load shards onto each rank's own GPU, and this rank has none: it sees "
             f"{torch.cuda.device_count()} GPU(s) as local rank {dist.local_rank()}. To load it "
-            f"whole on every rank: {_whole_instead(decided, route)}."
+            f"whole on every rank: {_whole_instead(route)}."
         )
 
 
@@ -1081,18 +1071,6 @@ def load_pretrained(
             "group, which is not set up; load inside distributed_run(), which sets it up, with a "
             f"plan for the launch: DistributionPlan({launch}, dense='fsdp')."
         )
-    if alone and distribution is None:
-        # Knobs asking to shard over the launch are refused, as is a value that is no EP degree.
-        ep, world = _ep_degree(None), int(os.environ["WORLD_SIZE"])
-        asked = [f"MODELOPT_EP_DEGREE={env.ep_degree()}"] if ep != "auto" and ep > 1 else []
-        if _dense_from_env(world) == "fsdp":
-            asked.append(f"MODELOPT_FSDP_SIZE={env.fsdp_size()}")
-        if asked:
-            raise RuntimeError(
-                f"{' and '.join(asked)} ask to shard the model over this "
-                f"{os.environ['WORLD_SIZE']}-rank launch, whose process group is not set up; load "
-                "inside distributed_run(), which sets it up."
-            )
     # None is these options' own default: passed explicitly, it is no option to refuse.
     for name in ("config", "variant", "hf_config"):
         if name in kwargs and kwargs[name] is None:
@@ -1118,9 +1096,6 @@ def load_pretrained(
     decided = plan is None and dist.size() > 1
     # Each rank checks its own arguments; a refusal on one fails every rank before the fetch.
     with _refused_together("load arguments", alone):
-        if decided:
-            # Parsed in this check, a knob one rank cannot parse fails every rank.
-            _ep_degree(None)
         if kwargs.pop("output_loading_info", False):
             raise ValueError(
                 "load_pretrained returns the model alone and does not take "
@@ -1152,7 +1127,6 @@ def load_pretrained(
                     for k, v in kwargs.items()
                     if k != "subfolder" and not (k == "config" and config is not None)
                 },
-                decided=False,
             )
     # Rank 0 fetches the checkpoint; a rank that cannot see it then fails every rank.
     with _refused_together("checkpoint fetch", alone):
@@ -1227,12 +1201,6 @@ def load_pretrained(
                 f"{sharded} only apply to the expert-parallel load, but {plan!r} gives every rank "
                 "the whole model; pass a plan with ep_size > 1 to shard an MoE's routed experts."
             )
-        # Whether the decision chose this sharded layout with nothing asking for it: by rank 0's GPU
-        # memory for the FSDP2 load, by the model's routed experts for the expert-parallel one.
-        measured = decided and (
-            (route == _FSDP2 and _dense_from_env(plan.world_size) == "auto")
-            or (route == _EXPERT_PARALLEL and _ep_degree(None) == "auto")
-        )
         # Whether hf_config is prepared by the model's spec: handed in with its plan, it is; read or
         # copied here, the expert-parallel load prepares it, once its own checks pass.
         prepared = True
@@ -1266,8 +1234,7 @@ def load_pretrained(
                 model_type,
                 kwargs,
                 hub_options,
-                decided,
-                measured,
+                measured=decided,
                 prepared=prepared,
             )
         )
@@ -1515,8 +1482,7 @@ def get_model(
 
     print_rank_0(f"Initializing model from {ckpt_path}")
     # The plan to load the whole model by on every rank; a single process's by default. Only a plan
-    # the caller gave reaches load_pretrained: without one it decides itself as before, and refuses
-    # MODELOPT_* knobs asking to shard over a launch whose process group is not set up.
+    # the caller gave reaches load_pretrained: without one it decides itself as before.
     plan = distribution or DistributionPlan()
     if plan.is_expert_parallel or plan.is_fsdp_dense:
         raise ValueError(
@@ -1831,7 +1797,7 @@ def _fsdp2_wrap_modules(model: "torch.nn.Module") -> list["torch.nn.Module"]:
     raise RuntimeError(
         f"Could not determine FSDP2 wrap boundaries: {type(root).__name__} exposes no "
         "`_no_split_modules` and modelopt's decoder-layer auto-detection did not match. Provide a "
-        "standard HF causal-LM / VLM checkpoint, or replicate the dense part (MODELOPT_FSDP_SIZE=1)."
+        "standard HF causal-LM / VLM checkpoint, or replicate the dense part (dense='replicate')."
     )
 
 
@@ -2089,7 +2055,7 @@ def _meta_dcp_prepare(
             f"of their weight) matched no checkpoint key -- the checkpoint's key naming was not resolved "
             f"to this model's state_dict (exact + conversion-mapping + suffix match all missed), or it needs a "
             f"weight conversion DCP can't do (FUSED EXPERTS, split qkv, on-the-fly dequant). Unloaded e.g.: "
-            f"{sorted(unloaded)[:5]}. Replicating the dense part (MODELOPT_FSDP_SIZE=1) loads it through "
+            f"{sorted(unloaded)[:5]}. Replicating the dense part (dense='replicate') loads it through "
             "from_pretrained instead."
         )
     loaded_bufs = mapped_names - {n for n, _ in model.named_parameters(remove_duplicate=False)}
@@ -2387,33 +2353,18 @@ def _gpu_memory() -> int | None:
     return torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
 
 
-def _dense_from_env(world_size: int) -> str:
-    """``MODELOPT_FSDP_SIZE`` as a dense layout, or ``"auto"``."""
-    value = env.fsdp_size().lower()
-    if value == "auto":
-        return "auto"
-    if value == "1":
-        return "replicate"
-    if value in ("world", str(world_size)):
-        return "fsdp"
-    raise ValueError(
-        f"MODELOPT_FSDP_SIZE={value!r}: expected auto, 1 (replicate the dense part) or world "
-        f"(FSDP2-shard it over all {world_size} ranks)."
-    )
-
-
-# How ep_size and MODELOPT_EP_DEGREE spell "auto", for every reading of them to agree.
+# How ep_size spells "auto", besides None, for every reading of it to agree.
 _EP_AUTO = ("auto", "0")
 
 
 def _ep_degree(ep_size, model_type: str | None = None) -> int | str:
-    """``ep_size`` as an EP degree or ``"auto"``; ``None`` reads ``MODELOPT_EP_DEGREE``.
+    """``ep_size`` as an EP degree or ``"auto"``, which ``None`` is too.
 
     Auto is 1 for a model whose spec refuses expert parallelism on the installed transformers, for
     good or below the release it needs: only an EP degree asked for explicitly meets that refusal.
     Without ``model_type``, where no config is read yet, auto stays auto.
     """
-    value = env.ep_degree() if ep_size is None else ep_size
+    value = "auto" if ep_size is None else ep_size
     if str(value).strip().lower() in _EP_AUTO:
         return 1 if model_type is not None and _spec_refuses_ep(model_type) else "auto"
     try:
@@ -2423,8 +2374,7 @@ def _ep_degree(ep_size, model_type: str | None = None) -> int | str:
     if isinstance(value, float) and value != degree:  # int() truncates a fraction
         degree = 0
     if degree < 1:
-        name = "MODELOPT_EP_DEGREE" if ep_size is None else "ep_size"
-        raise ValueError(f"{name}={value!r}: expected auto, 0 (auto) or an EP degree.")
+        raise ValueError(f"ep_size={value!r}: expected auto, 0 (auto) or an EP degree.")
     return degree
 
 
@@ -2447,26 +2397,21 @@ def _decide_distribution(
     # Importing modelopt.torch.models registers every model spec, as in load_pretrained.
     from modelopt.torch.models.hf import checkpoint_has_mtp
 
-    # What the caller set the EP degree and the dense layout with, for a refusal to name them.
-    knob = "MODELOPT_EP_DEGREE" if ep_size is None else "ep_size"
-    replicate = "MODELOPT_FSDP_SIZE=1" if dense is None else "dense='replicate'"
-    fsdp = "MODELOPT_FSDP_SIZE=world" if dense is None else "dense='fsdp'"
     if world_size == 1:
-        # Nothing to shard over, so nothing about the model matters, nor do the knobs: a shell still
-        # exporting a multi-GPU run's would otherwise reshape a single process's load. The caller's
-        # own arguments still count, as dense="fsdp" for FSDP2 on one rank.
-        single = 1 if ep_size is None else _ep_degree(ep_size)
+        # Nothing to shard over, so nothing about the model matters. The caller's own arguments
+        # still count, as dense="fsdp" for FSDP2 on one rank.
+        single = _ep_degree(ep_size)
         return DistributionPlan(
             ep_size=single if isinstance(single, int) else 1,
             dense="replicate" if dense in (None, "auto") else dense,
         )
     # Read before _ep_degree, which takes auto as 1 for a model whose spec refuses expert
     # parallelism: only an EP degree the caller set can ask for a replication.
-    ep_asked = str(env.ep_degree() if ep_size is None else ep_size).strip().lower() not in _EP_AUTO
+    ep_asked = ep_size is not None and str(ep_size).strip().lower() not in _EP_AUTO
     ep_size = _ep_degree(ep_size, hf_config.model_type)
-    dense = _dense_from_env(world_size) if dense is None else dense
-    # A replication both knobs ask for is the caller's choice, and loads; one reached from "auto"
-    # would leave an expert-parallel MoE whole on every rank unasked, and is refused below.
+    dense = "auto" if dense is None else dense
+    # A replication both arguments ask for is the caller's choice, and loads; one reached from
+    # "auto" would leave an expert-parallel MoE whole on every rank unasked, and is refused below.
     asked_to_replicate = ep_asked and ep_size == 1 and dense == "replicate"
     if asked_to_replicate:
         # Nothing about the model changes it, so return before the meta build, after which rank 0
@@ -2490,7 +2435,7 @@ def _decide_distribution(
             f"A sharded load builds its model class itself, a causal LM's or a supported VLM's "
             f"image-text class, so it takes no auto_class={name} while ep_size={ep_size!r}, "
             f"dense={dense!r} ask to shard. To give every rank the whole model, plan ep_size=1 and "
-            "dense='replicate' (MODELOPT_EP_DEGREE=1, MODELOPT_FSDP_SIZE=1)."
+            "dense='replicate'."
         )
     if (
         ep_size in ("auto", 1)
@@ -2542,8 +2487,8 @@ def _decide_distribution(
         raise ValueError(
             f"{hf_config.model_type} has routed experts and a base_model_ep_plan, but none of the "
             f"plan's expert containers ({containers}) names a module of the built model, so they "
-            f"can be neither counted nor sharded. Set {knob}=1 and {replicate} to load it without "
-            "expert parallelism, whole on every rank."
+            "can be neither counted nor sharded. Set ep_size=1 and dense='replicate' to load it "
+            "without expert parallelism, whole on every rank."
         )
     if experts and not num_experts and ep_size != 1:
         # The mirror case: the containers are there, but no count to choose a degree by, which
@@ -2551,8 +2496,8 @@ def _decide_distribution(
         raise ValueError(
             f"{hf_config.model_type}'s base_model_ep_plan names routed experts the built model has, "
             "but its config gives no expert count (num_experts, num_local_experts, "
-            f"n_routed_experts or num_routed_experts) to shard them by. Set {knob}=1 and "
-            f"{replicate} to load it without expert parallelism, whole on every rank."
+            "n_routed_experts or num_routed_experts) to shard them by. Set ep_size=1 and "
+            "dense='replicate' to load it without expert parallelism, whole on every rank."
         )
     # Why the expert-parallel load would refuse this MoE, or None, whatever EP degree is set: its
     # spec, the transformers it needs, its spec's prepare, its checkpoint or its plan. An MoE it
@@ -2571,16 +2516,16 @@ def _decide_distribution(
         # checkpoint's download: with nothing asking for expert parallelism, plan without it.
         ep_size = 1 if refusal is not None else _choose_ep_degree(world_size, num_experts)
     elif ep_size > 1 and world_size % ep_size:
-        raise ValueError(f"{knob}={ep_size} must divide the world size ({world_size}).")
+        raise ValueError(f"ep_size={ep_size} must divide the world size ({world_size}).")
     elif ep_size > 1 and (num_experts == 0 or num_experts % ep_size):
         raise ValueError(
-            f"{knob}={ep_size} must divide the routed experts {hf_config.model_type} shards "
+            f"ep_size={ep_size} must divide the routed experts {hf_config.model_type} shards "
             f"({num_experts})."
         )
     if refusal is not None and ep_size == 1:
         # It loads as a dense model does, whole on every rank or FSDP2-sharded, whether the decision
         # or the caller set the EP degree to 1: say why its experts are not sharded, and the fix
-        # where the load names one. A replication both knobs ask for is the caller's choice.
+        # where the load names one. A replication both arguments ask for is the caller's choice.
         warn_rank_0(
             f"{hf_config.model_type} loads without expert parallelism, as a dense model does, since "
             f"the expert-parallel load cannot take it: {refusal}"
@@ -2597,12 +2542,12 @@ def _decide_distribution(
         )
         # No EP degree lets a block-fp8 dense part shard (below), so none is offered for one.
         remedy = (
-            " Set MODELOPT_FSDP_SIZE=1 if the dense part fits one GPU, or start from an "
-            "unquantized copy of the model."
+            " Set dense='replicate' if the dense part fits one GPU, or start from an unquantized "
+            "copy of the model."
             if block_fp8
-            else " Set MODELOPT_EP_DEGREE to the world size if it divides the expert count, "
-            "MODELOPT_EP_DEGREE=1 to FSDP2-shard the whole model without expert parallelism, or "
-            "MODELOPT_FSDP_SIZE=1 if the dense part fits one GPU."
+            else " Set ep_size to the world size if it divides the expert count, ep_size=1 to "
+            "FSDP2-shard the whole model without expert parallelism, or dense='replicate' if the "
+            "dense part fits one GPU."
         )
     elif block_fp8:
         # Expert-parallel only, as its remedy holds there alone: the expert-parallel load is the one
@@ -2613,8 +2558,8 @@ def _decide_distribution(
             "dequantization"
         )
         remedy = (
-            " Set MODELOPT_FSDP_SIZE=1 to replicate it, which dequantizes it as it loads, or start "
-            "from an unquantized copy of the model."
+            " Replicate it (dense='replicate'), which dequantizes it as it loads, or start from an "
+            "unquantized copy of the model."
         )
     if dense == "auto":
         # A rank holds a whole copy of what expert parallelism does not shard, and its 1/ep_size
@@ -2647,8 +2592,8 @@ def _decide_distribution(
         # The ways out besides sharding the experts, then what the FSDP2 load takes: inside the
         # list, that caveat would read as part of the ways after it.
         others = (
-            f"shard the whole model with FSDP2 {_fsdp2_way_out(fsdp)}, load it in a single "
-            f"process, or replicate it on every rank outright: {knob}=1 with {replicate}, or "
+            f"shard the whole model with FSDP2 {_fsdp2_way_out()}, load it in a single process, "
+            "or replicate it on every rank outright: ep_size=1 with dense='replicate', or "
             f"load_pretrained(..., distribution=DistributionPlan({world_size}, 1, 'replicate')). "
             f"The FSDP2 load takes {_FSDP2_TAKES}."
         )
@@ -2668,7 +2613,7 @@ def _decide_distribution(
             )
         else:
             way_out = (
-                f"Shard its experts ({knob} above 1, dividing both its {num_experts} experts and "
+                f"Shard its experts (ep_size above 1, dividing both its {num_experts} experts and "
                 f"the world size), {others}"
             )
         # A ValueError, as the decision's other refusals of what its inputs resolve to are.
@@ -2718,10 +2663,8 @@ def resolve_distribution_plan(
       more than 60% of one GPU's memory. That GPU is rank 0's, by its total memory, so ``"auto"``
       assumes the run's GPUs are alike; a rank 0 without a GPU replicates it.
 
-    ``None`` reads ``MODELOPT_EP_DEGREE`` and ``MODELOPT_FSDP_SIZE`` (``1`` replicates; ``world``,
-    or the world size as a number, shards) from rank 0's environment, both defaulting to
-    ``"auto"``. A single process reads neither and holds the whole model, unless ``dense="fsdp"``
-    asks for FSDP2 on one rank.
+    ``None`` is ``"auto"`` for either, and rank 0's are the ones that count. A single process holds
+    the whole model, unless ``dense="fsdp"`` asks for FSDP2 on one rank.
 
     ``revision``, ``token``, ``cache_dir``, ``local_files_only`` and ``subfolder`` locate the
     checkpoint as :func:`load_pretrained` takes them, so the plan is decided for what the load reads:
@@ -2736,7 +2679,7 @@ def resolve_distribution_plan(
     ``init_quantized_weights``, and nothing asking to shard, the plan loads the model whole, decided
     without a build.
 
-    Unless the call or rank 0's knobs rule expert parallelism out (a single process, an
+    Unless the call rules expert parallelism out (a single process, an
     ``auto_class`` the sharded loads refuse, or an EP degree of 1, which auto is for a model whose
     spec refuses expert parallelism on the installed transformers), every rank applies the model's
     spec to a copy of the config first, in the collective "model spec" step: its plan, and what
@@ -2748,15 +2691,15 @@ def resolve_distribution_plan(
     every rank prepare a copy of the config as read, in the collective "model spec prepared" step,
     and returns that copy. Any other plan returns the config as read, with no ``prepare`` run
     (:attr:`~modelopt.torch.models.EPSpec.prepare`). A plan that
-    leaves an expert-parallel MoE whole on every rank raises, unless both knobs ask for exactly
-    that: ``ep_size=1`` with ``dense="replicate"`` (``MODELOPT_EP_DEGREE=1`` and
-    ``MODELOPT_FSDP_SIZE=1``) replicates it, as it does any model, before anything is built. An MoE the
-    expert-parallel load cannot take is planned as a dense model is, at an EP degree left to the
-    decision or set to 1, with a warning saying why. A checkpoint carrying an MTP head that the
-    selected loading hook builds, and neither sharded load does, is planned whole on every rank
-    unless the knobs ask to shard it; MTP tensors no hook builds are carried through and still shard.
-    ``model_type`` selects that hook, as :func:`load_pretrained` takes it: when ``None``, the
-    config's type; no hook for a type without one, a blank type included.
+    leaves an expert-parallel MoE whole on every rank raises, unless both arguments ask for exactly
+    that: ``ep_size=1`` with ``dense="replicate"`` replicates it, as it does any model, before
+    anything is built. An MoE the expert-parallel load cannot take is planned as a dense model is,
+    at an EP degree left to the decision or set to 1, with a warning saying why. A checkpoint
+    carrying an MTP head that the selected loading hook builds, and neither sharded load does, is
+    planned whole on every rank unless the arguments ask to shard it; MTP tensors no hook builds
+    are carried through and still shard. ``model_type`` selects that hook, as
+    :func:`load_pretrained` takes it: when ``None``, the config's type; no hook for a type without
+    one, a blank type included.
     """
     # Each rank reads the checkpoint for itself. One that cannot must fail every rank here, rather
     # than leave the others waiting in a broadcast below for a rank that already raised.
@@ -3397,7 +3340,7 @@ def _fsdp2_shard_dense(model: nn.Module, fsdp_mesh, expert_modules) -> int:
             f"Sharding the dense part found {len(wrap_modules)} block(s) but no dense parameter to "
             "shard in any of them (each is a routed expert's, already sharded, or off the model's "
             "dominant dtype), so every rank would hold the whole dense part. Replicate the dense "
-            "part instead (MODELOPT_FSDP_SIZE=1)."
+            "part instead (dense='replicate')."
         )
     return n
 
@@ -3823,7 +3766,7 @@ def _ep_dense_meta_load(is_expert):
         raise RuntimeError(
             "Sharding the dense part keeps it off the device during from_pretrained through "
             f"transformers' get_device, which none of {sorted(m.__name__ for m in mods)} has on "
-            f"transformers {transformers.__version__}. Set MODELOPT_FSDP_SIZE=1 if the dense part "
+            f"transformers {transformers.__version__}. Set dense='replicate' if the dense part "
             "fits one GPU."
         )
 
@@ -3923,9 +3866,8 @@ def load_and_prepare_ep(
         # Refused before the load: the export, after the whole calibration, is what cannot write it.
         raise NotImplementedError(
             f"{plan!r} FSDP2-shards the dense part within each of {plan.edp} expert-data-parallel "
-            "replicas, a layout the export cannot write yet. Set MODELOPT_EP_DEGREE to the world "
-            "size if it divides the expert count, or MODELOPT_FSDP_SIZE=1 if the dense part fits "
-            "one GPU."
+            "replicas, a layout the export cannot write yet. Set ep_size to the world size if it "
+            "divides the expert count, or dense='replicate' if the dense part fits one GPU."
         )
     # Bringing the group up is the launcher's job; this load needs it live and device-bound.
     if not dist.is_initialized():
@@ -4232,7 +4174,7 @@ def load_and_prepare_ep(
                 raise RuntimeError(
                     "Sharding the dense part needs from_pretrained to leave it on meta, but no dense "
                     f"param came back on meta on transformers {transformers.__version__}: every rank "
-                    "loaded the whole dense part. Set MODELOPT_FSDP_SIZE=1 if the dense part fits "
+                    "loaded the whole dense part. Set dense='replicate' if the dense part fits "
                     "one GPU."
                 )
             print_rank_0(

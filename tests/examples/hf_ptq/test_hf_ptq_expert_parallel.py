@@ -244,8 +244,54 @@ def test_dense_fsdp2_within_expert_data_parallel_replicas_is_refused(
     if ep_degree == 4:
         assert hf_ptq.resolve_distribution(args)[0] == DistributionPlan(4, ep_size=4, dense="fsdp")
     else:
-        with pytest.raises(NotImplementedError, match=r"MODELOPT_EP_DEGREE.*MODELOPT_FSDP_SIZE=1"):
+        with pytest.raises(NotImplementedError, match=r"ep_size to the world.*dense='replicate'"):
             hf_ptq.resolve_distribution(args)
+
+
+@needs_ep_transformers
+@pytest.mark.parametrize(
+    ("world_size", "value", "dense"),
+    [
+        (4, "1", "replicate"),
+        (4, "4", "fsdp"),
+        (4, "WORLD", "fsdp"),
+        (4, "", "fsdp"),
+        (4, " ", "fsdp"),
+        (4, " world ", "fsdp"),
+        (4, "2", None),
+        (1, "world", "replicate"),
+    ],
+    ids=[
+        "1",
+        "4",
+        "WORLD",
+        "exported-empty",
+        "exported-blank",
+        "padded",
+        "part-of-the-world",
+        "single-process",
+    ],
+)
+def test_the_dense_knob_replicates_or_shards_over_the_whole_world(
+    hf_ptq, monkeypatch, torchrun, world_size, value, dense
+):
+    """Exported empty or blank, MODELOPT_FSDP_SIZE is auto, which shards a dense part too big for one
+    GPU. Sharding over part of the world is refused: no layout does that. A single process reads no
+    knob: a shell still exporting a multi-GPU run's must not reshape its load."""
+    monkeypatch.setenv("MODELOPT_FSDP_SIZE", value)
+    _serve(monkeypatch, hf_ptq, _deepseek_v3(n_routed_experts=8))
+    # Too small for the dense part, so only auto tells "" from "1".
+    monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: 1)
+    args = _args(torchrun(world_size=world_size))
+
+    if dense is None:
+        with pytest.raises(
+            ValueError, match=r"MODELOPT_FSDP_SIZE='2': expected auto, 1 .* or world"
+        ):
+            hf_ptq.resolve_distribution(args)
+    else:
+        plan = DistributionPlan(world_size, world_size, dense)
+        assert hf_ptq.resolve_distribution(args)[0] == plan
 
 
 @pytest.mark.parametrize(

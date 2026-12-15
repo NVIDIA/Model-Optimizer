@@ -71,7 +71,7 @@ def _choice(name: str, *choices: str) -> str:
     return value
 
 
-# Distributed loading (see ``resolve_distribution_plan``)
+# Distributed loading: examples/hf_ptq reads these and passes them to ``resolve_distribution_plan``
 
 
 def ep_degree() -> str:

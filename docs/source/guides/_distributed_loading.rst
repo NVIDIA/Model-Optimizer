@@ -7,8 +7,10 @@ Hugging Face model for ModelOpt to optimize and export, whole on every rank or d
 by a :class:`DistributionPlan <modelopt.torch.utils.distributed.DistributionPlan>`. Every rank takes
 rank 0's plan: the one rank 0 passes as ``distribution``, or, when it passes none, the one
 :func:`resolve_distribution_plan <modelopt.torch.utils.plugins.model_load_utils.resolve_distribution_plan>`
-decides from ``MODELOPT_FSDP_SIZE``, ``MODELOPT_EP_DEGREE`` and rank 0's GPU memory. The plan is
-recorded on the model, where calibration and export read it.
+decides from the model and rank 0's GPU memory. Called directly, ``resolve_distribution_plan`` takes
+``ep_size`` and ``dense`` to ask for an EP degree and a layout of the dense part, and the plan it
+returns loads as ``distribution``. The plan is recorded on the model, where calibration and export
+read it.
 
 .. code-block:: python
 
@@ -18,7 +20,7 @@ recorded on the model, where calibration and export read it.
 
     with distributed_run():
         model = load_pretrained("meta-llama/Llama-3.1-8B")  # a whole copy on every rank's GPU
-        # With MODELOPT_FSDP_SIZE=world: FSDP2-sharded over the 8 ranks instead.
+        # With distribution=DistributionPlan(8, dense="fsdp"): FSDP2-sharded instead.
         moe = load_pretrained("Qwen/Qwen3-30B-A3B")  # its routed experts sharded over the 8 ranks
 
 Routes
@@ -38,17 +40,15 @@ world size. An MoE the expert-parallel load cannot take (one its model spec rule
 and Llama-4's, one below the transformers release it needs, a quantized checkpoint, or a plan that
 shards no expert weights) loads as a dense model does, whole on every rank or FSDP2-sharded, with
 an EP degree left to the decision or set to 1. A warning on rank 0 says why, and the fix where
-there is one (an unquantized checkpoint, a later transformers); none when both knobs ask for the
-replication. An EP degree above 1 that a knob or argument asks for stands, and the load refuses
-what it cannot take. A plan that leaves an expert-parallel MoE whole on every rank, which no knob
-asked for, is refused, naming the ways out; ``MODELOPT_EP_DEGREE=1`` with ``MODELOPT_FSDP_SIZE=1``
-asks for it. The exception is a checkpoint carrying an MTP head that neither sharded load builds:
-left to decide, it loads whole on every rank (see below).
+there is one (an unquantized checkpoint, a later transformers); none when both arguments ask for the
+replication. An EP degree above 1 that an argument asks for stands, and the load refuses what it
+cannot take. A plan that leaves an expert-parallel MoE whole on every rank, which no argument asked
+for, is refused, naming the ways out; ``ep_size=1`` with ``dense="replicate"`` asks for it. The
+exception is a checkpoint carrying an MTP head that neither sharded load builds: left to decide, it
+loads whole on every rank (see below).
 
 A refusal on any rank raises on every rank, before the load, and says how to load the model whole:
-``MODELOPT_FSDP_SIZE=1`` for a plan the load decided, or
-``distribution=DistributionPlan(<ranks>, dense="replicate")``; for an expert-parallel plan,
-``MODELOPT_EP_DEGREE=1`` with ``MODELOPT_FSDP_SIZE=1``, or
+``distribution=DistributionPlan(<ranks>, dense="replicate")``, or, for an expert-parallel plan,
 ``distribution=DistributionPlan(<ranks>, 1, "replicate")``.
 
 The plan is recorded once, so ``fsdp2_wrap`` refuses a model ``load_pretrained`` returned: to shard
@@ -90,26 +90,22 @@ Sharded loads
   225 GiB per rank for Nemotron-3-Super-120B in BF16), so fewer ranks per node may be needed.
 * Each shards onto every rank's own GPU, and a rank without one is refused with the others. The
   expert-parallel load runs with one GPU per process, each bound to ``cuda:0``, too.
-* A single process, or a group of one, reads no knob: it takes the FSDP2 load only from a plan
-  passed as ``distribution``, and sets a group of one up for it, which needs
-  ``torchrun --nproc_per_node=1``.
+* A single process, or a group of one, takes the FSDP2 load only from a plan passed as
+  ``distribution``, and sets a group of one up for it, which needs ``torchrun --nproc_per_node=1``.
 
 The automatic layout
 ====================
 
-With neither a plan nor ``MODELOPT_FSDP_SIZE``, rank 0's GPU memory decides whether the dense part
-is sharded. The model is weighed in the checkpoint's own dtype (its config's, else bfloat16), not
-one the load asks for: hand a load that widens it, ``dtype=torch.float32`` say, its plan.
+Without a plan, rank 0's GPU memory decides whether the dense part is sharded. The model is weighed
+in the checkpoint's own dtype (its config's, else bfloat16), not one the load asks for: hand a load
+that widens it, ``dtype=torch.float32`` say, its plan.
 
 A call that places the model (``device_map``, ``quantization_config``, a ``dtype``) loads only where
 the model fits one GPU; where it does not, the refusal says the layout was decided rather than asked
-for. So does the expert-parallel load's, for an MoE whose experts the decision shards with neither a
-plan nor ``MODELOPT_EP_DEGREE``. To keep the load whole, set ``MODELOPT_FSDP_SIZE=1`` or pass
-``distribution=DistributionPlan(<ranks>, dense="replicate")``; for that MoE, set
-``MODELOPT_EP_DEGREE=1`` with ``MODELOPT_FSDP_SIZE=1``, or pass
-``distribution=DistributionPlan(<ranks>, 1, "replicate")``, as ``MODELOPT_FSDP_SIZE=1`` alone leaves
-the EP degree to the decision, which still shards its experts. An option at ``from_pretrained``'s
-own default, ``device_map=None`` included, places nothing and does not keep the load whole.
+for. So does the expert-parallel load's, for an MoE whose experts the decision shards without a
+plan. To keep the load whole, pass ``distribution=DistributionPlan(<ranks>, dense="replicate")``,
+whose EP degree of 1 keeps an MoE's experts whole too. An option at ``from_pretrained``'s own
+default, ``device_map=None`` included, places nothing and does not keep the load whole.
 
 Configs
 =======
@@ -135,8 +131,8 @@ Launches without a process group
 
 A launch whose processes set no process group up (a launcher that only exports ``WORLD_SIZE``, as
 ``hf_ptq.py`` without ``--use_fsdp2``) has each process load as a single process does: the whole
-model, with no plan to agree on and no ``device_map`` default. A plan for several ranks, a sharded
-load, and a knob asking to shard need the group, so they are refused there: set it up first, with
+model, with no plan to agree on and no ``device_map`` default. A plan for several ranks and a
+sharded load need the group, so they are refused there: set it up first, with
 ``distributed_run()``.
 
 Inside ``init_quantized_weights``
@@ -147,4 +143,4 @@ model in the ``from_pretrained`` it patches, which the FSDP2 load never calls; t
 load calls it with its own config and device mesh, so the patch's placement and compression do not
 apply there. Inside it, a plan the load decides gives every rank the whole model, with nothing to
 measure, and the load leaves the device map to ``init_quantized_weights``, which computes it and
-refuses one it is passed. A knob or a plan that asks to shard is refused there.
+refuses one it is passed. A plan that asks to shard is refused there.

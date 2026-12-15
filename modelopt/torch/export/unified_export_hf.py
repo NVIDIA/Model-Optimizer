@@ -2476,8 +2476,8 @@ def export_hf_checkpoint(
                 f"The export cannot write this plan's dense part: with ep_size={plan.ep_size} of "
                 f"world_size={plan.world_size} and dense='fsdp', it is sharded within each of the "
                 f"{plan.edp} expert-parallel groups and replicated across them. Set "
-                f"MODELOPT_EP_DEGREE={plan.world_size} if that divides the expert count, or "
-                "MODELOPT_FSDP_SIZE=1 to replicate the dense part."
+                f"ep_size={plan.world_size} if that divides the expert count, or "
+                "dense='replicate' to replicate the dense part."
             )
     if _ep_sharded:
         # An offloaded model would take the streaming path below, which is not expert-parallel-aware:
