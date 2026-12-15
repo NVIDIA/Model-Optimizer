@@ -16,9 +16,10 @@
 """Pinned PRQ encodings: a weight's searched seeds and scales kept on its weight quantizer.
 
 A pin holds the :func:`~.packing.encode_weight` tensors of one weight, the amax they are anchored
-at, and a hash of each row of the weight they were encoded from. While the quantizer is handed
-that same weight, its forwards decode the pin instead of searching, and export packs it when the
-amax export anchors at is the pin's. Max calibration pins every PRQ weight on a CUDA device, and
+at, and a hash of each row of the weight they were encoded from. The anchor is the fake quantizer's
+(:func:`~.backend.scale_anchor`), which max calibration shares across fused weights as export does,
+so while the quantizer is handed that same weight, its forwards decode the pin instead of
+searching and export packs it. Max calibration pins every PRQ weight on a CUDA device, and
 an algorithm that picks codes by another criterion pins its own with :func:`pin_weight`.
 
 The pin is a set of integer buffers, so it moves with offloading, is saved by
@@ -29,7 +30,7 @@ import torch
 
 from ..ggml.common import _row_keys
 from ..utils.calib_utils import MaxEncoder, register_max_encoder
-from .backend import is_prq_quantizer
+from .backend import is_prq_quantizer, scale_anchor
 from .packing import check_packable, encode_weight
 
 __all__ = ["pin_weight", "pinned_encoding"]
@@ -54,22 +55,32 @@ def _bits_float(bits: torch.Tensor) -> float:
     return float(bits.view(torch.float32))
 
 
+def _anchor(quantizer, weight: torch.Tensor) -> float:
+    anchor = scale_anchor(quantizer, weight)
+    return float(weight.detach().abs().amax().float() if anchor is None else anchor)
+
+
 def pin_weight(weight: torch.Tensor, quantizer, packed: dict[str, torch.Tensor] | None = None):
     """Pin ``packed``, by default ``weight`` encoded as ``quantizer`` fake-quantizes it.
 
-    ``packed`` takes :func:`~.packing.encode_weight`'s tensors for ``weight``, anchored at the
-    weight's own amax as the fake quantizer anchors it.
+    ``packed`` takes :func:`~.packing.encode_weight`'s tensors for ``weight``, anchored where the
+    fake quantizer anchors it (:func:`~.backend.scale_anchor`).
     """
+    gmax = _anchor(quantizer, weight)
     if packed is None:
         packed = encode_weight(
-            weight, quantizer.num_bits, quantizer.block_sizes[-1], sign_scale=_sign_scale(quantizer)
+            weight,
+            quantizer.num_bits,
+            quantizer.block_sizes[-1],
+            sign_scale=_sign_scale(quantizer),
+            global_amax=gmax,
         )
     device = weight.device
     pin = {
         "weight": packed["weight"],
         "weight_scale": packed["weight_scale"].view(torch.uint8),
         "weight_scale_2": _float_bits(float(packed["weight_scale_2"]), device),
-        "amax": _float_bits(float(weight.detach().abs().amax().float()), device),
+        "amax": _float_bits(gmax, device),
         "row_keys": _weight_keys(weight),
     }
     for name, value in pin.items():
@@ -82,7 +93,7 @@ def pinned_encoding(
     """The :func:`~.packing.encode_weight` tensors pinned to ``quantizer`` for ``weight``, if any.
 
     ``None`` unless ``weight`` is the weight the pin was encoded from and ``global_amax``, by
-    default the weight's own amax, is the amax it is anchored at.
+    default the fake quantizer's anchor, is the amax it is anchored at.
     """
     pin = {name: getattr(quantizer, _PREFIX + name, None) for name in _TENSORS}
     if any(value is None for value in pin.values()):
@@ -93,7 +104,9 @@ def pinned_encoding(
         return None
     if not torch.equal(keys, _weight_keys(weight).reshape(keys.shape)):
         return None
-    if global_amax is not None and float(global_amax) != _bits_float(pin["amax"]):
+    if global_amax is None:
+        global_amax = _anchor(quantizer, weight)
+    if float(global_amax) != _bits_float(pin["amax"]):
         return None
     return {
         "weight": pin["weight"].reshape(*weight.shape[:-1], -1),
@@ -106,6 +119,8 @@ def pinned_encoding(
 
 class _PRQMaxEncoder(MaxEncoder):
     """Pins each CUDA PRQ weight after max calibration, so forwards and export skip the search."""
+
+    share_fused_amax = True  # PRQ shares weight_scale_2 across fused weights, as NVFP4 does
 
     def accepts(self, quantizer) -> bool:
         return is_prq_quantizer(quantizer)

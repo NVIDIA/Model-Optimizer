@@ -140,3 +140,46 @@ def test_max_calibration_pins_codes_that_forwards_and_export_reuse(fmt):
         searched[0].weight.mul_(1.01)
     assert prq.pinned_encoding(quantizer, linear.weight) is None
     assert torch.equal(model(x), searched(x))
+
+
+class _GatedMLP(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.gate_proj, self.up_proj = nn.Linear(256, 512), nn.Linear(256, 512)
+        self.down_proj = nn.Linear(512, 256)
+        with torch.no_grad():
+            self.up_proj.weight.mul_(3)
+
+    def forward(self, x):
+        return self.down_proj(nn.functional.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+def test_max_calibration_shares_fused_amax_so_export_reuses_every_pin():
+    torch.manual_seed(0)
+    weight_cfg = {"num_bits": "prq3", "backend": "prq", "block_sizes": {-1: 128, "type": "dynamic"}}
+    config = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*weight_quantizer", "cfg": weight_cfg},
+        ],
+        "algorithm": "max",
+    }
+    x = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
+    model = mtq.quantize(_GatedMLP().cuda().bfloat16(), config, lambda m: m(x))
+    gate, up, down = model.gate_proj, model.up_proj, model.down_proj
+
+    shared = float(up.weight.abs().amax())
+    assert float(gate.weight_quantizer.amax) == float(up.weight_quantizer.amax) == shared
+    assert float(down.weight_quantizer.amax) == float(down.weight.abs().amax())
+    for linear in (gate, up, down):
+        quantizer = linear.weight_quantizer
+        pinned = prq.pinned_encoding(quantizer, linear.weight, float(quantizer.amax))
+        assert pinned is not None
+        assert prq.pack_weight(linear.weight, quantizer) is not None
+        searched = prq_fake_quant(
+            linear.weight, "prq3", block_size=128, global_amax=float(quantizer.amax)
+        )
+        assert torch.equal(quantizer(linear.weight), searched)
+    assert not torch.equal(
+        gate.weight_quantizer(gate.weight), prq_fake_quant(gate.weight, "prq3", block_size=128)
+    )

@@ -30,16 +30,20 @@ _SLOW_REFERENCE_ELEMENTS = 1 << 16
 
 
 def prq_fake_quant(
-    x: torch.Tensor, fmt: str | PRQFormat, *, block_size: int, sign_scale: bool = True
+    x: torch.Tensor,
+    fmt: str | PRQFormat,
+    *,
+    block_size: int,
+    sign_scale: bool = True,
+    global_amax: torch.Tensor | float | None = None,
 ) -> torch.Tensor:
     """Quantize ``x`` to PRQ codewords and dequantize, over blocks of its flattened elements.
 
-    Each block gets a signed E4M3 scale from its amax, on the grid anchored at ``x``'s amax, and
-    every codeword is searched. CUDA tensors run the CUDA kernel without host syncs, apart from
-    the one-time codebook upload on each device; others run the much slower PyTorch reference,
-    which implements the same algorithm. The result is
-    detached: this function is not differentiable, and the ``prq`` TensorQuantizer backend adds a
-    straight-through gradient.
+    Each block gets a signed E4M3 scale from its amax, on the grid anchored at ``global_amax``, by
+    default ``x``'s amax, and every codeword is searched. CUDA tensors run the CUDA kernel without
+    host syncs, apart from the one-time codebook upload on each device; others run the much slower
+    PyTorch reference, which implements the same algorithm. The result is detached: this function
+    is not differentiable, and the ``prq`` TensorQuantizer backend adds a straight-through gradient.
 
     Args:
         x: Finite float32, float16 or bfloat16 tensor whose element count is a multiple of
@@ -47,15 +51,21 @@ def prq_fake_quant(
         fmt: An :data:`~.codebook.PRQ_FORMATS` name or format.
         block_size: Elements sharing one E4M3 scale; a multiple of the vector size dividing 256.
         sign_scale: Also try the negated scale per block, keeping the lower-error sign.
+        global_amax: The scale grid's anchor, at least ``x``'s amax; a device tensor avoids a
+            host sync.
     """
     fmt = validate_args(x, fmt, block_size)
     if x.numel() == 0:
         return x.detach().clone()
     if not x.is_cuda:
         _warn_if_slow(x)
+        if global_amax is not None:
+            return prq_encode_reference(
+                x, fmt, block_size=block_size, sign_scale=sign_scale, global_amax=float(global_amax)
+            )[0]
         return prq_fake_quant_reference(x, fmt, block_size=block_size, sign_scale=sign_scale)
 
-    return _cuda_quantize(x, fmt, block_size, sign_scale)[0]
+    return _cuda_quantize(x, fmt, block_size, sign_scale, global_amax=global_amax)[0]
 
 
 def prq_encode(
@@ -99,7 +109,7 @@ def _cuda_quantize(
     block_size: int,
     sign_scale: bool,
     encode: bool = False,
-    global_amax: float | None = None,
+    global_amax: torch.Tensor | float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Run the CUDA kernel on validated arguments; with ``encode``, also return rows and scales."""
     ext = get_cuda_ext_prq(raise_if_failed=True)
@@ -107,6 +117,8 @@ def _cuda_quantize(
     # A float32 device scalar read by the kernel on the device, so no host sync is needed.
     if global_amax is None:
         gmax = torch.linalg.vector_norm(flat, float("inf")).float()
+    elif isinstance(global_amax, torch.Tensor):
+        gmax = global_amax.detach().to(device=x.device, dtype=torch.float32).reshape(())
     else:
         gmax = torch.tensor(global_amax, dtype=torch.float32, device=x.device)
     # A non-finite amax would give every block a unit scale; fail on the device, without a sync.
