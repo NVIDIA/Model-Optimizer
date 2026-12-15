@@ -58,6 +58,7 @@ from transformers import (
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 import modelopt.torch.sparsity as mts
+from modelopt import env
 from modelopt.eval import kld
 from modelopt.recipe import ModelOptAutoQuantizeRecipe, ModelOptPTQRecipe, load_recipe
 from modelopt.recipe.presets import (
@@ -782,6 +783,7 @@ def export_quantized(
                 export_hf_checkpoint(
                     full_model,
                     export_dir=export_path,
+                    fsdp2_writer=env.fsdp2_export(),
                 )
 
                 if args.qformat == "w4a16_nvfp4":

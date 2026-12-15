@@ -98,11 +98,15 @@ def _write(model, export_dir, plan=None, **kwargs):
     )
 
 
-def _nogather_export(model, export_dir, knob="nogather", **kwargs):
-    with mock.patch.dict(os.environ, {"MODELOPT_FSDP2_EXPORT": knob}):
-        export_hf_checkpoint(
-            model, dtype=torch.bfloat16, export_dir=export_dir, max_shard_size="16KB", **kwargs
-        )
+def _nogather_export(model, export_dir, writer="nogather", **kwargs):
+    export_hf_checkpoint(
+        model,
+        dtype=torch.bfloat16,
+        export_dir=export_dir,
+        max_shard_size="16KB",
+        fsdp2_writer=writer,
+        **kwargs,
+    )
 
 
 def _raw_bytes(tensor):
@@ -1232,12 +1236,12 @@ def test_nogather_export_saves_modelopt_state(gloo_world_of_one, tmp_path):
 
 
 def test_nogather_export_refuses_a_writer_it_does_not_know(gloo_world_of_one, tmp_path):
-    """A misspelled ``MODELOPT_FSDP2_EXPORT`` raises, rather than quietly taking the default writer,
-    the one it was set to avoid."""
+    """A misspelled ``fsdp2_writer`` raises, rather than quietly taking the default writer, the one
+    it was passed to avoid."""
     model = _fsdp2_shard(_load(_save(_llama_config(), tmp_path / "src")), gloo_world_of_one)
 
-    with pytest.raises(ValueError, match="MODELOPT_FSDP2_EXPORT='no-gather'"):
-        _nogather_export(model, tmp_path / "export", knob="no-gather")
+    with pytest.raises(ValueError, match="fsdp2_writer='no-gather'"):
+        _nogather_export(model, tmp_path / "export", writer="no-gather")
 
 
 def test_nogather_export_names_modules_in_the_quant_config_as_the_weights_do(
@@ -1321,11 +1325,11 @@ def _two_rank_job(rank, world_size, tmp_dir):
     # export of its own copy is the reference.
     model = _load(tmp_dir / "dense")
     want = _quantize_with_reference(model, mtq.FP8_DEFAULT_CFG)
-    # Only rank 0's environment picks the no-gather writer: its choice holds on every rank.
+    # Only rank 0's argument picks the no-gather writer: its choice holds on every rank.
     _nogather_export(
         _fsdp2_shard(model, mesh),
         tmp_dir / "dense_export",
-        knob="nogather" if rank == 0 else "streaming",
+        writer="nogather" if rank == 0 else "streaming",
     )
 
     # Each dense tensor ends up whole and plain on exactly one rank, whatever its layout, and the

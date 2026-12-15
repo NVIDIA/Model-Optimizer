@@ -1047,7 +1047,9 @@ def test_only_rank_0_writes_a_replicated_model(hf_ptq, monkeypatch, plan, rank, 
     monkeypatch.setattr(hf_ptq, "is_multimodal_model", lambda model: True)
     monkeypatch.setattr(hf_ptq, "save_source_config", lambda args, path: written.append("config"))
     monkeypatch.setattr(
-        hf_ptq, "export_hf_checkpoint", lambda model, export_dir: written.append("checkpoint")
+        hf_ptq,
+        "export_hf_checkpoint",
+        lambda model, export_dir, fsdp2_writer: written.append("checkpoint"),
     )
     args = SimpleNamespace(
         dist_state=_dist_state(plan.world_size, rank),

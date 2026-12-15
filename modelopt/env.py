@@ -87,7 +87,7 @@ def fsdp_size() -> str:
     return _text("MODELOPT_FSDP_SIZE") or "auto"
 
 
-# Export
+# Export: examples/hf_ptq reads this and passes it to ``export_hf_checkpoint`` as ``fsdp2_writer``
 
 
 def fsdp2_export() -> str:

@@ -14,7 +14,7 @@
 # limitations under the License.
 """End-to-end checks on the checkpoint written by the no-gather FSDP2 distributed export.
 
-With ``MODELOPT_FSDP2_EXPORT=nogather``, ``export_hf_checkpoint`` routes an FSDP2-sharded model under
+With ``fsdp2_writer="nogather"``, ``export_hf_checkpoint`` routes an FSDP2-sharded model under
 ``torch.distributed`` to ``distributed_save_hf_checkpoint``: every rank writes its own final
 safetensors shards in parallel and rank 0 unions the weight index, with no full-model host-RAM
 gather on rank 0. That writer reconstructs the checkpoint from per-rank pieces, so the failure modes
@@ -40,10 +40,8 @@ Run with >=2 GPUs so the expert axis and the FSDP2 shard axis are both actually 
 
 import copy
 import json
-import os
 from functools import partial
 from pathlib import Path
-from unittest import mock
 
 import pytest
 import torch
@@ -148,14 +146,6 @@ def _expected_weights(src: dict[str, tuple[str, tuple[int, ...]]]) -> dict[str, 
     return expected
 
 
-def _no_gather_export():
-    """Opt the FSDP2-only model into the no-gather writer, scoped to this export.
-
-    The workers are a persistent pool, so a bare ``os.environ`` write would leak into later tests.
-    """
-    return mock.patch.dict(os.environ, {"MODELOPT_FSDP2_EXPORT": "nogather"})
-
-
 def _ptq_and_export(rank, size, *, src_dir, export_dir, quant_cfg):
     """Load the tiny model on every rank, FSDP2-shard it, PTQ it, and export."""
     from transformers import AutoModelForCausalLM
@@ -179,8 +169,9 @@ def _ptq_and_export(rank, size, *, src_dir, export_dir, quant_cfg):
         mtq.quantize(model, quant_cfg, lambda m: m(input_ids))
         torch.distributed.barrier()
 
-        with _no_gather_export():
-            export_hf_checkpoint(model, export_dir=export_dir, max_shard_size=MAX_SHARD_SIZE)
+        export_hf_checkpoint(
+            model, export_dir=export_dir, max_shard_size=MAX_SHARD_SIZE, fsdp2_writer="nogather"
+        )
         torch.distributed.barrier()
 
 
