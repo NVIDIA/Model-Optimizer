@@ -40,7 +40,7 @@ from modelopt.torch.kernels.quantization.gemm import IS_AVAILABLE as IS_TRITON_A
 from modelopt.torch.models import import_model_modules
 from modelopt.torch.opt.dynamic import DynamicModule
 from modelopt.torch.utils import warn_rank_0
-from modelopt.torch.utils.distributed import ParallelState, recorded_distribution_plan
+from modelopt.torch.utils.distributed import DistributionPlan, ParallelState
 
 from ..algorithms import AutoQuantizeGradientSearcher
 from ..conversion import register
@@ -559,12 +559,13 @@ class QuantHFRowParallelLinear(_QuantHFParallelLinear):
     _is_row_parallel = True
 
 
-def convert_hf_parallel_linears_on_the_fly(model):
+def convert_hf_parallel_linears_on_the_fly(model, *, plan: DistributionPlan | None):
     """Convert nn.Linear layers that have been TP sharded by HF.
 
     Huggingface shards regular nn.Linear layers to rowwise or columnwise tensor-parallel layers dynamically.
     This method converts them to `HFColumnParallelLinear` and `HFRowParallelLinear` so that they
-    can be treated as TP sharded layers and not like regular nn.Linear layers.
+    can be treated as TP sharded layers and not like regular nn.Linear layers. ``plan`` is the
+    distribution plan recorded on the model, which conversion passes.
     """
     # transformers>=5.16 keeps the TP mesh on the PreTrainedModel, which may sit inside a wrapper;
     # 5.19+ keeps a (pp, fsdp, tp) mesh there and the tp one in its mesh manager.
@@ -584,7 +585,6 @@ def convert_hf_parallel_linears_on_the_fly(model):
             HFRowParallelLinear.convert(module)
             converted = True
     # An expert-parallel load keeps its experts' mesh there too, and shards no Linear by design.
-    plan = recorded_distribution_plan(model)
     if tp_mesh is not None and not converted and not (plan is not None and plan.is_expert_parallel):
         warnings.warn(
             "Found a transformers tensor-parallel mesh but no TP-sharded linear layer; they will be"

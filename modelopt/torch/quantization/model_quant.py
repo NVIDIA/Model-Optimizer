@@ -785,7 +785,7 @@ def quantize(
             model,
             mode=[("quantize", dict(config))],
             registry=QuantizeModeRegistry,
-            mode_kwargs={"model_type": model_type},
+            mode_kwargs={"model_type": model_type, "plan": plan},
         )
     else:
         with dist.fail_together("ModelOpt router weighting placement"):
@@ -968,12 +968,12 @@ def _auto_quantize_kv_cache(
     module_search_spaces: list[dict[str, Any]] | None,
     fixed_quantization_config: dict[str, Any] | str | None,
     model_type: str | None,
+    plan: dist.DistributionPlan | None,
 ):
     """Run the KV-cache-specific AutoQuantize validation and search lifecycle.
 
-    ``model_type`` is the fact :func:`auto_quantize` read off the model.
+    ``model_type`` and ``plan`` are the facts :func:`auto_quantize` read off the model.
     """
-    plan = dist.recorded_distribution_plan(model)
     ep_mesh = None
 
     def check_layout() -> tuple[tuple | None, _ExpertMesh | None]:
@@ -1093,7 +1093,7 @@ def _auto_quantize_kv_cache(
             model,
             mode="auto_quantize",
             registry=QuantizeModeRegistry,
-            mode_kwargs={"model_type": model_type},
+            mode_kwargs={"model_type": model_type, "plan": plan},
         )
         set_quantizer_by_cfg(model, [{"quantizer_name": "*", "enable": False}])
     # Quantizer insertion, this search's or an earlier one without a forward loop, dropped the
@@ -1540,6 +1540,7 @@ def auto_quantize(
             module_search_spaces=module_search_spaces,
             fixed_quantization_config=fixed_quantization_config,
             model_type=model_type,
+            plan=plan,
         )
 
     method_name = method_name or "gradient"
@@ -1677,6 +1678,7 @@ def auto_quantize(
             registry=QuantizeModeRegistry,
             mode_kwargs={
                 "model_type": model_type,
+                "plan": plan,
                 **(
                     {
                         "_post_fc2": bool(
