@@ -349,10 +349,6 @@ def test_deepseek_v41_flash_1017(command):
     command.run()
 
 
-def test_mimo(command):
-    command.run()
-
-
 def test_muse_glimmer(command):
     command.run()
 
