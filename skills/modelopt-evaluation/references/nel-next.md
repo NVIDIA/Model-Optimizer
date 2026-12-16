@@ -66,7 +66,8 @@ prints the resolved spec, so check there if a run behaves unexpectedly.
 | task sandboxes + grading | **remote AWS ECS Fargate** (acct `463701203462`), reached over SSH tunnels |
 
 `shards: N` → N compute nodes, each running its own vLLM + eval_image pair on 1/N
-of the trials; the sbatch auto-merges when all shards finish.
+of the trials; the sbatch auto-merges when all shards finish. To serve the same trials on
+fewer nodes (only when the user asks), see `gpu-efficient-agentic.md`.
 
 ## Config schema (self-contained)
 
