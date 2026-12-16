@@ -84,13 +84,28 @@ def test_kv_heads_replicate_when_tp_exceeds_them(tmp_path):
 
 def test_memory_bound_plan_and_impossible_limits(tmp_path):
     model = _checkpoint(tmp_path, 52)
-    small = _run(
-        "estimate", "--model", model, "--gpu", "H100", "--hbm-gb", "80", "--tp", "1", "--dp", "8"
-    )
+    h100 = [
+        "estimate",
+        "--model",
+        model,
+        "--gpu",
+        "H100",
+        "--hbm-gb",
+        "80",
+        "--tp",
+        "1",
+        "--dp",
+        "8",
+    ]
+    small = _run(*h100)
+    lower = _run(*h100, "--gpu-memory-utilization", "0.8")
+    fp8 = _run(*h100, "--kv-dtype", "fp8_e4m3")  # a vLLM --kv-cache-dtype spelling
     impossible = _run("estimate", "--model", model, *GB300_TP1, "--max-itl-ms", "1", check=False)
 
     assert small["limited_by"] == "memory"
     assert small["max_sessions_per_engine"] == small["memory_limit_sessions_per_engine"]
+    assert lower["memory_limit_sessions_per_engine"] < small["memory_limit_sessions_per_engine"]
+    assert fp8["kv_kib_per_token_per_engine"] == small["kv_kib_per_token_per_engine"] / 2
     assert impossible.returncode != 0
     assert "no concurrency meets the limits" in impossible.stderr
 
@@ -104,8 +119,14 @@ def test_weights_come_from_the_index_not_every_file(tmp_path):
     assert _run("estimate", "--model", model, *GB300_TP1)["weights_gb"] == 52.0
 
 
-def _scrape(**metrics):  # the same values on each of 4 engines
-    text = "\n".join(f'vllm:{m}{{engine="{e}"}} {v}' for e in range(4) for m, v in metrics.items())
+def _scrape(**metrics):  # a value for each of 4 engines, or a 4-tuple with None for unreported
+    rows = {m: v if isinstance(v, tuple) else (v,) * 4 for m, v in metrics.items()}
+    text = "\n".join(
+        f'vllm:{m}{{engine="{e}"}} {x}'
+        for m, v in rows.items()
+        for e, x in enumerate(v)
+        if x is not None
+    )
     return json.dumps({"text": text})
 
 
@@ -131,9 +152,11 @@ def test_check_counts_across_a_restart_and_flags_unknown_coverage(tmp_path):
             for p, d, a in ((5, 50, 100), (5, 100, 200), (2, 110, 165))
         ),
     )
-    # The waiting gauge shows up only while idle, so loaded scrapes cannot rule out queueing.
+    # Loaded DP scrapes report the waiting gauge for engine 0 only, so queueing on the other
+    # engines is unobserved.
     idle = _scrape(**(busy | {"num_requests_running": 0}), num_preemptions_total=0)
-    loaded = _scrape(num_requests_running=1, kv_cache_usage_perc=0.1, num_preemptions_total=0)
+    partial = {"num_requests_waiting": (0, None, None, None)}
+    loaded = _scrape(**(busy | partial), num_preemptions_total=0)
     _shard(tmp_path, "shard_1", idle, loaded, loaded)
     (tmp_path / "full_config.yaml").write_text("cluster:\n  shards: 3\n")
 
@@ -147,6 +170,22 @@ def test_check_counts_across_a_restart_and_flags_unknown_coverage(tmp_path):
     assert out["shards"]["shard_2"]["verdict"] == "unknown: no metrics"
     assert out["verdict"].startswith("incomplete")
 
+    # A resume no counter reveals, (100, 150) -> (110, 220): both spec-decode counters lose the
+    # first lifetime alike, so the ratio is the latest server's own, 1 + 220 / 110.
+    _shard(
+        tmp_path / "solo",
+        "shard_0",
+        *(
+            _scrape(
+                **busy,
+                num_preemptions_total=0,
+                spec_decode_num_drafts_total=d,
+                spec_decode_num_accepted_tokens_total=a,
+            )
+            for d, a in ((100, 150), (110, 220))
+        ),
+    )
+    solo = _run("check", str(tmp_path / "solo"))
+    assert solo["shards"]["shard_0"]["tokens_per_step"] == 3.0
     # Without full_config.yaml or --expected-shards, one healthy shard is not full coverage.
-    _shard(tmp_path / "solo", "shard_0", _scrape(**busy, num_preemptions_total=0))
-    assert "shard count unknown" in _run("check", str(tmp_path / "solo"))["verdict"]
+    assert "shard count unknown" in solo["verdict"]

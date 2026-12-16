@@ -77,7 +77,12 @@ def main():
     e.add_argument("--gpus-per-node", type=int, help="override GPUs per node")
     e.add_argument("--tp", type=int, required=True, help="service tensor_parallel_size")
     e.add_argument("--dp", type=int, required=True, help="service data_parallel_size")
-    e.add_argument("--kv-dtype", choices=["auto", "bf16", "fp8"], default="auto")
+    e.add_argument(
+        "--kv-dtype",
+        choices=["auto", "bf16", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2"],
+        default="auto",
+        help="the service's --kv-cache-dtype; auto: from the checkpoint",
+    )
     e.add_argument("--total-concurrency", type=int, help="trials in flight across all shards")
     e.add_argument("--max-trial-slowdown", type=float, default=1.3, help="trial time vs light load")
     e.add_argument("--max-itl-ms", type=float, help="optional per-token latency cap")
@@ -113,7 +118,10 @@ def main():
 def estimate(args):
     """Return per-shard capacity and the deployment plan within the latency and memory limits."""
     cfg = json.load(open(os.path.join(args.model, "config.json")))
-    kv_bytes = {"bf16": 2, "fp8": 1}.get(args.kv_dtype) or kv_dtype_bytes(args.model, cfg)
+    if args.kv_dtype == "auto":
+        kv_bytes = kv_dtype_bytes(args.model, cfg)
+    else:
+        kv_bytes = 1 if args.kv_dtype.startswith("fp8") else 2
     arch = read_arch(cfg, kv_bytes)
     weights = args.weights_gb * 1e9 if args.weights_gb else safetensors_bytes(args.model)
     hbm, bw_tbs, gpus_per_node = GPUS[args.gpu]
@@ -350,8 +358,10 @@ def shard_load(path):
         sum(s["vllm:num_requests_running"].values()) / len(s["vllm:num_requests_running"])
         for s in load
     )
-    kv = sorted(max(s.get("vllm:kv_cache_usage_perc", {0: 0}).values()) for s in load)
-    waiting = sum(sum(s.get("vllm:num_requests_waiting", {}).values()) > 0 for s in load)
+    # Queue and KV stats cover only the scrapes that report them; unobserved is None, not 0.
+    kv_m, wait_m = "vllm:kv_cache_usage_perc", "vllm:num_requests_waiting"
+    kv = sorted(max(s[kv_m].values()) for s in load if kv_m in s)
+    waiting = [sum(s[wait_m].values()) > 0 for s in load if wait_m in s]
     c = counter_increases(samples, COUNTERS)
     drafts = c["vllm:spec_decode_num_drafts_total"]
     accepted = c["vllm:spec_decode_num_accepted_tokens_total"]
@@ -359,8 +369,8 @@ def shard_load(path):
     stats = {
         "running_per_engine_mean": round(sum(running) / len(running), 2),
         "running_per_engine_p95": round(running[int(0.95 * (len(running) - 1))], 2),
-        "waiting_share": round(waiting / len(load), 3),
-        "kv_usage_p95": round(kv[int(0.95 * (len(kv) - 1))], 3),
+        "waiting_share": round(sum(waiting) / len(waiting), 3) if waiting else None,
+        "kv_usage_p95": round(kv[int(0.95 * (len(kv) - 1))], 3) if kv else None,
         "preemptions": c["vllm:num_preemptions_total"],
         "itl_ms": round(1e3 * c["vllm:inter_token_latency_seconds_sum"] / itl_n, 1)
         if itl_n
@@ -368,14 +378,23 @@ def shard_load(path):
         # pass as `estimate --tokens-per-step` when speculative decoding (MTP) is on
         "tokens_per_step": round(1 + accepted / drafts, 2) if drafts else 1.0,
     }
-    # A gauge absent from any loaded scrape would read as zero load, i.e. false headroom.
-    missing = [m for m in SATURATION_SERIES if not all(m in s for s in load)]
-    if stats["waiting_share"] > 0.05 or stats["preemptions"] > 0 or stats["kv_usage_p95"] > 0.8:
+    # Each loaded scrape must report every saturation series for every engine it reports
+    # running for; a gap would otherwise pass as zero load, i.e. false headroom.
+    missing = [
+        m
+        for m in SATURATION_SERIES
+        if any(s["vllm:num_requests_running"].keys() - s.get(m, {}).keys() for s in load)
+    ]
+    if (
+        (stats["waiting_share"] or 0) > 0.05
+        or stats["preemptions"] > 0
+        or (stats["kv_usage_p95"] or 0) > 0.8
+    ):
         stats["verdict"] = "saturated: lower per-shard concurrency"
     elif missing:
         stats["verdict"] = f"unknown: missing {', '.join(missing)}"
     elif stats["running_per_engine_p95"] < 2 and stats["kv_usage_p95"] < 0.3:
-        stats["verdict"] = "headroom: per-shard concurrency can go up"
+        stats["verdict"] = "headroom: rerun estimate before going denser"
     else:
         stats["verdict"] = "ok"
     return stats

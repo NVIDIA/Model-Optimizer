@@ -3,13 +3,13 @@
 Opt in only on request. Before launch, tell the user the estimated slowdown and that longer
 trials can hit timeouts and change scores.
 
-1. Estimate where the checkpoint is readable (stdlib only). Take `--tp`, `--dp`,
-   `--gpus-per-node`, `--gpu-memory-utilization` and, if the service sets `--kv-cache-dtype`,
-   `--kv-dtype` from the resolved service and node pool:
+1. Estimate where the checkpoint is readable (stdlib only), with values from the resolved
+   service and node pool; add `--kv-dtype` if the service sets `--kv-cache-dtype`:
 
    ```bash
    python3 "$SKILL_DIR/scripts/agentic_concurrency.py" estimate --model <ckpt_dir> \
-     --gpu <target_gpu> --tp <TP> --dp <DP> --total-concurrency <trials in flight, all shards>
+     --gpu <target_gpu> --gpus-per-node <N> --tp <TP> --dp <DP> \
+     --gpu-memory-utilization <U> --total-concurrency <trials in flight, all shards>
    ```
 
    It keeps every live session's context cached and picks the densest load within
@@ -26,8 +26,9 @@ trials can hit timeouts and change scores.
 3. Check about 30 min into the full run, while load is at its peak:
    `python3 "$SKILL_DIR/scripts/agentic_concurrency.py" check <run_dir>`, where the metrics
    are readable. `saturated` (waiting in >5% of samples, preemptions, or KV p95 >80%): stop and
-   relaunch with lower per-shard concurrency. `headroom`: the next run can go higher.
-   `incomplete`: a shard has no metrics or load yet, or the shard count is unknown (pass
-   `--expected-shards`); check again.
+   relaunch with lower per-shard concurrency. `headroom`: before going denser, rerun step 1
+   (with `check`'s `tokens_per_step` if MTP is on) and stay within its
+   `max_per_shard_concurrency`. `incomplete`: a shard has no metrics or load yet, or the shard
+   count is unknown (pass `--expected-shards`); check again.
 4. Comparisons: use the same shards and per-shard concurrency for the baseline and every
    candidate, and record them with the scores; trial speed changes timeout rates.
