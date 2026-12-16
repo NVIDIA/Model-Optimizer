@@ -47,9 +47,6 @@ docker run \
   ${DOCKER_IMAGE} bash
 ```
 
-> [!NOTE]
-> The `nemo:26.10.00` container's Transformer Engine has no sm_120 kernels (RTX PRO 6000 fails with `no kernel image is available for execution on the device`). CI works around it by copying the same-version PyPI `libtransformer_engine.so` over the container's, see [`te-all-gpu-archs`](../../.github/actions/te-all-gpu-archs/action.yml). The `nemo:26.10.01` patch release is expected to fix it.
-
 Some features (e.g. [`--vllm_fakequant_export`](#evaluating-a-qad-checkpoint-in-vllm-with-fake-quantization), `--fake_quant_weight_cache` and GLM-5.3-Flash support) need a newer Megatron-Bridge than the one in `nvcr.io/nvidia/nemo:26.10`. Until `nemo:26.12` ships it, check out Megatron-Bridge at the commit ModelOpt's CI tests against, together with its Megatron-LM submodule:
 
 ```bash
@@ -59,7 +56,7 @@ git -C ${MBRIDGE_DIR} checkout 24b6adc89f5429e55863abc4cee56173eb5eff1a
 git -C ${MBRIDGE_DIR} submodule update --init 3rdparty/Megatron-LM
 ```
 
-and add these mounts to the `docker run` command above:
+Add these mounts to the `docker run` command above:
 
 ```bash
   -v ${MBRIDGE_DIR}/src/megatron/bridge:/opt/Megatron-Bridge/src/megatron/bridge \
@@ -129,6 +126,22 @@ torchrun --nproc_per_node 2 quantize.py \
 
 **Step 2 — export** the Megatron checkpoint to a deployable HuggingFace checkpoint:
 
+Set `--megatron_path` to the PTQ checkpoint or saved QAD iteration, including its
+ModelOpt reconstruction state and tensor shards.
+For MoE models, keep the iteration's `run_config.yaml` when copying a checkpoint.
+Megatron can save grouped and sequential expert weights under identical names.
+If a sequential checkpoint lacks this file and the expert names are ambiguous,
+pass `--no_moe_grouped_gemm` to QAD or export.
+
+Packed deployment uses `AutoBridge.save_hf_pretrained_modelopt()` when the installed
+Megatron-Bridge supports the checkpoint. ModelOpt's deprecated native exporter remains
+a compatibility fallback for unsupported formats, layouts, or extra modules.
+
+| Purpose | Export option | Quantized weight storage |
+| --- | --- | --- |
+| **Deployment** | Omit `--vllm_fakequant_export` | Packed weights and format metadata (**packed IQ2_XXS** for IQ2_XXS checkpoints). |
+| **Evaluation** | Add `--vllm_fakequant_export` | **Fake-quantized** values folded into floating-point tensors. |
+
 <!-- modelopt-snippet: bridge-export -->
 ```bash
 torchrun --nproc_per_node 2 export_quantized_megatron_to_hf.py \
@@ -139,12 +152,34 @@ torchrun --nproc_per_node 2 export_quantized_megatron_to_hf.py \
 ```
 
 > [!NOTE]
-> The HuggingFace unified exporter can't split weights across GPUs with tensor parallelism. For large models, use `--pp_size` on `export_quantized_megatron_to_hf.py` to shard the export across GPUs with pipeline parallelism instead.
+> Megatron-Bridge writes the export at any `--tp_size` / `--ep_size` / `--pp_size`, with the quantization config inline in `config.json`, when it provides `AutoBridge.save_hf_pretrained_modelopt` (newer than the one in `nemo:26.10`) and can export every enabled quantizer: KV-cache quantizers (e.g. `--kv_cache_quant fp8` or a `*-kv_fp8*` recipe) need a Megatron-Bridge with #7057. A VLM's language-model-only QAD checkpoint is loaded over the HF weights, so the export carries the HF vision tower. GGML / IQ formats export through Megatron-Bridge too, at any `--tp_size` that leaves each tensor-parallel shard whole 256-value (IQ) or 32-value (`q8_0`) blocks along its input dimension. Otherwise, and for a model whose bridge post-processes exported weights (e.g. Nemotron 3.5 Super VL), ModelOpt's Megatron exporter writes it and `--tp_size` above 1 raises: use `--pp_size` (or `--ep_size`) to shard a large model across GPUs instead, except for GGML / IQ formats, which it exports at `--tp_size 1 --pp_size 1` only. ModelOpt's Megatron exporter refuses Megatron-Bridge 0.8's hybrid Qwen3.5 models, so these fallbacks don't apply to them.
+
+For a model with an EAGLE-3 draft (trained after `mtsp.convert`), `--export_extra_modules` writes only the draft, at any `--tp_size` / `--pp_size`, to `--export_unified_hf_path` with `modelopt.torch.export.export_megatron_speculative_draft`, in the Hugging Face format of drafts trained with Hugging Face; export the base model in a separate run without the flag.
+
+Use `--exclude_mtp` to omit auxiliary MTP blocks from the constructed model and HF
+configuration with either writer. It does not force the native fallback or restrict
+Bridge-compatible tensor/pipeline parallelism. Native mapping constraints apply only
+when that fallback is selected; explicit native requests are checked before loading.
+For native mappings that require an empty output directory, use a new destination
+after an interrupted export.
 
 > [!TIP]
 > To recover the accuracy lost during quantization, fine-tune the quantized Megatron checkpoint (from step 1) with [Quantization Aware Distillation (QAD)](#quantization-aware-distillation-qad) before running the step 2 export.
 
 To see the full usage for advanced configurations, run `torchrun --nproc_per_node 1 quantize.py --help` (or `export_quantized_megatron_to_hf.py --help`).
+
+### MoE FC2 calibration
+
+Megatron MoE PTQ and AutoQuantize calibrate unweighted FC2 inputs and apply router
+probabilities after FC2, matching vLLM's placement.
+
+QAD restores placement from ModelOpt state; legacy checkpoints keep pre-FC2
+weighting. Changing placement requires fresh PTQ on an unquantized model and
+a fresh layerwise directory.
+
+Supports SequentialMLP and TEGroupedMLP. Models using the TE operation fuser or
+`moe_apply_probs_on_input` retain native placement. Post-FC2 weighting does not
+support zero-copy buffers.
 
 ### Vision-Language Models (VLMs)
 
@@ -424,7 +459,7 @@ The distilled checkpoint retains the ModelOpt quantization state, so it can be c
 
 #### Evaluating a QAD checkpoint in vLLM with fake quantization
 
-To evaluate a format vLLM has no kernels for (e.g. NVFP4 on Hopper, GGML IQ2, or a custom research format), export with `--vllm_fakequant_export`. The weight quantizers are folded into BF16 weights and Megatron-Bridge saves the model at any TP / EP / PP, VLMs included. The enabled activation and KV-cache quantizers go to `quantizer_state.pth` (ranges) and `quant_recipe.yaml` (settings), both under HF names:
+For **fake-quantized evaluation** of a format vLLM has no kernels for (e.g. NVFP4 on Hopper, GGML IQ2, or a custom research format), export with `--vllm_fakequant_export`. ModelOpt folds weight quantizers into floating-point weights, then saves them with Megatron-Bridge. Use a matching HF reference for `--hf_model_name_or_path`; encoded references need the dtype-preserving Bridge API described below. Trained weights and ModelOpt state come from `--megatron_path`; the reference is not a GPTQ parent checkpoint. This supports TP / EP / PP and VLMs. Enabled activation and KV-cache quantizers go to `quantizer_state.pth` (ranges) and `quant_recipe.yaml` (settings), both under HF names:
 
 ```bash
 torchrun --nproc_per_node 8 export_quantized_megatron_to_hf.py \
@@ -441,7 +476,23 @@ Serve the export with [vllm_serve_fakequant.py](../vllm_serve/vllm_serve_fakequa
 python ../vllm_serve/vllm_serve_fakequant.py /tmp/Qwen3-8B-NVFP4-QAD-vllm-fq -tp 8 --port 8000
 ```
 
-Weight-only formats leave no quantizer enabled after folding, so no sidecars are written and stock `vllm serve` loads the export as a plain BF16 checkpoint. This mode needs a Megatron-Bridge that writes the quantizer sidecars; see [Pre-Requisites](#pre-requisites).
+Weight-only formats leave no quantizer enabled after folding, so no sidecars are
+written and stock `vllm serve` loads the floating-point HF checkpoint. A matching
+reference keeps BF16, FP32 and integer tensors in their respective formats.
+
+ModelOpt selects `weight_dtype="megatron"` to retain the converted tensor values
+and dtypes. Encoded HF references require this API in
+[Megatron-LM #10249](https://github.com/NVIDIA/Megatron-LM/pull/10249) and support
+for the model and source format. Use the
+[consolidated Bridge environment](https://github.com/NVIDIA/Megatron-LM/tree/main/examples/bridge#environment)
+with the `bridge` extra for export, separate from the standalone training
+environment. Older Bridge versions require a matching floating-point reference.
+
+This evaluation path does not call the deprecated native writer, which remains
+available only as a packed-export fallback.
+`--modelopt_megatron_exporter` selects the packed compatibility writer and cannot
+be combined with `--vllm_fakequant_export`. Packed deployment continues to prefer
+`AutoBridge.save_hf_pretrained_modelopt()`.
 
 ### Full-rank routed-expert QAD
 
@@ -526,6 +577,10 @@ are `modelopt.torch.quantization.enable_quant_lora` and `merge_quant_lora`.
 Supported targets are fake-quantized dense PyTorch and Megatron/Transformer Engine linear
 layers, including tensor-parallel row/column and fused layer-normalization linear layers.
 Grouped MoE experts, shared target weights, and compressed quantized weights are unsupported.
+On MoE architectures without a ModelOpt export mapping, PTQ keeps sequential experts
+for the default LoRA targets and for wildcards in the final module name.
+To keep the provider's layout for attention-only LoRA,
+use `--lora_target_modules '*.linear_qkv' '*.linear_proj'`.
 Merge adapters with `merge_quant_lora` before using weight-folding APIs. Full activation
 recomputation is supported without unfreezing the backbone. The backbone remains
 in floating point and the implementation forms dense weight updates, so memory savings come
@@ -644,7 +699,7 @@ torchrun --nproc_per_node 2 prune_minitron.py \
 
 ## Sanity-Check Generation
 
-[generate_vllm.py](generate_vllm.py) runs a quick generation check on an exported HuggingFace checkpoint using vLLM — a useful smoke test for a **quantized**, **pruned**, or **distilled** model to confirm it still produces coherent text. For quantized checkpoints, vLLM auto-detects the ModelOpt quantization from the exported `hf_quant_config.json`, so no extra flags are needed:
+[generate_vllm.py](generate_vllm.py) runs a quick generation check on an exported HuggingFace checkpoint using vLLM — a useful smoke test for a **quantized**, **pruned**, or **distilled** model to confirm it still produces coherent text. For quantized checkpoints, vLLM auto-detects the ModelOpt quantization from the `quantization_config` in the exported `config.json` (ModelOpt's Megatron exporter also writes `hf_quant_config.json`), so no extra flags are needed:
 
 <!-- modelopt-snippet: bridge-generation -->
 ```bash

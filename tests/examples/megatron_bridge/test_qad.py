@@ -125,9 +125,13 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
         ["torchrun", f"--nproc_per_node={tp_size}", "quantize.py", "--skip_generate"]
         + (["--output_qdq_weight"] if full_rank else []),
         hf_model_name_or_path=hf_model_path,
-        recipe="general/ptq/nvfp4_default-kv_fp8"
+        recipe=None
+        if is_vlm
+        else "general/ptq/nvfp4_default-kv_fp8"
         if lora_rank
         else "general/ptq/fp8_default-kv_fp8",
+        # The VLM quantizes no KV cache, so Megatron-Bridge writes its export below.
+        quant_cfg="fp8" if is_vlm else None,
         lora_rank=lora_rank,
         tp_size=tp_size,
         pp_size=1,
@@ -256,8 +260,8 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
         for name, value in resumed.items():
             torch.testing.assert_close(value, uninterrupted[name], rtol=0, atol=0)
 
-    # Step 3: export the distilled quantized checkpoint to a unified HF checkpoint. hf_quant_config.json
-    # is only written for a quantized model, so its presence confirms the quantizers survived QAD.
+    # Step 3: export the distilled quantized checkpoint to a unified HF checkpoint. config.json gets
+    # a quantization_config only for a quantized model, which confirms the quantizers survived QAD.
     hf_export_path = tmp_path / "qad_hf"
     export_cmd = extend_cmd_parts(
         [
@@ -271,14 +275,16 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
         pp_size=num_gpus,
     )
     run_example_command(export_cmd, example_path="megatron_bridge", setup_free_port=True)
-    assert (hf_export_path / "config.json").exists()
-    assert (hf_export_path / "hf_quant_config.json").exists()
+    quant_config = json.loads((hf_export_path / "config.json").read_text())["quantization_config"]
+    if is_vlm:
+        # A VLM's language-model-only QAD checkpoint holds no vision tower: Megatron-Bridge still
+        # writes the export (ModelOpt's exporter would add hf_quant_config.json), with the HF tower.
+        assert not (hf_export_path / "hf_quant_config.json").exists()
     if lora_rank:
         assert not (hf_export_path / "adapter_config.json").exists()
         index = json.loads((hf_export_path / "model.safetensors.index.json").read_text())
         assert not any("lora_" in key for key in index["weight_map"])
-        quant_config = json.loads((hf_export_path / "hf_quant_config.json").read_text())
-        assert quant_config["quantization"]["quant_algo"] == "NVFP4"
+        assert quant_config["quant_algo"] == "NVFP4"
     # A quantized export writes routed experts one per expert while the BF16 reference packs
     # them, so both sides of that expansion differ from the reference.
     text_config = json.loads((hf_model_path / "config.json").read_text())
@@ -324,5 +330,6 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
         )
         recipe = yaml.safe_load((fakequant_path / "quant_recipe.yaml").read_text())
         state = torch.load(fakequant_path / "quantizer_state.pth", weights_only=True)
-        assert any(name.endswith("k_bmm_quantizer") for name in recipe["quantizers"])
+        if not is_vlm:  # the VLM quantizes no KV cache
+            assert any(name.endswith("k_bmm_quantizer") for name in recipe["quantizers"])
         assert {key.rpartition(".")[0] for key in state} <= recipe["quantizers"].keys()

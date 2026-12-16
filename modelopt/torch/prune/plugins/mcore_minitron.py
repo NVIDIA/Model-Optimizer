@@ -151,10 +151,20 @@ def _slice_per_layer_pattern(pattern: list | tuple | str, dropped_layers: set[in
 
     ``pattern`` is indexed by the original 1-indexed layer number (a list/tuple such as
     ``linear_attention_freq`` or a hybrid block-type string such as ``"M*M-"``). Entries whose
-    layer number is in ``dropped_layers`` are removed.
+    layer number is in ``dropped_layers`` are removed. Hybrid strings keep their ``|`` PP
+    boundaries and ``/...`` MTP suffix, which are not layers.
     """
-    kept = [p for i, p in enumerate(pattern) if (i + 1) not in dropped_layers]
-    return "".join(kept) if isinstance(pattern, str) else type(pattern)(kept)
+    if not isinstance(pattern, str):
+        return type(pattern)(p for i, p in enumerate(pattern) if (i + 1) not in dropped_layers)
+    main, sep, mtp = pattern.partition("/")
+    kept, layer_number = [], 0
+    for c in main:
+        if c != "|":
+            layer_number += 1
+            if layer_number in dropped_layers:
+                continue
+        kept.append(c)
+    return "".join(kept) + sep + mtp
 
 
 def drop_mcore_language_model_layers(model: nn.Module, *, layers_to_drop: list[int]) -> None:
@@ -278,6 +288,10 @@ class MCoreMinitronSearcher(BaseSearcher):
         filter using them raises `KeyError`). Like `score_func`, it is assumed
         unchanged when resuming from a `checkpoint`, since rejected candidates are not cached.
     - `top_k`: Number of candidates to consider for score_func validation (default: 10).
+    - `layer_group_size`: Consecutive decoder layers (hybrid pattern positions) that form one
+        layer of the source checkpoint, e.g. 2 for Megatron-Bridge's hybrid Qwen3.5, whose HF
+        layers each span a mixer and an MLP position (default: 1). Depth pruning ranks such groups
+        by their summed scores and drops them whole, so ``num_layers`` must be a multiple of it.
     - `seq_length`: Sequence length for KV-cache memory estimate (default: 4096).
         Only used with the ``memory_mb`` constraint.
     - `batch_size`: Batch size for KV-cache and Mamba-state memory estimate (default: 1).
@@ -304,6 +318,7 @@ class MCoreMinitronSearcher(BaseSearcher):
             "hparams_to_skip": None,
             "candidate_filter": None,
             "top_k": 10,
+            "layer_group_size": 1,
             # Memory footprint config (only used with memory_mb constraint)
             "seq_length": 4096,
             "batch_size": 1,
@@ -389,6 +404,22 @@ class MCoreMinitronSearcher(BaseSearcher):
             "Input should be unwrapped MCore model!"
         )
 
+        group_size = self.config["layer_group_size"]
+        if group_size > 1:
+            # Each PP stage must hold whole groups, else dropping one would span two stages. Checked
+            # on all ranks so that every rank raises, rather than one while the rest calibrate.
+            stage_sizes = dist.DistributedProcessGroup.get_dist_syncd_obj(
+                [len(self.model.decoder.layers)],
+                dist.DistributedProcessGroup(get_pipeline_model_parallel_group()),
+                op=lambda all_sizes: [n for sizes in all_sizes for n in sizes],
+            )
+            num_layers = (export_config or {}).get("num_layers", group_size)
+            if num_layers % group_size or any(n % group_size for n in stage_sizes):
+                raise ValueError(
+                    f"num_layers ({num_layers}) and the layers per PP stage ({stage_sizes}) must "
+                    f"be multiples of {group_size=}."
+                )
+
     def run_search(self) -> None:
         """Run forward loop to collect activations, sort parameters, and prune the model."""
         print_mcore_model_stats(
@@ -426,6 +457,16 @@ class MCoreMinitronSearcher(BaseSearcher):
                 for layer, _ in sorted(self.layer_scores.items(), key=lambda x: x[1], reverse=True)
             ]
             assert sorted(self.sorted_layers) == list(range(1, self.model.config.num_layers + 1))
+            group_size = self.config["layer_group_size"]
+            if group_size > 1:
+                # Rank whole groups by their summed scores, so dropping the lowest-ranked layers
+                # never splits one.
+                groups = [
+                    list(range(start, start + group_size))
+                    for start in range(1, self.model.config.num_layers + 1, group_size)
+                ]
+                groups.sort(key=lambda g: sum(self.layer_scores[n] for n in g), reverse=True)
+                self.sorted_layers = [n for g in groups for n in g]
         else:
             assert (
                 self.constraints.keys() == {"export_config"}
@@ -566,8 +607,15 @@ class MCoreMinitronSearcher(BaseSearcher):
             },
         )
 
+        # Depth choices must keep whole layer groups
+        group_size = self.config["layer_group_size"]
+        if "num_layers" in hp_choices:
+            hp_choices["num_layers"] = [n for n in hp_choices["num_layers"] if n % group_size == 0]
+
         # 2. Perform grid-search over the search space to find subnets fitting all constraints
         constraints_cache_key = tuple((k, max_metrics[k]) for k in active_metric_keys)
+        if group_size > 1:  # cached candidates of another grouping may split groups
+            constraints_cache_key += (("layer_group_size", group_size),)
         if constraints_cache_key not in self.all_candidates_per_constraint:
             max_num_layers = self.model.get_hparam("num_layers").max
             search_space_configs = MCoreMinitronSearcher._generate_search_space_combos(
