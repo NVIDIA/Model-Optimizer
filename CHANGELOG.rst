@@ -27,6 +27,8 @@ Changelog
 
 *Quantization - QAT / QAD*
 
+- Train NVFP4 recurrent state with Megatron Bridge QAT or the standard
+  ``distill.py`` QAD entry point. Both use the same prompt boundaries.
 - Add vLLM 0.30 state fake quantization for GDN and KDA checkpoints.
   The worker applies NVFP4 at prefill handoff and each decode boundary.
 - Add NVFP4 recurrent state quantization for GDN and KDA with

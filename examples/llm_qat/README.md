@@ -15,6 +15,7 @@ For an experimental native NeMo AutoModel expert integration, see the [NVFP4 ada
 | Arguments | Full CLI/YAML argument reference | \[[Link](ARGUMENTS.md)\] |
 | Support Matrix | Supported models, quantization formats, and backends | \[[Link](#support-matrix)\] |
 | QLoRA | Model training with reduced GPU memory | \[[Link](#qlora-real-quantization)\] |
+| Linear Attention | GDN/KDA recurrent-state QAT and QAD example | \[[Link](linear_attention/README.md)\] |
 | Advanced Topics | Trainer APIs, FSDP2 config, YAML options | \[[Link](#advanced-topics)\] |
 | Results | Accuracy benchmarks | \[[Link](#results)\] |
 | Resources | Extra links and references | \[[Link](#resources)\] |

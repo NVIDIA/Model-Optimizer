@@ -397,6 +397,10 @@ To export selected iterations instead, use `--export_iterations 200 400 600`.
 
 ### Quantization Aware Distillation (QAD)
 
+For GDN/KDA recurrent-state QAD, use `distill.py --linear_attention_recipe`
+with the [NVFP4 state recipe](#linear-attention-state-qad). The entry point installs
+the prompt and decode phases for the selected policy.
+
 To recover the accuracy lost during [Post-Training Quantization](#post-training-quantization), distill the quantized model (student) from the original, unquantized model (teacher). Pass the quantized **Megatron checkpoint** produced by `quantize.py` via `--student_megatron_path` (the ModelOpt quantizers are restored automatically, so distillation trains the fake-quantized student), while `--student_hf_path` provides the student architecture and `--teacher_hf_path` points to the original unquantized model.
 
 If you do not already have a suitable QAD dataset, start with
@@ -547,6 +551,13 @@ Shared or sequential GGML PTQ quantizers are unsupported.
 
 For custom PTQ, call `mtq.initialize_qdq_weights(model)` once after calibration or restoration,
 before saving the checkpoint. Do not repeat it during training or resume.
+
+### Linear-attention state QAD
+
+`distill.py --linear_attention_recipe general/ptq/linear_attention_state_nvfp4_dynamic`
+trains with per-token GDN/KDA state quantization through the standard QAD flow.
+See the [linear-attention QAD guide](../llm_qat/linear_attention/README.md#qad-through-the-standard-modelopt-entrypoint)
+for teacher arithmetic, phase boundaries and checkpoint resume.
 
 ### LoRA QAD
 
