@@ -1013,6 +1013,11 @@ def _round_to_nvfp4_16x16_grid_(
     return torch.cat(scales)
 
 
+# Modules whose weights nvfp4_training_grid rounded in place: rounding again would not restore
+# the originals, so a later calibration of them refuses.
+_TRAINING_GRID_ROUNDED: "weakref.WeakSet[nn.Module]" = weakref.WeakSet()
+
+
 @torch.no_grad()
 def nvfp4_training_grid_calibrate(
     model: nn.Module,
@@ -1037,26 +1042,34 @@ def nvfp4_training_grid_calibrate(
     # tied to, even one that is not quantized.
     owners = Counter(id(p) for m in model.modules() for p in m.parameters(recurse=False))
     modules: dict[nn.Module, None] = {}
-    weights: dict[int, torch.Tensor] = {}  # holds the weights, so their ids stay unique
-    for name, module in names.name_to_module.items():
-        if not isinstance(module, QuantModule) or module in modules:
-            continue
-        for weight, quantizer in module.iter_weights_for_calibration():
-            if _training_grid_quantizer(name, weight, quantizer) is None:
+    # A refusal on one rank (e.g. one pipeline stage's layer) raises on every rank, as the others
+    # would otherwise wait for it in calibration.
+    with fail_together("nvfp4_training_grid checks"):
+        if any(m in _TRAINING_GRID_ROUNDED for m in model.modules()):
+            raise RuntimeError(
+                "nvfp4_training_grid already rounded this model's weights in place, in an earlier "
+                "calibration that may have failed after it; reload the model to calibrate it again."
+            )
+        weights: dict[int, torch.Tensor] = {}  # holds the weights, so their ids stay unique
+        for name, module in names.name_to_module.items():
+            if not isinstance(module, QuantModule) or module in modules:
                 continue
-            tp_group = getattr(module.parallel_state, "tensor_parallel_group", None)
-            if tp_group is not None and tp_group.is_initialized() and tp_group.world_size() > 1:
-                # Untested: each shard would round against the whole weight's global amax.
-                raise NotImplementedError(
-                    f"{name}: nvfp4_training_grid supports tensor-parallel size 1 only, "
-                    f"got {tp_group.world_size()}."
-                )
-            if id(weight) in weights or owners[id(weight)] > 1:
-                raise NotImplementedError(
-                    f"{name}: nvfp4_training_grid does not support tied weights."
-                )
-            weights[id(weight)] = weight
-            modules[module] = None
+            for weight, quantizer in module.iter_weights_for_calibration():
+                if _training_grid_quantizer(name, weight, quantizer) is None:
+                    continue
+                tp_group = getattr(module.parallel_state, "tensor_parallel_group", None)
+                if tp_group is not None and tp_group.is_initialized() and tp_group.world_size() > 1:
+                    # Untested: each shard would round against the whole weight's global amax.
+                    raise NotImplementedError(
+                        f"{name}: nvfp4_training_grid supports tensor-parallel size 1 only, "
+                        f"got {tp_group.world_size()}."
+                    )
+                if id(weight) in weights or owners[id(weight)] > 1:
+                    raise NotImplementedError(
+                        f"{name}: nvfp4_training_grid does not support tied weights."
+                    )
+                weights[id(weight)] = weight
+                modules[module] = None
     del weights, owners
     if not modules:
         # A warning, not an error: a pipeline stage without NVFP4 weights must still join the
@@ -1081,6 +1094,7 @@ def nvfp4_training_grid_calibrate(
     # grouping would make the export rescale rounded weights. The weights are calibrated and rounded
     # before the activations, so the input scales see the rounded weights the model runs on.
     max_calibrate(model, distributed_sync=distributed_sync)
+    _TRAINING_GRID_ROUNDED.update(modules)  # before rounding, so a failure partway marks them too
     grids = []
     for module in modules:
         with enable_weight_access_and_writeback(module, model, names):
