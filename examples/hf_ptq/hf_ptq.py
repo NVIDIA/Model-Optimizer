@@ -169,10 +169,10 @@ def make_calib_dataloader(
     model_type: str | None,
     autoquant_gradient_recipe: bool = False,
 ) -> tuple[DataLoader | DeviceDataLoader, str | None]:
-    # Refused before any data is read. parse_args refuses the flags that ask for other data; this
-    # catches a VLM wrapper, which load_model sets to image-text calibration by default, and a model
-    # type that brings its own calibration data, the only other kind that has a processor here.
-    if args.calib_pack and (args.calib_with_images or processor is not None):
+    # Refused before any data is read. A processor means the data is not text: image-text data, which
+    # load_model also turns on by default for a VLM wrapper, or a model type's own calibration data.
+    # parse_args already refuses the flags that ask for data other than text.
+    if args.calib_pack and processor is not None:
         data = "image-text data" if args.calib_with_images else "its own calibration data"
         raise ValueError(
             f"--calib_pack packs calibration text; a {model_type} model calibrates on {data}."
