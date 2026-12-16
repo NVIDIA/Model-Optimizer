@@ -301,10 +301,11 @@ class NVFP4MSECalibrator(MseCalibrator):
     def reset(self):
         """Reset per-cycle state. Keep ``_initial_amax`` so the calibrator stays reusable.
 
-        ``MseCalibrator.reset()`` intentionally drops ``_initial_amax`` to free memory in
-        the multi-step search, but the NVFP4 per-block amax is shape ``[num_blocks]`` —
-        small enough to keep so a follow-up ``collect()`` can run again on the same
-        calibrator instance.
+        ``MseCalibrator.reset()`` drops ``_initial_amax``; this one keeps it, so a follow-up
+        ``collect()`` can run again on the same calibrator instance. The copy is one float32
+        per block, as large as the weight's loaded amax, so a caller that is done with the
+        calibrator should drop it: ``_mse_calibrate_weights`` does once a weight's amax is
+        loaded, and the calibrator it leaves on the quantizer can no longer ``collect()``.
         """
         self._best_amax = None
         self._losses_sum = None
