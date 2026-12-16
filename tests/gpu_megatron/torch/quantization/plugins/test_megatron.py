@@ -752,6 +752,24 @@ def test_moe_sharded_state_dict(dist_workers, need_4_gpus, tmp_path, config, moe
     )
 
 
+def test_static_nvfp4_grouped_experts_sharded_state_dict(dist_workers_size_2, tmp_path):
+    """Each grouped expert's static block scales shard with its row-parallel weight, past expert 1."""
+    config = copy.deepcopy(mtq.NVFP4_DEFAULT_CFG)
+    (weight,) = (e for e in config["quant_cfg"] if e.get("quantizer_name") == "*weight_quantizer")
+    weight["cfg"]["block_sizes"]["type"] = "static"
+    moe_config = {
+        "tp_size": 2,
+        "ep_size": 1,
+        "etp_size": 2,
+        "num_moe_experts": 4,
+        "moe_grouped_gemm": True,
+        "transformer_impl": "transformer_engine",
+    }
+    dist_workers_size_2.run(
+        partial(_test_sharded_state_dict, tmp_path, config, 256, None, False, False, moe_config)
+    )
+
+
 def _test_te_grouped_vs_sequential_quantize_helper(tp_size, ep_size, quant_cfg, rank, size):
     """Test that TEGrouped and sequential MoE models produce similar amax values."""
     initialize_for_megatron(

@@ -982,13 +982,9 @@ class _MegatronRowParallelLinear(_MegatronParallelLinear):
             if k.endswith("_global_amax"):
                 continue
             if "weight_quantizer." in k:
-                weight_quantizer_axis = None
-                if isinstance(self.weight_quantizer, TensorQuantizer):
-                    weight_quantizer_axis = self.weight_quantizer.axis
-                elif "weight_quantizer.0." in k:
-                    weight_quantizer_axis = self.weight_quantizer[0].axis
-                elif "weight_quantizer.1." in k:
-                    weight_quantizer_axis = self.weight_quantizer[1].axis
+                # The leaf quantizer holding k: a SequentialQuantizer's stage, or a grouped
+                # linear's expert, which can be past index 1.
+                weight_quantizer_axis = self.get_submodule(k.rsplit(".", 1)[0]).axis
                 # A pinned payload's importance spans the input columns this layer shards. GGML
                 # quantizers have a tuple axis, so this is checked first.
                 if PINNED_IMPORTANCE_PREFIX in k:
