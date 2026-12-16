@@ -83,6 +83,7 @@ from modelopt.torch.export import copy_non_model_files, ensure_local_checkpoint
 from modelopt.torch.export.convert_hf_config import exclude_mtp_from_hf_config
 from modelopt.torch.export.plugins.vllm_fakequant_megatron_checks import (
     check_mcore_vllm_fakequant_quantizers,
+    get_gdn_state_export_recipe,
 )
 from modelopt.torch.export.quant_utils import uses_iq_quantization
 from modelopt.torch.export.quantized_weight_export import get_quantized_weight_export_spec
@@ -409,6 +410,24 @@ def _bridge_preserves_parameter_dtype(bridge=None) -> bool:
     )
 
 
+def export_gdn_state(bridge, model, export_dir: Path, recipe: str) -> None:
+    """Keep GDN state QDQ in a standalone recipe with no calibrated tensors."""
+    conflicts = (
+        "vllm_fq_modelopt_state.pth",
+        "quantizer_state.pth",
+        "quant_recipe.yaml",
+        "hf_quant_config.json",
+        "linear_attention_recipe.yaml",
+    )
+    if any((export_dir / name).exists() for name in conflicts):
+        raise ValueError("Use a fresh export directory without other quantization sidecars")
+    export_dir.mkdir(parents=True, exist_ok=True)
+    bridge.hf_pretrained.save_artifacts(export_dir)
+    # Apply the Megatron to HF norm conversion in FP32 before vLLM loads BF16 weights.
+    bridge.save_hf_weights([model.float()], export_dir)
+    (export_dir / "linear_attention_recipe.yaml").write_text(recipe)
+
+
 def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
     """Fold weight quantizers and save floating-point values through stock Bridge.
 
@@ -711,6 +730,7 @@ def main(args: argparse.Namespace):
         trust_remote_code=args.trust_remote_code, hf_path=args.local_checkpoint_path
     )
     provider_overrides = {
+        "gradient_accumulation_fusion": False,
         "tensor_model_parallel_size": args.tp_size,
         "pipeline_model_parallel_size": args.pp_size,
         "expert_model_parallel_size": args.ep_size,
@@ -750,7 +770,12 @@ def main(args: argparse.Namespace):
     unwrapped_model = unwrap_model(model[0])
     mtq.merge_quant_lora(unwrapped_model)
 
-    if args.vllm_fakequant_export:
+    state_recipe = get_gdn_state_export_recipe(unwrapped_model)
+    if state_recipe is not None:
+        if not args.vllm_fakequant_export or dist.size() != 1 or len(model) != 1:
+            raise ValueError("GDN K128 export requires --vllm_fakequant_export on one rank")
+        export_gdn_state(bridge, unwrapped_model, Path(args.export_unified_hf_path), state_recipe)
+    elif args.vllm_fakequant_export:
         print_rank_0(f"Exporting vLLM fake-quant checkpoint to {args.export_unified_hf_path}...")
         export_vllm_fakequant(bridge, model, args.export_unified_hf_path)
     elif args.export_extra_modules:

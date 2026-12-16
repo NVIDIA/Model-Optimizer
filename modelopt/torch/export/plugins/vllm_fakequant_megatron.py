@@ -32,6 +32,7 @@ from modelopt.torch.export.plugins.vllm_fakequant_hf import (
 from modelopt.torch.export.plugins.vllm_fakequant_megatron_checks import (
     _quantizer_configs,
     check_mcore_vllm_fakequant_quantizers,
+    get_gdn_state_export_recipe,
 )
 from modelopt.torch.export.quant_format import QUANTIZATION_NONE
 from modelopt.torch.export.unified_export_megatron import GPTModelExporter
@@ -40,7 +41,11 @@ from modelopt.torch.quantization.utils.core_utils import apply_without_qdq
 from modelopt.torch.utils import get_unwrapped_name
 from modelopt.torch.utils.distributed import DistributedProcessGroup, is_master
 
-__all__ = ["check_mcore_vllm_fakequant_quantizers", "export_mcore_gpt_to_hf_vllm_fq"]
+__all__ = [
+    "check_mcore_vllm_fakequant_quantizers",
+    "export_mcore_gpt_to_hf_vllm_fq",
+    "get_gdn_state_export_recipe",
+]
 
 
 def _save_quantizer_state(path: Path, save: Callable[[Path], object]) -> None:

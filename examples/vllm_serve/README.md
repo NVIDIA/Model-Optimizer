@@ -707,6 +707,14 @@ Keep the disable-all entry and `algorithm: null`. FP8 uses one scale per head's
 `[K, state_block_v]` tile (64 value channels by default); it does not accept the
 NVFP4 `block_sizes` setting. Use the same format and grouping in training.
 
+### Experimental K128 state simulation
+
+The [GDN K128 export](../llm_qat/linear_attention/README.md#k128-export-and-simulation)
+has its own `linear_attention_recipe.yaml`. Use full decode CUDA graphs with this
+sidecar. The simulator leaves the prefill handoff in FP32 and applies E2M1
+with norm restoration after each decode output. The following eager-mode
+requirements and read boundaries apply to the standard NVFP4 and FP8 recipes.
+
 ### State boundaries and training alignment
 
 - At layer entry, gather active initialized cache slots, transpose vLLM's
@@ -733,7 +741,7 @@ and policy through the HF-to-vLLM name mapper. For the Megatron QAT/QAD example'
 HF weight export, pass this state recipe explicitly; its Megatron metadata
 sidecar is for Megatron reload, not the HF mapper.
 
-This adapter requires eager synchronous execution, an FP32 value-first recurrent
+The standard NVFP4 and FP8 adapter requires eager synchronous execution, an FP32 value-first recurrent
 cache, and PP=DP=CP=1. The implementation quantizes TP-local heads, but the release
 qualification covers TP=1 only. Speculative decoding, prefix caching, state transfer,
 W/read-state quantization, ReplaySSM, and other multi-precision policies are unsupported.

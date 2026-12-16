@@ -26,6 +26,15 @@ the state is rounded to E2M1 and rescaled to restore each key row's L2 norm.
 The training cache stores simulated values in FP32. Packed pages are a separate
 implementation and require separate serving validation.
 
+### K128 export and simulation
+
+Use Bridge `export_quantized_megatron_to_hf.py` with `--vllm_fakequant_export`
+on one rank. A fresh export directory receives the HF weights and
+`linear_attention_recipe.yaml`. The vLLM fake-quant worker loads this sidecar.
+Use full decode CUDA graphs, synchronous scheduling and no prefix caching or
+speculation. The K128 simulator keeps an FP32 cache and rounds completed decode
+writes only. It does not allocate packed pages.
+
 ## Requirements
 
 Use the [Megatron Bridge environment](../../megatron_bridge/README.md#pre-requisites),

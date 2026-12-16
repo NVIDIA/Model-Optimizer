@@ -354,6 +354,9 @@ def test_nvfp4_state_recipe_restore():
         restored.gdn_state_quantizer.get_modelopt_state()
         == model.gdn_state_quantizer.get_modelopt_state()
     )
+    from modelopt.torch.export.plugins.vllm_fakequant_megatron import get_gdn_state_export_recipe
+
+    assert get_gdn_state_export_recipe(restored) is None
     assert restored.gdn_state_quantizer.block_sizes == {
         -1: 16,
         "type": "dynamic",
@@ -402,3 +405,31 @@ def test_norm_state_resume_rejects_inactive_layer(disable):
     )
     with pytest.raises(ValueError, match="K128"):
         _validate_gdn_norm_recipe(restored, config)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_norm_state_export_round_trip(tmp_path, legacy):
+    from modelopt.torch.export.plugins.vllm_fakequant_megatron import get_gdn_state_export_recipe
+
+    config = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").quantize
+    if legacy:
+        config.quant_cfg = load_recipe(
+            "general/ptq/linear_attention_state_nvfp4_dynamic"
+        ).quantize.quant_cfg
+    model = mtq.quantize(nn.Sequential(TinyGatedDeltaNet(), TinyGatedDeltaNet()), config)
+    path = tmp_path / "linear_attention_recipe.yaml"
+    path.write_text(get_gdn_state_export_recipe(model))
+    restored = mtq.quantize(TinyGatedDeltaNet(), load_recipe(path).quantize)
+    assert get_gdn_state_export_recipe(restored) == path.read_text()
+    assert restored.gdn_state_quantizer.block_sizes == {-1: 128}
+    assert restored.gdn_state_quantizer.is_enabled
+    assert restored.linear_attention_config == model[0].linear_attention_config
+    assert not restored.proj.weight_quantizer.is_enabled
+
+    model[0].proj.weight_quantizer.enable()
+    with pytest.raises(ValueError, match="weight_quantizer"):
+        get_gdn_state_export_recipe(model)
+    model[0].proj.weight_quantizer.disable()
+    model[1].gdn_state_quantizer.disable()
+    with pytest.raises(ValueError, match="K128"):
+        get_gdn_state_export_recipe(model)

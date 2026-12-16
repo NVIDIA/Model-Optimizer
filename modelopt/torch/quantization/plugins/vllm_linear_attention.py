@@ -45,11 +45,18 @@ def bind_vllm_linear_attention(model, model_runner):
     for layer in layers:
         layer.validate_linear_attention()
     if any(layer.linear_attention_is_enabled for layer in layers):
-        _validate_runtime(model_runner)
+        enabled = [layer for layer in layers if layer.linear_attention_is_enabled]
+        norm_flags = [
+            layer.linear_attention_config.experimental_state_format == "e2m1_k128_fp32_rne_norm"
+            for layer in enabled
+        ]
+        if any(norm_flags) and not all(norm_flags):
+            raise ValueError("Do not mix norm-preserving and plain state policies in one runtime")
+        _validate_runtime(model_runner, norm_state=all(norm_flags))
     return layers
 
 
-def _validate_runtime(runner):
+def _validate_runtime(runner, *, norm_state=False):
     version = Version(vllm.__version__)
     if version.release[:2] != (0, 30):
         raise NotImplementedError("Linear-attention fakequant currently requires vLLM 0.30.x")
@@ -61,8 +68,18 @@ def _validate_runtime(runner):
             "Linear-attention fakequant requires the value-first vLLM state ABI"
         )
     config = runner.vllm_config
-    if not config.model_config.enforce_eager or config.scheduler_config.async_scheduling:
-        raise ValueError("State fakequant requires --enforce-eager --no-async-scheduling")
+    if norm_state:
+        from vllm.config import CUDAGraphMode
+
+        if config.model_config.enforce_eager or config.compilation_config.cudagraph_mode not in (
+            CUDAGraphMode.FULL_DECODE_ONLY,
+            CUDAGraphMode.FULL_AND_PIECEWISE,
+        ):
+            raise ValueError("Norm-preserving state QDQ requires full decode CUDA graphs")
+    elif not config.model_config.enforce_eager:
+        raise ValueError("Plain state fakequant requires --enforce-eager")
+    if config.scheduler_config.async_scheduling:
+        raise ValueError("State fakequant requires --no-async-scheduling")
     if config.speculative_config is not None or config.cache_config.enable_prefix_caching:
         raise ValueError("Disable speculative decoding and prefix caching for state fakequant")
     if config.cache_config.mamba_cache_mode != "none":
@@ -91,9 +108,6 @@ class _QuantVllmLinearAttention(_LinearAttentionQuantMixin):
         self.parallel_state = create_parallel_state()
 
     def validate_linear_attention(self):
-        # vLLM owns execution and phase boundaries; validate only the state-QDQ policy.
-        if self._linear_attn_state.is_enabled:
-            state_quantizer_config(self._linear_attn_state)
         if (
             any(
                 getattr(self, name).is_enabled for name in self.linear_attention_quantizer_names[1:]
@@ -104,6 +118,13 @@ class _QuantVllmLinearAttention(_LinearAttentionQuantMixin):
                 "vLLM state fakequant supports only plain state QDQ with precision in "
                 f"{sorted(self._supported_precisions)}; W, read-state, ReplaySSM, and other "
                 "multi-precision policies are unsupported"
+            )
+        if self._norm_state and not hasattr(self, "gdn_state_quantizer"):
+            raise ValueError("Norm-preserving K128 state policy currently supports GDN only")
+        # vLLM owns execution and phase boundaries; validate only the state-QDQ policy.
+        if self._linear_attn_state.is_enabled:
+            state_quantizer_config(
+                self._linear_attn_state, state_codec=self.linear_attention_config.state_codec
             )
 
     def warn_linear_attention_profile(self):
@@ -125,8 +146,38 @@ class _QuantVllmLinearAttention(_LinearAttentionQuantMixin):
         )
         state.index_copy_(0, indices, rounded.transpose(-1, -2))
 
+    @property
+    def _norm_state(self):
+        return self.linear_attention_config.experimental_state_format == "e2m1_k128_fp32_rne_norm"
+
+    def _round_after_decode(self):
+        if not self._norm_state or not self._linear_attn_state.is_enabled:
+            return
+        metadata = get_forward_context().attn_metadata
+        metadata = metadata.get(self.prefix) if isinstance(metadata, dict) else metadata
+        if metadata is None or metadata.num_decodes == 0:
+            return
+        if metadata.spec_sequence_masks is not None:
+            raise ValueError("Norm-preserving QDQ does not support speculative decode")
+        # Optional Triton dependency: the containing native custom op owns graph capture.
+        from ...kernels.quantization.linear_attention.reference_k128 import norm_k128_cache_qdq_
+
+        norm_k128_cache_qdq_(
+            self.kv_cache[1], metadata.non_spec_state_indices_tensor[: metadata.num_decodes]
+        )
+
+    def _forward_core(self, *args, **kwargs):
+        output = super()._forward_core(*args, **kwargs)
+        self._round_after_decode()
+        return output
+
+    def _forward_core_fused_norm_packed(self, *args, **kwargs):
+        output = super()._forward_core_fused_norm_packed(*args, **kwargs)
+        self._round_after_decode()
+        return output
+
     def forward(self, *args, **kwargs):
-        if self._linear_attn_state.is_enabled:
+        if self._linear_attn_state.is_enabled and not self._norm_state:
             metadata = get_forward_context().attn_metadata
             if metadata is not None and (layer_metadata := metadata.get(self.prefix)) is not None:
                 self._quantize_cache(layer_metadata)

@@ -17,12 +17,51 @@
 import re
 
 import torch
+import yaml
 
 from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
 from modelopt.torch.utils import get_unwrapped_name
 from modelopt.torch.utils.distributed import DistributedProcessGroup
 
-__all__ = ["check_mcore_vllm_fakequant_quantizers"]
+__all__ = [
+    "check_mcore_vllm_fakequant_quantizers",
+    "get_gdn_state_export_recipe",
+]
+
+
+def get_gdn_state_export_recipe(model: torch.nn.Module) -> str | None:
+    """Serialize a uniform, state-only K128 policy for the vLLM fake-quant worker.
+
+    Older checkpoints used a dynamic NVFP4 quantizer to enable the K128 kernel.
+    Only the explicit layer policy distinguishes those checkpoints from NVFP4.
+    """
+    from modelopt.recipe import load_recipe
+    from modelopt.torch.quantization.plugins.linear_attention import (
+        _linear_attention_modules,
+        _validate_gdn_norm_recipe,
+    )
+
+    layers = _linear_attention_modules(model)
+    if not any(
+        layer.linear_attention_config.state_codec == "e2m1_k128_fp32_rne_norm"
+        for layer in layers.values()
+    ):
+        return None
+
+    recipe = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm")
+    states = _validate_gdn_norm_recipe(model, recipe.quantize)
+    for name, q in model.named_modules():
+        if isinstance(q, TensorQuantizer) and (
+            (q.is_enabled and q not in states)
+            or q.rotate_is_enabled
+            or q.pre_quant_scale is not None
+        ):
+            raise ValueError(f"K128 state-only export cannot preserve {name}")
+
+    # Keep integer block axes in YAML. JSON serialization would stringify them.
+    data = recipe.model_dump(exclude_unset=True)
+    data["metadata"]["recipe_type"] = recipe.recipe_type.value
+    return yaml.safe_dump(data, sort_keys=False)
 
 
 def _quantizer_configs(module: torch.nn.Module) -> tuple[dict[str, dict], str]:

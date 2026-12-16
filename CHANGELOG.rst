@@ -27,6 +27,8 @@ Changelog
 
 *Quantization - QAT / QAD*
 
+- Preserve the experimental GDN K128 policy through Bridge HF export and vLLM
+  state simulation. Standard NVFP4 retains its existing handoff policy.
 - Add the experimental GDN K128 training recipe for E2M1 with FP32 norm restoration.
   TensorQuantizer reports the E2M1 maximum of 6 for FP32-scaled blocks as well as NVFP4.
 - Add a batched, differentiable K128 decode window with optional CUDA graph capture.
