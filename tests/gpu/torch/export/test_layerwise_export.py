@@ -39,6 +39,7 @@ from modelopt.torch.export.model_utils import get_language_model_from_vl
 from modelopt.torch.export.unified_export_hf import export_hf_checkpoint
 
 NUM_LAYERS = 4
+_ON_ATTENTION = "modelopt.torch.export.layerwise_export._kv_scales_on_attention"
 CALIB_BATCHES = [torch.randint(0, 32, (1, 16)) for _ in range(2)]
 
 
@@ -542,6 +543,36 @@ def test_complete_manifest_finalizes_without_recalibrating(tmp_path, baseline_ch
     for name, mtime in layer_mtimes.items():
         assert (export_dir / name).stat().st_mtime == mtime, f"{name} was rewritten"
     _assert_same_checkpoint(baseline_checkpoint, _load_checkpoint(export_dir))
+
+
+@pytest.mark.parametrize("old_shards", [True, False], ids=["old_shards", "current_shards"])
+@pytest.mark.parametrize("finalize_only", [False, True], ids=["partial", "finalize_only"])
+def test_resume_refuses_shards_without_attention_kv_scales(tmp_path, old_shards, finalize_only):
+    """A model exported with attention-level KV scales must not resume onto shards without them."""
+    export_dir = tmp_path / "fused"
+    cfg = _layerwise_cfg(export_dir, tmp_path / "ckpt", base=_kv_cache_cfg())
+    # Shards from an older ModelOpt, which wrote only the k_proj / v_proj names.
+    with patch(_ON_ATTENTION, return_value=not old_shards):
+        if finalize_only:
+            # A crash after the last shard: no tail, index or config yet.
+            _layerwise_quantize(_build_model(), cfg)
+            (export_dir / "model-tail.safetensors").unlink()
+            (export_dir / "model.safetensors.index.json").unlink()
+        else:
+            with _dies_at_layer(2), pytest.raises(RuntimeError, match="interrupted"):
+                _layerwise_quantize(_build_model(), cfg)
+
+    with patch(_ON_ATTENTION, return_value=True):
+        if old_shards:
+            with pytest.raises(RuntimeError, match="written by an older ModelOpt"):
+                _layerwise_quantize(_build_model(), cfg)
+            return
+        _layerwise_quantize(_build_model(), cfg)
+    keys = _load_checkpoint(export_dir)
+    for i in range(NUM_LAYERS):
+        attn = f"model.layers.{i}.self_attn"
+        for name in ("k_proj.k_scale", "v_proj.v_scale", "k_scale", "v_scale"):
+            assert f"{attn}.{name}" in keys
 
 
 @pytest.mark.parametrize("damage", ["deleted", "no_resume_point"])

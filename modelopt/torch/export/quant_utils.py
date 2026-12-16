@@ -1252,15 +1252,19 @@ def _kv_scales_on_attention(model: nn.Module) -> bool:
     return bool(spec and spec.export_spec and spec.export_spec.kv_scales_on_attention)
 
 
+def _attention_kv_scale_key(key: str) -> str | None:
+    """``<attn>.k_scale`` for an exported ``<attn>.k_proj.k_scale`` (likewise v), else ``None``."""
+    for proj, scale in ((".k_proj.", "k_scale"), (".v_proj.", "v_scale")):
+        if key.endswith(proj + scale):
+            return key[: -len(proj + scale)] + "." + scale
+    return None
+
+
 def _with_attention_kv_scale(key: str, value: Any, on_attention: bool) -> list[tuple[str, Any]]:
-    """``[(key, value)]``, plus a ``<attn>.k_scale`` copy of a ``<attn>.k_proj.k_scale`` (likewise v)."""
-    pairs = [(key, value)]
-    if on_attention:
-        for proj, scale in ((".k_proj.", "k_scale"), (".v_proj.", "v_scale")):
-            if key.endswith(proj + scale):
-                # A copy: safetensors refuses tensors that share storage.
-                pairs.append((key[: -len(proj + scale)] + "." + scale, value.clone()))
-    return pairs
+    """``[(key, value)]``, plus its attention-level copy when ``on_attention`` and ``key`` has one."""
+    alias = _attention_kv_scale_key(key) if on_attention else None
+    # A copy: safetensors refuses tensors that share storage.
+    return [(key, value)] if alias is None else [(key, value), (alias, value.clone())]
 
 
 def _postprocess_single_tensor(

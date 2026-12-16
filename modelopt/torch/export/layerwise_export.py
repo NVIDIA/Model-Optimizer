@@ -41,6 +41,7 @@ from .quant_aware_conversion import build_reverse_name_mapper, revert_quant_conf
 from .quant_format import FUSION_FREE_FORMATS, QUANTIZATION_NVFP4
 from .quant_utils import (
     PRQ_EXPORT_UNSUPPORTED,
+    _attention_kv_scale_key,
     _get_kv_cache_postprocess_config,
     _kv_scales_on_attention,
     _postprocess_single_tensor,
@@ -517,6 +518,24 @@ class LayerwiseExporter:
                 f"their shards are missing from {self._export_dir}. The checkpoint and "
                 "export directories are from different runs; delete one and restart."
             )
+        if self._kv_scales_on_attention:
+            self._assert_attention_kv_scales(upto)
+
+    def _assert_attention_kv_scales(self, upto: int) -> None:
+        """Refuse shards an older ModelOpt wrote without the attention-level KV-cache scales."""
+        for i in range(upto):
+            shard = self._export_dir / layer_shard_name(i)
+            with safe_open(str(shard), framework="pt") as f:
+                keys = set(f.keys())
+            for key in keys:
+                alias = _attention_kv_scale_key(key)
+                if alias is not None and alias not in keys:
+                    raise RuntimeError(
+                        f"{shard} has '{key}' but not '{alias}': it was written by an older "
+                        "ModelOpt, and resuming would leave those layers' KV-cache scales "
+                        "where vLLM does not load them for this model. Re-run into a fresh "
+                        "export directory and layerwise checkpoint directory."
+                    )
 
     def _collect(self, out: dict[str, torch.Tensor], full_key: str, tensor: torch.Tensor) -> None:
         """Apply per-tensor export postprocessing and hub-name reversal, or drop the tensor."""
