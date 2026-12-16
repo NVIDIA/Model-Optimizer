@@ -679,6 +679,14 @@ def _checkpoint_tp_group(linear):
     return get_tensor_model_parallel_group_if_none(group)
 
 
+def _without_prq_pins(sharded_state_dict: dict) -> dict:
+    """``sharded_state_dict`` without PRQ pins, which MCore saves with a module's other buffers.
+
+    Pins are not saved: the restored model searches its PRQ codes again.
+    """
+    return {k: v for k, v in sharded_state_dict.items() if PRQ_PINNED_PREFIX not in k}
+
+
 class _MegatronParallelLinear(_ParallelLinear):
     _functionals_to_replace = [
         (megatron_parallel, "linear_with_grad_accumulation_and_async_allreduce"),
@@ -924,7 +932,9 @@ class _MegatronParallelLinear(_ParallelLinear):
                     "Please use regular state_dict."
                 )
         sharded_axis_dict = self._get_shard_axis_dict(quantizer_state_dict)
-        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
+        sharded_state_dict = _without_prq_pins(
+            super().sharded_state_dict(prefix, sharded_offsets, metadata)
+        )
         sharded_state_dict.update(
             **make_sharded_tensors_for_checkpoint(
                 quantizer_state_dict,
@@ -1826,8 +1836,10 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
         # Weights/bias/_extra_state come from the wrapped TE grouped linear, which already
         # assigns each expert its global identity. Skip _MegatronParallelLinear's local-index
         # amax emission by starting from the base MCore module's sharded_state_dict.
-        sharded_state_dict = super(_MegatronParallelLinear, self).sharded_state_dict(
-            prefix, sharded_offsets, metadata
+        sharded_state_dict = _without_prq_pins(
+            super(_MegatronParallelLinear, self).sharded_state_dict(
+                prefix, sharded_offsets, metadata
+            )
         )
 
         # Collect the quantizer buffers exactly like _MegatronParallelLinear.sharded_state_dict.
