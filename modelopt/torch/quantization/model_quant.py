@@ -34,7 +34,6 @@ from torch.distributed.tensor import DTensor, Shard
 
 import modelopt.torch.quantization as mtq
 import modelopt.torch.utils.distributed as dist
-from modelopt import env
 from modelopt.torch.models import hf_model_type
 from modelopt.torch.opt import apply_mode
 from modelopt.torch.opt.searcher import ConstraintsDict, ForwardLoop
@@ -357,28 +356,6 @@ def _refuse_awq_on_a_sharded_fsdp2_model(
         )
 
 
-def _refuse_a_malformed_variable() -> None:
-    """Parse the ``MODELOPT_*`` variables quantizing reads, which raises on a malformed one.
-
-    Their readers (the weight check, module conversion, calibration) run once the model has begun
-    to change, so the entry points call this before they change it. In a distributed run each rank
-    parses its own environment, and every rank raises if one fails: a rank raising alone would
-    leave the others waiting for it in calibration.
-    """
-
-    def parse() -> None:
-        env.skip_weight_quant_check()
-        env.tegrouped_compile_weight_loop()
-        env.nvfp4_triton_sweep()
-
-    # all_reduce refuses a distributed launch with no process group, where each rank quantizes on
-    # its own.
-    if dist.is_distributed_run():
-        dist.all_reduce("its MODELOPT_* variables", parse, combine=lambda _: None)
-    else:
-        parse()
-
-
 # TODO: Descriptors for the supported algorithms
 def calibrate(
     model: nn.Module,
@@ -411,7 +388,6 @@ def calibrate(
     plan = dist.recorded_distribution_plan(model)
     _refuse_awq_on_a_sharded_fsdp2_model(model, algorithm)
     _refuse_unsupported_distributed_calibration(model, algorithm, plan)
-    _refuse_a_malformed_variable()
     return _calibrate(model, algorithm, forward_loop)
 
 
@@ -550,9 +526,6 @@ def _check_weight_quantization_took_effect(model: nn.Module, config: QuantizeCon
     pattern's *final* entry, since entries apply in order and the last one for a pattern
     wins — before looking at the model at all.
     """
-    if env.skip_weight_quant_check():
-        return
-
     # Later entries override earlier ones, so only each pattern's final state states intent.
     # A pattern naming ``weight_quantizer`` explicitly (the common case, e.g.
     # ``*weight_quantizer``, ``*.experts.*weight_quantizer``) is caught by the substring
@@ -596,9 +569,8 @@ def _check_weight_quantization_took_effect(model: nn.Module, config: QuantizeCon
         "Under pipeline parallelism, a rank whose local stage genuinely has none of the "
         "targeted modules (e.g. a pure-attention stage under an experts-only recipe) hits "
         "this too, while other ranks proceed into calibration -- a collective hang, not "
-        "just a wrong per-rank verdict. Set MODELOPT_SKIP_WEIGHT_QUANT_CHECK=1 to bypass this "
-        "check in that situation -- note this is process-global, so it silences the check "
-        "on every rank, not only the one with the legitimately empty stage."
+        "just a wrong per-rank verdict. Pass check_weight_quantization=False to mtq.quantize "
+        "on such a rank to skip this check."
     )
 
 
@@ -681,6 +653,8 @@ def quantize(
     model: nn.Module,
     config: dict[str, Any | QuantizeConfig],
     forward_loop: ForwardLoop | None = None,
+    *,
+    check_weight_quantization: bool = True,
 ) -> nn.Module:
     """Quantizes and calibrates the model in-place.
 
@@ -772,6 +746,11 @@ def quantize(
                 Calibration does not require forwarding the entire dataset through the model.
                 Please subsample the dataset or reduce the number of batches if needed.
 
+        check_weight_quantization: Whether to raise, before calibrating, when ``config`` asks for
+            weight quantization but enables no weight quantizer of the model. Pass ``False`` for a
+            model that holds none of the targeted modules by design, such as a pipeline-parallel
+            stage of attention layers only under an experts-only recipe.
+
     Returns: A pytorch model which has been quantized and calibrated.
     """
     plan = dist.recorded_distribution_plan(model)
@@ -779,7 +758,6 @@ def quantize(
     quantize_config = QuantizeConfig(**dict(config))
     _refuse_awq_on_a_sharded_fsdp2_model(model, config.get("algorithm"))
     _refuse_unsupported_distributed_calibration(model, config.get("algorithm"), plan)
-    _refuse_a_malformed_variable()
     if not is_quantized(model):
         model = apply_mode(
             model,
@@ -794,7 +772,8 @@ def quantize(
         set_quantizer_by_cfg(model, quantize_config.quant_cfg)
         _validate_linear_attention_quantizers(model)
     # Fail before calibration rather than after exporting an unquantized checkpoint.
-    _check_weight_quantization_took_effect(model, quantize_config)
+    if check_weight_quantization:
+        _check_weight_quantization_took_effect(model, quantize_config)
     _check_plugin_quantization_took_effect(model, quantize_config)
     # Again once converted, for the routed experts' quantized modules.
     _refuse_unsupported_distributed_calibration(model, config.get("algorithm"), plan)
@@ -1512,7 +1491,6 @@ def auto_quantize(
         quantization_formats = list(quantization_formats)
     plan = dist.recorded_distribution_plan(model)
     model_type = hf_model_type(model)
-    _refuse_a_malformed_variable()
 
     method_name, method_config = _parse_auto_quantize_method(method)
     is_kv_search = constraints is not None and constraints.get("cost_model") == COST_MODEL_KV_CACHE

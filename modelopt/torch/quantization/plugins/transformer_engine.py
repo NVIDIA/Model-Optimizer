@@ -24,13 +24,12 @@ import transformer_engine.pytorch.module.grouped_linear as te_grouped_linear
 import transformer_engine.pytorch.module.layernorm_linear as te_layernorm_linear
 import transformer_engine.pytorch.module.linear as te_linear
 
-from modelopt import env
 from modelopt.torch.quantization.utils import replace_function
 from modelopt.torch.quantization.utils.core_utils import apply_without_qdq
 
 from ..ggml.common import pin_names
 from ..nn import GroupedQuantizer, QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
-from .custom import _ParallelLinear
+from .custom import CUSTOM_POST_CONVERSION_PLUGINS, _ParallelLinear
 
 
 def _assert_te_fp8_enabled():
@@ -218,20 +217,22 @@ class _QuantTEGroupedLinear(_ParallelLinear):
             *(TensorQuantizer() for _ in range(self.num_gemms))
         )
 
-        # Compile only the per-expert quantizer loop. The surrounding TE grouped GEMM remains
-        # eager, and the opt-in flag leaves the default execution path unchanged.
-        if env.tegrouped_compile_weight_loop():
-            quantizers = tuple(self.weight_quantizer)
+    def _compile_weight_quantizer_loop(self):
+        """Run the per-expert weight quantizers under ``torch.compile``.
 
-            def quantize_weights(*weights):
-                return tuple(quantizer(weight) for quantizer, weight in zip(quantizers, weights))
+        Only their loop is compiled: the surrounding TE grouped GEMM stays eager.
+        """
+        quantizers = tuple(self.weight_quantizer)
 
-            self._compiled_weight_quantizer_loop = torch.compile(
-                quantize_weights,
-                backend="inductor",
-                fullgraph=False,
-                mode="reduce-overhead",
-            )
+        def quantize_weights(*weights):
+            return tuple(quantizer(weight) for quantizer, weight in zip(quantizers, weights))
+
+        self._compiled_weight_quantizer_loop = torch.compile(
+            quantize_weights,
+            backend="inductor",
+            fullgraph=False,
+            mode="reduce-overhead",
+        )
 
     def modelopt_post_restore(self, prefix: str = ""):
         # GroupedMLP stores the weights as weight0, weight1, etc. To run post_restore in order to
@@ -413,6 +414,18 @@ class _QuantTEGroupedLinear(_ParallelLinear):
 
     # Override the quantized linear function
     _quantized_linear_fn = te_grouped_quantized_linear_fn
+
+
+def _compile_grouped_weight_quantizer_loops(model, *, compile_weight_quantizers: bool):
+    """Compile the per-expert weight-quantizer loop of each converted TE grouped linear, if asked."""
+    if not compile_weight_quantizers:
+        return
+    for module in model.modules():
+        if isinstance(module, _QuantTEGroupedLinear):
+            module._compile_weight_quantizer_loop()
+
+
+CUSTOM_POST_CONVERSION_PLUGINS.add(_compile_grouped_weight_quantizer_loops)
 
 
 def _has_transforms(quantizer) -> bool:

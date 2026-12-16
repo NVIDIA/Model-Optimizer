@@ -259,17 +259,14 @@ class TestNVFP4StaticQuantizer:
 
 @pytest.mark.parametrize("device", ["cuda"])
 class TestNVFP4MSECalibrator:
-    def test_static_mse_reference_path_handles_padded_last_dim(self, device, monkeypatch):
+    def test_static_mse_reference_path_handles_padded_last_dim(self, device):
         """MSE calibration should compare tensors in the same padded block layout."""
-        monkeypatch.setenv("MODELOPT_NVFP4_TRITON_SWEEP", "0")
         model = nn.Linear(60, 512, bias=False).eval().to(device=device, dtype=torch.bfloat16)
         inputs = torch.randn(2, 60, device=device, dtype=torch.bfloat16)
+        config = copy.deepcopy(mtq.NVFP4_W4A4_WEIGHT_MSE_FP8_SWEEP_CFG)
+        config["algorithm"]["triton_sweep"] = False
 
-        mtq.quantize(
-            model,
-            copy.deepcopy(mtq.NVFP4_W4A4_WEIGHT_MSE_FP8_SWEEP_CFG),
-            forward_loop=lambda model: model(inputs),
-        )
+        mtq.quantize(model, config, forward_loop=lambda model: model(inputs))
 
         assert model.weight_quantizer.amax is not None
         assert model.weight_quantizer.amax.numel() == 512 * 4
@@ -306,9 +303,8 @@ class TestNVFP4MSECalibrator:
         assert torch.all(torch.isfinite(candidates))
         assert torch.all(candidates > 0)
 
-    def test_collect_and_compute_amax(self, device, monkeypatch):
+    def test_collect_and_compute_amax(self, device):
         """Test reference-path collect caches the final amax immediately."""
-        monkeypatch.setenv("MODELOPT_NVFP4_TRITON_SWEEP", "0")
         num_blocks = 8
         block_size = 16
         per_block_amax = torch.ones(num_blocks, device=device)
@@ -321,6 +317,7 @@ class TestNVFP4MSECalibrator:
             amax=per_block_amax,
             global_amax=global_amax,
             quant_func=quant_func,
+            triton_sweep=False,
         )
 
         x = torch.randn(num_blocks, block_size, device=device)
@@ -336,9 +333,8 @@ class TestNVFP4MSECalibrator:
         assert torch.all(torch.isfinite(amax))
         assert torch.all(amax > 0)
 
-    def test_reference_path_reset_allows_recollect(self, device, monkeypatch):
+    def test_reference_path_reset_allows_recollect(self, device):
         """Test that reference fallback is one-shot until reset."""
-        monkeypatch.setenv("MODELOPT_NVFP4_TRITON_SWEEP", "0")
         num_blocks = 4
         block_size = 16
         per_block_amax = torch.ones(num_blocks, device=device)
@@ -351,6 +347,7 @@ class TestNVFP4MSECalibrator:
             amax=per_block_amax,
             global_amax=global_amax,
             quant_func=quant_func,
+            triton_sweep=False,
         )
 
         x1 = torch.randn(num_blocks, block_size, device=device)

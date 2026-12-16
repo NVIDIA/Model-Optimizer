@@ -34,30 +34,12 @@ __all__ = [
     "ep_degree",
     "fsdp2_export",
     "fsdp_size",
-    "nvfp4_triton_sweep",
-    "skip_weight_quant_check",
-    "tegrouped_compile_weight_loop",
 ]
-
-_YES = ("1", "true", "yes", "on")
-_NO = ("0", "false", "no", "off")
 
 
 def _text(name: str) -> str:
     """``name``'s value without surrounding whitespace; ``""`` when it is unset or blank."""
     return (os.environ.get(name) or "").strip()
-
-
-def _flag(name: str, default: bool) -> bool:
-    """``name`` as a yes/no switch in any case; blank or unset is ``default``."""
-    value = _text(name).lower()
-    if not value:
-        return default
-    if value not in _YES + _NO:
-        raise ValueError(
-            f"{name}={os.environ[name]!r}: expected 1 or 0 (or true/false, yes/no, on/off)."
-        )
-    return value in _YES
 
 
 def _choice(name: str, *choices: str) -> str:
@@ -97,31 +79,3 @@ def fsdp2_export() -> str:
     one rank that writes it.
     """
     return _choice("MODELOPT_FSDP2_EXPORT", "streaming", "nogather")
-
-
-# Quantization
-
-
-def nvfp4_triton_sweep() -> bool:
-    """``MODELOPT_NVFP4_TRITON_SWEEP``: use the fused Triton NVFP4 scale sweep; on by default.
-
-    ``0`` makes NVFP4 MSE calibration sweep the scales in PyTorch instead.
-    """
-    return _flag("MODELOPT_NVFP4_TRITON_SWEEP", True)
-
-
-def skip_weight_quant_check() -> bool:
-    """``MODELOPT_SKIP_WEIGHT_QUANT_CHECK``: skip a check of ``mtq.quantize``; off by default.
-
-    The check raises when a config asks for weight quantization but enables no weight quantizer.
-    """
-    return _flag("MODELOPT_SKIP_WEIGHT_QUANT_CHECK", False)
-
-
-def tegrouped_compile_weight_loop() -> bool:
-    """``MODELOPT_TEGROUPED_COMPILE_WEIGHT_LOOP``: compile a weight-quantizer loop; off by default.
-
-    ``1`` runs the per-expert weight quantizers of a Transformer Engine grouped linear under
-    ``torch.compile``.
-    """
-    return _flag("MODELOPT_TEGROUPED_COMPILE_WEIGHT_LOOP", False)

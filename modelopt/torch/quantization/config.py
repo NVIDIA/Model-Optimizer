@@ -1019,6 +1019,13 @@ class MseCalibConfig(_SharedStatesConfig, QuantizeAlgorithmConfig):
         "FP8 sweep support. Other weight quantizers use the multiplier search.",
     )
 
+    triton_sweep: bool = ModeloptField(
+        default=True,
+        title="Use the fused Triton kernels for the FP8 scale sweep.",
+        description="If True, the FP8 scale sweep runs on the fused Triton kernels where they can "
+        "run (CUDA weights, with Triton installed); False runs the reference sweep.",
+    )
+
     distributed_sync: bool | None = ModeloptField(
         default=True,
         title="Whether to sync the amax across the distributed processes.",
@@ -1095,6 +1102,13 @@ class LocalHessianCalibConfig(
         description="If True, sweep over all 128 possible FP8 E4M3 scale values "
         "for NVFP4 per-block quantization instead of using multipliers. "
         "This is the recommended setting for NVFP4 quantization.",
+    )
+
+    triton_sweep: bool = ModeloptField(
+        default=True,
+        title="Use the fused Triton kernels for the FP8 scale sweep.",
+        description="If True, the FP8 scale sweep runs on the fused Triton kernels where they can "
+        "run (CUDA weights, with Triton installed); False runs the reference sweep.",
     )
 
     block_size: int | None = ModeloptField(
@@ -1694,6 +1708,14 @@ class QuantizeConfig(ModeloptBaseConfig):
             "Recipe-level override for the autoquant cost model; replaces the per-entry "
             "``num_bits`` heuristic for the whole config. Must be in (0, 16]."
         ),
+    )
+
+    compile_weight_quantizers: bool = ModeloptField(
+        default=False,
+        title="Compile the loop over per-expert weight quantizers.",
+        description="If True, run the loop over a module's per-expert weight quantizers under "
+        "torch.compile where the module supports it, today Transformer Engine's grouped linear; "
+        "the grouped GEMM stays eager.",
     )
 
     @field_validator("effective_bits")

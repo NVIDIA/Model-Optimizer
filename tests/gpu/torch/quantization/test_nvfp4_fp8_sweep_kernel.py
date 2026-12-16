@@ -22,9 +22,7 @@ number for the weight-MSE search step on a representative LLM-sized weight,
 plus dispatch coverage for the conditions that gate the fast path.
 """
 
-import os
 import time
-from contextlib import contextmanager
 
 import pytest
 import torch
@@ -50,22 +48,6 @@ from modelopt.torch.quantization.utils.numeric_utils import E4M3_MAX
 BLOCK_SIZE = 16
 
 
-@contextmanager
-def _force_sweep_path(triton_enabled: bool):
-    """Pin the NVFP4 sweep dispatch to the requested path for the duration of the
-    block, restoring the prior environment afterwards."""
-    key = "MODELOPT_NVFP4_TRITON_SWEEP"
-    prev = os.environ.get(key)
-    os.environ[key] = "1" if triton_enabled else "0"
-    try:
-        yield
-    finally:
-        if prev is None:
-            os.environ.pop(key, None)
-        else:
-            os.environ[key] = prev
-
-
 def _reference_quant_func(global_amax):
     """Reference NVFP4 fake-quant matching what ``mse_calibrate`` plumbs in."""
 
@@ -75,27 +57,26 @@ def _reference_quant_func(global_amax):
     return quant_func
 
 
-def _make_calibrator(per_block_amax, global_amax):
+def _make_calibrator(per_block_amax, global_amax, triton_sweep=True):
     return NVFP4MSECalibrator(
         amax=per_block_amax,
         axis=0,
         global_amax=global_amax,
         quant_func=_reference_quant_func(global_amax),
+        triton_sweep=triton_sweep,
     )
 
 
 def _run_reference(x, per_block_amax, global_amax):
-    with _force_sweep_path(triton_enabled=False):
-        cal = _make_calibrator(per_block_amax, global_amax)
-        cal.collect(x)
-        return cal.compute_amax()
+    cal = _make_calibrator(per_block_amax, global_amax, triton_sweep=False)
+    cal.collect(x)
+    return cal.compute_amax()
 
 
 def _run_triton(x, per_block_amax, global_amax):
-    with _force_sweep_path(triton_enabled=True):
-        cal = _make_calibrator(per_block_amax, global_amax)
-        cal.collect(x)
-        return cal.compute_amax()
+    cal = _make_calibrator(per_block_amax, global_amax)
+    cal.collect(x)
+    return cal.compute_amax()
 
 
 @requires_triton
@@ -155,10 +136,9 @@ def test_sweep_stores_fp32_amax_and_preserves_output_dtype(dtype, triton_enabled
     per_block_amax = x.abs().amax(dim=-1).to(dtype=dtype)
     global_amax = per_block_amax.max()
 
-    with _force_sweep_path(triton_enabled=triton_enabled):
-        cal = _make_calibrator(per_block_amax, global_amax)
-        cal.collect(x)
-        amax = cal.compute_amax()
+    cal = _make_calibrator(per_block_amax, global_amax, triton_sweep=triton_enabled)
+    cal.collect(x)
+    amax = cal.compute_amax()
 
     assert amax.dtype == torch.float32
     xq = static_blockwise_fp4_fake_quant(x, amax, global_amax, True, E4M3_MAX, x.dtype)
@@ -175,20 +155,19 @@ def test_reset_allows_recollect():
     per_block_amax = x.abs().amax(dim=-1)
     global_amax = per_block_amax.max()
 
-    with _force_sweep_path(triton_enabled=True):
-        cal = _make_calibrator(per_block_amax, global_amax)
-        cal.collect(x)
-        first = cal.compute_amax().clone()
-        assert cal._best_amax is not None  # final amax was cached
+    cal = _make_calibrator(per_block_amax, global_amax)
+    cal.collect(x)
+    first = cal.compute_amax().clone()
+    assert cal._best_amax is not None  # final amax was cached
 
-        # Second collect after a final amax is cached is not allowed without a reset.
-        with pytest.raises(RuntimeError, match="multi-collect"):
-            cal.collect(x)
-
-        cal.reset()
-        # After reset, the same calibrator instance can be re-used; fast path runs again.
+    # Second collect after a final amax is cached is not allowed without a reset.
+    with pytest.raises(RuntimeError, match="multi-collect"):
         cal.collect(x)
-        assert torch.equal(first, cal.compute_amax())
+
+    cal.reset()
+    # After reset, the same calibrator instance can be re-used; fast path runs again.
+    cal.collect(x)
+    assert torch.equal(first, cal.compute_amax())
 
 
 @requires_triton
@@ -222,12 +201,11 @@ def test_dispatch_fast_path_default():
     per_block_amax = x.abs().amax(dim=-1)
     global_amax = per_block_amax.max()
 
-    with _force_sweep_path(triton_enabled=True):
-        cal = _make_calibrator(per_block_amax, global_amax)
-        cal.collect(x)
-        # Fast path stashes the final amax directly; reference accumulator stays empty.
-        assert cal._best_amax is not None
-        assert cal._losses_sum is None
+    cal = _make_calibrator(per_block_amax, global_amax)
+    cal.collect(x)
+    # Fast path stashes the final amax directly; reference accumulator stays empty.
+    assert cal._best_amax is not None
+    assert cal._losses_sum is None
 
 
 @requires_triton
@@ -247,17 +225,16 @@ def test_dispatch_custom_error_func_falls_back():
     def hessian_like_error(a, b):
         return (a - b).pow(2)  # placeholder; the point is "non-None"
 
-    with _force_sweep_path(triton_enabled=True):
-        cal = NVFP4MSECalibrator(
-            amax=per_block_amax,
-            axis=0,
-            global_amax=global_amax,
-            quant_func=_reference_quant_func(global_amax),
-            error_func=hessian_like_error,
-        )
-        cal.collect(x)
-        assert cal._best_amax is not None
-        assert cal._losses_sum is None
+    cal = NVFP4MSECalibrator(
+        amax=per_block_amax,
+        axis=0,
+        global_amax=global_amax,
+        quant_func=_reference_quant_func(global_amax),
+        error_func=hessian_like_error,
+    )
+    cal.collect(x)
+    assert cal._best_amax is not None
+    assert cal._losses_sum is None
 
 
 @requires_triton
@@ -275,16 +252,15 @@ def test_dispatch_cpu_path_excluded():
     per_block_amax = x_cpu.abs().amax(dim=-1).cuda()
     global_amax = per_block_amax.max()
 
-    with _force_sweep_path(triton_enabled=True):
-        cal = _make_calibrator(per_block_amax, global_amax)
-        assert cal._can_use_triton_fast_path(x_cpu) is False
+    cal = _make_calibrator(per_block_amax, global_amax)
+    assert cal._can_use_triton_fast_path(x_cpu) is False
 
 
 @requires_triton
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_mse_calibrate_end_to_end(monkeypatch, tmp_path, dtype):
+def test_mse_calibrate_end_to_end(tmp_path, dtype):
     """End-to-end: the ``mse``/``fp8_scale_sweep=True`` path produces the same quantized
-    weights with the fast path on (default) and off (``MODELOPT_NVFP4_TRITON_SWEEP=0``),
+    weights with the fast path on (default) and off (``triton_sweep=False``),
     and stores/restores NVFP4 static amax in fp32 for fp32 and bf16 model forwards."""
     if get_cuda_ext_mx() is None:
         pytest.skip("cuda_ext_mx is not available")
@@ -305,22 +281,18 @@ def test_mse_calibrate_end_to_end(monkeypatch, tmp_path, dtype):
         "algorithm": {"method": "mse", "fp8_scale_sweep": True},
     }
 
-    def _run_calibrated(env_value, label):
+    def _run_calibrated(algorithm, label):
         torch.manual_seed(0)
         model = SimpleLinear(dtype=dtype).cuda()
         # Snapshot the pre-calibration weights so both runs start from identical state.
         weight_snapshots = {n: p.detach().clone() for n, p in model.named_parameters()}
-        if env_value is None:
-            monkeypatch.delenv("MODELOPT_NVFP4_TRITON_SWEEP", raising=False)
-        else:
-            monkeypatch.setenv("MODELOPT_NVFP4_TRITON_SWEEP", env_value)
         calib_data = [model.get_input().cuda().to(dtype=dtype) for _ in range(2)]
 
         def forward_loop(m):
             for batch in calib_data:
                 m(batch)
 
-        mtq.quantize(model, cfg, forward_loop=forward_loop)
+        mtq.quantize(model, {**cfg, "algorithm": algorithm}, forward_loop=forward_loop)
         amax_dtypes = nvfp4_static_amax_dtypes(model)
         assert_nvfp4_static_amaxes_fp32(amax_dtypes, dtype, label)
 
@@ -341,10 +313,10 @@ def test_mse_calibrate_end_to_end(monkeypatch, tmp_path, dtype):
         return y, weight_snapshots, amax_dtypes, restored_amax_dtypes
 
     y_default, w0, dtypes_default, restored_dtypes_default = _run_calibrated(
-        env_value=None, label="fast"
+        cfg["algorithm"], label="fast"
     )
     y_optout, w1, dtypes_optout, restored_dtypes_optout = _run_calibrated(
-        env_value="0", label="reference"
+        {**cfg["algorithm"], "triton_sweep": False}, label="reference"
     )
     # Both runs must start from the same weights (sanity: SimpleLinear is deterministic
     # under the same seed) before we compare post-calibration outputs.
@@ -373,30 +345,29 @@ def _build_hessian_accumulator(cout, cin, hessian_input, block_size=BLOCK_SIZE):
 
 def _run_hessian_reference(x_blocks, per_block_amax, global_amax, acc):
     """Reference 126-step sweep using the Hessian-weighted ``error_func`` (Triton off)."""
-    with _force_sweep_path(triton_enabled=False):
-        cal = NVFP4MSECalibrator(
-            amax=per_block_amax,
-            axis=0,
-            global_amax=global_amax,
-            quant_func=_reference_quant_func(global_amax),
-            error_func=acc.build_error_func(keep_buffer=True),
-        )
-        cal.collect(x_blocks)
-        return cal.compute_amax()
+    cal = NVFP4MSECalibrator(
+        amax=per_block_amax,
+        axis=0,
+        global_amax=global_amax,
+        quant_func=_reference_quant_func(global_amax),
+        error_func=acc.build_error_func(keep_buffer=True),
+        triton_sweep=False,
+    )
+    cal.collect(x_blocks)
+    return cal.compute_amax()
 
 
 def _run_hessian_triton(x_blocks, per_block_amax, global_amax, acc):
     """Hessian-weighted Triton fast path (same metric as a raw per-cin-block tensor)."""
-    with _force_sweep_path(triton_enabled=True):
-        cal = NVFP4MSECalibrator(
-            amax=per_block_amax,
-            axis=0,
-            global_amax=global_amax,
-            quant_func=_reference_quant_func(global_amax),
-            hessian=acc.normalized_hessian(),
-        )
-        cal.collect(x_blocks)
-        return cal.compute_amax()
+    cal = NVFP4MSECalibrator(
+        amax=per_block_amax,
+        axis=0,
+        global_amax=global_amax,
+        quant_func=_reference_quant_func(global_amax),
+        hessian=acc.normalized_hessian(),
+    )
+    cal.collect(x_blocks)
+    return cal.compute_amax()
 
 
 def _total_hessian_loss(x_blocks, per_block_amax, global_amax, hessian):
