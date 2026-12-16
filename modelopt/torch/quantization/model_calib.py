@@ -286,10 +286,19 @@ def _sync_static_nvfp4_global_amax_across_tp(model: nn.Module) -> None:
     Promotion derives it from the rank's own shard. MSE searches the block scales against it, and a
     checkpoint keeps one rank's copy of it, so every shard must hold the same value.
     """
+    # One all-reduce per group, not per quantizer: a large MoE has tens of thousands of them. Groups
+    # are met in the same structural order on every rank, so every rank issues the same collectives.
+    leaves_by_group: dict[dist.ProcessGroup, list[TensorQuantizer]] = {}
     for _, tp_group, leaf in _tp_static_nvfp4_weight_quantizers(model):
-        global_amax = leaf.global_amax.float().to(_collective_device(tp_group.group))
-        dist.all_reduce(global_amax, op=dist.ReduceOp.MAX, group=tp_group.group)
-        leaf.global_amax = global_amax
+        leaves_by_group.setdefault(tp_group.group, []).append(leaf)
+    for group, leaves in leaves_by_group.items():
+        device = _collective_device(group)
+        global_amax = torch.cat(
+            [leaf.global_amax.float().reshape(-1).to(device) for leaf in leaves]
+        )
+        dist.all_reduce(global_amax, op=dist.ReduceOp.MAX, group=group)
+        for leaf, value in zip(leaves, global_amax.split([q.global_amax.numel() for q in leaves])):
+            leaf.global_amax = value.view_as(leaf.global_amax)
 
 
 def _finalize_with_shared_state(model: nn.Module, weight_patterns: list[str]) -> None:

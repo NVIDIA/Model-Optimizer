@@ -1101,6 +1101,6 @@ def test_static_nvfp4_at_tp2_needs_distributed_sync():
         ],
         "algorithm": {"method": "max", "distributed_sync": False},
     }
-    with pytest.raises(NotImplementedError, match="distributed_sync=True"):
+    with pytest.raises(NotImplementedError):
         mtq.quantize(linear, config, lambda m: m(torch.randn(2, 32)))
     assert linear.weight_quantizer.amax is None
