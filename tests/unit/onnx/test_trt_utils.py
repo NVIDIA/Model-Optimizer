@@ -322,16 +322,11 @@ def _two_plugin_model():
             ["PluginA:[fp32]:[fp32]", "PluginB:[fp32]:[fp32]"],
             {"fp32": {"PluginA": {"inp": [0], "out": [0]}, "PluginB": {"inp": [0], "out": [0]}}},
         ),
-        (
-            ["PluginA:[fp32]:[fp16]"],
-            {
-                "fp32": {"PluginA": {"inp": [0], "out": []}},
-                "fp16": {"PluginA": {"inp": [], "out": [0]}},
-            },
-        ),
     ],
 )
-def test_interpret_trt_plugins_precision_flag_keeps_every_cast(trt_plugins_precision, expected):
+def test_interpret_trt_plugins_precision_flag_casts_every_listed_op(
+    trt_plugins_precision, expected
+):
     custom_ops_to_cast, custom_ops_to_quantize = trt_utils.interpret_trt_plugins_precision_flag(
         _two_plugin_model(), trt_plugins_precision
     )

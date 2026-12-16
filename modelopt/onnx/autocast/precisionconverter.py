@@ -174,15 +174,10 @@ class PrecisionConverter:
             )
         )
 
-        tensor_block_dict = {} if tensor_block_dict is None else tensor_block_dict
         # Custom mapping of op types to indices of inputs that should not be converted to low precision
-        self.skip_inputs_map = self._create_skip_inputs_mapping(tensor_block_dict)
-        # Custom mapping of custom op types to indices of outputs that should stay in FP32
-        self.fp32_outputs_map = {
-            op: set(tensor_map["out"])
-            for op, tensor_map in tensor_block_dict.items()
-            if tensor_map.get("out") and op in (custom_ops or ())
-        }
+        self.skip_inputs_map = self._create_skip_inputs_mapping(
+            {} if tensor_block_dict is None else tensor_block_dict
+        )
 
         # Flags to log initializer value range warnings only once
         self._warned_values_clamp_max = False
@@ -481,20 +476,6 @@ class PrecisionConverter:
 
         graph = gs.import_onnx(model)
         traversed_tensors = []
-        # Float custom op outputs listed in tensor_block_dict are FP32, whatever their input type
-        fp32_outputs = set()
-        for node in graph.nodes:
-            for i in self.fp32_outputs_map.get(node.op, ()):
-                if (
-                    i < len(node.outputs)
-                    # GraphSurgeon keeps BF16 as the ONNX enum, since NumPy has no BF16 type
-                    and node.outputs[i].dtype in (np.float16, np.float32, onnx.TensorProto.BFLOAT16)
-                    # A network output that was not FP32 keeps its type
-                    and self.original_network_io.get(node.outputs[i].name, onnx.TensorProto.FLOAT)
-                    == onnx.TensorProto.FLOAT
-                ):
-                    node.outputs[i].dtype = np.dtype(np.float32)
-                    fp32_outputs.add(node.outputs[i].name)
 
         def _get_np_type(node, inp, opset=onnx.defs.onnx_opset_version()):
             if node.op == "Cast":
@@ -539,8 +520,6 @@ class PrecisionConverter:
                 return
 
             out = node.outputs[0]
-            if out.name in fp32_outputs:
-                return
             # Return if there's no consumer node
             is_graph_output_tensor = any(out.name == n.name for n in graph.outputs)
             if is_graph_output_tensor or not out.outputs:
@@ -551,8 +530,6 @@ class PrecisionConverter:
             # Search children nodes
             for child_node in out.outputs:
                 for child_out in child_node.outputs:
-                    if child_out.name in fp32_outputs:
-                        continue
                     # Continue if the type is already correct
                     if child_out.dtype and child_out.dtype == np_type:
                         logger.debug(
@@ -725,8 +702,6 @@ class PrecisionConverter:
         cast_to_fp32 = []  # Tensors to cast up to FP32
         # Keep track of the low precision nodes that take a FP32 input.
         fp32_input_to_low_precision_node = defaultdict(list)
-        network_inputs = [input.name for input in self.model.graph.input]
-        network_outputs = [output.name for output in self.model.graph.output]
 
         # Get tensors for FP16 nodes
         for node in self.model.graph.node:
@@ -741,18 +716,13 @@ class PrecisionConverter:
 
                 # Cast outputs from FP16 nodes up to FP32
                 cast_to_fp32.extend(node.output)
-                # A custom op output kept in FP32 is cast back to the original type of the network output
-                if self.keep_io_types:
-                    cast_to_fp16.extend(
-                        node.output[i]
-                        for i in self.fp32_outputs_map.get(node.op_type, ())
-                        if i < len(node.output) and node.output[i] in network_outputs
-                    )
 
         # Handle consumers and producers of network inputs and outputs
         high_precision_nodes = [
             node for node in self.model.graph.node if node.name not in low_precision_nodes
         ]
+        network_inputs = [input.name for input in self.model.graph.input]
+        network_outputs = [output.name for output in self.model.graph.output]
         for node in high_precision_nodes:
             # Add cast up for network inputs
             cast_to_fp32.extend([input for input in node.input if input in network_inputs])
@@ -1633,12 +1603,6 @@ class PrecisionConverter:
 
     def _fix_network_output_names(self):
         modified = False
-        graph = self.model.graph
-        # A generated pre-cast name must not reuse a tensor name of the graph
-        used_names = {
-            *(t.name for t in (*graph.input, *graph.output, *graph.value_info, *graph.initializer)),
-            *(name for node in graph.node for name in (*node.input, *node.output)),
-        }
         for output in self.model.graph.output:
             if "_cast_to_" in output.name:
                 post_cast_name = output.name
@@ -1662,12 +1626,6 @@ class PrecisionConverter:
                         modified = True
                         continue
                     pre_cast_name = original_name + "_pre_cast"
-                    suffix = 1
-                    while pre_cast_name in used_names:
-                        # Keep the "_pre_cast" suffix, _refresh_gathernd_pre_cast_declarations looks for it
-                        pre_cast_name = f"{original_name}_{suffix}_pre_cast"
-                        suffix += 1
-                    used_names.add(pre_cast_name)
                     output.name = original_name
                     # Update all consumers of the original (pre-cast) output to use the pre-cast name
                     for node in onnx_utils.get_consumer_nodes(self.model, original_name):
