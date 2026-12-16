@@ -17,6 +17,7 @@
 import contextlib
 import os
 import signal
+import sys
 import time
 
 import pytest
@@ -51,6 +52,19 @@ def test_run_capturing_does_not_block_on_a_survivor_holding_the_pipe(
     """A killed command whose descendant inherited the output pipe must not hang the caller."""
     monkeypatch.setattr(run_command, "_ORPHAN_PIPE_TIMEOUT_S", 1)
     pid_file = tmp_path / "survivor.pid"
+    flushes = 0
+    stdout = sys.stdout
+
+    class _FlushCountingStdout:
+        def write(self, data):
+            return stdout.write(data)
+
+        def flush(self):
+            nonlocal flushes
+            flushes += 1
+            return stdout.flush()
+
+    monkeypatch.setattr(sys, "stdout", _FlushCountingStdout())
 
     started = time.monotonic()
     with pytest.warns(UserWarning, match="descendants holding its output pipe"):
@@ -64,6 +78,7 @@ def test_run_capturing_does_not_block_on_a_survivor_holding_the_pipe(
     try:
         assert returncode == -9
         assert "out" in output  # captured despite the survivor
+        assert flushes > 0  # each streamed line is flushed immediately
         assert time.monotonic() - started < 10  # the patched grace period is 1s
 
         for _ in range(50):  # the group kill is asynchronous

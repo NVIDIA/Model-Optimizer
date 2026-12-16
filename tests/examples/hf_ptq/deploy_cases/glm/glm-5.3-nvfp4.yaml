@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Source: https://huggingface.co/nvidia/GLM-5.3-NVFP4
+# GlmMoeDsaForCausalLM (753B MoE, 40B active, MIXED_PRECISION FP8 + NVFP4 + FP8 KV cache).
+test_glm:
+  - model_id: nvidia/GLM-5.3-NVFP4
+    tensor_parallel_size: 8
+    mini_sm: 100
+    backends:
+      sglang:
+        template: modelopt_fp4
+        engine_kwargs:
+          mem_fraction_static: 0.90
+      vllm:
+        template: modelopt
+      trtllm:
+        template: pytorch
