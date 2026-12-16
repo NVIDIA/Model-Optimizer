@@ -21,6 +21,7 @@ import pickle
 import re
 import sys
 import types
+import warnings
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
@@ -120,6 +121,7 @@ from modelopt.torch.quantization.plugins.megatron_indexer import (
     _QuantMegatronIndexer,
     rotate_activation,
 )
+from modelopt.torch.quantization.prq.pinning import PINNED_PREFIX as PRQ_PINNED_PREFIX
 from modelopt.torch.quantization.qtensor import QTensorWrapper
 from modelopt.torch.quantization.utils import is_quantized_linear
 from modelopt.torch.quantization.utils.calib_utils import GPTQHelper
@@ -2988,6 +2990,41 @@ def test_ggml_payload_sharded_state_dict(
     dist_workers_size_2.run(
         partial(_test_ggml_payload_sharded_state_dict, tmp_path, preparation, grouped, hidden_size)
     )
+
+
+def _test_prq_pins_reload_without_warnings(tmp_path, rank, size):
+    initialize_for_megatron(tensor_model_parallel_size=size, seed=SEED)
+    prq = {"num_bits": "prq3", "block_sizes": {-1: 16, "type": "dynamic"}, "backend": "prq"}
+    config = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*decoder*weight_quantizer", "cfg": prq},
+        ],
+        "algorithm": "max",
+    }
+    model = _gpt_model_provider(size)
+    forward = get_forward(model)
+    mtq.quantize(model, config, forward)
+    assert any(PRQ_PINNED_PREFIX in k for k in model.state_dict())
+    logits = forward(model)
+    _save(tmp_path, model)
+
+    target = _gpt_model_provider(size)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        restore_sharded_modelopt_state([target], tmp_path)
+        target = load_distributed_checkpoint(tmp_path, target)
+
+    assert not [w for w in caught if PRQ_PINNED_PREFIX in str(w.message)]
+    saved = [k for k in model.sharded_state_dict(prefix="") if PRQ_PINNED_PREFIX in k]
+    left = [k for k in target.state_dict() if PRQ_PINNED_PREFIX in k]
+    assert not saved and not left, (saved[:3], left[:3])
+    assert torch.equal(forward(target), logits)
+
+
+def test_prq_pins_reload_without_warnings(dist_workers_size_2, tmp_path):
+    """Megatron checkpoints leave PRQ pins out; the reload searches again, silently and exactly."""
+    dist_workers_size_2.run(partial(_test_prq_pins_reload_without_warnings, tmp_path))
 
 
 def _test_ggml_legacy_gated_pin_checkpoint(
