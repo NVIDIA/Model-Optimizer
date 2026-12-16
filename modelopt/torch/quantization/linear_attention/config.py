@@ -17,7 +17,7 @@
 
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from modelopt.torch.opt.config import ModeloptBaseConfig, ModeloptField
 
@@ -44,14 +44,33 @@ class LinearAttentionConfig(ModeloptBaseConfig):
     the supported gate is unbounded softplus.
     Fresh prefill has no internal state QDQ; incoming continuation state and
     the handoff to a nonempty suffix use the selected checkpoint encoding.
+    Separate read and recurrence precisions use the GDN-only
+    ``replayssm_two_precision`` profile: an FP32 anchor, an independently rounded
+    read copy, and a fixed 16-token window implemented by ModelOpt's replay
+    backend. The first suffix output reads the unrounded prefill checkpoint
+    before the read copy is encoded; runtime cache storage remains FP32.
 
     TensorQuantizer independently enables QDQ and owns its format and grouping.
     ``state_block_v`` controls grouping only for legacy per-tile quantizers.
     """
 
     backend: Literal["fla", "serving"] = ModeloptField(default="fla")
-    precision: Literal["vllm", "vllm_kimi_k3"] = ModeloptField(default="vllm")
+    precision: Literal["vllm", "vllm_kimi_k3", "replayssm_two_precision"] = ModeloptField(
+        default="vllm"
+    )
+    replay_window: int = Field(default=1, ge=1, le=64, strict=True)
     state_block_v: Literal[16, 32, 64, 128] = ModeloptField(default=64)
+
+    @model_validator(mode="after")
+    def _validate_profile(self):
+        if self.precision == "replayssm_two_precision":
+            if self.backend != "serving" or self.replay_window != 16:
+                raise ValueError(
+                    "replayssm_two_precision requires backend='serving' and replay_window=16"
+                )
+        elif self.replay_window != 1:
+            raise ValueError("Replay requires precision='replayssm_two_precision'")
+        return self
 
 
 class LinearAttentionPolicyEntry(ModeloptBaseConfig):

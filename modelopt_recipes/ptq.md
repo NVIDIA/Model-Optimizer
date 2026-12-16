@@ -28,7 +28,7 @@ supported combinations.
 ### The shipped recipes
 
 <details>
-<summary>All 42 <code>general/ptq/</code> recipes (click to expand)</summary>
+<summary>All 44 <code>general/ptq/</code> recipes (click to expand)</summary>
 
 | Recipe | Model body | KV cache | Calibration |
 |--------|-----------|----------|-------------|
@@ -72,6 +72,8 @@ supported combinations.
 | `prq1_experts_only` | PRQ1 W1A16 (1.06 bpw), MoE routed experts only | none | none (no calibration) |
 | `prq2_experts_only` | PRQ2 W2A16 (2.06 bpw), MoE routed experts only | none | none (no calibration) |
 | `prq3_experts_only` | PRQ3 W3A16 (3.06 bpw), MoE routed experts only | none | none (no calibration) |
+| `gdn_replayssm_fp8_read` | GDN ReplaySSM FP32 recurrence and FP8 block128 reads; floating storage | none | none (ModelOpt replay backend) |
+| `gdn_replayssm_nvfp4_read` | GDN ReplaySSM FP32 recurrence and NVFP4 block16 reads; floating storage | none | none (ModelOpt replay backend) |
 | `linear_attention_state_nvfp4_dynamic` | GDN/KDA state NVFP4, request/head-local global scale and block16 E4M3 scales; weights unchanged | none | none (dynamic scales; requires vLLM and a prefix/decode phase context) |
 | `linear_attention_state_nvfp4_dynamic_kimi_k3` | Kimi-K3 and Kimi-Linear KDA state NVFP4 with the Triton Kimi profile | none | none (dynamic scales) |
 

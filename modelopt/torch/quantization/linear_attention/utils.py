@@ -75,6 +75,8 @@ def validate_gdn_quantizer(
     *,
     name: str,
     num_bits: tuple[tuple[int, int], ...] = ((4, 3),),
+    block_sizes: tuple[int, ...] = (),
+    rounding: tuple[str, ...] = ("nearest",),
 ) -> None:
     """Check supported formats and the custom backward's identity STE."""
     # Numerical helpers load while QuantizeConfig initializes; defer the quantizer import.
@@ -82,6 +84,8 @@ def validate_gdn_quantizer(
 
     if not isinstance(quantizer, TensorQuantizer):
         raise ValueError(f"{name} requires a single TensorQuantizer")
+    if getattr(quantizer, "rounding", "nearest") not in rounding:
+        raise ValueError(f"{name} requires rounding in {rounding}")
     nvfp4 = (
         quantizer.is_nvfp4_dynamic
         and quantizer.block_sizes.get(-1) == 16
@@ -92,7 +96,11 @@ def validate_gdn_quantizer(
     if not (
         quantizer._dynamic
         and quantizer.num_bits in num_bits
-        and (nvfp4 or quantizer.block_sizes is None)
+        and (
+            nvfp4
+            or quantizer.block_sizes is None
+            or quantizer.block_sizes in ({-1: size} for size in block_sizes)
+        )
         and quantizer.fake_quant
         and quantizer._pass_through_bwd
         and not quantizer.rotate_is_enabled
@@ -103,7 +111,7 @@ def validate_gdn_quantizer(
     ):
         raise ValueError(
             f"{name} supports only dynamic fake quantization with num_bits in {num_bits}, "
-            "FP8 without blocks or NVFP4 block16 with "
+            f"FP8 with optional blocks in {block_sizes} or NVFP4 block16 with "
             "dynamic E4M3 block scales, "
             "pass_through_bwd=True, no rotation, pre-scaling, bias, constant "
             "amax, or custom backend. Other gradient rules and formats are not implemented."

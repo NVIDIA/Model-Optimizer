@@ -604,6 +604,7 @@ _PLUGIN_QUANTIZERS = {
         "GDN layer",
         _LINEAR_ATTENTION_UNITS,
     ),
+    "gdn_read_quantizer": (_GDN_OWNERS, "GDN layer", "gdn_replayssm_*_read"),
     "kda_state_quantizer": (
         (
             "*KimiDeltaAttention",

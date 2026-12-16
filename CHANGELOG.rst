@@ -27,6 +27,7 @@ Changelog
 
 *Quantization - QAT / QAD*
 
+- Add experimental GDN ReplaySSM training with an FP32 recurrence and an NVFP4 or FP8 read copy.
 - Add experimental GDN replay kernels and cache tests for separate read and recurrence precision.
 - Train NVFP4 recurrent state with Megatron Bridge QAT or the standard
   ``distill.py`` QAD entry point. Both use the same prompt boundaries.
