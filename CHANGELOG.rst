@@ -27,6 +27,8 @@ Changelog
 
 *Quantization - QAT / QAD*
 
+- Add an experimental packed K128 page implementation for recurrent decode.
+  Match prompt-tail normalization to the active page layout.
 - Add an experimental GDN state reference for E2M1 with FP32 scales over 128 keys.
   This format is separate from the block16 NVFP4 recipe.
 - Train NVFP4 recurrent state with Megatron Bridge QAT or the standard

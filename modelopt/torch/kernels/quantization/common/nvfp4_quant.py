@@ -45,6 +45,35 @@ def fp4_normalize_magnitude(x_abs, scale):
 
 
 @triton.jit
+def unpack_e2m1_pairs(packed_data):
+    """Decode four E2M1 bytes at a time on Blackwell, returning low and high FP32 values."""
+    x_f16x2_packed = tl.inline_asm_elementwise(
+        asm="""
+        {
+            .reg .b8 byte0, byte1, byte2, byte3;
+            mov.b32 {byte0, byte1, byte2, byte3}, $4;
+            cvt.rn.f16x2.e2m1x2 $0, byte0;
+            cvt.rn.f16x2.e2m1x2 $1, byte1;
+            cvt.rn.f16x2.e2m1x2 $2, byte2;
+            cvt.rn.f16x2.e2m1x2 $3, byte3;
+        }
+        """,
+        constraints="=r,=r,=r,=r,r",
+        args=[packed_data],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=4,
+    )
+    val_low = (
+        (x_f16x2_packed & 0xFFFF).cast(tl.uint16).cast(tl.float16, bitcast=True).cast(tl.float32)
+    )
+    val_high = (
+        (x_f16x2_packed >> 16).cast(tl.uint16).cast(tl.float16, bitcast=True).cast(tl.float32)
+    )
+    return val_low, val_high
+
+
+@triton.jit
 def fp4_round_magnitude(abs_scaled):
     """Round a scale-normalized magnitude to the nearest FP4 (E2M1) magnitude.
 
