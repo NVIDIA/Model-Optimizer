@@ -14,14 +14,18 @@
 # limitations under the License.
 
 import copy
+from functools import wraps
 
 import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import transformer_engine as te
+from _test_utils.torch.megatron.utils import initialize_for_megatron
 from _test_utils.torch.misc import set_seed
 from _test_utils.torch.quantization.quantize_common import quantize_model_and_forward
+from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+from megatron.core.transformer import TransformerConfig
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
@@ -157,8 +161,9 @@ def _assert_experts_quantize_their_weights(model, x):
 @pytest.mark.skipif(
     not tensor_quant._nvfp4_triton_kernel_enabled(), reason="needs the Triton NVFP4 kernel"
 )
-def test_grouped_nvfp4_stacked_fake_quant(monkeypatch):
-    """One launch must preserve per-expert scales and weight gradients."""
+def test_grouped_nvfp4_stacked_fake_quant(distributed_setup_size_1, monkeypatch):
+    """One launch must preserve per-expert scales, weight gradients and DDP pre-hooks."""
+    initialize_for_megatron()
     model = TEGroupedLinearNoBias().cuda()
     x = model.get_input().cuda()
     weights = [getattr(model.net, f"weight{i}") for i in range(model.num_gemms)]
@@ -167,29 +172,57 @@ def test_grouped_nvfp4_stacked_fake_quant(monkeypatch):
             weight.mul_(i + 1)
     mtq.quantize(model, mtq.NVFP4_DEFAULT_CFG, lambda m: m(x))
     quantizers = model.net.weight_quantizer
-    calls, seen = [], []
+    events = []
     stacked = tensor_quant.stacked_nvfp4_fake_quant
-    monkeypatch.setattr(
-        tensor_quant, "stacked_nvfp4_fake_quant", lambda *args: calls.append(1) or stacked(*args)
-    )
 
-    def forward_backward():
-        out = model(x)
+    def record_stacked(*args):
+        events.append("stacked")
+        return stacked(*args)
+
+    monkeypatch.setattr(tensor_quant, "stacked_nvfp4_fake_quant", record_stacked)
+
+    def forward_backward(module):
+        out = module(x)
         return out, torch.autograd.grad(out.sum(), weights)
 
-    actual = forward_backward()
-    assert len(calls) == 1
+    actual = forward_backward(model)
+    assert events == ["stacked"]
+    events.clear()
     # A user hook on one expert forces the whole projection through the per-expert loop.
-    with quantizers[-1].register_forward_pre_hook(lambda q, args: seen.append(q)):
-        torch.testing.assert_close(forward_backward(), actual, rtol=0, atol=0)
-    assert seen == [quantizers[-1]]
+    with quantizers[-1].register_forward_pre_hook(lambda q, args: events.append(q)):
+        reference = forward_backward(model)
+    assert events == [quantizers[-1]]
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    events.clear()
 
     mtq.utils.enable_weight_cache(model)
     with mtq.utils.weight_cache_scope(model) as stats:
         first = model(x)
         assert torch.equal(model(x), first)
         assert stats.hits == model.num_gemms
-    assert len(calls) == 1
+    assert not events
+
+    ddp = DistributedDataParallel(
+        TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=1),
+        DistributedDataParallelConfig(
+            use_distributed_optimizer=True, overlap_grad_reduce=True, overlap_param_gather=True
+        ),
+        model,
+    )
+    # Observe the installed hooks without adding a user hook that would force fallback.
+    for quantizer in quantizers:
+        ((key, hook),) = quantizer._forward_pre_hooks.items()
+
+        @wraps(hook)
+        def record_hook(module, args, hook=hook):
+            result = hook(module, args)
+            events.append(module)
+            return result
+
+        monkeypatch.setitem(quantizer._forward_pre_hooks, key, record_hook)
+
+    torch.testing.assert_close(forward_backward(ddp), reference, rtol=0, atol=0)
+    assert events == [*quantizers, "stacked"]
 
 
 @pytest.mark.parametrize("pinned_per_channel", [False, True])
