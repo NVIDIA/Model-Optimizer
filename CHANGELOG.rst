@@ -27,6 +27,8 @@ Changelog
 
 *Quantization - QAT / QAD*
 
+- Add an experimental GDN state reference for E2M1 with FP32 scales over 128 keys.
+  This format is separate from the block16 NVFP4 recipe.
 - Train NVFP4 recurrent state with Megatron Bridge QAT or the standard
   ``distill.py`` QAD entry point. Both use the same prompt boundaries.
 - Add vLLM 0.30 state fake quantization for GDN and KDA checkpoints.
