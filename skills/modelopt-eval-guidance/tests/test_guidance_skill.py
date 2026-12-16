@@ -26,7 +26,6 @@ import re
 from pathlib import Path
 
 import pytest
-import yaml
 
 _SKILLS = Path(__file__).resolve().parents[2]
 _ROOT = _SKILLS.parent
@@ -52,10 +51,17 @@ def test_guidance_has_the_expected_files():
         "run-validity.md",
         "running-with-gym.md",
     }
-    # the frontmatter must parse as YAML (an unquoted ": " in a description does not)
+    # skill tests are stdlib-only, so check the YAML rule that broke here: a plain one-line value
+    # must not contain ": " (block and quoted values may)
     for skill in ("modelopt-eval-guidance", "eval-guidance"):
-        frontmatter = yaml.safe_load(_text(_SKILLS / skill / "SKILL.md").split("---", 2)[1])
-        assert frontmatter["name"] == skill
+        frontmatter = _text(_SKILLS / skill / "SKILL.md").split("---", 2)[1]
+        assert f"\nname: {skill}\n" in frontmatter
+        for key, _, value in (
+            line.partition(": ") for line in frontmatter.splitlines() if line[:1].isalpha()
+        ):
+            value = value.strip()
+            if value and value[0] not in "|>'\"":
+                assert ": " not in value, f"{skill}: unquoted ': ' in {key}"
 
 
 @pytest.mark.parametrize("path", _GUIDANCE_FILES, ids=lambda p: str(p.relative_to(_GUIDANCE)))
