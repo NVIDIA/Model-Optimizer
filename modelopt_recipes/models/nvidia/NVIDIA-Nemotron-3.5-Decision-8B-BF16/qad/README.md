@@ -44,8 +44,13 @@ projection has one format at serving time.
      per step (up to 8,192 tokens each), 8 GPUs. The released checkpoint is step 250.
    - The trained weights were written back in the ModelOpt NVFP4 / FP8 format of step 1.
 
-A QAD run in ModelOpt with this recipe gives the same layout but starts from `max`-calibrated
-weight scales and uses ModelOpt's own trainer, so its weights will differ from the release.
+**What this recipe supplies.** The recipe is the calibrated starting layout: passed to
+`mtq.quantize`, it gives the release's precision assignment with `max`-calibrated scales. It is
+not a stock QAD workflow for this model. ModelOpt's `QADTrainer` inherits `KDTrainer`, whose loss
+distills shifted next-token logits for causal language modeling; it does not implement the
+decision-position KL or the hidden-state MSE used for the release. Reproducing step 2 needs a
+custom training loop around the quantized model, and its weights will still differ from the
+release because the release kept the searched NVFP4 weight scales described above.
 
 ## Usage
 
