@@ -983,7 +983,7 @@ def test_verbosity_cli_mlflow_mode(tmp_path, monkeypatch, capsys):
     argv = [
         "--baseline-mlflow", str(tmp_path / "b.json"),
         "--candidate-mlflow", str(tmp_path / "c.json"),
-        "--mlflow-uri", "http://mlflow.invalid",
+        "--mlflow-uri", "https://mlflow.invalid",
         "--threshold", "0.5",
     ]  # fmt: skip
     assert verbosity_main(argv) == 0
@@ -1013,21 +1013,26 @@ def test_verbosity_cli_rejects_mixed_or_missing_sources(tmp_path, capsys):
         ]
     )
     assert code == 2
-    assert "no MLflow server" in capsys.readouterr().out
+    assert "no usable MLflow server" in capsys.readouterr().out
 
 
-def test_verbosity_cli_opens_only_http_mlflow_uris(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("uri", "allowed"),
+    [("file:///", False), ("http://mlflow.invalid", False), ("http://localhost:5000", True)],
+)
+def test_verbosity_cli_opens_only_https_or_loopback_mlflow_uris(
+    tmp_path, monkeypatch, uri, allowed
+):
     (tmp_path / "b.json").write_text(json.dumps({"t": ["run1"]}))
     opened = []
     monkeypatch.setattr(
         gate_verbosity._OPENER, "open", lambda req, timeout=None: opened.append(req)
     )
     b = str(tmp_path / "b.json")
-    code = verbosity_main(
-        ["--baseline-mlflow", b, "--candidate-mlflow", b, "--mlflow-uri", "file:///"]
-    )
-    assert code == 2
-    assert opened == []
+    code = verbosity_main(["--baseline-mlflow", b, "--candidate-mlflow", b, "--mlflow-uri", uri])
+    assert bool(opened) is allowed
+    if not allowed:
+        assert code == 2
 
 
 def test_gate_run_classes_assigned_by_variable_have_triage_rows():
@@ -1131,7 +1136,7 @@ def test_mlflow_partly_usable_task_is_flagged_in_the_verdict(tmp_path, monkeypat
     monkeypatch.setattr(gate_verbosity, "_mlflow_http", lambda uri: (_fx_get_run, _fx_get_artifact))
     code = verbosity_main(
         ["--baseline-mlflow", str(tmp_path / "b.json"), "--candidate-mlflow", str(tmp_path / "c.json"),
-         "--mlflow-uri", "http://mlflow.invalid", "--threshold", "0.5"]
+         "--mlflow-uri", "https://mlflow.invalid", "--threshold", "0.5"]
     )  # fmt: skip
     out = json.loads(capsys.readouterr().out)
     assert code == 0 and out["pass"]
@@ -1153,7 +1158,7 @@ def test_verbosity_cli_rejects_malformed_run_id_files(tmp_path, capsys, payload)
     (tmp_path / "b.json").write_text(payload)
     code = verbosity_main(
         ["--baseline-mlflow", str(tmp_path / "b.json"), "--candidate-mlflow", str(tmp_path / "b.json"),
-         "--mlflow-uri", "http://mlflow.invalid"]
+         "--mlflow-uri", "https://mlflow.invalid"]
     )  # fmt: skip
     assert code == 2
     assert (
