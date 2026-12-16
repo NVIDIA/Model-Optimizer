@@ -27,6 +27,8 @@ Changelog
 
 *Quantization - QAT / QAD*
 
+- Add vLLM 0.30 state fake quantization for GDN and KDA checkpoints.
+  The worker applies NVFP4 at prefill handoff and each decode boundary.
 - Add NVFP4 recurrent state quantization for GDN and KDA with
   ``linear_attention_training_phase`` and vLLM 0.30.0 forward kernels.
   Each request and head has an independent outer scale.
