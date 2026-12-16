@@ -481,7 +481,13 @@ def bridge_api(request, monkeypatch, tmp_path):
     module("megatron.core.transformer.module", MegatronModule=Tiny)
     module("megatron.core.transformer.spec_utils", ModuleSpec=type("ModuleSpec", (), {}))
     module("megatron.core.utils", unwrap_model=lambda value: value)
-    module("megatron.core.dist_checkpointing.mapping", ShardedObject=type("ShardedObject", (), {}))
+    module("megatron.core.dist_checkpointing.dict_utils", nested_values=object())
+    module(
+        "megatron.core.dist_checkpointing.mapping",
+        ShardedObject=type("ShardedObject", (), {}),
+        ShardedTensor=type("ShardedTensor", (), {}),
+        ShardedTensorFactory=type("ShardedTensorFactory", (), {}),
+    )
     module("megatron.core.dist_checkpointing.strategies.common", COMMON_STATE_FNAME="common.pt")
     module(
         "megatron.core.dist_checkpointing.validation",
