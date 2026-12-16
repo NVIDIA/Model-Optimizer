@@ -39,6 +39,7 @@ import json
 import os
 import statistics
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -325,6 +326,11 @@ class _TokenStaysOnOrigin(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        # The JSON decides the verdict: an http hop after https could rewrite it in transit
+        if new is not None and req.type == "https" != new.type:
+            raise urllib.error.HTTPError(
+                newurl, code, "refused https to http redirect", headers, fp
+            )
         if new is not None and (
             _origin(new.full_url) is None or _origin(new.full_url) != _origin(req.full_url)
         ):
@@ -340,10 +346,10 @@ def _mlflow_http(uri):
     base = uri.rstrip("/")
     headers = {}
     token = os.environ.get("MLFLOW_TRACKING_TOKEN")
-    if token:
+    if token and urllib.parse.urlsplit(base).scheme == "https":
         headers["Authorization"] = f"Bearer {token}"
-        if urllib.parse.urlparse(base).scheme == "http":
-            print("warning: MLFLOW_TRACKING_TOKEN goes unencrypted over http://", file=sys.stderr)
+    elif token:
+        print("warning: MLFLOW_TRACKING_TOKEN is not sent over http://", file=sys.stderr)
 
     def _get(path):
         req = urllib.request.Request(base + path, headers=headers)
