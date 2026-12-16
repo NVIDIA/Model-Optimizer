@@ -18,6 +18,7 @@
 import pytest
 import torch
 import torch.nn as nn
+from _test_utils.torch.distributed.utils import bounded_collectives
 
 import modelopt.torch.quantization as mtq
 from modelopt.torch.export.quantized_weight_export import (
@@ -170,6 +171,16 @@ def test_refuses_weights_tied_to_an_unrounded_module():
     assert torch.equal(model[0].weight, before)
 
 
+def test_refuses_to_round_a_model_again():
+    """A failure after rounding leaves the weights rounded, which a retry would round again."""
+    linear = _linear(torch.randn(32, 32))
+    with pytest.raises(ZeroDivisionError):  # in the forward that follows the rounding
+        mtq.quantize(linear, _config(), forward_loop=lambda m: 1 / 0)
+    data = torch.randn(4, 32, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError):
+        mtq.calibrate(linear, "nvfp4_training_grid", forward_loop=lambda m: m(data))
+
+
 class _TensorParallelGroupOf2:
     def is_initialized(self):
         return True
@@ -203,3 +214,21 @@ def test_refuses_before_changing_weights(
     with pytest.raises(error):
         _quantize(model, 64, cfg)
     assert all(torch.equal(linear.weight, b) for linear, b in zip(model, before))
+
+
+def _refusal_on_one_rank_job(rank, size):
+    # Rank 1, like a pipeline stage holding a layer of its own, has a weight the grid refuses.
+    model = nn.Sequential(
+        _linear(torch.randn(32, 64)), _linear(torch.randn(24 if rank else 32, 32))
+    )
+    for linear in model:  # a stage's own layers: no amax sync with the other ranks
+        linear._parallel_state = ParallelState(data_parallel_group=-1)
+    before = [linear.weight.clone() for linear in model]
+    with bounded_collectives(), pytest.raises(NotImplementedError if rank else RuntimeError):
+        _quantize(model, 64)
+    assert all(torch.equal(linear.weight, b) for linear, b in zip(model, before))
+
+
+def test_a_refusal_on_one_rank_refuses_on_every_rank(cpu_dist_workers):
+    """A rank refusing alone would leave the other waiting for it in calibration."""
+    cpu_dist_workers.run(_refusal_on_one_rank_job)
