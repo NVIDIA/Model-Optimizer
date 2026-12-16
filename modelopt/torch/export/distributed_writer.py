@@ -28,6 +28,7 @@ import os
 import re
 import warnings
 from collections import Counter
+from collections.abc import Mapping
 from functools import partial
 from pathlib import Path
 
@@ -39,7 +40,7 @@ from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_
 from torch.distributed.tensor import DTensor
 
 from modelopt.torch.utils.distributed import DistributionPlan, ParallelState, all_reduce
-from modelopt.torch.utils.moe import EP_REPLICAS_ATTR, _num_experts_from_config
+from modelopt.torch.utils.moe import _num_experts_from_config
 
 from .model_utils import TiedWeightMap
 from .moe_utils import _FUSED_PROJ, _fused_experts_prefixes, _split_local_fused_module
@@ -67,11 +68,14 @@ def distributed_save_hf_checkpoint(
     *,
     plan: DistributionPlan,
     experts_parallel_state: ParallelState | None,
+    ep_replicas: Mapping[str, tuple[int, ...]],
 ) -> bool:
     """No-gather distributed HF export of ``model``, distributed by ``plan``.
 
     ``experts_parallel_state`` is the routed experts' :class:`ParallelState` under expert
     parallelism, whose groups say which experts this rank writes; ``None`` otherwise.
+    ``ep_replicas`` are the tensors the expert-parallel load replicated whole under the experts, by
+    state-dict key, at the full shape it recorded; the export writes them from a single rank.
 
     Thin wrapper: a caller may be in ``torch.inference_mode()``, so run the entire write with inference mode DISABLED
     via a nested ``inference_mode(False)`` context -- the ``.detach()`` in ``get_model_state_dict`` and the version-
@@ -96,6 +100,7 @@ def distributed_save_hf_checkpoint(
             extra_state_dict,
             plan=plan,
             experts_parallel_state=experts_parallel_state,
+            ep_replicas=ep_replicas,
         )
 
 
@@ -570,23 +575,15 @@ def _digest(tensor: torch.Tensor) -> tuple:
     return tuple(tensor.shape), str(tensor.dtype), hashlib.sha256(data.tobytes()).hexdigest()
 
 
-def _recorded_replicas(model: nn.Module, sharded: dict, keys: list[str]) -> set[str]:
+def _recorded_replicas(
+    ep_replicas: Mapping[str, tuple[int, ...]], sharded: dict, keys: list[str]
+) -> set[str]:
     """The ``keys`` the expert-parallel load recorded as whole replicas, still at the recorded shape.
 
-    The load records them on their modules (``EP_REPLICAS_ATTR``, 5.20+ post-expert norms). Equal
-    bytes on every rank do not show a replica, nor does a plan entry, which may never have run.
+    ``ep_replicas`` are the load's records (5.20+ post-expert norms). Equal bytes on every rank do
+    not show a replica, nor does a plan entry, which may never have run.
     """
-    found = set()
-    for key in keys:
-        path, _, leaf = key.rpartition(".")
-        try:
-            module = model.get_submodule(path)
-        except AttributeError:
-            continue
-        shape = (getattr(module, EP_REPLICAS_ATTR, None) or {}).get(leaf)
-        if shape is not None and tuple(sharded[key].shape) == shape:
-            found.add(key)
-    return found
+    return {key for key in keys if tuple(sharded[key].shape) == ep_replicas.get(key)}
 
 
 def _check_expert_split(expected: int, results: list[tuple[dict, dict]]) -> None:
@@ -778,6 +775,7 @@ def _distributed_save_hf_checkpoint_impl(
     *,
     plan: DistributionPlan,
     experts_parallel_state: ParallelState | None,
+    ep_replicas: Mapping[str, tuple[int, ...]],
 ) -> bool:
     """Distributed HF safetensors export -- no rank-0 full-model host-RAM gather.
 
@@ -963,7 +961,7 @@ def _distributed_save_hf_checkpoint_impl(
                 and "_quantizer" not in k
                 and not isinstance(v, DTensor)
             ]
-            replicated = _recorded_replicas(model, sharded, plain)
+            replicated = _recorded_replicas(ep_replicas, sharded, plain)
             sliced = sorted(k for k in plain if k not in replicated)
             held = {k: _digest(sharded[k]) for k in replicated}
             if sliced:

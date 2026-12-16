@@ -163,6 +163,15 @@ def _modules_named_by(model: "nn.Module", keys: "set[str]") -> "dict[str, nn.Mod
 EP_REPLICAS_ATTR = "_modelopt_ep_replicas"
 
 
+def _recorded_ep_replicas(model: nn.Module) -> dict[str, tuple[int, ...]]:
+    """The full shapes the expert-parallel load recorded on ``model``'s modules, by state-dict key."""
+    return {
+        f"{name}.{leaf}" if name else leaf: shape
+        for name, module in model.named_modules(remove_duplicate=False)
+        for leaf, shape in (getattr(module, EP_REPLICAS_ATTR, None) or {}).items()
+    }
+
+
 def _ep_spec(model_type: str):
     """``model_type``'s :class:`~modelopt.torch.models.EPSpec`, or ``None``."""
     # Imported here: importing modelopt.torch.models registers every model spec, which importing

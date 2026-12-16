@@ -19,7 +19,7 @@ import fnmatch
 import logging
 import re
 from collections import defaultdict
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from itertools import chain
 from typing import Any
 from warnings import warn
@@ -1864,8 +1864,10 @@ def preprocess_linear_fusion(modules: list[torch.nn.Module], resmooth_only=False
                 module.weight_quantizer.amax = weight_amax
 
 
-def seed_carried_over_exclusions(model: nn.Module, quant_config: dict) -> list[str]:
-    """Add carried-weight module names to an already-built ``quant_config``'s exclusions.
+def seed_carried_over_exclusions(
+    quant_config: dict, carried_over_names: Iterable[str]
+) -> list[str]:
+    """Add the modules of the carried tensors ``carried_over_names`` to ``quant_config``'s exclusions.
 
     The single place carried weights reach ``exclude_modules``, for both exporters.
     :func:`get_quant_config` calls it once the per-layer pass is done, and the layerwise exporter
@@ -1884,7 +1886,7 @@ def seed_carried_over_exclusions(model: nn.Module, quant_config: dict) -> list[s
     single ``quant_algo`` for a deployment framework to misapply, so there is nothing to exclude
     a weight from.
     """
-    names = _get_carried_over_module_names(model)
+    names = _carried_over_module_names(carried_over_names)
     if not names:
         return []
     quantization = quant_config.get("quantization")
@@ -1900,8 +1902,8 @@ def seed_carried_over_exclusions(model: nn.Module, quant_config: dict) -> list[s
     return added
 
 
-def _get_carried_over_module_names(model: nn.Module) -> list[str]:
-    """Return module names for checkpoint weights carried over without a module.
+def _carried_over_module_names(carried_over_names: Iterable[str]) -> list[str]:
+    """Return the module names of ``carried_over_names``, checkpoint tensors carried without one.
 
     Weights the loader could not place -- an MTP head, an auxiliary tower -- are copied into
     the export verbatim from the source checkpoint (see
@@ -1914,24 +1916,27 @@ def _get_carried_over_module_names(model: nn.Module) -> list[str]:
     This is the same failure the MoE-router pass above exists to prevent -- only the reason the
     module is invisible differs (no quantizer there, no module at all here).
 
-    Prefers ``_modelopt_carried_over_names``, which the export records once it knows what it
-    actually wrote -- carried tensors plus the off-index weight files copied verbatim. Those files
-    are never among the unplaced source keys, so the unplaced list alone would miss GLM-4.7's
-    ``mtp.safetensors`` and leave its tensors in the export with nothing in ``exclude_modules``.
+    The export knows what it actually wrote -- carried tensors plus the off-index weight files
+    copied verbatim. Those files are never among the unplaced source keys, so the unplaced list
+    alone would miss GLM-4.7's ``mtp.safetensors`` and leave its tensors in the export with nothing
+    in ``exclude_modules``.
 
     A state-dict key is ``<module path>.<parameter name>``, so the owning module is the key with
     its last component removed. Keys without a dot are top-level tensors with no module and are
     skipped.
     """
-    keys = getattr(model, "_modelopt_carried_over_names", None)
-    if keys is None:
-        # Export has not recorded yet (or this model never went through it). The recorded unplaced
-        # list is the best available answer; it is wider than what gets written, so it can name a
-        # module the export did not emit. That way round is harmless -- a deployment framework
-        # ignores an exclusion it finds no weight for, but fails loading one it was never told
-        # about.
-        keys = getattr(model, "_modelopt_unplaced_source_keys", None) or []
-    return sorted({key.rsplit(".", 1)[0] for key in keys if "." in key})
+    return sorted({key.rsplit(".", 1)[0] for key in carried_over_names if "." in key})
+
+
+def _unplaced_source_keys(model: nn.Module) -> list[str]:
+    """The checkpoint tensors the load could not place, which it records on the model.
+
+    The carried-over names for a caller that does not know what an export writes. The list is
+    wider than what gets written, so it can name a module the export did not emit. That way round
+    is harmless -- a deployment framework ignores an exclusion it finds no weight for, but fails
+    loading one it was never told about.
+    """
+    return getattr(model, "_modelopt_unplaced_source_keys", None) or []
 
 
 def _get_unquantized_moe_router_names(model: nn.Module) -> list[str]:
@@ -2034,6 +2039,7 @@ def get_quant_config(
     is_modelopt_qlora: bool = False,
     *,
     include_kv_cache: bool = True,
+    carried_over_names: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Generate quantization config for a model.
 
@@ -2045,10 +2051,15 @@ def get_quant_config(
         is_modelopt_qlora: Whether the model is a modelopt-trained QLoRA model.
         include_kv_cache: Infer KV-cache metadata from attention quantizers. Disable
             for diffusion models, whose attention quantizers do not represent a cache.
+        carried_over_names: The tensors an export writes straight from the source checkpoint,
+            whose modules ``exclude_modules`` names. ``None`` takes the tensors the load could
+            not place.
 
     Returns:
         Dictionary containing the quantization configuration
     """
+    if carried_over_names is None:
+        carried_over_names = _unplaced_source_keys(model)
     # Find first quantized linear layer to determine quantization format
     quantization_format = None
     block_size = None
@@ -2210,7 +2221,7 @@ def get_quant_config(
     # exporters, two different-looking quantization_config.ignore. The summarizer cannot serve both,
     # because it needs `quantized_layers` to avoid a wildcard swallowing a quantized module and
     # process_layer_quant_config pops that key before returning.
-    seed_carried_over_exclusions(model, quant_config)
+    seed_carried_over_exclusions(quant_config, carried_over_names)
 
     weight_quant_algo = quant_config["quantization"].get("quant_algo")
     needs_layerwise_kv_metadata = bool(kv_cache_quantized_layers) and (

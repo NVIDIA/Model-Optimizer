@@ -18,6 +18,7 @@
 import contextlib
 import json
 import warnings
+from collections.abc import Iterable
 from pathlib import Path
 
 import torch
@@ -43,6 +44,7 @@ from .quant_utils import (
     PRQ_EXPORT_UNSUPPORTED,
     _get_kv_cache_postprocess_config,
     _postprocess_single_tensor,
+    _unplaced_source_keys,
     get_quant_config,
     get_quantization_format,
     seed_carried_over_exclusions,
@@ -376,13 +378,18 @@ class LayerwiseExporter:
             self._ctx.model, input_to_linear, quantization_format=layer_format
         )
 
-    def finalize(self, extra_state_dict: dict[str, torch.Tensor] | None = None) -> dict:
+    def finalize(
+        self,
+        extra_state_dict: dict[str, torch.Tensor] | None = None,
+        carried_over_names: Iterable[str] | None = None,
+    ) -> dict:
         """Export the tail, write the config artifacts, and index all shards.
 
         ``extra_state_dict`` carries tensors with no slot in ``model.state_dict()`` -- MTP
         weights, whichever convention the checkpoint uses. They are already in export form,
         so only the hub-name reversal applies, and they win on a name clash exactly as they
-        do in ``export_hf_checkpoint``.
+        do in ``export_hf_checkpoint``. ``carried_over_names`` are the tensors the export writes
+        straight from the source checkpoint, or ``None`` for those the load could not place.
         """
         if not self._bound:
             raise RuntimeError(
@@ -409,9 +416,11 @@ class LayerwiseExporter:
         # After the reversal, not before: carried names are source-checkpoint names already, so
         # passing them through the mapper would rewrite names that are correct as they stand.
         # bind() snapshotted this config during calibration, so the carried set -- which
-        # export_hf_checkpoint records immediately before calling us -- is only visible now.
+        # export_hf_checkpoint works out immediately before calling us -- is only known now.
         if quant_config:
-            seeded = seed_carried_over_exclusions(model, quant_config)
+            if carried_over_names is None:
+                carried_over_names = _unplaced_source_keys(model)
+            seeded = seed_carried_over_exclusions(quant_config, carried_over_names)
             if seeded:
                 print(
                     f"Excluding {len(seeded)} carried-over module(s) from the layerwise "
