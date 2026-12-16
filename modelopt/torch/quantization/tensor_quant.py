@@ -641,6 +641,20 @@ class StaticBlockwiseFP4FakeQuantFunction(Function):
         return _fake_quant_backward_function(ctx, grad_outputs, num_args=len(ctx.needs_input_grad))
 
 
+class GroupedNVFP4FakeQuantFunction(Function):
+    """Fake-quantize separate expert weights with straight-through gradients."""
+
+    @staticmethod
+    def forward(ctx, amax, *weights):
+        """Return one quantized view per expert, skipping the stack for packed weights."""
+        return triton_kernel.fp4_fake_quant_grouped(weights, amax).unbind(0)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        """Pass each expert's gradient through without concatenating the gradients."""
+        return None, *grads
+
+
 class StackedNVFP4FakeQuantFunction(Function):
     """Dynamic NVFP4 fake quantization of stacked tensors, one global amax per slice of dim 0.
 
@@ -808,6 +822,7 @@ scaled_e4m3 = ScaledE4M3Function.apply
 dynamic_block_quant = DynamicBlockQuantizationFunction.apply
 static_blockwise_fp4_fake_quant = StaticBlockwiseFP4FakeQuantFunction.apply
 stacked_nvfp4_fake_quant = StackedNVFP4FakeQuantFunction.apply
+grouped_nvfp4_fake_quant = GroupedNVFP4FakeQuantFunction.apply
 nvfp4_fp8_upcast_fake_quant = NVFP4FP8UpcastFakeQuantFunction.apply
 fp4_cast_ste = FP4CastSTEFunction.apply
 int_cast_ste = IntCastSTEFunction.apply
