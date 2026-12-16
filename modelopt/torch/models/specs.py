@@ -306,6 +306,11 @@ class ExportSpec(SpecSection):
     pre_quant_scale fusion). A structural fallback (``zero_centered_gamma``) stays
     in the engine."""
 
+    kv_scales_on_attention: bool = False
+    """Whether export also writes K/V-cache scales under the attention (``self_attn.k_scale``),
+    beside the ``self_attn.k_proj.k_scale`` names: vLLM's MLA for this model loads only the
+    former, while SGLang (and vLLM's nested MLA layers) load only the latter."""
+
 
 @dataclass(kw_only=True)
 class PTQSpec(SpecSection):

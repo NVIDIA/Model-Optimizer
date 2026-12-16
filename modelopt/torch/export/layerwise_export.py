@@ -42,7 +42,9 @@ from .quant_format import FUSION_FREE_FORMATS, QUANTIZATION_NVFP4
 from .quant_utils import (
     PRQ_EXPORT_UNSUPPORTED,
     _get_kv_cache_postprocess_config,
+    _kv_scales_on_attention,
     _postprocess_single_tensor,
+    _with_attention_kv_scale,
     get_quant_config,
     get_quantization_format,
     seed_carried_over_exclusions,
@@ -274,6 +276,7 @@ class LayerwiseExporter:
         self._quant_config = get_quant_config(model, is_modelopt_qlora=self._ctx.is_modelopt_qlora)
         # Not get_kv_cache_dtype: it does not recurse, so on the root it answers None.
         self._kv_cache_format = _get_kv_cache_postprocess_config(self._quant_config["quantization"])
+        self._kv_scales_on_attention = _kv_scales_on_attention(model)
 
         self._name_mapper = None
         self._tensor_name_mapper = None
@@ -524,9 +527,12 @@ class LayerwiseExporter:
         )
         if new_key is None or new_value is None:
             return
-        if self._tensor_name_mapper is not None:
-            new_key = self._tensor_name_mapper(new_key)
-        out[new_key] = new_value.detach().contiguous().cpu()
+        for out_key, out_value in _with_attention_kv_scale(
+            new_key, new_value, self._kv_scales_on_attention
+        ):
+            if self._tensor_name_mapper is not None:
+                out_key = self._tensor_name_mapper(out_key)
+            out[out_key] = out_value.detach().contiguous().cpu()
 
     def _write_index(self) -> None:
         """Build ``model.safetensors.index.json`` from the shards on disk.

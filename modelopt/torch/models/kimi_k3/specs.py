@@ -15,7 +15,7 @@
 
 """Kimi-K3's spec: a remote-code VLM on kimi_linear, whose packed MXFP4 experts decompress as they load."""
 
-from ..specs import EPSpec, ModelSpec, register
+from ..specs import EPSpec, ExportSpec, ModelSpec, register
 from .ep import BASE_MODEL_EP_PLAN, MODEL_TYPE, make_buildable, prepare, prepare_refusal
 
 __all__: list[str] = []
@@ -24,6 +24,8 @@ register(
     ModelSpec(
         model_type=MODEL_TYPE,
         modeling_source="remote_code",
+        # vLLM's dense Kimi-K3 MLA is the attention layer itself; K3.1's DSA layers nest it.
+        export_spec=ExportSpec(kv_scales_on_attention=True),
         ep_spec=EPSpec(
             prepare=prepare,
             prepare_refusal=prepare_refusal,

@@ -28,7 +28,7 @@ import torch
 import torch.nn as nn
 
 from modelopt import __version__
-from modelopt.torch.models import get_spec, list_all_possible
+from modelopt.torch.models import get_spec, hf_model_type, list_all_possible
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.model_calib import (
     enable_stats_collection,
@@ -1246,6 +1246,23 @@ def _maybe_squeeze_scale(key: str, value: Any) -> Any:
     return value
 
 
+def _kv_scales_on_attention(model: nn.Module) -> bool:
+    """Whether ``model``'s export spec asks for attention-level K/V-cache scales too."""
+    spec = get_spec(hf_model_type(model) or "")
+    return bool(spec and spec.export_spec and spec.export_spec.kv_scales_on_attention)
+
+
+def _with_attention_kv_scale(key: str, value: Any, on_attention: bool) -> list[tuple[str, Any]]:
+    """``[(key, value)]``, plus a ``<attn>.k_scale`` copy of a ``<attn>.k_proj.k_scale`` (likewise v)."""
+    pairs = [(key, value)]
+    if on_attention:
+        for proj, scale in ((".k_proj.", "k_scale"), (".v_proj.", "v_scale")):
+            if key.endswith(proj + scale):
+                # A copy: safetensors refuses tensors that share storage.
+                pairs.append((key[: -len(proj + scale)] + "." + scale, value.clone()))
+    return pairs
+
+
 def _postprocess_single_tensor(
     key: str,
     value: torch.Tensor,
@@ -1339,6 +1356,7 @@ def postprocess_state_dict(
     quantization: str | dict[str, dict[str, str]] | None,
     is_modelopt_qlora: bool = False,
     tied_map: "TiedWeightMap | None" = None,
+    kv_scales_on_attention: bool = False,
 ) -> dict:
     """Filters out keys related to weight quantizers and updates KV cache related keys.
 
@@ -1355,6 +1373,8 @@ def postprocess_state_dict(
             where tied tensors are materialized at distinct addresses and the address
             pass below cannot see the tie. The address pass is retained as a backstop for
             undeclared genuine shares and coincidental collisions.
+        kv_scales_on_attention: Also write each K/V-cache scale under its attention
+            (see :func:`_kv_scales_on_attention`).
 
     Returns:
         The filtered state_dict without unnecessary keys like '_amax' and non KV cache output quantizers.
@@ -1399,7 +1419,11 @@ def postprocess_state_dict(
                         logger.warning(
                             "Large KV activations detected. Quantized KV cache may lead to higher accuracy drop."
                         )
-                post_state_dict[_export_key(prefix + new_suffix)] = value
+                post_state_dict.update(
+                    _with_attention_kv_scale(
+                        _export_key(prefix + new_suffix), value, kv_scales_on_attention
+                    )
+                )
                 break
 
     post_state_dict = {k: _maybe_squeeze_scale(k, v) for k, v in post_state_dict.items()}

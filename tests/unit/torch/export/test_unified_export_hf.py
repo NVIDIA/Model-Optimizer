@@ -570,6 +570,53 @@ def test_postprocess_state_dict_preserves_zero_pointer_tensors():
     assert set(processed) == set(state_dict)
 
 
+_FP8_KV_ONLY_CFG = {
+    "quant_cfg": [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "*[kv]_bmm_quantizer", "cfg": {"num_bits": (4, 3), "axis": None}},
+    ],
+    "algorithm": "max",
+}
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["resident", "streaming"])
+@pytest.mark.parametrize(
+    ("model_factory", "on_attention"),
+    [("get_tiny_glm_moe_dsa", True), ("get_tiny_deepseek_v3", False)],
+)
+def test_mla_kv_scales_also_written_under_attention(
+    tmp_path, model_factory, on_attention, streaming
+):
+    """vLLM loads GLM-5's MLA KV scales from ``self_attn.k_scale``; SGLang from ``k_proj.k_scale``."""
+    from _test_utils.torch import transformers_models
+    from safetensors.torch import load_file
+
+    from modelopt.torch.export.unified_export_hf_streaming import (
+        _export_transformers_checkpoint_streaming,
+    )
+
+    kwargs = {} if on_attention else {"n_group": 1, "topk_group": 1}
+    model = getattr(transformers_models, model_factory)(**kwargs)
+    mtq.quantize(model, _FP8_KV_ONLY_CFG, lambda m: m(torch.randint(0, 128, (1, 8))))
+    if streaming:
+        _export_transformers_checkpoint_streaming(model, export_dir=tmp_path)
+        state_dict = load_file(tmp_path / "model.safetensors")
+    else:
+        state_dict, _ = unified_export_hf._export_transformers_checkpoint(model)
+
+    # {k_proj / v_proj name: attention-level name}
+    names = {
+        f"model.layers.{i}.self_attn.{x}_proj.{x}_scale": f"model.layers.{i}.self_attn.{x}_scale"
+        for i in range(2)
+        for x in "kv"
+    }
+    expected = set(names) | set(names.values()) if on_attention else set(names)
+    assert {k for k in state_dict if k.endswith(("k_scale", "v_scale"))} == expected
+    if on_attention:
+        for proj_key, attn_key in names.items():
+            assert torch.equal(state_dict[attn_key], state_dict[proj_key])
+
+
 def _linear_with_input_quantizer():
     linear = torch.nn.Linear(4, 4, bias=False)
     linear.input_quantizer = TensorQuantizer()

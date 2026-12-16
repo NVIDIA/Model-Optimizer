@@ -639,6 +639,16 @@ def test_grouped_expert_export_is_exhaustive():
     }
 
 
+def test_kv_scales_on_attention_is_exhaustive():
+    """Pins the models whose vLLM MLA loads K/V-cache scales only from ``self_attn.{k,v}_scale``."""
+    on_attention = {
+        spec.model_type
+        for spec in get_specs()
+        if spec.export_spec is not None and spec.export_spec.kv_scales_on_attention
+    }
+    assert on_attention == {"deepseek_v32", "glm_moe_dsa", "kimi_k3"}
+
+
 def test_moe_layout_carries_no_export_policy():
     """``MoESpec`` holds architecture only; grouped-export policy is not its business."""
     assert not hasattr(MoESpec(), "has_iterable_experts")

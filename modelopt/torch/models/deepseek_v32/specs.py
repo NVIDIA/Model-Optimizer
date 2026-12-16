@@ -16,16 +16,17 @@
 """DeepSeek-V3.2 specs (HF model type ``deepseek_v32``)."""
 
 from ..deepseek.specs import GENERATION_UNSUPPORTED
-from ..specs import ModelSpec, PTQSpec, register
+from ..specs import ExportSpec, ModelSpec, PTQSpec, register
 
 __all__: list[str] = []
 
-# Only what the PTQ flow needs is recorded: no MoE or export section, so those lookups find none,
-# as they did before this type had a spec.
+# No MoE section, so those lookups find none, as they did before this type had a spec.
 register(
     ModelSpec(
         model_type="deepseek_v32",
         min_transformers_version="5.11",
         ptq_spec=PTQSpec(generation_unsupported=GENERATION_UNSUPPORTED),
+        # vLLM's DeepSeek-V3.2 attention (shared with GLM-5) is the MLA layer itself.
+        export_spec=ExportSpec(kv_scales_on_attention=True),
     )
 )

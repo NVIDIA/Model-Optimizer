@@ -49,7 +49,7 @@ from .quant_aware_conversion import (
     _build_reverse_rules,
     revert_weight_conversion_quant_aware,
 )
-from .quant_utils import postprocess_state_dict
+from .quant_utils import _kv_scales_on_attention, postprocess_state_dict
 from .unified_export_hf_streaming import _parse_shard_size
 
 # A checkpoint's files: its weights, sharded as save_pretrained names them or in one file, and index.
@@ -798,6 +798,7 @@ def _distributed_save_hf_checkpoint_impl(
     # identical on every rank, so the alias is dropped consistently; postprocess_state_dict skips a
     # group whose canonical is missing from this rank's slice rather than orphaning the alias.
     tied_map = TiedWeightMap(model)
+    kv_scales_on_attention = _kv_scales_on_attention(model)
 
     export_dir = Path(export_dir)
     rank, world = dist.get_rank(), dist.get_world_size()
@@ -986,7 +987,12 @@ def _distributed_save_hf_checkpoint_impl(
     )
     if write_experts:
         local_sd = postprocess_state_dict(
-            local_sd, maxbound, kv_cache_format, is_modelopt_qlora, tied_map=tied_map
+            local_sd,
+            maxbound,
+            kv_cache_format,
+            is_modelopt_qlora,
+            tied_map=tied_map,
+            kv_scales_on_attention=kv_scales_on_attention,
         )
         # In place: the split's tensors are its own copies, so one made contiguous replaces the old.
         for _k in list(local_sd.keys()):
@@ -1003,7 +1009,12 @@ def _distributed_save_hf_checkpoint_impl(
     nonexpert_keys = [k for k in sharded_sd if not _is_expert_key(k)]
     dense_sd = {k: sharded_sd[k] for k in nonexpert_keys}
     dense_sd = postprocess_state_dict(
-        dense_sd, maxbound, kv_cache_format, is_modelopt_qlora, tied_map=tied_map
+        dense_sd,
+        maxbound,
+        kv_cache_format,
+        is_modelopt_qlora,
+        tied_map=tied_map,
+        kv_scales_on_attention=kv_scales_on_attention,
     )
     local_sd.update(dense_sd)
     # No explicit gc.collect() here: the del drops the last references and CPython frees acyclic

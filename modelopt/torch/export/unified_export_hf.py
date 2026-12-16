@@ -163,6 +163,7 @@ from .quant_utils import (
     _fused_experts_formats,
     _get_kv_cache_postprocess_config,
     _get_uncalibrated_static_input_module_names,
+    _kv_scales_on_attention,
     assert_prq_exportable,
     fuse_prequant_layernorm,
     fuse_prequant_to_linear,
@@ -1444,6 +1445,7 @@ def _export_transformers_checkpoint(
         kv_cache_postprocess_config,
         is_modelopt_qlora,
         tied_map=tied_map,
+        kv_scales_on_attention=_kv_scales_on_attention(model),
     )
 
     return quantized_state_dict, quant_config

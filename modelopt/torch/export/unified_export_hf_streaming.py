@@ -48,7 +48,9 @@ from .quant_aware_conversion import _build_reverse_rules, build_reverse_name_map
 from .quant_utils import (
     PRQ_EXPORT_UNSUPPORTED,
     _get_kv_cache_postprocess_config,
+    _kv_scales_on_attention,
     _postprocess_single_tensor,
+    _with_attention_kv_scale,
     get_quant_config,
     uses_prq_quantization,
 )
@@ -283,6 +285,7 @@ def _make_tensor_sink(
     kv_cache_max_bound: float,
     kv_cache_format: str | dict[str, dict[str, str]] | None,
     is_modelopt_qlora: bool,
+    kv_scales_on_attention: bool,
 ):
     """Build the per-tensor step both streaming exporters use.
 
@@ -295,11 +298,14 @@ def _make_tensor_sink(
         )
         if new_key is None or new_value is None:
             return
-        if name_mapper is not None:
-            new_key = name_mapper(new_key)
-        if new_key in tied_alias_keys:
-            return
-        writer.add(new_key, new_value.detach().contiguous().cpu())
+        for out_key, out_value in _with_attention_kv_scale(
+            new_key, new_value, kv_scales_on_attention
+        ):
+            if name_mapper is not None:
+                out_key = name_mapper(out_key)
+            if out_key in tied_alias_keys:
+                continue
+            writer.add(out_key, out_value.detach().contiguous().cpu())
 
     return sink
 
@@ -450,6 +456,7 @@ def _export_transformers_checkpoint_streaming(
         kv_cache_max_bound,
         kv_cache_format,
         is_modelopt_qlora,
+        _kv_scales_on_attention(model),
     )
 
     # Decoder layers: materialize one at a time
@@ -669,6 +676,7 @@ def _export_fsdp2_checkpoint_streaming(
         kv_cache_max_bound,
         kv_cache_format,
         is_modelopt_qlora,
+        _kv_scales_on_attention(model),
     )
 
     # Every gather is done before this returns, so no rank waits on any other below: all ranks

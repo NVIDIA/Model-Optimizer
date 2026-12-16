@@ -101,6 +101,7 @@ from . import (  # isort: skip
     gemma3,
     gemma4,
     gemma4_text,
+    glm_moe_dsa,
     gpt_oss,
     kimi_k2,
     llama,

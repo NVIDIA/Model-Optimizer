@@ -36,6 +36,7 @@ from transformers import (
     BertConfig,
     DeepseekV3Config,
     Gemma3Config,
+    GlmMoeDsaConfig,
     GptOssConfig,
     LlamaConfig,
     LlamaForSequenceClassification,
@@ -657,6 +658,35 @@ def create_tiny_deepseek_v3_dir(
         with_tokenizer=with_tokenizer,
         **config_kwargs,
     )
+
+
+##### GLM-5 #####
+def get_tiny_glm_moe_dsa(**config_kwargs) -> PreTrainedModel:
+    """A tiny GLM-5: DeepSeek-V3-style MLA with a DSA indexer."""
+    set_seed(SEED)
+    kwargs = {
+        "vocab_size": 128,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "moe_intermediate_size": 32,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "n_routed_experts": 4,
+        "num_experts_per_tok": 2,
+        "first_k_dense_replace": 1,
+        "kv_lora_rank": 16,
+        "q_lora_rank": 32,
+        "qk_rope_head_dim": 8,
+        "qk_nope_head_dim": 8,
+        "v_head_dim": 16,
+        "index_topk": 8,
+        "index_head_dim": 16,
+        "index_n_heads": 2,
+        "max_position_embeddings": 64,
+    }
+    kwargs.update(config_kwargs)
+    return AutoModelForCausalLM.from_config(GlmMoeDsaConfig(**kwargs))
 
 
 ##### GLM-5.3-FLASH #####
