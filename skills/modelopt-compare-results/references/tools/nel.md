@@ -1,5 +1,6 @@
 # Comparing NEL runs
 
+- **Evaluation skills:** `modelopt-evaluation` and `modelopt-launching-evals` create, run and verify a missing run.
 - **Fetching runs from MLflow:** the `modelopt-accessing-mlflow` skill (NEL conventions) fetches configs and
   artifacts for NEL runs.
 - **Run validity:** also apply evaluation Step 9, "Verify completed evaluation run", and the NEL policy in
