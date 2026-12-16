@@ -17,7 +17,7 @@
 
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from modelopt.torch.opt.config import ModeloptBaseConfig, ModeloptField
 
@@ -28,7 +28,10 @@ class LinearAttentionConfig(ModeloptBaseConfig):
     """One execution policy shared by the chunked prefix and recurrent suffix.
 
     ``serving`` uses native forward arithmetic with a differentiable adjoint;
-    ``fla`` is the disabled/default path. ``vllm`` targets vLLM 0.30.0's
+    ``fla`` is the disabled/default path. ``gdn_prefill`` is an experimental,
+    GDN-only Torch implementation that exposes the eight real GEMM operand
+    boundaries for QAT. It does not model KDA's pairwise gated interactions.
+    ``vllm`` targets vLLM 0.30.0's
     Triton prefill and single-token, non-speculative decode with BF16 operands and
     FP32 recurrent storage. Deployment must explicitly select Triton prefill
     (``gdn_prefill_backend="triton"``) and enable packed recurrent decode
@@ -44,14 +47,22 @@ class LinearAttentionConfig(ModeloptBaseConfig):
     the supported gate is unbounded softplus.
     Fresh prefill has no internal state QDQ; incoming continuation state and
     the handoff to a nonempty suffix use the selected checkpoint encoding.
-
     TensorQuantizer independently enables QDQ and owns its format and grouping.
     ``state_block_v`` controls grouping only for legacy per-tile quantizers.
     """
 
-    backend: Literal["fla", "serving"] = ModeloptField(default="fla")
-    precision: Literal["vllm", "vllm_kimi_k3"] = ModeloptField(default="vllm")
+    backend: Literal["fla", "serving", "gdn_prefill"] = ModeloptField(default="fla")
+    precision: Literal["vllm", "vllm_kimi_k3", "gdn_prefill"] = ModeloptField(default="vllm")
     state_block_v: Literal[16, 32, 64, 128] = ModeloptField(default=64)
+
+    @model_validator(mode="after")
+    def _validate_profile(self):
+        if self.backend == "gdn_prefill" or self.precision == "gdn_prefill":
+            if self.backend != "gdn_prefill" or self.precision != "gdn_prefill":
+                raise ValueError(
+                    "The experimental GDN operand-QDQ path requires backend=precision='gdn_prefill'"
+                )
+        return self
 
 
 class LinearAttentionPolicyEntry(ModeloptBaseConfig):

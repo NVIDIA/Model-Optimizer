@@ -35,6 +35,8 @@ recipes (under `general/` or `models/`) or presets (under `presets/`).
 | `mixer_mlp_nvfp4.yaml` | NVFP4 W4A4 on dense `*.mixer.{up,down}_proj` weight/input quantizers |
 | `attention_qkv_fp8.yaml` | FP8 E4M3 on attention q/k/v bmm and softmax quantizers |
 | `gdn_state_fp8_dynamic.yaml` | FP8 E4M3 dynamic fake quantization of the GatedDeltaNet recurrent state (per sequence, head and 64-column tile) at serving cache boundaries; requires an explicit serving execution policy |
+| `gdn_prefill_fp8_dynamic.yaml` | Dynamic per-row FP8 operands at the eight real GDN prefill GEMMs; experimental training emulation |
+| `gdn_prefill_nvfp4_dynamic.yaml` | Dynamic NVFP4 operands at the eight real GDN prefill GEMMs, isolated per chunk/head; experimental training emulation |
 | `linear_attention_state_nvfp4_dynamic.yaml` | Dynamic NVFP4 GDN/KDA state QDQ with request- and head-local global scales and block16 E4M3 block scales; the [complete training recipe](../../../general/ptq/linear_attention_state_nvfp4_dynamic.yaml) uses working-state readout |
 | `indexer_k_nvfp4.yaml` | NVFP4 fake quantization of the sparse-attention indexer key cache (`*indexer_k_quantizer`), global scale fixed to 1; Blackwell+ GPUs |
 | `indexer_q_nvfp4.yaml` | NVFP4 fake quantization of the sparse-attention indexer query (`*indexer_q_quantizer`), global scale fixed to 1; Blackwell+ GPUs |

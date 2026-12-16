@@ -45,6 +45,7 @@ from transformers import AutoModelForCausalLM, Qwen3_5ForCausalLM, Qwen3_5TextCo
 import modelopt.torch.opt as mto
 from modelopt.recipe import load_recipe
 from modelopt.torch.quantization.linear_attention import linear_attention_training_phase
+from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.quantization.utils import is_quantized
 from modelopt.torch.utils import distributed as dist
 from modelopt.torch.utils.plugins.mbridge import (
@@ -233,6 +234,25 @@ def compiled_state_training(linear_attention_hf_model):
     finally:
         reset_megatron_global_state()
     return recipe, hf_model
+
+
+def test_operand_qad_teacher_uses_full_prefill(linear_attention_hf_model):
+    recipe = load_recipe("general/ptq/gdn_prefill_fp8_dynamic").quantize
+    try:
+        captured = _train(True, recipe, linear_attention_hf_model, teacher_serving_arithmetic=True)
+        assert captured["phase"] == captured["teacher_phase"] == ((16,), None)
+        teacher = captured["teacher"]
+        assert not any(parameter.requires_grad for parameter in teacher.parameters())
+        assert not any(
+            quantizer.is_enabled
+            for quantizer in teacher.modules()
+            if isinstance(quantizer, TensorQuantizer)
+        )
+        weight = captured["student"].decoder.layers[0].self_attention.out_proj.weight
+        assert torch.isfinite(weight).all()
+        assert not torch.equal(weight, captured["before"])
+    finally:
+        reset_megatron_global_state()
 
 
 @pytest.mark.parametrize("qad", [False, True], ids=["qat", "qad"])

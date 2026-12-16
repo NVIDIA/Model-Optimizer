@@ -19,7 +19,21 @@ from itertools import pairwise
 
 import torch
 
-__all__ = ["mask_prefix_labels", "phase_lengths"]
+__all__ = ["mask_prefix_labels", "phase_lengths", "use_operand_phase"]
+
+
+def use_operand_phase(backends, *, expected=None):
+    """Require a single phase schedule across all selected layers and the restored checkpoint."""
+    modes = {backend == "gdn_prefill" for backend in backends if backend != "fla"}
+    if len(modes) != 1:
+        raise ValueError("Select one linear-attention schedule for all active layers")
+    operand = modes.pop()
+    if expected is not None and operand != expected:
+        raise ValueError(
+            "The restored linear-attention schedule disagrees with the requested recipe. "
+            "Use the checkpoint's state or operand recipe when resuming."
+        )
+    return operand
 
 
 def mask_prefix_labels(batch, prefix, boundaries=None):

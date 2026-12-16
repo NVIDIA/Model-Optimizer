@@ -634,6 +634,46 @@ def _targets_linear_attention_quantizer(name: str, config: QuantizeConfig) -> bo
     return False
 
 
+def _check_gdn_operand_quantizers(model: nn.Module, config: QuantizeConfig) -> None:
+    """Check requested operands on every targeted GDN, including unsupported siblings."""
+    if not any(
+        entry.enable and "gdn_matmul_sites." in entry.quantizer_name for entry in config.quant_cfg
+    ):
+        return
+
+    from .linear_attention.matmul import _GDN_MATMUL_SITES
+
+    missing = set()
+    for path, layer in model.named_modules():
+        classes = type(layer).__mro__
+        if not any(
+            fnmatch.fnmatchcase(cls.__name__, pattern) for cls in classes for pattern in _GDN_OWNERS
+        ):
+            continue
+        if any("Kimi" in cls.__name__ for cls in classes):
+            continue
+        for site in _GDN_MATMUL_SITES:
+            for side in ("lhs", "rhs"):
+                target = f"gdn_matmul_sites.{site}.{side}_quantizer"
+                name = f"{path}.{target}" if path else target
+                if not _targets_linear_attention_quantizer(name, config):
+                    continue
+                sites = getattr(layer, "gdn_matmul_sites", {})
+                quantizer = (
+                    getattr(sites[site], f"{side}_quantizer", None) if site in sites else None
+                )
+                if quantizer is None or not quantizer.is_enabled:
+                    missing.add(f"{type(layer).__name__}.{name}")
+    # All pipeline stages participate, including those with no local GDN layers.
+    failures: list[Any] = [sorted(missing)]
+    if dist.size() > 1:
+        failures = [None] * dist.size()
+        torch.distributed.all_gather_object(failures, sorted(missing))
+    if any(failures):
+        targets = sorted({item for stage in failures for item in stage})
+        raise RuntimeError(f"Missing or disabled GDN operand quantizer: {targets[0]}")
+
+
 def _check_plugin_quantization_took_effect(model: nn.Module, config: QuantizeConfig) -> None:
     """Raise when a config enables a plugin-only quantizer that quantizes nothing.
 
@@ -648,6 +688,7 @@ def _check_plugin_quantization_took_effect(model: nn.Module, config: QuantizeCon
     some waiting in calibration for the others.
     """
     last_entry_per_pattern = {entry.quantizer_name: entry for entry in config.quant_cfg}
+    _check_gdn_operand_quantizers(model, config)
     for quantizer_name, (owner_patterns, owner_kind, supported) in _PLUGIN_QUANTIZERS.items():
         if not any(
             entry.enable

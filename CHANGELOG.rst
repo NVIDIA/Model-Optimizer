@@ -27,6 +27,7 @@ Changelog
 
 *Quantization - QAT / QAD*
 
+- Add experimental GDN prefill operand QAT with per-layer coverage checks and resume validation.
 - Train NVFP4 recurrent state with Megatron Bridge QAT or the standard
   ``distill.py`` QAD entry point. Both use the same prompt boundaries.
 - Add vLLM 0.30 state fake quantization for GDN and KDA checkpoints.

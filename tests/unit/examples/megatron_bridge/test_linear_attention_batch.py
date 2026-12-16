@@ -72,3 +72,15 @@ def test_prefix_loss_mask_retains_first_shifted_suffix_label():
         packed["loss_mask"],
         torch.tensor([[0, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1]], dtype=torch.float32),
     )
+
+
+@pytest.mark.parametrize("backend", ["serving", "gdn_prefill"])
+def test_restored_phase_must_match_recipe(backend):
+    phase = batch_helpers["use_operand_phase"]
+    operand = phase([backend, "fla"])
+    assert operand == (backend == "gdn_prefill")
+    assert phase([backend], expected=operand) == operand
+    with pytest.raises(ValueError, match="restored linear-attention schedule"):
+        phase([backend], expected=not operand)
+    with pytest.raises(ValueError, match="one linear-attention schedule"):
+        phase(["gdn_prefill", "serving"])

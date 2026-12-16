@@ -17,7 +17,7 @@
 
 from contextlib import ExitStack, contextmanager
 
-from linear_attention_batch import mask_prefix_labels, phase_lengths
+from linear_attention_batch import mask_prefix_labels, phase_lengths, use_operand_phase
 from megatron.bridge.training.config import FinetuningDatasetConfig
 from megatron.bridge.training.gpt_step import forward_step_modelopt
 from megatron.bridge.training.post_training.checkpointing import (
@@ -54,6 +54,7 @@ def linear_attention_training(
         raise ValueError("Linear-attention QAT/QAD currently requires CP=1")
     if not quant_config.linear_attention:
         raise ValueError("A linear-attention quantization policy is required")
+    operand_qat = use_operand_phase(entry.cfg.backend for entry in quant_config.linear_attention)
     data_lengths = prefill_tokens is None or isinstance(config.dataset, FinetuningDatasetConfig)
     if data_lengths and config.model.pipeline_model_parallel_size > 1:
         raise ValueError(
@@ -61,6 +62,7 @@ def linear_attention_training(
         )
     if prefill_tokens is not None and not 0 <= prefill_tokens < config.dataset.seq_length:
         raise ValueError("prefill-tokens must leave at least one suffix label")
+    fixed_phase = config.dataset.seq_length if operand_qat else prefill_tokens
     resume = config.checkpoint.load and has_modelopt_state(config.checkpoint.load)
     with ExitStack() as phases:
 
@@ -84,18 +86,25 @@ def linear_attention_training(
                         layer.requires_grad_(True)
                 if not is_quantized(student):
                     mtq.quantize(student, quant_config)
-                if not get_linear_attention_layers(student):
+                active = get_linear_attention_layers(student)
+                if not active:
                     raise ValueError(
                         "The student checkpoint has no linear-attention training policy; "
-                        "initialize state quantization before resuming QAD"
+                        "initialize state/operand quantization before resuming QAD"
                     )
+                # Loading a checkpoint can replace the CLI recipe. Never run a
+                # state suffix as full prefill, or an operand trace as decode.
+                use_operand_phase(
+                    (layer.linear_attention_config.backend for layer in active),
+                    expected=operand_qat,
+                )
                 if recompute_gdn:
                     for layer in layers:
                         layer.recompute_gdn = True
                 if not data_lengths:
                     phases.enter_context(
                         linear_attention_training_phase(
-                            student, [prefill_tokens] * config.train.micro_batch_size
+                            student, [fixed_phase] * config.train.micro_batch_size
                         )
                     )
             return models
@@ -115,7 +124,7 @@ def linear_attention_training(
                     mask_prefix_labels(batch, prefix, boundaries)
                 with linear_attention_training_phase(
                     unwrap_model(model),
-                    prefix,
+                    valid if operand_qat else prefix,
                     sequence_lengths=valid,
                     cu_seqlens=boundaries,
                 ):
@@ -137,7 +146,7 @@ def linear_attention_training(
                     if not data_lengths:
                         phases.enter_context(
                             linear_attention_training_phase(
-                                teacher, [prefill_tokens] * config.train.micro_batch_size
+                                teacher, [fixed_phase] * config.train.micro_batch_size
                             )
                         )
                 return models

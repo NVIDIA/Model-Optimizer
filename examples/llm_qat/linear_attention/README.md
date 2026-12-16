@@ -9,7 +9,11 @@ Training combines native chunked prefill with a recurrent suffix that follows
 the selected serving arithmetic and state quantization schedule. Loss follows the
 dataset's response mask, with gradients flowing through the state handoff into the prefix.
 See [State quantization alignment](STATE_QUANTIZATION.md) for the mismatch,
-solution, and numerical validation. The example quantizes recurrent state only.
+solution, and numerical validation. The default recipe quantizes recurrent state only.
+
+The optional [GDN operand QAT experiment](PREFILL_OPERAND_QAT.md) runs full
+prefill. Resume with the same kind of recipe as the checkpoint. The example
+rejects mixed state and operand schedules before the first training step.
 
 ## Requirements
 

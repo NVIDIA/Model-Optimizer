@@ -359,3 +359,55 @@ def test_nvfp4_state_recipe_restore():
         "type": "dynamic",
         "scale_bits": (4, 3),
     }
+
+
+@pytest.mark.parametrize(
+    ("recipe", "num_bits"),
+    [
+        ("gdn_prefill_fp8_dynamic", (4, 3)),
+        ("gdn_prefill_nvfp4_dynamic", (2, 1)),
+    ],
+)
+def test_gdn_prefill_recipe_and_checkpoint(recipe, num_bits):
+    config = load_recipe(f"general/ptq/{recipe}").quantize
+    model = mtq.quantize(TinyGatedDeltaNet(), config)
+    assert model.linear_attention_config == LinearAttentionConfig(
+        backend="gdn_prefill", precision="gdn_prefill"
+    )
+    assert not model.gdn_state_quantizer.is_enabled
+    quantizers = [
+        quantizer for site in model.gdn_matmul_sites.values() for quantizer in site.children()
+    ]
+    assert len(quantizers) == 16
+    assert all(quantizer.is_enabled and quantizer.num_bits == num_bits for quantizer in quantizers)
+    assert get_linear_attention_layers(model, enabled_only=True) == (model,)
+
+    restored = mto.restore_from_modelopt_state(TinyGatedDeltaNet(), mto.modelopt_state(model))
+    assert restored.linear_attention_config == model.linear_attention_config
+    assert [
+        quantizer.get_modelopt_state()
+        for site in restored.gdn_matmul_sites.values()
+        for quantizer in site.children()
+    ] == [quantizer.get_modelopt_state() for quantizer in quantizers]
+
+
+def test_kda_rejects_gdn_prefill_policy():
+    model = KimiDeltaAttentionStateQuantMixin.convert(TinyGatedDeltaNet())
+    model.linear_attention_config = LinearAttentionConfig(
+        backend="gdn_prefill", precision="gdn_prefill"
+    )
+    with pytest.raises(ValueError, match="not GEMM operands"):
+        model.validate_linear_attention()
+
+
+@pytest.mark.parametrize("fmt", ["nvfp4", "fp8"])
+def test_operand_recipe_rejects_unsupported_targets(fmt):
+    unsupported = type("Qwen3NextGatedDeltaNet", (nn.Module,), {})
+    cfg = load_recipe(f"general/ptq/gdn_prefill_{fmt}_dynamic").quantize.model_dump()
+    with pytest.raises(RuntimeError, match=r"Qwen3NextGatedDeltaNet.*gdn_matmul_sites"):
+        mtq.quantize(unsupported(), cfg)
+    with pytest.raises(RuntimeError, match="Qwen3NextGatedDeltaNet"):
+        mtq.quantize(nn.Sequential(TinyGatedDeltaNet(), unsupported()), cfg)
+    cfg["quant_cfg"].append({"quantizer_name": "1.*", "enable": False})
+    model = mtq.quantize(nn.Sequential(TinyGatedDeltaNet(), unsupported()), cfg)
+    assert model[0].gdn_matmul_sites.is_enabled
