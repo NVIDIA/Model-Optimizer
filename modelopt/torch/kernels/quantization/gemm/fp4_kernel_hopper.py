@@ -26,7 +26,7 @@ import triton.language as tl
 from ..common.nvfp4_quant import fp8_quantize_scale, nvfp4_fp8_upcast_qdq, nvfp4_scalar_quant
 from .fp4_kernel import _torch_dtype_to_tl
 
-__all__ = ["fp4_fake_quant_block"]
+__all__ = ["fp4_fake_quant_block", "fp4_fake_quant_grouped"]
 
 
 @triton.jit
@@ -47,6 +47,7 @@ def fp4_fake_quant_kernel(
     NUM_FP4_BLOCKS: tl.constexpr,
     OUT_DTYPE: tl.constexpr,
     FP8_UPCAST: tl.constexpr,
+    expert_stride=None,
 ):
     """Applies FP4 fake quantization to one ``(TILE_M, TILE_N)`` tile.
 
@@ -55,18 +56,26 @@ def fp4_fake_quant_kernel(
     """
     pid_m = tl.program_id(axis=0)
     pid_n = tl.program_id(axis=1)
-
     offs_m = pid_m * TILE_M + tl.arange(0, TILE_M)
     offs_n = pid_n * TILE_N + tl.arange(0, TILE_N)
+
+    if expert_stride is not None:
+        # A tile stays within one expert, so every row uses the same scale.
+        expert = tl.program_id(2).to(tl.int64)
+        x_ptr += expert * expert_stride
+        y_ptr += expert * M * N
+        global_scale = tl.load(global_scale_ptr + expert).to(tl.float32)
+    else:
+        rows = tl.minimum(offs_m, M - 1)  # padding rows reuse the last one
+        global_scale = tl.load(global_scale_ptr + rows // ROWS_PER_SCALE).to(tl.float32)
+        global_scale = tl.reshape(global_scale, (TILE_M, 1, 1))
+
     # Plain masked pointers, not tl.make_block_ptr: Triton 3.9 removed block pointers.
     # int64 row offsets keep addresses valid past 2**31 elements (e.g. stacked expert weights).
     mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
     x_ptrs = x_ptr + offs_m[:, None].to(tl.int64) * stride_xm + offs_n[None, :] * stride_xn
     y_ptrs = y_ptr + offs_m[:, None].to(tl.int64) * stride_ym + offs_n[None, :] * stride_yn
 
-    rows = tl.minimum(offs_m, M - 1)  # padding rows reuse the last one
-    global_scale = tl.load(global_scale_ptr + rows // ROWS_PER_SCALE).to(tl.float32)
-    global_scale = tl.reshape(global_scale, (TILE_M, 1, 1))
     global_scale_valid = (global_scale > 0.0) & (global_scale < float("inf"))  # False for NaN
     global_scale_safe = tl.where(global_scale_valid, global_scale, 1.0)
 
@@ -86,6 +95,57 @@ def fp4_fake_quant_kernel(
     tile_quant = tl.reshape(x_quant, (TILE_M, TILE_N))
 
     tl.store(y_ptrs, tile_quant.to(OUT_DTYPE), mask=mask)
+
+
+def fp4_fake_quant_grouped(weights: tuple[torch.Tensor, ...], amax: torch.Tensor) -> torch.Tensor:
+    """Read regularly spaced expert matrices directly, stacking other layouts."""
+    if not weights or amax.numel() != len(weights) or amax.device != weights[0].device:
+        raise ValueError("Expected one local amax per expert.")
+    first = weights[0]
+    if first.ndim != 2 or not first.numel() or not 2 <= len(weights) <= 65535:
+        return fp4_fake_quant_block(torch.stack(weights), amax)
+
+    # Megatron DDP can pack experts in reverse order with padding between matrices.
+    storage = first.untyped_storage()
+    offset = first.storage_offset()
+    stride = weights[1].storage_offset() - offset
+    if not all(
+        w.untyped_storage() is storage
+        and w.storage_offset() == offset + i * stride
+        and w.shape == first.shape
+        and w.dtype == first.dtype
+        and w.is_contiguous()
+        and not w.is_neg()
+        for i, w in enumerate(weights)
+    ):
+        return fp4_fake_quant_block(torch.stack(weights), amax)
+
+    m, n = first.shape
+    output = first.new_empty((len(weights), m, n))
+    scales = (amax.float() / (6.0 * 448.0)).reshape(-1)
+    tile_m, tile_n = 16, 64
+    grid = (triton.cdiv(m, tile_m), triton.cdiv(n, tile_n), len(weights))
+    with torch.cuda.device(first.device):
+        fp4_fake_quant_kernel[grid](
+            first,
+            output,
+            m,
+            n,
+            scales,
+            m,
+            n,
+            1,
+            n,
+            1,
+            BLOCK_SIZE=16,
+            TILE_M=tile_m,
+            TILE_N=tile_n,
+            NUM_FP4_BLOCKS=tile_n // 16,
+            OUT_DTYPE=_torch_dtype_to_tl(first.dtype),
+            FP8_UPCAST=False,
+            expert_stride=stride,
+        )
+    return output
 
 
 def fp4_fake_quant_block(
