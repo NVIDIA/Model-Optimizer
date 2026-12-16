@@ -26,7 +26,8 @@ metadata:
   description: >-
     For models trained in NVFP4 with Transformer Engine's default recipe: rounds each weight to its
     16x16 training grid and exports it with static weight scales, dynamic inputs and KV quantizers
-    disabled.
+    disabled. Exact for weights with one global scale in training (see the nvfp4_training_grid
+    algorithm).
 quantize:
   algorithm:
     method: nvfp4_training_grid
