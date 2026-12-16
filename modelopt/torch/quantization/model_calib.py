@@ -1031,6 +1031,11 @@ def nvfp4_training_grid_calibrate(
     scales, and then max-calibrates the activations on the rounded weights. See :class:`NVFP4TrainingGridCalibConfig
     <modelopt.torch.quantization.config.NVFP4TrainingGridCalibConfig>`.
 
+    In a distributed run every rank of the default process group must call it, even with
+    ``distributed_sync=False``: its checks and rounding fail together across those ranks. Calling it
+    through :func:`mtq.quantize <modelopt.torch.quantization.model_quant.quantize>` or
+    :func:`mtq.calibrate <modelopt.torch.quantization.model_quant.calibrate>` already requires that.
+
     Args:
         model: Model to be calibrated.
         forward_loop: A callable which forwards calibration data through the model.
@@ -1064,7 +1069,9 @@ def nvfp4_training_grid_calibrate(
                         f"{name}: nvfp4_training_grid supports tensor-parallel size 1 only, "
                         f"got {tp_group.world_size()}."
                     )
-                if id(weight) in weights or owners[id(weight)] > 1:
+                # A fused-experts module yields views: their base is the registered Parameter.
+                base = weight if weight._base is None else weight._base
+                if id(weight) in weights or owners[id(base)] > 1:
                     raise NotImplementedError(
                         f"{name}: nvfp4_training_grid does not support tied weights."
                     )
@@ -1093,23 +1100,45 @@ def nvfp4_training_grid_calibrate(
     # The default shared global amax (q/k/v, gate/up, ...) is what the export unifies: a different
     # grouping would make the export rescale rounded weights. The weights are calibrated and rounded
     # before the activations, so the input scales see the rounded weights the model runs on.
-    max_calibrate(model, distributed_sync=distributed_sync)
+    # Weights only: an activation quantizer sees no data here, and one with a static bias refuses.
+    weight_quantizers = {
+        leaf
+        for module in model.modules()
+        if isinstance(module, QuantModule)
+        for quantizer in module.iter_weight_quantizers_for_calibration()
+        for leaf in _iter_leaf_quantizers(quantizer)
+    }
+    others = [
+        q
+        for q in model.modules()
+        if isinstance(q, TensorQuantizer) and q.is_enabled and q not in weight_quantizers
+    ]
+    for q in others:
+        q.disable()
+    try:
+        max_calibrate(model, distributed_sync=distributed_sync)
+    finally:
+        for q in others:
+            q.enable()
     _TRAINING_GRID_ROUNDED.update(modules)  # before rounding, so a failure partway marks them too
     grids = []
-    for module in modules:
-        with enable_weight_access_and_writeback(module, model, names):
-            for weight, quantizer in module.iter_weights_for_calibration():
-                q = _training_grid_quantizer("", weight, quantizer)
-                if q is None:
-                    continue
-                if q.global_amax is None:
-                    raise RuntimeError(
-                        "max calibration left a static NVFP4 weight without a global amax"
-                    )
-                global_amax = q.global_amax.clone()
-                scale = _round_to_nvfp4_16x16_grid_(weight, global_amax)
-                # One E4M3 scale per 16x16 block, kept as E4M3: 1/512 of the BF16 weight's bytes.
-                grids.append((q, global_amax, scale[::16].to(torch.float8_e4m3fn)))
+    # A rank failing here (e.g. out of memory) raises on every rank, instead of leaving the others
+    # waiting in the calibration below. Rounding starts no collective: DTensor weights are refused.
+    with fail_together("nvfp4_training_grid rounding"):
+        for module in modules:
+            with enable_weight_access_and_writeback(module, model, names):
+                for weight, quantizer in module.iter_weights_for_calibration():
+                    q = _training_grid_quantizer("", weight, quantizer)
+                    if q is None:
+                        continue
+                    if q.global_amax is None:
+                        raise RuntimeError(
+                            "max calibration left a static NVFP4 weight without a global amax"
+                        )
+                    global_amax = q.global_amax.clone()
+                    scale = _round_to_nvfp4_16x16_grid_(weight, global_amax)
+                    # One E4M3 scale per 16x16 block, kept as E4M3: 1/512 of the BF16 weight's bytes.
+                    grids.append((q, global_amax, scale[::16].to(torch.float8_e4m3fn)))
 
     # This pass also re-derives the weight scales from the rounded weights, so the training scales
     # go back after it.
