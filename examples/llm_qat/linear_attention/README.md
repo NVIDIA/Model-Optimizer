@@ -11,6 +11,21 @@ dataset's response mask, with gradients flowing through the state handoff into t
 See [State quantization alignment](STATE_QUANTIZATION.md) for the mismatch,
 solution, and numerical validation. The example quantizes recurrent state only.
 
+## Optional GDN K128 recipe
+
+The default `general/ptq/linear_attention_state_nvfp4_dynamic` applies NVFP4
+at the prefill handoff and after each decode step. The outer scale is local to
+one request and head. Each block of 16 values has an E4M3 scale.
+
+For the paper's norm-preserving experiment, select
+`general/ptq/gdn_state_e2m1_k128_rne_norm` with `--recipe` for QAT or
+`--linear_attention_recipe` in Bridge `distill.py` for QAD. Use the same
+recipe when resuming. GDN must have 128 key channels. Prefill and the first
+decode read use the FP32 state. Each decode token returns its output before
+the state is rounded to E2M1 and rescaled to restore each key row's L2 norm.
+The training cache stores simulated values in FP32. Packed pages are a separate
+implementation and require separate serving validation.
+
 ## Requirements
 
 Use the [Megatron Bridge environment](../../megatron_bridge/README.md#pre-requisites),

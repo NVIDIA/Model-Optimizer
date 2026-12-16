@@ -253,3 +253,48 @@ def test_kda_norm_cache_native_division():
         expected = original.clone()
         expected[list(slots)] = codes * (block.norm() / codes.norm()) * factors
         torch.testing.assert_close(cache, expected, atol=0, rtol=2e-6)
+
+
+def test_gdn_k128_reads_full_precision_then_quantizes_every_token():
+    from modelopt.torch.quantization.config import QuantizerAttributeConfig
+    from modelopt.torch.quantization.linear_attention.config import LinearAttentionConfig
+    from modelopt.torch.quantization.linear_attention.gdn import gdn_state_qat
+    from modelopt.torch.quantization.nn import TensorQuantizer
+
+    # A fixed zero key leaves the incoming state unchanged except for QDQ.
+    # Its first coefficient rounds to zero in a K128 row containing six.
+    base = torch.zeros(2, 3, 1, 128, dtype=torch.bfloat16, device="cuda")
+    q = base.clone()
+    q[..., 0] = 1
+    state = base.new_zeros((2, 1, 128, 128), dtype=torch.float32)
+    state[:, :, 0] = 0.125
+    state[:, :, 1] = 6
+    state.requires_grad_()
+    raw = q.new_full((2, 3, 1), -100)
+    rate = state.new_zeros(1)
+    policy = LinearAttentionConfig(
+        backend="serving", experimental_state_format="e2m1_k128_fp32_rne_norm"
+    )
+    quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(
+            num_bits=(2, 1), type="dynamic", pass_through_bwd=True, block_sizes={-1: 128}
+        )
+    ).cuda()
+    out, _ = gdn_state_qat(
+        q,
+        base,
+        base,
+        -torch.nn.functional.softplus(raw.float()),
+        raw.float().sigmoid(),
+        policy=policy,
+        state_quantizer=quantizer,
+        initial_state=state,
+        scale=1.0,
+        prefill_lengths=[0, 0],
+        sequence_lengths=[3, 2],
+        gate_inputs=(raw, raw, rate, rate),
+    )
+    assert torch.all(out[:, 0] == 0.125)
+    assert not out[:, 1:].count_nonzero()
+    (grad,) = torch.autograd.grad(out[:, 1].float().sum(), state)
+    assert torch.isfinite(grad).all() and grad.abs().sum() > 0

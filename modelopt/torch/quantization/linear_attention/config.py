@@ -17,7 +17,7 @@
 
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from modelopt.torch.opt.config import ModeloptBaseConfig, ModeloptField
 
@@ -52,6 +52,22 @@ class LinearAttentionConfig(ModeloptBaseConfig):
     backend: Literal["fla", "serving"] = ModeloptField(default="fla")
     precision: Literal["vllm", "vllm_kimi_k3"] = ModeloptField(default="vllm")
     state_block_v: Literal[16, 32, 64, 128] = ModeloptField(default=64)
+    experimental_state_format: Literal["e2m1_k128_fp32_rne_norm"] | None = ModeloptField(
+        default=None
+    )
+
+    @property
+    def state_codec(self):
+        """Only the explicit K128 policy selects norm restoration and a floating-point handoff."""
+        return self.experimental_state_format or "tile"
+
+    @model_validator(mode="after")
+    def _validate_state_format(self):
+        if self.experimental_state_format and (
+            self.backend != "serving" or self.precision != "vllm"
+        ):
+            raise ValueError("GDN K128 requires backend='serving' and precision='vllm'")
+        return self
 
 
 class LinearAttentionPolicyEntry(ModeloptBaseConfig):

@@ -359,3 +359,46 @@ def test_nvfp4_state_recipe_restore():
         "type": "dynamic",
         "scale_bits": (4, 3),
     }
+
+
+def test_k128_state_recipe_restore():
+    config = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").quantize
+    model = mtq.quantize(TinyGatedDeltaNet(), config)
+    restored = mto.restore_from_modelopt_state(TinyGatedDeltaNet(), mto.modelopt_state(model))
+    state = restored.gdn_state_quantizer
+    assert state.is_enabled and state.num_bits == (2, 1)
+    assert state.block_sizes == {-1: 128}
+    assert state.maxbound == 6.0
+    assert restored.linear_attention_config.state_codec == "e2m1_k128_fp32_rne_norm"
+
+
+def test_norm_state_requires_gdn_and_matching_quantizer():
+    config = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").quantize
+    kda = KimiDeltaAttentionStateQuantMixin.convert(TinyGatedDeltaNet())
+    kda.linear_attention_config = config.linear_attention[0].cfg
+    with pytest.raises(ValueError, match="GDN"):
+        kda.validate_linear_attention()
+    wrong = load_recipe("general/ptq/linear_attention_state_nvfp4_dynamic").quantize
+    wrong = wrong.model_dump()
+    wrong["quant_cfg"][-1]["cfg"] = GDN_STATE_FP8_DYNAMIC
+    wrong["linear_attention"] = config.model_dump()["linear_attention"]
+    with pytest.raises(ValueError, match="E2M1"):
+        mtq.quantize(TinyGatedDeltaNet(), wrong)
+
+
+@pytest.mark.parametrize("disable", ["disable", "disable_quant"])
+def test_norm_state_resume_rejects_inactive_layer(disable):
+    from modelopt.torch.quantization.plugins.linear_attention import _validate_gdn_norm_recipe
+
+    config = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").quantize
+    model = mtq.quantize(nn.Sequential(TinyGatedDeltaNet(), TinyGatedDeltaNet()), config)
+    getattr(model[1].gdn_state_quantizer, disable)()
+    restored = mto.restore_from_modelopt_state(
+        nn.Sequential(TinyGatedDeltaNet(), TinyGatedDeltaNet()), mto.modelopt_state(model)
+    )
+    # The saved layer policies alone still agree with the requested recipe.
+    assert all(
+        layer.linear_attention_config == config.linear_attention[0].cfg for layer in restored
+    )
+    with pytest.raises(ValueError, match="K128"):
+        _validate_gdn_norm_recipe(restored, config)

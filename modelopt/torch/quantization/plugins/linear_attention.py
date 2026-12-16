@@ -56,6 +56,40 @@ def _validate_linear_attention(model):
         module._validate_linear_attention_config()
 
 
+def _validate_gdn_norm_recipe(model, config):
+    """Check the uniform K128 student or runtime against the requested policy.
+
+    A checkpoint can retain the layer policy even when its quantizers have been
+    disabled. The unquantized teacher deliberately does this, so check consumers
+    of the recipe rather than imposing this on every ModelOpt conversion.
+    """
+    rules = config.linear_attention
+    if (
+        len(rules) != 1
+        or rules[0].module_name != "*"
+        or rules[0].cfg.state_codec != "e2m1_k128_fp32_rne_norm"
+    ):
+        return set()
+    layers = _linear_attention_modules(model)
+    if not layers:
+        raise ValueError("The K128 recipe requires a supported GDN layer")
+    states = set()
+    for name, layer in layers.items():
+        state = getattr(layer, "gdn_state_quantizer", None)
+        if (
+            layer.linear_attention_config != rules[0].cfg
+            or not isinstance(state, TensorQuantizer)
+            or not state.is_enabled
+            or not state._if_quant
+            or hasattr(layer, "state_clip")
+            or getattr(state, "_state_clip", None) is not None
+        ):
+            raise ValueError(f"K128 requires an active, uncapped GDN state quantizer on {name}")
+        layer.validate_linear_attention()
+        states.add(state)
+    return states
+
+
 def _linear_attention_state(model):
     return {
         name: module.linear_attention_config.model_dump()
@@ -117,6 +151,7 @@ class _LinearAttentionQuantMixin(QuantModule):
             state_quantizer_config(
                 self._linear_attn_state,
                 name=self.linear_attention_quantizer_names[0],
+                state_codec=self.linear_attention_config.state_codec,
             )
             if self.linear_attention_config.backend != "serving":
                 raise ValueError(

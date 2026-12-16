@@ -24,7 +24,7 @@ from numbers import Integral
 import torch
 from packaging.version import Version
 
-from .decode import _recurrent_decode
+from .decode import _fused_window_decode, _recurrent_decode
 from .utils import _resolve_state_quantizer, _state_qdq
 
 __all__ = ["get_linear_attention_layers", "linear_attention_training_phase"]
@@ -196,7 +196,7 @@ def _prefill_decode_forward(
         sequence_lengths: Valid token count per sequence, excluding right padding.
             Defaults to the dense row length or each packed storage segment length.
     """
-    state_quantizer = _resolve_state_quantizer(state_quantizer)
+    state_quantizer = _resolve_state_quantizer(state_quantizer, state_codec=policy.state_codec)
     if state_quantizer is not None and prefill_lengths is None:
         raise ValueError(
             "State quantization requires explicit prefill lengths through "
@@ -252,14 +252,15 @@ def _prefill_decode_forward(
         raise ValueError(
             "Serving arithmetic requires K <= 256, KDA V=K, and power-of-two K for normalization"
         )
-    # Validate the optional native backend before launching any prefix kernels.
-    from ...kernels.quantization.linear_attention.serving.forward import validate_profile
+    norm_window = policy.state_codec == "e2m1_k128_fp32_rne_norm" and state_quantizer is not None
+    if norm_window and (keys != 128 or g.ndim != 3 or gate_inputs is None or output_final_state):
+        raise ValueError(
+            "K128 training requires GDN with K=128, raw gates and no final-state export"
+        )
+    if not norm_window or any(prefixes):
+        from ...kernels.quantization.linear_attention.serving.forward import validate_profile
 
-    validate_profile(
-        gate_inputs,
-        use_qk_l2norm_in_kernel,
-        precision=policy.precision,
-    )
+        validate_profile(gate_inputs, use_qk_l2norm_in_kernel, precision=policy.precision)
     if initial_state is None:
         states = q.new_zeros(len(sequences), heads, keys, values)
     else:
@@ -268,6 +269,7 @@ def _prefill_decode_forward(
         if states.shape != (len(sequences), heads, keys, values):
             raise ValueError("Initial state shape does not match sequence/head dimensions")
     outputs, finals = [], []
+    pending, pending_states, pending_rows = [], [], []
     for n, (b, start, storage_end) in enumerate(sequences):
         end = start + valid_lengths[n]
         split = start + prefixes[n]
@@ -278,7 +280,7 @@ def _prefill_decode_forward(
 
                 # A continuation prefill consumes a stored cache just as native serving
                 # does. A fresh zero-state prefix has no incoming cache to quantize.
-                if initial_state is not None and state_quantizer is not None:
+                if initial_state is not None and state_quantizer is not None and not norm_window:
                     state = _state_qdq(state, state_quantizer, policy.state_block_v)
                 prefix, state = serving_prefix(
                     q=q[b, start:split],
@@ -302,7 +304,14 @@ def _prefill_decode_forward(
                     ),
                 )
         # Keep the prefix state attached so suffix losses backpropagate through prefill.
-        # The suffix applies configured state QDQ at the handoff and recurrent writes.
+        if norm_window:
+            # K128 starts from the full-precision prefix, then rounds each state after readout.
+            outputs.append(prefix)
+            if split < end:
+                pending.append(tuple(x[b, split:end] for x in (q, k, v, g, beta, *gate_inputs[:2])))
+                pending_states.append(state)
+                pending_rows.append(n)
+            continue
         suffix, final_state = _recurrent_decode(
             *(x[b, split:end] for x in (q, k, v, g, beta)),
             config=policy,
@@ -328,6 +337,17 @@ def _prefill_decode_forward(
         outputs.append(torch.cat(pieces))
         if output_final_state:
             finals.append(final_state)
+    if norm_window:
+        suffix_outputs = {}
+        if pending:
+            results = _fused_window_decode(
+                pending, pending_states, gate_inputs[2:], use_qk_l2norm_in_kernel, scale
+            )
+            suffix_outputs = dict(zip(pending_rows, results, strict=True))
+        for n, (_, start, storage_end) in enumerate(sequences):
+            suffix = suffix_outputs.get(n, v.new_empty(0, heads, values))
+            padding = v.new_zeros(storage_end - start - valid_lengths[n], heads, values)
+            outputs[n] = torch.cat((outputs[n], suffix, padding))
     output = torch.stack(outputs) if boundaries is None else torch.cat(outputs).unsqueeze(0)
     final = torch.stack(finals) if output_final_state else None
     if final is not None and state_v_first:

@@ -75,6 +75,7 @@ def validate_gdn_quantizer(
     *,
     name: str,
     num_bits: tuple[tuple[int, int], ...] = ((4, 3),),
+    norm_k128: bool = False,
 ) -> None:
     """Check supported formats and the custom backward's identity STE."""
     # Numerical helpers load while QuantizeConfig initializes; defer the quantizer import.
@@ -87,12 +88,18 @@ def validate_gdn_quantizer(
         and quantizer.block_sizes.get(-1) == 16
         and quantizer.block_sizes.keys() == {-1, "type", "scale_bits"}
     )
-    if quantizer.num_bits == (2, 1) and not nvfp4:
+    # Early K128 checkpoints used a dynamic NVFP4 handle as the enable switch.
+    # Only the explicit norm policy selects the K-axis kernel in either layout.
+    if norm_k128 and (
+        quantizer.num_bits != (2, 1) or (quantizer.block_sizes != {-1: 128} and not nvfp4)
+    ):
+        raise ValueError(f"{name} requires E2M1 with one FP32 scale per 128 keys")
+    if quantizer.num_bits == (2, 1) and not (nvfp4 or norm_k128):
         raise ValueError("NVFP4 state QDQ requires block16 with dynamic E4M3 block scales")
     if not (
         quantizer._dynamic
         and quantizer.num_bits in num_bits
-        and (nvfp4 or quantizer.block_sizes is None)
+        and (nvfp4 or norm_k128 or quantizer.block_sizes is None)
         and quantizer.fake_quant
         and quantizer._pass_through_bwd
         and not quantizer.rotate_is_enabled
@@ -111,13 +118,18 @@ def validate_gdn_quantizer(
 
 
 def state_quantizer_config(
-    quantizer: TensorQuantizer, *, name="state_quantizer"
+    quantizer: TensorQuantizer, *, name="state_quantizer", state_codec="tile"
 ) -> tuple[str, int]:
     """Validate the state quantizer and derive its format and last-axis group size.
 
     A zero group size retains the legacy policy's full-key state tiles.
     """
-    validate_gdn_quantizer(quantizer, name=name, num_bits=tuple(_STATE_FORMATS))
+    norm_k128 = state_codec == "e2m1_k128_fp32_rne_norm"
+    validate_gdn_quantizer(
+        quantizer, name=name, num_bits=tuple(_STATE_FORMATS), norm_k128=norm_k128
+    )
+    if norm_k128:
+        return state_codec, 128
     if quantizer.block_sizes is not None:
         return _STATE_FORMATS[quantizer.num_bits], quantizer.block_sizes[-1]
     if quantizer.axis != (0, 1):
@@ -125,10 +137,10 @@ def state_quantizer_config(
     return _STATE_FORMATS[quantizer.num_bits], 0
 
 
-def _resolve_state_quantizer(state_quantizer):
+def _resolve_state_quantizer(state_quantizer, *, state_codec="tile"):
     """Validate an enabled quantizer once; return None when state QDQ is inactive."""
     if state_quantizer is not None and state_quantizer.is_enabled:
-        state_quantizer_config(state_quantizer)
+        state_quantizer_config(state_quantizer, state_codec=state_codec)
         if state_quantizer._if_quant:
             return state_quantizer
     return None

@@ -36,7 +36,7 @@ from vllm.third_party.flash_linear_attention.ops import kda as kda_ops
 
 
 @torch.no_grad()
-def _native_forward(args, quantizer, kda, kimi_k3):
+def _native_forward(args, quantizer, kda, kimi_k3, quantize_handoff=True):
     """Run the vLLM 0.30 Triton APIs with a persistent quantized cache."""
     q, k, v, raw_g, raw_beta, rate, bias = [x.detach().clone() for x in args]
     _, shape = MambaStateShapeCalculator.gated_delta_net_state_shape(
@@ -88,11 +88,11 @@ def _native_forward(args, quantizer, kda, kimi_k3):
         )
         kwargs["use_qk_l2norm_in_kernel"] = False
         prefix, state = gdn_ops.chunk_gated_delta_rule(*[x[None] for x in prepared], **kwargs)
-    cache[1] = layout(quantizer(layout(state)[0]))
+    cache[1] = layout(quantizer(layout(state)[0])) if quantize_handoff else state[0]
     outputs = [prefix]
     indices = torch.ones(1, device=q.device, dtype=torch.int32)
     cu = torch.tensor([0, 1], device=q.device, dtype=torch.int32)
-    for token in range(65, 67):
+    for token in range(65, q.shape[1]):
         operands = [x[:, token : token + 1].contiguous() for x in (q, k, v)]
         if kimi_k3:
             output, _ = native.fused_recurrent_kda_packed_decode(
@@ -390,3 +390,47 @@ def test_padding_does_not_extend_decode(compiled_serving_case, packed):
         assert (
             not padded_prefill[0, valid:].count_nonzero() and not padded_prefill[1].count_nonzero()
         )
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("legacy_handle", [False, True])
+def test_norm_preserving_window_uses_native_prefix_and_decode(legacy_handle):
+    from modelopt.torch.kernels.quantization.linear_attention.reference_k128 import norm_k128_qdq
+
+    torch.manual_seed(17)
+    args = [torch.randn(1, 81, 1, 128, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+    args += [torch.randn(1, 81, 1, device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+    args += [torch.full((1,), -3.0, device="cuda"), torch.zeros(1, device="cuda")]
+    args = [x.requires_grad_() for x in args]
+    quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(
+            num_bits=(2, 1),
+            type="dynamic",
+            pass_through_bwd=True,
+            block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3)}
+            if legacy_handle
+            else {-1: 128},
+        )
+    ).cuda()
+    policy = LinearAttentionConfig(
+        backend="serving", experimental_state_format="e2m1_k128_fp32_rne_norm"
+    )
+    q, k, v, raw_g, raw_beta, rate, bias = args
+    gate = -rate.exp() * torch.nn.functional.softplus(raw_g.float() + bias)
+    output, _ = gdn_state_qat(
+        q,
+        k,
+        v,
+        gate,
+        raw_beta.float().sigmoid(),
+        policy=policy,
+        state_quantizer=quantizer,
+        prefill_lengths=[65],
+        use_qk_l2norm_in_kernel=True,
+        gate_inputs=(raw_g, raw_beta, rate, bias),
+    )
+    expected, _ = _native_forward(args, norm_k128_qdq, False, False, quantize_handoff=False)
+    torch.testing.assert_close(output, expected, rtol=2e-2, atol=2e-2)
+    gradients = torch.autograd.grad(output[:, 65:].float().square().sum(), args)
+    assert all(torch.isfinite(g).all() for g in gradients)
+    assert gradients[2][:, :65].abs().sum() > 0

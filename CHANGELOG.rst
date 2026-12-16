@@ -27,6 +27,8 @@ Changelog
 
 *Quantization - QAT / QAD*
 
+- Add the experimental GDN K128 training recipe for E2M1 with FP32 norm restoration.
+  TensorQuantizer reports the E2M1 maximum of 6 for FP32-scaled blocks as well as NVFP4.
 - Add a batched, differentiable K128 decode window with optional CUDA graph capture.
 - Add an experimental packed K128 page implementation for recurrent decode.
   Match prompt-tail normalization to the active page layout.

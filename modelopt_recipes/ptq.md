@@ -28,7 +28,7 @@ supported combinations.
 ### The shipped recipes
 
 <details>
-<summary>All 42 <code>general/ptq/</code> recipes (click to expand)</summary>
+<summary>All 43 <code>general/ptq/</code> recipes (click to expand)</summary>
 
 | Recipe | Model body | KV cache | Calibration |
 |--------|-----------|----------|-------------|
@@ -72,6 +72,7 @@ supported combinations.
 | `prq1_experts_only` | PRQ1 W1A16 (1.06 bpw), MoE routed experts only | none | none (no calibration) |
 | `prq2_experts_only` | PRQ2 W2A16 (2.06 bpw), MoE routed experts only | none | none (no calibration) |
 | `prq3_experts_only` | PRQ3 W3A16 (3.06 bpw), MoE routed experts only | none | none (no calibration) |
+| `gdn_state_e2m1_k128_rne_norm` | Experimental GDN state E2M1 with norm restoration and FP32 scales over 128 keys | none | none (dynamic scales) |
 | `linear_attention_state_nvfp4_dynamic` | GDN/KDA state NVFP4, request/head-local global scale and block16 E4M3 scales; weights unchanged | none | none (dynamic scales; requires vLLM and a prefix/decode phase context) |
 | `linear_attention_state_nvfp4_dynamic_kimi_k3` | Kimi-K3 and Kimi-Linear KDA state NVFP4 with the Triton Kimi profile | none | none (dynamic scales) |
 

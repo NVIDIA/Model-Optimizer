@@ -28,6 +28,12 @@ class KimiDeltaAttentionStateQuantMixin(_LinearAttentionQuantMixin):
 
     linear_attention_quantizer_names = ("kda_state_quantizer",)
 
+    def validate_linear_attention(self):
+        """Reject GDN-only state profiles."""
+        if self.linear_attention_config.experimental_state_format is not None:
+            raise ValueError("The K128 recurrent state profile requires GDN")
+        super().validate_linear_attention()
+
     def _state_quantized_chunk_kda(self, kernel, *args, **kwargs):
         if not self.linear_attention_is_enabled:
             return kernel(*args, **kwargs)

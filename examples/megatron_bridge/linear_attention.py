@@ -61,8 +61,16 @@ def linear_attention_training(
         )
     if prefill_tokens is not None and not 0 <= prefill_tokens < config.dataset.seq_length:
         raise ValueError("prefill-tokens must leave at least one suffix label")
+    from modelopt.torch.quantization.plugins.linear_attention import _validate_gdn_norm_recipe
+
     resume = config.checkpoint.load and has_modelopt_state(config.checkpoint.load)
     with ExitStack() as phases:
+        if any(entry.cfg.experimental_state_format for entry in quant_config.linear_attention):
+            from modelopt.torch.quantization.linear_attention._compiled_decode import (
+                compiled_gdn_decode,
+            )
+
+            phases.enter_context(compiled_gdn_decode())
 
         def prepare_student(models):
             # Restore the saved policy before quantization and before the QAD conversion hook.
@@ -84,11 +92,18 @@ def linear_attention_training(
                         layer.requires_grad_(True)
                 if not is_quantized(student):
                     mtq.quantize(student, quant_config)
-                if not get_linear_attention_layers(student):
+                active = get_linear_attention_layers(student)
+                if not active:
                     raise ValueError(
                         "The student checkpoint has no linear-attention training policy; "
                         "initialize state quantization before resuming QAD"
                     )
+                norm_states = _validate_gdn_norm_recipe(student, quant_config)
+                if (
+                    any(layer.linear_attention_config.experimental_state_format for layer in active)
+                    and not norm_states
+                ):
+                    raise ValueError("Resume K128 QAD with the matching GDN K128 recipe")
                 if recompute_gdn:
                     for layer in layers:
                         layer.recompute_gdn = True
