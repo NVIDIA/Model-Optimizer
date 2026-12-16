@@ -33,6 +33,7 @@ from megatron.bridge.models.distillation_provider import convert_to_distillation
 from megatron.bridge.recipes.utils.optimizer_utils import (
     distributed_fused_adam_with_cosine_annealing,
 )
+from megatron.bridge.training import gpt_step
 from megatron.bridge.training.callbacks import Callback
 from megatron.bridge.training.config import (
     CheckpointConfig,
@@ -88,6 +89,7 @@ from modelopt.torch.utils.mlflow import Tool, masked_args
 from modelopt.torch.utils.plugins.mbridge import (
     is_vlm_config,
     load_modelopt_megatron_checkpoint,
+    resolve_megatron_moe_layout,
     set_moe_expert_layout,
     use_moe_grouped_gemm,
 )
@@ -166,8 +168,7 @@ def get_args():
         action="store_true",
         help=(
             "Force SequentialMLP for MoE experts instead of the fused TEGroupedMLP (grouped GEMM). "
-            "By default grouped GEMM is used unless the architecture cannot export it to "
-            "HuggingFace, in which case SequentialMLP is selected automatically."
+            "A quantized student must match the expert layout saved in its checkpoint."
         ),
     )
     parser.add_argument(
@@ -347,6 +348,13 @@ def get_args():
         action="store_true",
         help="Save checkpoints synchronously. Async saving spawns a worker that needs its own "
         "CUDA context, which fails when the training process already fills the GPU.",
+    )
+    parser.add_argument(
+        "--logit_kl_chunk_size",
+        type=_positive_int,
+        default=None,
+        help="Sequence positions per full-vocabulary KL chunk. Each chunk processes up to "
+        "chunk size * micro-batch size token rows.",
     )
     parser.add_argument(
         "--logit_kl_top_k",
@@ -625,6 +633,34 @@ def _add_document_boundaries() -> None:
     GPTDataset.__getitem__ = getitem_with_boundaries
 
 
+def _load_batch_on_every_pp_stage() -> None:
+    """Give every pipeline stage the first stage's ``tokens`` and ``position_ids``.
+
+    Megatron-Bridge's ``get_batch`` loads ``position_ids`` only on the first stage (and MTP
+    stages), but models that use mRoPE need them on every stage, so later stages
+    otherwise fail on ``position_ids=None``. Later stages also load these two fields, but not the
+    full batch.
+    """
+    if not hasattr(gpt_step, "_middle_pp_stage_needs_batch") or (
+        "include_full_batch_fields"
+        not in inspect.signature(gpt_step.get_batch_from_iterator).parameters
+    ):
+        raise ValueError(
+            "Pipeline-parallel distillation of an mRoPE model needs a newer Megatron-Bridge, "
+            "such as the one in nvcr.io/nvidia/nemo:26.10."
+        )
+    get_batch_from_iterator = gpt_step.get_batch_from_iterator
+
+    def _get_batch_from_iterator(*args, **kwargs):
+        kwargs["is_first_pp_stage"] = True
+        kwargs["include_full_batch_fields"] = False
+        return get_batch_from_iterator(*args, **kwargs)
+
+    # TODO: remove once Megatron-Bridge's gpt_step loads position_ids on every PP stage for mRoPE.
+    gpt_step._middle_pp_stage_needs_batch = lambda cfg: True
+    gpt_step.get_batch_from_iterator = _get_batch_from_iterator
+
+
 class FakeQuantWeightCache(Callback):
     """Fake-quantize each student weight once per training step instead of once per micro-batch."""
 
@@ -657,24 +693,21 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
     )
     # NullTokenizer's EOD defaults to vocab_size - 1, which pre-tokenized data never contains.
     eod_id = _document_eod_id(args) if args.document_boundaries else None
-    student_has_modelopt_state = args.student_megatron_path is not None and has_modelopt_state(
-        args.student_megatron_path
-    )
+    student_path = args.student_megatron_path
+    checkpoint_layout = None
+    if student_path:
+        student_path, checkpoint_layout = resolve_megatron_moe_layout(student_path)
+    student_has_modelopt_state = student_path is not None and has_modelopt_state(student_path)
     if args.fake_quant_weight_cache and not student_has_modelopt_state:
         raise ValueError("--fake_quant_weight_cache needs a quantized --student_megatron_path.")
     if args.fake_quant_weight_cache and "callbacks" not in inspect.signature(distill).parameters:
         raise ValueError("--fake_quant_weight_cache needs a newer Megatron-Bridge; see the README.")
-    # A quantized student pins the layout: it must match what quantize.py wrote, so reuse the same
-    # data-driven choice. An unquantized (e.g. pruned) student exports via Megatron-Bridge, which
-    # reads either layout, so it keeps the faster grouped GEMM.
-    moe_grouped_gemm = (
-        use_moe_grouped_gemm(
-            args.student_local_checkpoint_path,
-            trust_remote_code=args.trust_remote_code,
-            force_sequential=args.no_moe_grouped_gemm,
-        )
-        if student_has_modelopt_state
-        else not args.no_moe_grouped_gemm
+    moe_grouped_gemm = use_moe_grouped_gemm(
+        args.student_local_checkpoint_path,
+        trust_remote_code=args.trust_remote_code,
+        force_sequential=args.no_moe_grouped_gemm,
+        checkpoint_layout=checkpoint_layout,
+        quantized=student_has_modelopt_state,
     )
     checkpoint_dir = os.path.join(args.output_dir, "checkpoints")
     tensorboard_dir = os.path.join(args.output_dir, "tb_logs")
@@ -717,7 +750,6 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
     # The student structure is always built from --student_hf_path. When --student_megatron_path is
     # given, the HF weights are skipped (they are overwritten by the Megatron checkpoint, loaded into
     # the built student inside the patched provide() below).
-    # Only the student's layout is pinned -- it must match --student_megatron_path (see quantize.py).
     student_provider = _build_model_provider(
         args.student_local_checkpoint_path,
         load_weights=args.student_megatron_path is None,
@@ -749,6 +781,7 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
 
     kd_config = ModelOptDistillConfig(
         kd_loss_alpha=args.kd_loss_alpha,
+        logit_kl_chunk_size=args.logit_kl_chunk_size,
         logit_kl_topk=args.logit_kl_top_k,
         logit_kl_top_p=args.logit_kl_top_p,
         logit_kl_top_p_min_k=args.logit_kl_top_p_min_k,
@@ -767,6 +800,8 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
             "VLM detected: distilling model.language_model only (vision tower / projector untouched). "
             "To export megatron non-quantized checkpoint, use export_distilled_megatron_to_hf.py"
         )
+    if args.pp_size > 1 and getattr(student_provider, "position_embedding_type", None) == "mrope":
+        _load_batch_on_every_pp_stage()
     distill_provider = convert_to_distillation_provider(
         student_provider,
         teacher_provider,
@@ -787,21 +822,19 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
 
         distill_provider.register_pre_wrap_hook(_select_trainable_student_hook, prepend=True)
 
-    if args.student_megatron_path:
+    if student_path:
         # QAD: restore the quantized student weights + ModelOpt state before the KD conversion (a no-op
         # once converted). Prepend so this runs before the provider's KD-conversion pre-wrap hook.
         if student_has_modelopt_state:
             print_rank_0(
-                f"Detected ModelOpt state in {args.student_megatron_path}; "
+                f"Detected ModelOpt state in {student_path}; "
                 "restoring quantizers for Quantization Aware Distillation (QAD)."
             )
 
         def _restore_student_hook(model_chunks):
-            print_rank_0(
-                f"Loading student weights from Megatron checkpoint {args.student_megatron_path}"
-            )
+            print_rank_0(f"Loading student weights from Megatron checkpoint {student_path}")
             student = unwrap_model(model_chunks[0])
-            loaded = load_modelopt_megatron_checkpoint([student], args.student_megatron_path)
+            loaded = load_modelopt_megatron_checkpoint([student], student_path)
             if is_vlm and student_has_modelopt_state and loaded[0] is student:
                 # PTQ stores the state on the VLM root (it quantizes and saves the whole VLM), but
                 # only ``language_model`` is distilled and checkpointed here, so move it there to
@@ -820,10 +853,8 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
             num_layers = args.recompute_num_layers_per_stage[
                 parallel_state.get_pipeline_model_parallel_rank()
             ]
-            student = unwrap_model(model_chunks[0])
-            if is_vlm:
-                student = student.language_model
-            config = student.decoder.config
+            # Runs after the KD conversion, which leaves only the distilled language model for VLMs.
+            config = unwrap_model(model_chunks[0]).decoder.config
             config.recompute_granularity = "full" if num_layers > 0 else None
             config.recompute_num_layers = num_layers
             return model_chunks

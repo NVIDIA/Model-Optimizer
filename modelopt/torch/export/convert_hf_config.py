@@ -22,7 +22,46 @@ from typing import Any
 
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 
-from .quant_format import GGML_FORMATS
+from .quant_format import GGML_FORMATS, PRQ_FORMATS
+
+
+def exclude_mtp_from_hf_config(config) -> None:
+    """Omit MTP metadata from owned HF/text configs for Bridge or native export in place."""
+    fields = ("num_nextn_predict_layers", "mtp_num_hidden_layers", "mtp_num_layers")
+    text_config = (
+        config.get("text_config")
+        if isinstance(config, dict)
+        else getattr(config, "text_config", None)
+    )
+    for target in (config, text_config):
+        if target is None:
+            continue
+        read = (
+            target.get if isinstance(target, dict) else lambda field: getattr(target, field, None)
+        )
+        count = next(
+            (value for field in fields if isinstance(value := read(field), int) and value > 0),
+            0,
+        )
+        depth = read("num_hidden_layers")
+        for field in ("layer_types", "compress_ratios"):
+            values = read(field)
+            if (
+                count > 0
+                and isinstance(depth, int)
+                and isinstance(values, list)
+                and len(values) == depth + count
+            ):
+                if isinstance(target, dict):
+                    target[field] = values[:depth]
+                else:
+                    setattr(target, field, values[:depth])
+        for field in fields:
+            if isinstance(target, dict):
+                if field in target:
+                    target[field] = 0
+            elif hasattr(target, field):
+                setattr(target, field, 0)
 
 
 def _quant_algo_to_group_config(quant_algo: str, group_size: int | None = None) -> dict[str, Any]:
@@ -112,6 +151,13 @@ def _quant_algo_to_group_config(quant_algo: str, group_size: int | None = None) 
         return {
             "weights": {"dynamic": False, "num_bits": 8, "type": "int"},
         }
+    elif quant_algo == "INT8_PB_WO":
+        # INT8 weight-only with one scale per group of input columns.
+        if group_size is None:
+            raise ValueError("INT8_PB_WO requires a group size.")
+        return {
+            "weights": {"dynamic": False, "num_bits": 8, "type": "int", "group_size": group_size},
+        }
     elif quant_algo == "W8A8_SQ_PER_CHANNEL":
         return {
             "input_activations": {"dynamic": False, "num_bits": 8, "type": "int"},
@@ -181,6 +227,8 @@ def _quant_algo_to_group_config(quant_algo: str, group_size: int | None = None) 
             "packing": "ggml",
             "block_payload_bytes": payload_bytes,
         }
+    elif quant_algo.lower() in PRQ_FORMATS:
+        return {"quant_algo": quant_algo, "group_size": group_size}
     else:
         warnings.warn(
             f"Unsupported quantization algorithm '{quant_algo}' in "
@@ -286,6 +334,14 @@ def convert_hf_quant_config_format(
             quant_algo_value, original_quantization_details.get("group_size")
         )
         new_config.update(ggml_metadata)
+    elif str(quant_algo_value).lower() in PRQ_FORMATS:
+        # PRQ weights are packed seeds with E4M3 block scales, not compressed-tensors groups:
+        # keep the format marker outside a ``weights`` scheme, as GGML does.
+        new_config.update(
+            _quant_algo_to_group_config(
+                quant_algo_value, original_quantization_details.get("group_size")
+            )
+        )
     elif quant_algo_value == "NVFP4_SVD":
         # NVFP4 + SVDQuant: NVFP4 weights/activations plus an AWQ-style
         # pre_quant_scale and a low-rank residual (svdquant_lora_a/b) stored as
@@ -313,6 +369,7 @@ def convert_hf_quant_config_format(
     elif quant_algo_value in {
         "FP8_PER_CHANNEL_PER_TOKEN",
         "FP8_PB_WO",
+        "INT8_PB_WO",
         "MXFP4",
         "W4A16_MXFP4",
         "MXFP8",

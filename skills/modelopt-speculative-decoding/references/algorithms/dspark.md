@@ -127,9 +127,8 @@ non-offline model can generate correctly — but the offline/streaming path dele
 layers and refuses. Evaluate by exporting and running the offline acceptance-length
 harness separately.
 
-Otherwise the training-regression gate from `dflash.md` (`MAX_FINAL_LOSS`,
-`MIN_FINAL_ACC` via `check_regression.py`) applies; none of the streaming examples set
-those thresholds.
+No committed DSpark example runs the training-regression check; do not borrow another
+example's thresholds.
 
 The **PTQ** examples are the exception — they do produce a real inference metric, via
 `quick_check.sh` on MT-Bench with `--speculative_algorithm DSPARK`. There is no fixed
@@ -158,5 +157,5 @@ failures (`seq_len` divisibility, offline eval, mask token, chat template) are i
 | Acceptance length capped despite clean training (streaming) | `EAGLE_CAPTURE_IDS` final layer wrong, or the vLLM aux-capture fix (vllm#46788) missing | Correct the ids; use a container with the fix |
 | Trainer init crash on a serve container | tensorboard absent | `training.report_to=none` |
 | Drafter PTQ produces a broken draft, or export fails on a packed tensor | q/k/v were quantized. DFlash-family drafters build their fused context-KV projection by reading `qkv_proj.weight` raw, which cannot be a packed tensor | The exclusions are **mandatory**, not tuning: `--exclude '*q_proj*' '*k_proj*' '*v_proj*' '*qkv_proj*'`. `o_proj` and the MLP still quantize; `*fc*` is optional (~3% more size saved for ~0.7% acceptance length on Qwen3-8B) |
-| Benchmark reports a poor or nonsensical acceptance length | `--draft_length` was passed. DSPARK and DFLASH read `--block_size` instead, and it must match the drafter's block size | Pass `--block_size <N>` matching the drafter, plus `--speculative_algorithm DSPARK` |
+| Benchmark reports a poor or nonsensical acceptance length | `--draft_length` was passed. DSPARK reads `--block_size` instead, and it must match the drafter's block size | Pass `--block_size <N>` matching the drafter, plus `--speculative_algorithm DSPARK` |
 | Warm-start run diverges or the drafter shape mismatches the released checkpoint | Drafter architecture overridden in the launcher YAML | Leave shape fields in the per-model recipe — they are transcribed from the released `config.json` and must match exactly |

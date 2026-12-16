@@ -599,8 +599,8 @@ def chunk_gated_delta_rule(
             cu_seqlens=cu_seqlens
         )
     """
-    if not fla.__version__.startswith("0.5."):
-        raise RuntimeError(f"ModelOpt GDN requires fla-core 0.5.x, got {fla.__version__}.")
+    if not fla.__version__.startswith(("0.5.", "0.6.")):
+        raise RuntimeError(f"ModelOpt GDN requires fla-core 0.5.x or 0.6.x, got {fla.__version__}.")
     if "transpose_state_layout" in kwargs:
         if state_v_first:
             raise ValueError(

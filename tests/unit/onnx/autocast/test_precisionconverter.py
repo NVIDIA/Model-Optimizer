@@ -17,6 +17,7 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 import pytest
+from _test_utils.onnx.lib_test_models import build_if_outer_scope_model
 from onnx import TensorProto, helper, numpy_helper
 
 import modelopt.onnx.autocast.utils as utils
@@ -293,6 +294,36 @@ def test_convert_no_disabled_nodes(
 
     # Verify that the model is valid
     onnx.checker.check_model(converted_model)
+
+
+@pytest.mark.parametrize("keep_io_types", [True, False])
+@pytest.mark.parametrize("low_precision_type", ["fp16", "bf16"])
+def test_convert_preserves_overridable_initializer_input(
+    simple_model, keep_io_types, low_precision_type
+):
+    model, value_info_map, initializer_map, node_to_init_map = simple_model
+    model.graph.input.append(helper.make_tensor_value_info("gemm_init", TensorProto.FLOAT, [5, 3]))
+    converter = PrecisionConverter(
+        model,
+        value_info_map,
+        initializer_map,
+        node_to_init_map,
+        keep_io_types=keep_io_types,
+        low_precision_type=low_precision_type,
+    )
+    converted = converter.convert(
+        high_precision_nodes=[], low_precision_nodes=["gemm", "add", "relu"]
+    )
+    expected_io_type = (
+        TensorProto.FLOAT if keep_io_types else low_precision_onnx_type(low_precision_type)
+    )
+    assert converted.graph.input[1].name == "gemm_init"
+    assert converted.graph.input[1].type.tensor_type.elem_type == expected_io_type
+    assert (
+        next(t for t in converted.graph.initializer if t.name == "gemm_init").data_type
+        == expected_io_type
+    )
+    onnx.checker.check_model(converted)
 
 
 @pytest.mark.parametrize("keep_io_types", [True, False])
@@ -1922,39 +1953,8 @@ def test_if_subgraph_mixed_precision_boundary(
 
 @pytest.fixture
 def model_with_if_outer_scope_reference():
-    """Create a minimal model where If subgraphs reference outer scope variables.
-
-    This tests that subgraph value_info for outer scope variables is preserved during type clearing.
-    """
-    # Main graph inputs/outputs
-    x = helper.make_tensor_value_info("X", TensorProto.FLOAT, [2, 4])
-    condition = helper.make_tensor_value_info("condition", TensorProto.BOOL, [])
-    y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [2, 4])
-
-    # Create "then" branch: Identity on X from outer scope
-    then_y = helper.make_tensor_value_info("then_y", TensorProto.FLOAT, [2, 4])
-    then_identity = helper.make_node("Identity", ["X"], ["then_y"], name="then_identity")
-    then_graph = helper.make_graph([then_identity], "then_branch", [], [then_y])
-    # Add X to value_info - this is what needs to be preserved
-    then_graph.value_info.extend([helper.make_tensor_value_info("X", TensorProto.FLOAT, [2, 4])])
-
-    # Create "else" branch: Identity on X from outer scope
-    else_y = helper.make_tensor_value_info("else_y", TensorProto.FLOAT, [2, 4])
-    else_identity = helper.make_node("Identity", ["X"], ["else_y"], name="else_identity")
-    else_graph = helper.make_graph([else_identity], "else_branch", [], [else_y])
-    else_graph.value_info.extend([helper.make_tensor_value_info("X", TensorProto.FLOAT, [2, 4])])
-
-    # Create If node and main graph
-    if_node = helper.make_node(
-        "If", ["condition"], ["Y"], name="if_node", then_branch=then_graph, else_branch=else_graph
-    )
-    main_graph = helper.make_graph([if_node], "model_with_outer_scope", [x, condition], [y])
-
-    model = helper.make_model(main_graph, producer_name="model_with_outer_scope")
-    model.opset_import[0].version = 20
-    onnx.checker.check_model(model)
-
-    model = onnx_utils.infer_shapes(model)
+    """Create mappings for a model whose If branches reference an outer-scope value."""
+    model = build_if_outer_scope_model()
     value_info_map, initializer_map, node_to_init_map = utils.setup_mappings(model)
     return model, value_info_map, initializer_map, node_to_init_map
 

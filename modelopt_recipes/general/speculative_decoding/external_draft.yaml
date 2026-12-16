@@ -35,6 +35,9 @@ data:
   # Where that cache lives. Defaults to a .sparse_cache beside the shards, which fails
   # on a read-only dump and makes concurrent runs over the same shards contend.
   sparse_cache_dir:
+  # Share of the records held out as an eval set, scored every training.eval_steps
+  # (needs training.eval_strategy=steps). 0 trains on everything.
+  sparse_eval_fraction: 0.0
   draft_vocab_cache:
   vlm_img_dir:
   vlm_processor:
