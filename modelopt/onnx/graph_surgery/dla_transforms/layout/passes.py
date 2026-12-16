@@ -49,7 +49,6 @@ _ALL_DATA_INPUTS = {
     "LessOrEqual",
     "MatMul",
 }
-_ALIGNED_OPERATORS = _ALL_DATA_INPUTS - {"MatMul"}
 _PREPARED_OPERATORS = _ALL_DATA_INPUTS | {
     "Abs",
     "ArgMax",
@@ -381,12 +380,17 @@ def _commit(model: ir.Model, *, native_shapes: dict, planned_shapes: dict, publi
         promoted = "dla_native_shapes" in node.meta or any(
             value.name in planned_shapes for value in node.outputs
         )
-        # 5D broadcast and Concat operands drop the output's collapsed axis, not their own first
-        # singleton: [1,3,1,4,5] + [3,3,1,4,5] needs [1,3,4,5], not [3,1,4,5].
+        # 5D broadcast, Concat and MatMul operands drop the output's collapsed axis, not their own
+        # first singleton: [1,3,1,4,5] + [3,3,1,4,5] needs [1,3,4,5], not [3,1,4,5]. MatMul may
+        # only drop a unit batch axis, which broadcasting makes a unit axis of both operands.
         output = outputs[0] if promoted and outputs else None
         axis = None
-        if node.op_type in _ALIGNED_OPERATORS and output and len(output) == 5:
+        if node.op_type in _ALL_DATA_INPUTS and output and len(output) == 5:
             axis = output.index(1)
+            if node.op_type == "MatMul" and axis > 2:
+                raise NotImplementedError(
+                    f"TODO: 5D MatMul {node.name!r} without a unit batch axis"
+                )
         for port, source in enumerate(inputs):
             value = node.inputs[port]
             if value is None or source is None:

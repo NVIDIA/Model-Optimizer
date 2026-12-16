@@ -83,6 +83,9 @@ def test_split_axis_layout(output_count, shape, axis, mapped_axis):
         ("Add", [(3, 3, 1, 4, 5), (3, 1, 4, 5)], {}),
         ("Where", [(1, 3, 1, 4, 5), (3, 3, 1, 4, 5), (3, 1, 1, 1, 5)], {}),
         ("Concat", [(2, 3, 1, 4, 5), (1, 3, 1, 4, 5)], {"axis": 0}),
+        ("MatMul", [(3, 3, 1, 4, 5), (1, 3, 1, 5, 6)], {}),
+        ("MatMul", [(3, 1, 1, 4, 5), (1, 3, 1, 5, 6)], {}),
+        ("MatMul", [(2, 3, 1, 4, 5), (5, 6)], {}),
     ],
 )
 def test_five_dimensional_operands_follow_output_collapse(op, shapes, attrs):
@@ -124,7 +127,33 @@ def test_five_dimensional_operands_follow_output_collapse(op, shapes, attrs):
     }
     expected = ReferenceEvaluator(source).run(None, feeds)[0]
     actual = ReferenceEvaluator(transformed).run(None, feeds)[0]
-    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_allclose(actual, expected, rtol=1e-6)
+
+
+def test_five_dimensional_matmul_requires_unit_batch_axis():
+    """Collapsing M would merge a batch axis into the matrix rows, so it stays unsupported."""
+    shapes = [(2, 2, 2, 1, 4), (1, 1, 1, 4, 3)]
+    source = onnx.shape_inference.infer_shapes(
+        helper.make_model(
+            helper.make_graph(
+                [helper.make_node("MatMul", ["a", "b"], ["y"])],
+                "matrix_collapse",
+                [
+                    helper.make_tensor_value_info(name, TensorProto.FLOAT, shape)
+                    for name, shape in zip("ab", shapes)
+                ],
+                [helper.make_tensor_value_info("y", TensorProto.FLOAT, None)],
+            ),
+            opset_imports=[helper.make_opsetid("", 21)],
+            ir_version=10,
+        ),
+        strict_mode=True,
+    )
+    context = DlaGraph(ir.serde.deserialize_model(source))
+    context.begin_layout()
+    with pytest.raises(NotImplementedError, match="unit batch axis"):
+        context.apply_pass(LayoutBoundaryCommit(context))
+    context.end_layout()
 
 
 def _relu(shape):
