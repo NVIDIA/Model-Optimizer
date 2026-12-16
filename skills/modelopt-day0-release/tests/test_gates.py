@@ -24,6 +24,7 @@ decision functions that the gates rest on. Run with:
 import json
 import re
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -1187,17 +1188,19 @@ def test_mlflow_http_builds_encoded_urls_and_sends_the_token(monkeypatch):
 
     monkeypatch.setattr(gate_verbosity._OPENER, "open", fake_urlopen)
     monkeypatch.setenv("MLFLOW_TRACKING_TOKEN", "secret-token")
-    get_run, get_artifact = gate_verbosity._mlflow_http("http://mlflow.invalid/")
+    get_run, get_artifact = gate_verbosity._mlflow_http("https://mlflow.invalid/")
     assert get_run("abc 123")["status"] == "FINISHED"
     get_artifact("abc", "simple_evals.gpqa/artifacts/eval_factory_metrics.json")
     run_url, run_headers = seen[0]
     art_url, _ = seen[1]
-    assert run_url == "http://mlflow.invalid/api/2.0/mlflow/runs/get?run_id=abc%20123"
+    assert run_url == "https://mlflow.invalid/api/2.0/mlflow/runs/get?run_id=abc%20123"
     assert (
         "/get-artifact?path=simple_evals.gpqa/artifacts/eval_factory_metrics.json&run_uuid=abc"
         in art_url
     )
     assert run_headers["Authorization"] == "Bearer secret-token"
+    gate_verbosity._mlflow_http("http://mlflow.invalid/")[0]("abc")
+    assert "Authorization" not in seen[-1][1]
 
 
 @pytest.mark.parametrize(
@@ -1209,16 +1212,22 @@ def test_mlflow_http_builds_encoded_urls_and_sends_the_token(monkeypatch):
         ("https://collector.invalid/", False),
         ("https://mlflow.invalid:8443/api/other", False),
         ("https://mlflow.invalid:99999/", False),
-        ("http://mlflow.invalid/api/other", False),
-        ("http://mlflow.invalid:443/api/other", False),
+        ("http://mlflow.invalid/api/other", None),
+        ("http://mlflow.invalid:443/api/other", None),
     ],
 )
 def test_mlflow_redirect_keeps_the_token_on_its_origin(target, kept):
     req = urllib.request.Request(
         "https://mlflow.invalid/api/x", headers={"Authorization": "Bearer t"}
     )
-    new = gate_verbosity._TokenStaysOnOrigin().redirect_request(req, None, 302, "", {}, target)
-    assert new.has_header("Authorization") is kept
+    handler = gate_verbosity._TokenStaysOnOrigin()
+    if kept is None:  # https to http is refused, not followed
+        with pytest.raises(urllib.error.HTTPError):
+            handler.redirect_request(req, None, 302, "", {}, target)
+        return
+    assert (
+        handler.redirect_request(req, None, 302, "", {}, target).has_header("Authorization") is kept
+    )
 
 
 # ── Gym result directories ────────────────────────────────────────────
