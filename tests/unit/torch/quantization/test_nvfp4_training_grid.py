@@ -123,6 +123,53 @@ def test_fused_projections_get_the_fused_grid():
     assert global_scales == {float(_export(fused)[1])}
 
 
+def test_input_scales_see_the_rounded_weights():
+    """The second linear's input range is the one the rounded first linear gives it, as deployed."""
+    torch.manual_seed(0)
+    model = nn.Sequential(_linear(torch.randn(32, 64)), _linear(torch.randn(16, 32)))
+    original = model[0].weight.clone()
+    data = torch.randn(4, 64, dtype=torch.bfloat16)
+    cfg = _config()
+    input_cfg = {
+        "num_bits": (2, 1),
+        "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
+    }
+    cfg["quant_cfg"].append({"quantizer_name": "*input_quantizer", "cfg": input_cfg})
+    mtq.quantize(model, cfg, forward_loop=lambda m: m(data))
+
+    assert not torch.equal(model[0].weight, original)
+    expected = nn.functional.linear(data, model[0].weight).abs().amax().float()
+    assert torch.equal(model[1].input_quantizer.amax.float().reshape(()), expected)
+
+
+class _MLADownProjections(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear_q_down_proj = _linear(torch.randn(32, 64))
+        self.linear_kv_down_proj = _linear(torch.randn(16, 64))
+
+    def forward(self, x):
+        return self.linear_q_down_proj(x).sum() + self.linear_kv_down_proj(x).sum()
+
+
+def test_warns_on_mla_down_projections():
+    """Megatron-Core trains MLA's down-projections as separate linears, which the export fuses."""
+    with pytest.warns(UserWarning, match="linear_q_down_proj/linear_kv_down_proj"):
+        _quantize(nn.Sequential(_MLADownProjections()), 64)
+
+
+def test_refuses_weights_tied_to_an_unrounded_module():
+    """Rounding a tied weight in place would round it for the module it is tied to as well."""
+    model = nn.Sequential(_linear(torch.randn(32, 32)), _linear(torch.randn(32, 32)))
+    model[1].weight = model[0].weight
+    cfg = _config()
+    cfg["quant_cfg"].append({"quantizer_name": "1.weight_quantizer", "enable": False})
+    before = model[0].weight.clone()
+    with pytest.raises(NotImplementedError):
+        _quantize(model, 32, cfg)
+    assert torch.equal(model[0].weight, before)
+
+
 class _TensorParallelGroupOf2:
     def is_initialized(self):
         return True

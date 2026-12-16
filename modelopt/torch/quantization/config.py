@@ -1430,11 +1430,11 @@ class NVFP4TrainingGridCalibConfig(QuantizeAlgorithmConfig):
 
     For a model trained in NVFP4 with Transformer Engine's default recipe, which rounds each weight
     in 16x16 blocks (one E4M3 scale per block, one FP32 scale per tensor). NVFP4 PTQ rounds the
-    same weights in 1x16 blocks, a different grid. This algorithm runs max calibration, then rounds
-    every static NVFP4 weight to its 16x16 training grid in place and sets the weight quantizer's
-    static scales to the training scales, so the NVFP4 export holds the weights the model was
-    trained on. Weights must be the training run's weights as its checkpoint holds them, quantized
-    at tensor-parallel size 1 here.
+    same weights in 1x16 blocks, a different grid. This algorithm rounds every static NVFP4 weight
+    to its 16x16 training grid in place and sets the weight quantizer's static scales to the
+    training scales, so the NVFP4 export holds the weights the model was trained on. Activations are
+    max-calibrated afterwards, on the rounded weights. Weights must be the training run's weights as
+    its checkpoint holds them, quantized at tensor-parallel size 1 here.
 
     The export holds exactly the training grid when each weight had one global scale in training:
     trained at tensor-parallel size 1, with the projections the export fuses (q/k/v, gate/up, MLA's

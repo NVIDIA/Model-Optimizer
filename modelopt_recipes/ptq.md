@@ -258,8 +258,11 @@ How the quantization scales are searched. The default (no suffix) is `max`.
 - **`nvfp4_training_grid`** (`nvfp4_default-kv_none-training_grid`) — for
   models trained in NVFP4 with Transformer Engine's default recipe: exports the
   16x16-block weight grid the model was trained on instead of re-rounding the
-  weights in 1x16 blocks. For models trained at tensor-parallel size 1, quantized
-  at tensor-parallel size 1.
+  weights in 1x16 blocks. The export is exactly the training grid when each weight
+  had one global scale in training: trained at tensor-parallel size 1, with the
+  projections the export fuses (q/k/v, gate/up, MLA's q/kv down-projections) fused
+  in training too, and attention head sizes divisible by 16. Quantize at
+  tensor-parallel size 1.
 - **`input_scale1`** (`nvfp4_experts_only_input_scale1-kv_fp8_cast`) — pins the
   expert **activation** per-tensor amax to a constant `2688.0`
   (= E2M1_MAX × E4M3_MAX = 6 × 448) via `constant_amax`, so the exported NVFP4

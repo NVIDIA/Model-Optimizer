@@ -185,6 +185,7 @@ _FUSED_MCORE_PROJECTIONS = (
 # HF-named projections deployments fuse, for Megatron-Core modules that keep HF names (e.g. Kimi K3's
 # MLA and KDA). HF models get the same ranges at export, which fuses every group sharing an input.
 _FUSED_HF_NAMED_PROJECTIONS = (("q_a_proj", "kv_a_proj_with_mqa"), ("q_proj", "k_proj", "v_proj"))
+_MLA_DOWN_PROJECTIONS = (*_FUSED_MCORE_PROJECTIONS, _FUSED_HF_NAMED_PROJECTIONS[0])
 # Kimi K3 also fuses its gates with them (vLLM's ``fused_qkv_a_g_proj`` and ``in_proj_qkvgfab``).
 _FUSED_HF_NAMED_GATED_PROJECTIONS = (
     ("q_a_proj", "kv_a_proj_with_mqa", "g_proj"),
@@ -1020,9 +1021,9 @@ def nvfp4_training_grid_calibrate(
 ):
     """Round static NVFP4 weights to the 16x16 grid they were trained on, and export that grid.
 
-    Runs max calibration, then replaces each static NVFP4 weight by Transformer Engine's 16x16
-    rounding under the weight's calibrated global amax, and sets its per-block amax so that the
-    export writes the training block scales. See :class:`NVFP4TrainingGridCalibConfig
+    Replaces each static NVFP4 weight by Transformer Engine's 16x16 rounding under the weight's
+    max-calibrated global amax, sets its per-block amax so that the export writes the training block
+    scales, and then max-calibrates the activations on the rounded weights. See :class:`NVFP4TrainingGridCalibConfig
     <modelopt.torch.quantization.config.NVFP4TrainingGridCalibConfig>`.
 
     Args:
@@ -1032,6 +1033,9 @@ def nvfp4_training_grid_calibrate(
     """
     # Validate everything before max calibration and the in-place rounding touch any state.
     names = module_name_maps(model)
+    # Counted before the filter below: rounding a weight in place also rounds it for a module it is
+    # tied to, even one that is not quantized.
+    owners = Counter(id(p) for m in model.modules() for p in m.parameters(recurse=False))
     modules: dict[nn.Module, None] = {}
     weights: dict[int, torch.Tensor] = {}  # holds the weights, so their ids stay unique
     for name, module in names.name_to_module.items():
@@ -1047,23 +1051,37 @@ def nvfp4_training_grid_calibrate(
                     f"{name}: nvfp4_training_grid supports tensor-parallel size 1 only, "
                     f"got {tp_group.world_size()}."
                 )
-            if id(weight) in weights:
+            if id(weight) in weights or owners[id(weight)] > 1:
                 raise NotImplementedError(
                     f"{name}: nvfp4_training_grid does not support tied weights."
                 )
             weights[id(weight)] = weight
             modules[module] = None
-    del weights
+    del weights, owners
     if not modules:
         # A warning, not an error: a pipeline stage without NVFP4 weights must still join the
         # calibration collectives of the other stages.
         warnings.warn("nvfp4_training_grid found no static NVFP4 weight to round.")
+    # The export shares one global scale across MLA's q/kv down-projections, as deployments fuse
+    # them, but Megatron-Core trains them as separate linears unless they are fused.
+    unfused = [
+        ".".join(filter(None, (names.module_to_name[id(parent)], "/".join(group))))
+        for parent in model.modules()
+        for group in _MLA_DOWN_PROJECTIONS
+        if all(getattr(parent, child, None) in modules for child in group)
+    ]
+    if unfused:
+        warnings.warn(
+            f"nvfp4_training_grid exports {', '.join(unfused[:2])}{', ...' if unfused[2:] else ''} "
+            "under one global scale per pair: the export is their training grid only if training "
+            "fused each pair into one linear."
+        )
 
     # The default shared global amax (q/k/v, gate/up, ...) is what the export unifies: a different
-    # grouping would make the export rescale rounded weights.
-    max_calibrate(model, forward_loop, distributed_sync=distributed_sync)
-
-    rounded = 0
+    # grouping would make the export rescale rounded weights. The weights are calibrated and rounded
+    # before the activations, so the input scales see the rounded weights the model runs on.
+    max_calibrate(model, distributed_sync=distributed_sync)
+    grids = []
     for module in modules:
         with enable_weight_access_and_writeback(module, model, names):
             for weight, quantizer in module.iter_weights_for_calibration():
@@ -1074,10 +1092,19 @@ def nvfp4_training_grid_calibrate(
                     raise RuntimeError(
                         "max calibration left a static NVFP4 weight without a global amax"
                     )
-                scale = _round_to_nvfp4_16x16_grid_(weight, q.global_amax)
-                q.amax = scale.mul_(q.global_amax.float()).div_(E4M3_MAX).reshape(q.amax.shape)
-                rounded += 1
-    print_rank_0(f"nvfp4_training_grid: rounded {rounded} weights to their 16x16 NVFP4 grid.")
+                global_amax = q.global_amax.clone()
+                scale = _round_to_nvfp4_16x16_grid_(weight, global_amax)
+                # One E4M3 scale per 16x16 block, kept as E4M3: 1/512 of the BF16 weight's bytes.
+                grids.append((q, global_amax, scale[::16].to(torch.float8_e4m3fn)))
+
+    # This pass also re-derives the weight scales from the rounded weights, so the training scales
+    # go back after it.
+    max_calibrate(model, forward_loop, distributed_sync=distributed_sync)
+    for q, global_amax, scale in grids:
+        q.global_amax = global_amax
+        amax = scale.float().repeat_interleave(16, 0).mul_(global_amax.float()).div_(E4M3_MAX)
+        q.amax = amax.reshape(q.amax.shape)
+    print_rank_0(f"nvfp4_training_grid: rounded {len(grids)} weights to their 16x16 NVFP4 grid.")
 
 
 def _mse_quant_func(x, amax, quantizer):
