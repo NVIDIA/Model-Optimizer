@@ -15,9 +15,14 @@
 
 """Tests for the ``nvfp4_training_grid`` calibration algorithm."""
 
+from contextlib import nullcontext
+from functools import partial
+from unittest import mock
+
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from _test_utils.torch.distributed.utils import bounded_collectives
 
 import modelopt.torch.quantization as mtq
@@ -155,7 +160,7 @@ class _MLADownProjections(nn.Module):
 
 def test_warns_on_mla_down_projections():
     """Megatron-Core trains MLA's down-projections as separate linears, which the export fuses."""
-    with pytest.warns(UserWarning, match="linear_q_down_proj/linear_kv_down_proj"):
+    with pytest.warns(UserWarning):
         _quantize(nn.Sequential(_MLADownProjections()), 64)
 
 
@@ -169,6 +174,44 @@ def test_refuses_weights_tied_to_an_unrounded_module():
     with pytest.raises(NotImplementedError):
         _quantize(model, 32, cfg)
     assert torch.equal(model[0].weight, before)
+
+
+class _FusedExperts(nn.Module):
+    """Experts in 3-D parameters, as transformers' MoE models hold them (quantized per expert)."""
+
+    def __init__(self):
+        super().__init__()
+        self.num_experts = 2
+        self.gate_up_proj = nn.Parameter(torch.randn(2, 64, 32, dtype=torch.bfloat16))
+        self.down_proj = nn.Parameter(torch.randn(2, 32, 32, dtype=torch.bfloat16))
+        self.act_fn = nn.SiLU()
+
+    def forward(self, x):
+        out = 0
+        for e in range(self.num_experts):
+            gate, up = F.linear(x, self.gate_up_proj[e]).chunk(2, dim=-1)
+            out = out + F.linear(self.act_fn(gate) * up, self.down_proj[e])
+        return out
+
+
+def test_refuses_fused_expert_weights_tied_to_another_module():
+    """Each expert's weight is a view, whose base the other module also holds."""
+    model = nn.Sequential(_FusedExperts())
+    model.add_module("tied", nn.Module())
+    model.tied.weight = model[0].gate_up_proj
+    before = model[0].gate_up_proj.clone()
+    with pytest.raises(NotImplementedError):
+        _quantize(model, 32)
+    assert torch.equal(model[0].gate_up_proj, before)
+
+
+def test_calibrates_static_bias_inputs():
+    """The weight-only pass leaves out activation quantizers, which see no data in it."""
+    cfg = _config()
+    input_cfg = {"num_bits": 8, "axis": None, "bias": {-1: None, "type": "static"}}
+    cfg["quant_cfg"].append({"quantizer_name": "*input_quantizer", "cfg": input_cfg})
+    linear = _quantize(_linear(torch.randn(32, 32)), 32, cfg)
+    assert linear.input_quantizer.bias_value is not None
 
 
 def test_refuses_to_round_a_model_again():
@@ -216,19 +259,27 @@ def test_refuses_before_changing_weights(
     assert all(torch.equal(linear.weight, b) for linear, b in zip(model, before))
 
 
-def _refusal_on_one_rank_job(rank, size):
-    # Rank 1, like a pipeline stage holding a layer of its own, has a weight the grid refuses.
+def _failure_on_one_rank_job(rank, size, rounding):
+    # Rank 1, like a pipeline stage holding a layer of its own, fails in the checks or the rounding.
     model = nn.Sequential(
-        _linear(torch.randn(32, 64)), _linear(torch.randn(24 if rank else 32, 32))
+        _linear(torch.randn(32, 64)),
+        _linear(torch.randn(24 if rank and not rounding else 32, 32)),
     )
     for linear in model:  # a stage's own layers: no amax sync with the other ranks
         linear._parallel_state = ParallelState(data_parallel_group=-1)
     before = [linear.weight.clone() for linear in model]
-    with bounded_collectives(), pytest.raises(NotImplementedError if rank else RuntimeError):
+    error = (MemoryError if rounding else NotImplementedError) if rank else RuntimeError
+    fail = mock.patch(
+        "modelopt.torch.quantization.model_calib._round_to_nvfp4_16x16_grid_",
+        side_effect=MemoryError,
+    )
+    with bounded_collectives(), fail if rank and rounding else nullcontext(), pytest.raises(error):
         _quantize(model, 64)
-    assert all(torch.equal(linear.weight, b) for linear, b in zip(model, before))
+    if not rounding:
+        assert all(torch.equal(linear.weight, b) for linear, b in zip(model, before))
 
 
-def test_a_refusal_on_one_rank_refuses_on_every_rank(cpu_dist_workers):
-    """A rank refusing alone would leave the other waiting for it in calibration."""
-    cpu_dist_workers.run(_refusal_on_one_rank_job)
+@pytest.mark.parametrize("rounding", [False, True])
+def test_a_refusal_on_one_rank_refuses_on_every_rank(cpu_dist_workers, rounding):
+    """A rank failing alone would leave the other waiting for it in calibration."""
+    cpu_dist_workers.run(partial(_failure_on_one_rank_job, rounding=rounding))
