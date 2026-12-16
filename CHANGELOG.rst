@@ -27,6 +27,9 @@ Changelog
 
 *Quantization - QAT / QAD*
 
+- Add NVFP4 recurrent state quantization for GDN and KDA with
+  ``linear_attention_training_phase`` and vLLM 0.30.0 forward kernels.
+  Each request and head has an independent outer scale.
 - Add a `QAKTO tutorial <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge/tutorials/Qwen3.6-35B-A3B/kto/>`_
   for reducing doomed reasoning loops in NVFP4 Qwen3.6-35B-A3B, with benchmark results and NeMo RL training examples.
 - NVFP4 KV-cache fake quant now matches vLLM and TRT-LLM, which write the cache with the global scale ``1 / k_scale`` (``k_scale = amax / 448``, the exported KV-cache scale) and read it as FP8. The new NVFP4 ``block_sizes`` key ``fp8_upcast`` (preset ``configs/numerics/nvfp4_fp8_upcast``) simulates this, and the ``kv_nvfp4``, ``kv_nvfp4_cast`` and ``kv_nvfp4_rotate`` units (so ``NVFP4_KV_CFG`` and ``NVFP4_KV_ROTATE_CFG``) now use it, as do the NVFP4-cast candidates of the KV-cache AutoQuantize recipes; affine and MLA NVFP4 KV caches keep the previous numerics. Exported KV-cache scales are unchanged. Uncalibrated NVFP4 K/V quantizers set up by the vLLM sparse-attention runtime now default to amax 448, as FP8 KV does, instead of 2688.
@@ -92,6 +95,10 @@ Changelog
 
 **Backward Breaking Changes**
 
+- ModelOpt 0.48 and 0.49 GDN checkpoints with an active ``gdn_state_quantizer``
+  or ``gdn_w_quantizer`` used the retired FLA chunk format. Recreate state
+  checkpoints with an explicit ``backend="serving"`` policy. The previous WY
+  quantizer and ``gdn_w_fp8_dynamic`` unit have been removed.
 - The early-stage DLA helpers shipped in 0.49, including the graph-cache and graph-mutation helpers, ``resolve_reshape_shape``, and ``parse_qdq_quantized_dtype_list``, are removed from ``graph_surgery.utils.graph_utils`` without a deprecation period. Replace direct imports of these helpers with ONNXScript IR APIs for graph transformations.
 - A distributed ``mtq.auto_quantize`` weight search now resumes only when every rank holds its own file from the same run, world size, distribution plan, parallel groups and DTensor weight placements. Pipeline-parallel searches, tensor- or expert-parallel runs given a file written before this release, and one process given a file that several ranks wrote with this release no longer resume: start over with a new checkpoint path, or re-solve the saved scores with ``mtq.get_auto_quantize_config(search_state, constraints)``.
 - On a model ``load_pretrained`` distributes over several ranks, replicated or FSDP2-sharded, ``mtq.auto_quantize``'s weight search now refuses a format whose activation quantizers use a static bias, and so the checkpoints of such searches; use a dynamic bias, or search in a single process.

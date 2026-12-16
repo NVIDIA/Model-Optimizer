@@ -34,8 +34,8 @@ recipes (under `general/` or `models/`) or presets (under `presets/`).
 | `experts_nvfp4.yaml` | NVFP4 W4A4 on `*.experts.*` weight/input quantizers |
 | `mixer_mlp_nvfp4.yaml` | NVFP4 W4A4 on dense `*.mixer.{up,down}_proj` weight/input quantizers |
 | `attention_qkv_fp8.yaml` | FP8 E4M3 on attention q/k/v bmm and softmax quantizers |
-| `gdn_state_fp8_dynamic.yaml` | FP8 E4M3 dynamic fake quantization of the GatedDeltaNet recurrent state (per sequence, head and 64-column tile) at every kernel chunk boundary; needs `fla-core` 0.5.x or 0.6.x, Triton, and SM89+ |
-| `gdn_w_fp8_dynamic.yaml` | FP8 E4M3 dynamic (per token and head) fake quantization of the WY tensor `w` that multiplies the GatedDeltaNet state; requires identity STE, `fla-core` 0.5.x or 0.6.x, and Triton |
+| `gdn_state_fp8_dynamic.yaml` | FP8 E4M3 dynamic fake quantization of the GatedDeltaNet recurrent state (per sequence, head and 64-column tile) at serving cache boundaries; requires an explicit serving execution policy |
+| `linear_attention_state_nvfp4_dynamic.yaml` | Dynamic NVFP4 GDN/KDA state QDQ with request- and head-local global scales and block16 E4M3 block scales; the [complete training recipe](../../../general/ptq/linear_attention_state_nvfp4_dynamic.yaml) uses working-state readout |
 | `indexer_k_nvfp4.yaml` | NVFP4 fake quantization of the sparse-attention indexer key cache (`*indexer_k_quantizer`), global scale fixed to 1; Blackwell+ GPUs |
 | `indexer_q_nvfp4.yaml` | NVFP4 fake quantization of the sparse-attention indexer query (`*indexer_q_quantizer`), global scale fixed to 1; Blackwell+ GPUs |
 | `moe_dispatch_nvfp4.yaml` | NVFP4 fake quantization of the MoE expert-parallel dispatch (`*dispatch_quantizer`, vLLM); Blackwell+ GPUs |
@@ -49,3 +49,11 @@ that run FP8 attention cast the query to FP8 with scale 1: in vLLM, FA3 on Hoppe
 TRT-LLM-gen on Blackwell, Triton and dense FlashMLA; in SGLang, FA3 and TRT-LLM MHA on Blackwell;
 in TRT-LLM, the NVFP4 KV cache path. Kernels that dequantize K/V instead keep a BF16 query, for
 example FlashInfer XQA decode on Hopper and the sparse FlashMLA NVFP4 MLA cache (`kv_nvfp4_mla`).
+
+## Linear-attention NVFP4 state
+
+`linear_attention_state_nvfp4_dynamic.yaml` enables NVFP4 E2M1 state QDQ with
+16-value blocks, E4M3 block scales, a request- and head-local dynamic global scale,
+and identity backward.
+Use it with the serving phase policy in a state-QAT recipe. This is fake QDQ:
+state storage remains floating point, and vLLM engine support is separate.

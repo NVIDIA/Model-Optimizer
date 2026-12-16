@@ -16,7 +16,7 @@
 import pytest
 import torch
 
-from modelopt.torch.quantization.config import QuantizerAttributeConfig
+from modelopt.torch.quantization.config import QuantizeConfig, QuantizerAttributeConfig
 from modelopt.torch.quantization.linear_attention import LinearAttentionConfig, kda_state_qat
 from modelopt.torch.quantization.linear_attention import training as state_training
 from modelopt.torch.quantization.linear_attention.utils import _state_qdq, state_quantizer_config
@@ -43,6 +43,22 @@ def test_integer_state_quantization_is_rejected():
     quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=8, type="dynamic", axis=(0, 1)))
     with pytest.raises(ValueError):
         state_quantizer_config(quantizer)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"chunk_size": 32},
+        {"solve": {"method": "neumann"}},
+        {"state": {"mode": "token"}},
+        {"replay_window": 4},
+    ],
+)
+def test_linear_attention_policy_rejects_invalid_settings(settings):
+    with pytest.raises(ValueError):
+        QuantizeConfig(
+            linear_attention=[{"module_name": "*", "cfg": {"backend": "serving", **settings}}]
+        )
 
 
 @pytest.mark.parametrize("raw_gates", [False, True])
