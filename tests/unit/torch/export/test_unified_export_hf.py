@@ -29,7 +29,7 @@ from _test_utils.torch.quantization.tied_modules import (
     wrap_in_parent_with_tied_keys,
 )
 from packaging.version import Version
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 import modelopt.torch.quantization as mtq
 from modelopt.torch.export import distributed_writer, unified_export_hf
@@ -54,6 +54,9 @@ from modelopt.torch.export.unified_export_hf import (
     collect_shared_input_modules,
     export_hf_checkpoint,
     read_unplaced_weights,
+)
+from modelopt.torch.export.unified_export_hf_streaming import (
+    _export_transformers_checkpoint_streaming,
 )
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
@@ -589,11 +592,6 @@ def test_mla_kv_scales_also_written_under_attention(
 ):
     """vLLM loads GLM-5's MLA KV scales from ``self_attn.k_scale``; SGLang from ``k_proj.k_scale``."""
     from _test_utils.torch import transformers_models
-    from safetensors.torch import load_file
-
-    from modelopt.torch.export.unified_export_hf_streaming import (
-        _export_transformers_checkpoint_streaming,
-    )
 
     kwargs = {} if on_attention else {"n_group": 1, "topk_group": 1}
     model = getattr(transformers_models, model_factory)(**kwargs)
