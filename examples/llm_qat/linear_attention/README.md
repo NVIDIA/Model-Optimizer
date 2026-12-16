@@ -382,3 +382,9 @@ backward, so long suffixes can be slow. Each prefix and suffix token runs one
 native forward. Kernel/cache agreement does not establish pretrained-model
 quality recovery, full serving-engine equivalence, or training speed. Prefill
 GEMM quantization and approximate inverse are outside this example.
+
+## Experimental read quantization
+
+[ReplaySSM](REPLAYSSM.md) keeps the recurrence anchor in FP32 and rounds a
+separate read copy. Select `general/ptq/gdn_replayssm_nvfp4_read` explicitly.
+The standard per-token NVFP4 recipe does not allocate a replay buffer.
