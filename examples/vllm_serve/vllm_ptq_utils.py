@@ -156,12 +156,27 @@ def _allocate_calibration_blocks(
             request_block_ids.append(block_ids)
         block_ids_batch.append(tuple(request_block_ids))
 
-    if next_block_id > kv_cache_config.num_blocks:
+    try:
+        # Optional vLLM >= 0.34 helpers; older releases back all KV-cache blocks up front.
+        from vllm.v1.worker.extensible_kv_cache import (
+            ensure_kv_cache_blocks,
+            num_committable_kv_blocks,
+        )
+    except ImportError:
+        available_blocks = kv_cache_config.num_blocks
+        ensure_kv_cache_blocks = None
+    else:
+        available_blocks = num_committable_kv_blocks(self.model_runner)
+
+    if next_block_id > available_blocks:
         raise RuntimeError(
             "Calibration batch requires "
             f"{next_block_id - 1} KV cache blocks, but only "
-            f"{kv_cache_config.num_blocks - 1} non-null blocks are available."
+            f"{max(available_blocks - 1, 0)} non-null blocks are available."
         )
+
+    if ensure_kv_cache_blocks is not None and allocated_block_ids:
+        ensure_kv_cache_blocks(self.model_runner, next_block_id)
 
     scheduler_fields = {field.name for field in dataclasses.fields(SchedulerOutput)}
     if "new_block_ids_to_zero" in scheduler_fields:
@@ -327,6 +342,12 @@ def update_kv_cfg_for_mla(model: torch.nn.Module, kv_quant_cfg: list) -> list:
         warnings.warn("The affine KV-cache bias is not applied to the MLA KV cache.")
 
     kv_config = kv_entries[0].get("cfg", {})
+    block_sizes = kv_config.get("block_sizes") if isinstance(kv_config, dict) else None
+    if isinstance(block_sizes, dict) and "fp8_upcast" in block_sizes:
+        # vLLM reads the per-head K/V cache as FP8 (fp8_upcast) but the MLA latent cache as BF16,
+        # which is plain NVFP4 (see configs/ptq/units/kv_nvfp4_mla).
+        block_sizes = {k: v for k, v in block_sizes.items() if k != "fp8_upcast"}
+        kv_config = {**kv_config, "block_sizes": block_sizes}
     names = ["*kv_c_bmm_quantizer"]
     if any(getattr(m, "qk_rope_head_dim", 1) for m in mla_layers):
         names.append("*k_pe_bmm_quantizer")

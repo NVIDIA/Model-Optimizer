@@ -861,6 +861,7 @@ _MINIMAL_BODIES: dict[RecipeType, dict] = {
     RecipeType.SPECULATIVE_DFLASH: {},
     RecipeType.SPECULATIVE_MEDUSA: {},
     RecipeType.SPECULATIVE_EXTERNAL: {},
+    RecipeType.SPECULATIVE_MTP: {},
 }
 
 

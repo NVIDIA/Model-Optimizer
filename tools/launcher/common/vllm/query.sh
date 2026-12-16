@@ -33,6 +33,7 @@ source ${SCRIPT_DIR}/../service_utils.sh
 #   - Args BEFORE "--" are appended to the vllm serve command (SERVE_ARGS).
 #   - Args AFTER  "--" are passed to common/query.py (QUERY_ARGS).
 #   - If "--" is absent, all remaining args go to common/query.py.
+#   - A serve --max-model-len also goes to query.py as --max-total-length, unless set there.
 #
 # Environment variables (optional, set by Slurm):
 #   SLURM_ARRAY_TASK_ID     Used to shard query.py work across array jobs.
@@ -99,6 +100,18 @@ for arg in "$@"; do
         QUERY_ARGS+=("$arg")
     fi
 done
+
+# query.py needs the server's context limit to skip turns that would not fit.
+MAX_MODEL_LEN=""
+prev=""
+for arg in "${SERVE_EXTRA_ARGS[@]}"; do
+    [ "$prev" = "--max-model-len" ] && MAX_MODEL_LEN="$arg"
+    [[ "$arg" == --max-model-len=* ]] && MAX_MODEL_LEN="${arg#*=}"
+    prev="$arg"
+done
+if [[ "$MAX_MODEL_LEN" =~ ^[0-9]+$ ]] && [[ " ${QUERY_ARGS[*]} " != *" --max-total-length"* ]]; then
+    QUERY_ARGS+=(--max-total-length "$MAX_MODEL_LEN")
+fi
 
 # vLLM is single-process: GPU parallelism is handled internally via --tensor-parallel-size.
 # No MPI multi-rank logic needed; this script always runs as a single task.

@@ -13,13 +13,98 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU tests for the Megatron exporter's cross-rank export preflight."""
+"""CPU tests for main-model Megatron export and cross-rank preflight."""
 
+from types import SimpleNamespace
+
+import pytest
 import torch
+from safetensors.torch import save_file
 
+import modelopt.torch.export.unified_export_megatron as uem
 from modelopt.torch.export.unified_export_megatron import GPTModelExporter
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import TensorQuantizer
+
+
+def _constructor_fixture(monkeypatch, architecture):
+    pytest.importorskip("transformers")
+
+    class FakeGPT(torch.nn.Module):
+        pass
+
+    class FakeHybrid(torch.nn.Module):
+        pass
+
+    class FakeLlava(torch.nn.Module):
+        pass
+
+    model = FakeGPT()
+    model.config = SimpleNamespace(
+        num_layers=4,
+        hidden_size=16,
+        kv_channels=8,
+        num_attention_heads=2,
+        num_query_groups=2,
+        ffn_hidden_size=32,
+    )
+    config = SimpleNamespace(
+        architectures=[architecture],
+        num_hidden_layers=2,
+        hidden_size=8,
+        num_nextn_predict_layers=1,
+        rms_norm_eps=1e-6,
+    )
+    monkeypatch.setattr(uem, "GPTModel", FakeGPT, raising=False)
+    monkeypatch.setattr(uem, "HybridModel", FakeHybrid, raising=False)
+    monkeypatch.setattr(uem, "LLaVAModel", FakeLlava, raising=False)
+    monkeypatch.setattr(uem.transformers.AutoConfig, "from_pretrained", lambda *a, **k: config)
+    return model, config
+
+
+@pytest.mark.parametrize("architecture", ["LlamaForCausalLM", "DeepseekV3ForCausalLM"])
+@pytest.mark.parametrize("depth", [3, 4, 5])
+def test_constructor_excludes_mtp_for_existing_architectures(monkeypatch, architecture, depth):
+    model, config = _constructor_fixture(monkeypatch, architecture)
+    config.num_hidden_layers = 4
+    config.layer_types = ["attention"] * 4 + ["nextn_predict"]
+    model.config.num_layers = depth
+    if depth != 4:
+        with pytest.raises(ValueError, match="layer_types"):
+            GPTModelExporter(model, "unused-source", export_mtp=False)
+        return
+    exporter = GPTModelExporter(model, "unused-source", export_mtp=False)
+    assert exporter._get_mtp_state_dict() == {}
+    assert config.num_nextn_predict_layers == 0
+    assert config.num_hidden_layers == model.config.num_layers
+    assert config.hidden_size == model.config.hidden_size
+    assert len(config.layer_types) == depth
+    assert config.rms_norm_eps == 1e-6
+
+
+@pytest.mark.parametrize("missing_backbone", [False, True])
+def test_main_model_self_check_excludes_separate_mtp_namespace(
+    monkeypatch, tmp_path, missing_backbone
+):
+    model, _ = _constructor_fixture(monkeypatch, "NemotronHForCausalLM")
+    exporter = GPTModelExporter(model, "unused-source", export_mtp=False)
+    source, output = tmp_path / "source", tmp_path / "output"
+    source.mkdir()
+    output.mkdir()
+    backbone = "backbone.layers.0.mixer.in_proj.weight"
+    save_file(
+        {backbone: torch.ones(1), "mtp.layers.0.enorm.weight": torch.ones(1)},
+        source / "model.safetensors",
+    )
+    save_file(
+        {"backbone.layers.0.other.weight" if missing_backbone else backbone: torch.ones(1)},
+        output / "model.safetensors",
+    )
+    if missing_backbone:
+        with pytest.raises(RuntimeError, match="in_proj"):
+            exporter._verify_exported_keys(output, source)
+    else:
+        exporter._verify_exported_keys(output, source)
 
 
 def _agree_on_an_unquantized_writer(rank, size):
@@ -30,6 +115,7 @@ def _agree_on_an_unquantized_writer(rank, size):
     exporter.model = torch.nn.Module()
     exporter.model.decoder = torch.nn.Sequential(linear)
     exporter.rules = {}
+    exporter._export_mtp = True
 
     # The last rank writes the config but holds no quantized layer; every rank must know.
     assert exporter._gather_quantization_formats(is_writer_rank=rank == size - 1) == (

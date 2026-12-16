@@ -1,0 +1,3 @@
+checkpoint,main_routed_expert_bytes,shared_and_auxiliary_expert_bytes,remaining_tensor_bytes,total_tensor_payload_bytes,total_decimal_GB
+Official · MXFP4 routed experts,147169738752,11425354752,8283442936,166878536440,166.87853644
+Ours · packed IQ2_XXS,71420608512,11425354752,8283442936,91129406200,91.1294062

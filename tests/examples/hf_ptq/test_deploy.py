@@ -250,6 +250,10 @@ def test_qwen(command):
     command.run()
 
 
+def test_qwen3_8_flash_next(command):
+    command.run()
+
+
 @pytest.mark.timeout(7200)
 def test_qwen_image_nvfp4(command, tmp_path):
     command.run(tmp_path)
@@ -339,4 +343,8 @@ def test_step5_preview(command):
 
 
 def test_nvidia_nemotron_3_ultra_550b_a55b_bf16(command):
+    command.run()
+
+
+def test_deepseek_v41_flash_1017(command):
     command.run()
