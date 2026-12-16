@@ -27,6 +27,7 @@ Changelog
 
 *Quantization - QAT / QAD*
 
+- Add an experimental guarded Neumann solve to GDN operand QAT. Exact solve stays the default.
 - Add experimental GDN prefill operand QAT with per-layer coverage checks and resume validation.
 - Train NVFP4 recurrent state with Megatron Bridge QAT or the standard
   ``distill.py`` QAD entry point. Both use the same prompt boundaries.
