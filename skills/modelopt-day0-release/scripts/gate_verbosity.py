@@ -310,13 +310,23 @@ def harvest_mlflow(run_ids_by_task, get_run, get_artifact, diagnostics=None):
     return out
 
 
+def _origin(url):
+    """``(scheme, host, effective port)``; ``None`` for an unparsable port, which never matches."""
+    parts = urllib.parse.urlsplit(url)
+    try:
+        port = parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+    except ValueError:
+        return None
+    return parts.scheme, parts.hostname, port
+
+
 class _TokenStaysOnOrigin(urllib.request.HTTPRedirectHandler):
-    """Drop ``Authorization`` on a redirect to another scheme or host; urllib would carry it over."""
+    """Drop ``Authorization`` on a redirect to another origin; urllib would carry it over."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is not None and (
-            urllib.parse.urlsplit(new.full_url)[:2] != urllib.parse.urlsplit(req.full_url)[:2]
+            _origin(new.full_url) is None or _origin(new.full_url) != _origin(req.full_url)
         ):
             new.remove_header("Authorization")
         return new
