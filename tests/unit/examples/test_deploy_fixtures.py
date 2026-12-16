@@ -21,6 +21,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from _test_utils import deploy_utils
 from _test_utils.deploy_config import load_deploy_config
 from _test_utils.deploy_utils import ModelDeployer
 from huggingface_hub import constants
@@ -610,3 +611,44 @@ def test_deepseek_v4_engine_version_gates(
     else:
         test_fn(command)
         assert ran == [(model_id, backend)]
+
+
+def test_deploy_subprocess_streams_python_output_before_exit(monkeypatch, tmp_path):
+    monkeypatch.delenv("PYTHONUNBUFFERED", raising=False)
+    gate = tmp_path / "release"
+    child_code = "\n".join(
+        [
+            "import pathlib, sys, time",
+            "print('streamed-before-exit')",
+            "gate = pathlib.Path(sys.argv[1])",
+            "deadline = time.monotonic() + 5.0",
+            "while not gate.exists() and time.monotonic() < deadline:",
+            "    time.sleep(0.01)",
+            "sys.exit(0 if gate.exists() else 2)",
+        ]
+    )
+    real_run_capturing = deploy_utils._run_capturing
+
+    def _run_python_child(_cmd, cwd, env):
+        return real_run_capturing([sys.executable, "-c", child_code, str(gate)], cwd, env)
+
+    stdout = sys.stdout
+    state = {"written": False}
+
+    class _StreamingStdout:
+        def write(self, data):
+            if "streamed-before-exit" in data:
+                state["written"] = True
+            return stdout.write(data)
+
+        def flush(self):
+            res = stdout.flush()
+            if state["written"] and not gate.exists():
+                gate.write_text("ok", encoding="utf-8")
+            return res
+
+    monkeypatch.setattr(deploy_utils, "_run_capturing", _run_python_child)
+    monkeypatch.setattr(sys, "stdout", _StreamingStdout())
+
+    deploy_utils._run_deploy_via_subprocess("vllm", model_id="org/model")
+    assert gate.exists()
