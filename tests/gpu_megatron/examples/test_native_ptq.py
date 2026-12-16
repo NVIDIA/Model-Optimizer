@@ -41,7 +41,7 @@ from transformers import AutoTokenizer
 
 from modelopt.torch.quantization.nn import TensorQuantizer
 
-_EXAMPLE = Path(__file__).resolve().parents[3] / "examples" / "megatron_lm"
+_EXAMPLE = Path(__file__).resolve().parents[3] / "examples" / "megatron"
 
 
 def _build_model(config):

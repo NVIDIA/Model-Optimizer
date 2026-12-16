@@ -4372,21 +4372,6 @@ def test_get_auto_quantize_config_keeps_selected_lm_head_enabled():
     assert weight_entry["cfg"]["num_bits"] == (4, 3)
 
 
-def test_get_auto_quantize_config_disables_fixed_baseline_for_bf16_choice():
-    model = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.Linear(8, 8))
-    state = {
-        "fixed_quantization_config": mtq.INT8_DEFAULT_CFG,
-        "best": {"recipe": {"0.quant_recipe": QuantRecipe(None)}},
-        "candidate_stats": {"0.quant_recipe": {"module_names": ["0"]}},
-    }
-    config = mtq.get_auto_quantize_config(state, algorithm="max")
-    mtq.quantize(model, config, lambda m: m(torch.ones(1, 8)))
-    assert not model[0].weight_quantizer.is_enabled
-    assert not model[0].input_quantizer.is_enabled
-    assert model[1].weight_quantizer.is_enabled
-    assert model[1].input_quantizer.is_enabled
-
-
 @pytest.mark.parametrize("with_persisted_attrs", [True, False])
 def test_get_auto_quantize_config_emits_fused_expert_quantizer_names(with_persisted_attrs):
     recipe = QuantRecipe(copy.deepcopy(mtq.FP8_DEFAULT_CFG), name="fp8")

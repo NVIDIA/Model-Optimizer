@@ -23,7 +23,7 @@ import torch
 from _test_utils.torch.transformers_models import create_tiny_llama_dir
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
-EXAMPLE_DIR = Path(__file__).resolve().parents[3] / "examples/megatron_lm"
+EXAMPLE_DIR = Path(__file__).resolve().parents[3] / "examples/megatron"
 
 
 @pytest.fixture
