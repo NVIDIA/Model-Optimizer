@@ -17,6 +17,8 @@ import pytest
 import torch
 
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
+from modelopt.torch.quantization.linear_attention import LinearAttentionConfig, kda_state_qat
+from modelopt.torch.quantization.linear_attention import training as state_training
 from modelopt.torch.quantization.linear_attention.utils import _state_qdq, state_quantizer_config
 from modelopt.torch.quantization.nn import TensorQuantizer
 
@@ -41,3 +43,37 @@ def test_integer_state_quantization_is_rejected():
     quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=8, type="dynamic", axis=(0, 1)))
     with pytest.raises(ValueError):
         state_quantizer_config(quantizer)
+
+
+@pytest.mark.parametrize("raw_gates", [False, True])
+def test_kda_rejects_incompatible_negative_eigenvalue_gates(raw_gates):
+    q = torch.zeros(1, 1, 1, 32)
+    beta = torch.zeros(1, 1, 1)
+    with pytest.raises(ValueError, match="allow_neg_eigval"):
+        kda_state_qat(
+            q,
+            q,
+            q,
+            q,
+            beta,
+            policy=LinearAttentionConfig(backend="serving"),
+            allow_neg_eigval=True,
+            use_beta_sigmoid_in_kernel=raw_gates,
+            gate_inputs=(q, beta, torch.zeros(1), torch.zeros(32)) if raw_gates else None,
+        )
+
+
+@pytest.mark.parametrize(("major", "triton_version"), [(12, "3.6.0"), (12, "3.7.0"), (8, "3.6.0")])
+def test_state_training_device_guard(monkeypatch, major, triton_version):
+    # CI cannot safely run the faulting kernels; simulate only the absent hardware/version.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (major, 0))
+    monkeypatch.setattr(state_training, "version", lambda name: triton_version)
+    state_training._validate_training_device.cache_clear()
+    try:
+        if major >= 12 and triton_version == "3.6.0":
+            with pytest.raises(NotImplementedError, match=r"sm_120.*Triton < 3\.7"):
+                state_training._validate_training_device(torch.device("cuda:0"))
+        else:
+            state_training._validate_training_device(torch.device("cuda:0"))
+    finally:
+        state_training._validate_training_device.cache_clear()
