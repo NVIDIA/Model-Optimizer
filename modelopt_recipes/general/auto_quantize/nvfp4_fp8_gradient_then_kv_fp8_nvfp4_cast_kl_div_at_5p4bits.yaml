@@ -21,7 +21,7 @@ imports:
   base_disabled_layers: configs/auto_quantize/units/base_disabled_layers
   fp8: configs/ptq/presets/model/fp8
   kv_fp8: configs/numerics/fp8
-  kv_nvfp4: configs/numerics/nvfp4
+  kv_nvfp4: configs/numerics/nvfp4_fp8_upcast
   nvfp4: configs/ptq/presets/model/nvfp4
 
 metadata:

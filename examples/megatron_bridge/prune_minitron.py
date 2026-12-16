@@ -81,6 +81,19 @@ from modelopt.torch.utils.vlm_dataset_utils import get_supported_vlm_datasets
 import modelopt.torch.nas.plugins.mbridge  # noqa: F401
 # isort: on
 
+try:  # Megatron-Bridge 0.8+ builds Qwen3.5 as a hybrid model
+    from megatron.bridge.models.qwen.modeling_qwen35.hybrid import qwen35_hf_layer_config
+except ImportError:
+
+    def qwen35_hf_layer_config(pattern: str) -> dict:
+        """HF layer fields of a Qwen3.5 hybrid pattern: one HF layer per (mixer, MLP) pair."""
+        mixers = pattern.split("/")[0].replace("|", "")[::2]
+        return {
+            "num_hidden_layers": len(mixers),
+            "layer_types": ["linear_attention" if c == "G" else "full_attention" for c in mixers],
+        }
+
+
 # Default calibration datasets when --calib_dataset_name is not set
 DEFAULT_TEXT_CALIB_DATASET = "nemotron-post-training-dataset-v2"
 DEFAULT_VLM_CALIB_DATASET = "nemotron_vlm_dataset_v2"
@@ -134,6 +147,32 @@ _SHARED_EXPERT_SIZE_FIELDS = (
     "moe_shared_expert_intermediate_size",
     "shared_expert_intermediate_size",
 )
+
+
+def _hybrid_pattern(language_model) -> str | None:
+    """The hybrid layer pattern under either Megatron-Core attribute name, or None if not hybrid."""
+    return getattr(language_model, "hybrid_layer_pattern", None) or getattr(
+        language_model, "hybrid_override_pattern", None
+    )
+
+
+def _layer_group_size(hybrid_layer_pattern: str | None, num_hidden_layers: int) -> int:
+    """Hybrid pattern positions per HF decoder layer, which depth pruning keeps together.
+
+    Megatron-Bridge 0.8+ builds Qwen3.5 as a hybrid model whose HF layers each span a mixer and an
+    MLP position (2); other models map each position to its own HF layer (1). Only pairs are
+    supported, since the HF layer fields are written for that layout.
+    """
+    num_positions = len((hybrid_layer_pattern or "").split("/")[0].replace("|", ""))
+    return 2 if num_positions == 2 * num_hidden_layers else 1
+
+
+def _set_hf_num_layers(text_cfg, language_model, layer_group_size: int) -> None:
+    """Set the pruned HF config's ``num_hidden_layers`` (and grouped Qwen3.5's ``layer_types``)."""
+    text_cfg.num_hidden_layers = language_model.config.num_layers
+    if layer_group_size > 1:  # read the HF layers off the pruned pattern
+        for field, value in qwen35_hf_layer_config(_hybrid_pattern(language_model)).items():
+            setattr(text_cfg, field, value)
 
 
 def _is_deepseek_style_moe(text_cfg) -> bool:
@@ -360,10 +399,6 @@ def get_args() -> argparse.Namespace:
             args.prune_intermediate_ckpt = f"{args.output_megatron_path}/modelopt_pruning_scores"
         elif args.output_hf_path:
             args.prune_intermediate_ckpt = f"{args.output_hf_path}/modelopt_pruning_scores"
-        print_rank_0(
-            "No directory provided to cache per-rank intermediate pruning scores. "
-            f"Setting to: {args.prune_intermediate_ckpt}"
-        )
 
     if args.prune_export_config:
         try:
@@ -380,8 +415,6 @@ def get_args() -> argparse.Namespace:
         args.inference_batch_size = args.calib_batch_size
 
     resolve_mlflow_args(args, parser, PRUNE)
-
-    print_args(masked_args(args))
 
     # Flipped by main() once a checkpoint is on disk; a run that only scores candidates
     # writes none, and then there is nothing for a provenance pointer to claim.
@@ -428,6 +461,7 @@ def _log_vlm_param_breakdown(unwrapped_model, language_model, stage: str) -> Non
 
 def main(args: argparse.Namespace):
     assert dist.size() == args.pp_size, "Only Pipeline parallelism is supported for pruning."
+    print_rank_0(f"Pruning score cache directory: {args.prune_intermediate_ckpt}")
 
     if args.output_megatron_path and os.path.exists(
         f"{args.output_megatron_path}/latest_checkpointed_iteration.txt"
@@ -536,9 +570,15 @@ def main(args: argparse.Namespace):
             pack=True,  # Megatron pretraining-style global-stream document packing
         )
 
+    src_text_cfg = getattr(bridge.hf_pretrained.config, "text_config", bridge.hf_pretrained.config)
+    layer_group_size = _layer_group_size(
+        _hybrid_pattern(language_model), src_text_cfg.num_hidden_layers
+    )
+
     pruning_config = {
         "forward_loop": forward_loop,
         "checkpoint": args.prune_intermediate_ckpt,
+        "layer_group_size": layer_group_size,
     }
     if args.prune_export_config is not None:
         # Less restrictive search space for manual pruning
@@ -746,7 +786,7 @@ def main(args: argparse.Namespace):
             text_cfg.hybrid_override_pattern = "".join(
                 parse_main_layer_chars(getattr(unwrapped_model, hybrid_key), mcore_cfg.num_layers)
             )
-        text_cfg.num_hidden_layers = mcore_cfg.num_layers
+        _set_hf_num_layers(text_cfg, language_model, layer_group_size)
         # Mark MTP as disabled on the HF text config written after pruning
         for field in _MTP_HF_CONFIG_FIELDS:
             if hasattr(text_cfg, field):
@@ -794,9 +834,10 @@ def main(args: argparse.Namespace):
 
 
 if __name__ == "__main__":
-    dist.setup()
     args = get_args()
+    dist.setup()
     try:
+        print_args(masked_args(args))
         # Entered inside the try: opening the run is fatal by design, and the peers of a rank
         # that exits without dist.abort() stay blocked on the first collective.
         with mlflow_run(args, PRUNE):

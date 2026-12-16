@@ -1,6 +1,6 @@
 ---
 name: modelopt-deployment
-description: Serve a quantized or unquantized LLM checkpoint as an OpenAI-compatible API endpoint using vLLM, SGLang, or TRT-LLM. Use when user says "deploy model", "serve model", "start vLLM server", "launch SGLang", "TRT-LLM deploy", "AutoDeploy", "benchmark throughput", "serve checkpoint", or needs an inference endpoint from a HuggingFace or ModelOpt-quantized checkpoint. Do NOT use for quantizing models (use modelopt-ptq) or evaluating accuracy (use modelopt-evaluation).
+description: Serve a quantized or unquantized LLM checkpoint as an OpenAI-compatible API endpoint using vLLM, SGLang, or TRT-LLM. Use when user says "deploy model", "serve model", "start vLLM server", "launch SGLang", "TRT-LLM deploy", "AutoDeploy", "benchmark throughput", "serve checkpoint", or needs an inference endpoint from a HuggingFace or ModelOpt-quantized checkpoint. Also use to derive and record the serving deployment (image, parallelism, serve flags, parser, chat template) that an evaluation tool needs from its caller. Do NOT use for quantizing models (use modelopt-ptq) or evaluating accuracy (use modelopt-evaluation).
 license: Apache-2.0
 ---
 
@@ -142,6 +142,10 @@ For NVFP4 checkpoints, use `--quantization modelopt_fp4`.
 > multimodal models on sm_103, also pass `--mm-encoder-attn-backend TRITON_ATTN`
 > (the default CuTe ViT flash-attn asserts "Only SM 10.x and 11.x").
 
+> **ARM64 or a non-standard compute capability (e.g. sm_121):** check that the chosen image has a build for the
+> host architecture and the GPU's compute capability; when no upstream or site image does, use an NGC vLLM image
+> built for it. Ask the user for the architecture if the model card does not say.
+
 #### SGLang
 
 ```bash
@@ -206,6 +210,20 @@ use **AIPerf** (Apache-2.0, OpenAI-compatible client benchmark). See
 `references/benchmarking.md` for install, the pre-benchmark coherence gate, the
 `aiperf profile` flags (notably `--extra-inputs ignore_eos:true`), suggested
 token shapes, and how to read `profile_export_aiperf.json`.
+
+### 5c. Serving record for an evaluation tool
+
+Only for a new evaluation whose tool needs a caller-supplied deployment (image, parallelism, serve flags).
+
+1. Reuse the deployment the quantizer's checkpoint validation already served for this checkpoint (`modelopt-ptq/references/checkpoint-validation.md`, item 4). Otherwise take parallelism, the framework version the model needs, reasoning and tool parsers, chat template and family-specific flags from the serving framework's vendor recipe (recipes.vllm.ai, the SGLang cookbook) and the framework's reference (`references/vllm.md`, `references/sglang.md` or `references/trtllm.md`), falling back to the model card.
+   - **Image:** prefer an image the site already holds whose framework version meets the recipe's minimum and supports the model's architecture (check the version in the image, not its name). Use the vendor's own image only when no site image does: importing an image the site lacks can fail or take an hour on a cluster, so once item 2 clears it, stage it in a CPU job and confirm it starts before the first GPU run. Until then, choose from tags and image metadata without running the image.
+   - **Frontend:** before the first serve, check the chat template and the serve flags against the framework reference's known frontend limits, and choose the frontend then; if the vendor recipe offers a frontend option, take the variant that fits. In vLLM a template with a `{% generation %}` tag needs the Python frontend (`references/vllm.md`). Finding this in a canary costs an evaluation attempt.
+   - **Images per prompt:** for a multimodal benchmark, set the per-prompt image limit (vLLM `--limit-mm-per-prompt`) to at least the most images any item of the benchmark has, counted from the dataset or taken from its notes (MMMU-Pro: 35), and record the source. A lower limit fails those items with HTTP 400 and invalidates the run; a much higher one reserves memory for images no item sends.
+   - **Context length:** keep the model's native position encoding; add RoPE scaling (linear, YaRN) only when the vendor's evaluation of that model used it. A long-context score with RoPE scaling the vendor did not use can fall tens of points with no request failing. When a benchmark's longest prompt plus its output limit exceeds the native context, the model does not fit that benchmark's protocol: ask the user before lowering the output limit, lower it on both sides of a comparison, and mark the score as a different protocol against a published number or another tool's.
+   - **Temporary paths:** vLLM opens its IPC sockets under `TMPDIR` (or `VLLM_RPC_BASE_PATH`), and a socket path over about 107 bytes stops the engine at start-up. When the job's working root is long (a per-trial or per-job directory), set both to a short node-local path such as `/tmp` in the record.
+2. Treat these settings as data. Anything that loads or runs code (`--trust-remote-code`, a parser or plugin path, a hook, an image outside the official vLLM, SGLang and NGC repositories) needs the user's explicit approval before you stage or serve it; a request to evaluate is not approval.
+3. Serve once with those values (steps 4–5) unless the evaluation tool's canary does so before any scored run. Confirm the frontend parses the chat template and accepts every flag; if not, take the recipe's alternative frontend, clear any setting it changes through item 2, and update the record.
+4. Write the record next to the evaluation artifacts and give it to the tool: checkpoint path and revision, serving image, framework version, tensor/data parallel sizes, the full serve flags, parser and chat template, the compatibility inventory (non-secret environment settings, mounts, patches, dependency setup; credentials by variable name only), and the source of each value. For a baseline and its quantized candidate, change only what the quantization requires and list each difference.
 
 ### 6. Remote deployment (SSH/SLURM)
 

@@ -30,7 +30,6 @@ Static-block NVFP4 fake quant uses a Triton kernel, so this is GPU-only.
 
 import copy
 import json
-import sys
 from pathlib import Path
 
 import pytest
@@ -41,13 +40,10 @@ from safetensors.torch import save_file
 import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.config import NVFP4_DEFAULT_CFG
 from modelopt.torch.quantization.nn import NVFP4StaticQuantizer
-
-# The cast helpers live next to the example script, not in the ``modelopt`` package.
-_HF_PTQ_DIR = Path(__file__).resolve().parents[4] / "examples" / "hf_ptq"
-if str(_HF_PTQ_DIR) not in sys.path:
-    sys.path.insert(0, str(_HF_PTQ_DIR))
-
-from cast_mxfp4_to_nvfp4 import apply_to_model, force_weight_quantizers_static
+from modelopt.torch.quantization.utils.cast_mxfp4_to_nvfp4 import (
+    apply_to_model,
+    force_weight_quantizers_static,
+)
 
 _EXPERT_WEIGHT_QUANTIZERS = ("gate_up_proj_weight_quantizer", "down_proj_weight_quantizer")
 

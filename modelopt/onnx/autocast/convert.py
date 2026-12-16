@@ -81,6 +81,7 @@ def convert_to_mixed_precision(
     max_depth_of_reduction: int | None = None,
     opset: int | None = None,
     use_standalone_type_inference: bool = False,
+    calibrate_per_node: bool = False,
 ) -> onnx.ModelProto:
     """Convert model to mixed precision.
 
@@ -108,6 +109,7 @@ def convert_to_mixed_precision(
         use_standalone_type_inference: If True, use standalone type inference implementation instead of ONNX's
                                   infer_shapes. This is a workaround (WAR) when only type inference is
                                   needed without shape inference. Default: False.
+        calibrate_per_node: Whether to run calibration node by node to reduce peak memory.
 
     Returns:
         onnx.ModelProto: The converted mixed precision model.
@@ -115,6 +117,8 @@ def convert_to_mixed_precision(
     providers = ["cpu"] if providers is None else list(providers)
     trt_plugins = [] if trt_plugins is None else trt_plugins
     trt_plugins_precision = [] if trt_plugins_precision is None else trt_plugins_precision
+    # So the ONNX checker and shape inference accept onnx-community LLM exports.
+    onnx_utils.register_simplified_layer_norm_schema()
     # Load and process model
     model = onnx.load(onnx_path, load_external_data=False)
     assert low_precision_type in ["fp16", "bf16"], "low_precision_type must be either fp16 or bf16"
@@ -170,7 +174,7 @@ def convert_to_mixed_precision(
 
     # Only confirmed TensorRT plugins require the TensorRT execution provider.
     if "trt" not in providers and graph_sanitizer.trt_plugin_ops:
-        providers.insert(0, "trt")
+        providers = ["trt", *providers]
 
     # Initialize classifiers and converters
     node_classifier = NodeClassifier(
@@ -206,7 +210,7 @@ def convert_to_mixed_precision(
     ref_outputs_dict = None
     if (data_max is not None and data_max != np.inf) or graph_sanitizer.custom_ops:
         ref_runner = ReferenceRunner(model, providers, trt_plugins)
-        ref_outputs_dict = ref_runner.run(calibration_data)
+        ref_outputs_dict = ref_runner.run(calibration_data, calibrate_per_node=calibrate_per_node)
 
     # Run conversion
     low_precision_nodes, high_precision_nodes = node_classifier.run(ref_outputs_dict)
@@ -257,6 +261,8 @@ def convert_to_f16(
         nodes_to_exclude: List of regex patterns to match node names that should remain in FP32.
     """
     assert low_precision_type in ["fp16", "bf16"], "low_precision_type must be either fp16 or bf16"
+    # So the ONNX checker and shape inference accept onnx-community LLM exports.
+    onnx_utils.register_simplified_layer_norm_schema()
     original_network_io_metadata = _capture_network_io_metadata(model, keep_io_types)
 
     # Check Q/DQ precision types in the model and determine required opset

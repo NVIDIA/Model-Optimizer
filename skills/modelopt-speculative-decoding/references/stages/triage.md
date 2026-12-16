@@ -7,31 +7,20 @@ the root cause, and give a fix plus a re-run command.
 
 Ask the user for one of:
 
-- The experiment directory (e.g. the `--job-dir` passed to `launch.py` / `slurm.py`)
+- The experiment ID printed at launch
 - The model name / YAML they ran
 
-Find recent experiments under the job directory:
-
-```bash
-ls -td experiments/cicd/cicd_* | head -10
-# or wherever --job-dir was pointed
-```
-
-Each experiment directory contains one subdirectory per task, each with a log file
-whose name varies by launch mode (Slurm: `sbatch_*.out`, local Docker: `*.log`).
+Then find the experiment and its logs as in `review-logs.md` Step 0.
 
 ## Step 1 — Fetch logs for the failed task
 
-Match the log files generally and read the tail of each — errors appear at the end:
-
-```bash
-find experiments/<exp_id>/ -type f \( -name '*.out' -o -name '*.log' \) | sort | while read -r f; do
-  echo "=== $f ==="; tail -200 "$f"; echo
-done
-```
-
-Find the first task with a non-zero exit code or an error message. Later tasks
-usually fail only because an upstream artifact is missing, so fix the first one.
+Find the first task that failed, judging only the tasks this launch submitted by their
+final state and outputs (`validate.md` Step 1), not by error lines. List tasks skipped with
+`pipeline.task_N.skip=true` as skipped; they have no record in this experiment. Report
+errors a successful task logged, from a requeued attempt or one it handled such as
+`query.py`'s context-length 400, as warnings. Later tasks usually fail only because an
+upstream artifact is missing, so fix the first one, reading its logs as in
+`review-logs.md` Step 1.
 
 ## Step 2 — Diagnose
 

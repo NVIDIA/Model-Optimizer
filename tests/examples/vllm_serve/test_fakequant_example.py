@@ -590,6 +590,74 @@ def test_get_calibration_block_count_uses_vllm_028_reservation_helper(monkeypatc
     )
 
 
+@pytest.mark.parametrize("vllm_api", ["v0.28", "v0.34"])
+def test_get_calibration_block_count_adapts_reserved_block_count_signature(monkeypatch, vllm_api):
+    """Forward vllm_config and dcp_world_size only when _reserved_block_count declares them."""
+    module = _load_example_module("vllm_ptq_utils")
+    calls = []
+
+    if vllm_api == "v0.28":
+
+        def reserved_block_count(
+            num_tokens,
+            kvcache_spec,
+            *,
+            num_lookahead_tokens,
+            max_model_len,
+            max_encoder_len,
+        ):
+            calls.append(
+                (num_tokens, kvcache_spec, num_lookahead_tokens, max_model_len, max_encoder_len)
+            )
+            return 4
+
+    else:
+
+        def reserved_block_count(
+            num_tokens,
+            kvcache_spec,
+            *,
+            vllm_config,
+            num_lookahead_tokens,
+            max_model_len,
+            max_encoder_len,
+            dcp_world_size=1,
+        ):
+            calls.append(
+                (
+                    num_tokens,
+                    kvcache_spec,
+                    vllm_config,
+                    num_lookahead_tokens,
+                    max_model_len,
+                    max_encoder_len,
+                    dcp_world_size,
+                )
+            )
+            return 5
+
+    _patch_vllm_imports(
+        monkeypatch,
+        {"vllm.v1.worker.gpu.warmup": SimpleNamespace(_reserved_block_count=reserved_block_count)},
+    )
+    vllm_config = SimpleNamespace(
+        num_lookahead_tokens=3,
+        parallel_config=SimpleNamespace(decode_context_parallel_size=2),
+    )
+    model_runner = SimpleNamespace(vllm_config=vllm_config, max_model_len=2048)
+    kv_cache_spec = object()
+
+    block_count = module._get_calibration_block_count(model_runner)
+
+    assert block_count is not None
+    if vllm_api == "v0.28":
+        assert block_count(128, kv_cache_spec) == 4
+        assert calls == [(128, kv_cache_spec, 3, 2048, 0)]
+    else:
+        assert block_count(128, kv_cache_spec) == 5
+        assert calls == [(128, kv_cache_spec, vllm_config, 3, 2048, 0, 2)]
+
+
 def test_get_calibration_block_count_reserves_one_kpool_tail_block(monkeypatch):
     """Kpool's circular tail cache owns exactly one physical block per request."""
     module = _load_example_module("vllm_ptq_utils")
@@ -727,6 +795,32 @@ def test_allocate_calibration_blocks_skips_zeroing_for_attention_only_cache(monk
     assert blocks_to_zero == expected_blocks_to_zero
 
 
+def test_allocate_calibration_blocks_passes_group_without_kv_cache_spec(monkeypatch):
+    """KVCacheGroup entries without .kv_cache_spec must be forwarded directly."""
+    module = _load_example_module("vllm_ptq_utils")
+    group = SimpleNamespace(block_size=16)
+    block_count = Mock(return_value=2)
+    monkeypatch.setattr(
+        module,
+        "_get_calibration_block_count",
+        Mock(return_value=block_count),
+    )
+    worker = SimpleNamespace(
+        model_runner=SimpleNamespace(
+            kv_cache_config=SimpleNamespace(
+                kv_cache_groups=[group],
+                num_blocks=5,
+                needs_kv_cache_zeroing=False,
+            )
+        )
+    )
+
+    block_tables, _ = module._allocate_calibration_blocks(worker, sequence_lengths=[24])
+
+    assert block_tables == [([1, 2],)]
+    block_count.assert_called_once_with(24, group)
+
+
 def test_allocate_calibration_blocks_rejects_insufficient_capacity(monkeypatch):
     """Scratch block allocation must account for block 0 being unavailable."""
     module = _load_example_module("vllm_ptq_utils")
@@ -747,6 +841,56 @@ def test_allocate_calibration_blocks_rejects_insufficient_capacity(monkeypatch):
             _calibration_worker(num_blocks=6),
             sequence_lengths=[8, 16],
         )
+
+
+@pytest.mark.parametrize(
+    ("block_counts", "committable_blocks", "expected_commit"),
+    [
+        pytest.param([1, 2, 2, 1], 7, 7, id="commit"),
+        pytest.param([0, 0, 0, 0], 7, None, id="zero-blocks"),
+        pytest.param([1, 2, 2, 1], 6, RuntimeError, id="exceeds-committable"),
+    ],
+)
+def test_allocate_calibration_blocks_extensible_kv_cache(
+    monkeypatch, block_counts, committable_blocks, expected_commit
+):
+    """Extensible KV caches must commit allocated scratch blocks within warmup capacity."""
+    module = _load_example_module("vllm_ptq_utils")
+    ensure_kv_cache_blocks = Mock()
+    num_committable_kv_blocks = Mock(return_value=committable_blocks)
+    _patch_vllm_imports(
+        monkeypatch,
+        {
+            "vllm.v1.worker.extensible_kv_cache": SimpleNamespace(
+                ensure_kv_cache_blocks=ensure_kv_cache_blocks,
+                num_committable_kv_blocks=num_committable_kv_blocks,
+            )
+        },
+    )
+    monkeypatch.setattr(
+        module,
+        "_get_calibration_block_count",
+        Mock(return_value=Mock(side_effect=block_counts)),
+    )
+    worker = _calibration_worker(num_blocks=16)
+
+    if expected_commit is RuntimeError:
+        with pytest.raises(
+            RuntimeError,
+            match=(
+                r"Calibration batch requires 6 KV cache blocks, "
+                r"but only 5 non-null blocks are available\."
+            ),
+        ):
+            module._allocate_calibration_blocks(worker, sequence_lengths=[8, 16])
+        ensure_kv_cache_blocks.assert_not_called()
+    else:
+        module._allocate_calibration_blocks(worker, sequence_lengths=[8, 16])
+        if expected_commit is None:
+            ensure_kv_cache_blocks.assert_not_called()
+        else:
+            ensure_kv_cache_blocks.assert_called_once_with(worker.model_runner, expected_commit)
+    num_committable_kv_blocks.assert_called_once_with(worker.model_runner)
 
 
 @pytest.mark.parametrize("has_calibration_error", [False, True])
@@ -825,11 +969,17 @@ def test_update_kv_cfg_for_mla_extends_kv_presets(rope_dim, expected):
     mla.qk_rope_head_dim = rope_dim
     kv_cfg = copy.deepcopy(mtq.NVFP4_KV_CFG["quant_cfg"])
     base_cfg = kv_cfg[0]["cfg"]
+    assert base_cfg["block_sizes"]["fp8_upcast"]
+    # The MLA latent keeps plain NVFP4: fp8_upcast models per-head K/V caches.
+    mla_block_sizes = {k: v for k, v in base_cfg["block_sizes"].items() if k != "fp8_upcast"}
 
     updated = ptq_utils.update_kv_cfg_for_mla(torch.nn.Sequential(mla), kv_cfg)
 
     assert [entry["quantizer_name"] for entry in updated[1:]] == expected
-    assert all(entry["cfg"] == base_cfg and entry["enable"] for entry in updated[1:])
+    assert all(
+        entry["cfg"] == {**base_cfg, "block_sizes": mla_block_sizes} and entry["enable"]
+        for entry in updated[1:]
+    )
 
 
 @pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
@@ -842,10 +992,12 @@ def test_update_kv_cfg_for_mla_skips_non_mla_and_warns_on_affine():
     mla.qk_rope_head_dim = 0
     with pytest.warns(UserWarning, match="affine"):
         updated = ptq_utils.update_kv_cfg_for_mla(torch.nn.Sequential(mla), copy.deepcopy(kv_cfg))
-    # The MLA latent gets the base (non-affine) format.
+    # The MLA latent gets the base (non-affine) format, as plain NVFP4.
+    base_cfg = kv_cfg[0]["cfg"]
+    block_sizes = {k: v for k, v in base_cfg["block_sizes"].items() if k != "fp8_upcast"}
     assert updated[-1] == {
         "quantizer_name": "*kv_c_bmm_quantizer",
-        "cfg": kv_cfg[0]["cfg"],
+        "cfg": {**base_cfg, "block_sizes": block_sizes},
         "enable": True,
     }
 
