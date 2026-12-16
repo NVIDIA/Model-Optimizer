@@ -206,6 +206,28 @@ _PRQ = {"num_bits": "prq3", "backend": "prq"}
             NotImplementedError,
             "only weight quantizers",
         ),
+        (
+            16,
+            {-1: 16, "type": "dynamic"},
+            "max",
+            [
+                *_WEIGHT_ONLY,
+                {
+                    "quantizer_name": "*input_quantizer",
+                    "cfg": {
+                        "num_bits": (2, 1),
+                        "block_sizes": {
+                            -1: 16,
+                            "type": "dynamic",
+                            "scale_bits": (4, 3),
+                            "four_over_six": True,
+                        },
+                    },
+                },
+            ],
+            NotImplementedError,
+            "NVFP4 inputs",
+        ),
         (12, {-1: 4, "type": "dynamic"}, "max", _WEIGHT_ONLY, ValueError, "two per three bytes"),
         (24, {-1: 12, "type": "dynamic"}, "max", _WEIGHT_ONLY, ValueError, "divides 256"),
     ],
@@ -217,6 +239,7 @@ _PRQ = {"num_bits": "prq3", "backend": "prq"}
         "sequential-output-quantizer",
         "rotated-output",
         "prq-input-quantizer",
+        "four-over-six-input",
         "odd-12-bit-seed-count",
         "block-size-not-dividing-256",
     ],

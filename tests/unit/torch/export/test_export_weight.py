@@ -23,7 +23,7 @@ from _test_utils.torch.export.utils import ToyModel, partial_fp8_config, partial
 
 import modelopt.torch.quantization as mtq
 from modelopt.torch.export.convert_hf_config import convert_hf_quant_config_format
-from modelopt.torch.export.quant_utils import postprocess_state_dict
+from modelopt.torch.export.quant_utils import assert_prq_exportable, postprocess_state_dict
 from modelopt.torch.export.unified_export_hf import (
     _export_quantized_weight,
     _export_transformers_checkpoint,
@@ -199,45 +199,78 @@ def test_prq_export_shares_weight_scale_2_across_fused_weights():
             assert torch.equal(decoded.bfloat16(), expected), p
 
 
-@pytest.mark.parametrize("output_quantized", [False, True])
-def test_prq_export_carries_nvfp4_input_scales(output_quantized):
-    """NVFP4 inputs export a per-tensor input_scale and descriptor; other activations refuse."""
-    pytest.importorskip("transformers")
-    from _test_utils.torch.transformers_models import get_tiny_llama
+_NVFP4_INPUT = {
+    "num_bits": (2, 1),
+    "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
+}
+_PRQ3 = {"num_bits": "prq3", "block_sizes": {-1: 16, "type": "dynamic"}, "backend": "prq"}
 
-    model = get_tiny_llama(num_hidden_layers=1)
-    nvfp4 = {
-        "num_bits": (2, 1),
-        "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
-    }
-    prq = {"num_bits": "prq3", "block_sizes": {-1: 16, "type": "dynamic"}, "backend": "prq"}
+
+def _prq_nvfp4_input_model(get_model, *extra_entries):
+    model = get_model(num_hidden_layers=1)
     quant_cfg = [
         {"quantizer_name": "*", "enable": False},
-        {"quantizer_name": "*layers*weight_quantizer", "cfg": prq},
-        {"quantizer_name": "*layers*input_quantizer", "cfg": nvfp4},
+        {"quantizer_name": "*layers*weight_quantizer", "cfg": _PRQ3},
+        {"quantizer_name": "*layers*input_quantizer", "cfg": _NVFP4_INPUT},
+        *extra_entries,
     ]
-    if output_quantized:
-        quant_cfg.append({"quantizer_name": "*layers*output_quantizer", "cfg": nvfp4})
     mtq.quantize(
         model,
         {"quant_cfg": quant_cfg, "algorithm": "max"},
         lambda m: m(torch.randint(0, 32, (2, 8))),
     )
+    return model
 
-    if output_quantized:
-        with pytest.raises(NotImplementedError, match="NVFP4 inputs"):
+
+@pytest.mark.parametrize(
+    "case", ["exports", "output-quantized", "zero-input-amax", "missing-input-amax"]
+)
+def test_prq_export_carries_nvfp4_input_scales(case):
+    """NVFP4 inputs export a per-tensor input_scale and descriptor; unusable ones refuse."""
+    pytest.importorskip("transformers")
+    from _test_utils.torch.transformers_models import get_tiny_llama
+
+    extra = (
+        [{"quantizer_name": "*layers*output_quantizer", "cfg": _NVFP4_INPUT}]
+        if case == "output-quantized"
+        else []
+    )
+    model = _prq_nvfp4_input_model(get_tiny_llama, *extra)
+    attn = model.model.layers[0].self_attn
+    if case == "zero-input-amax":
+        attn.o_proj.input_quantizer.amax = torch.zeros(())
+    elif case == "missing-input-amax":
+        delattr(attn.o_proj.input_quantizer, "_amax")
+        # Checked only after MoE export fills the input amax of experts that saw no tokens.
+        assert_prq_exportable(model)
+
+    if case != "exports":
+        error = NotImplementedError if case == "output-quantized" else RuntimeError
+        with pytest.raises(error, match=r"NVFP4 inputs|positive, finite"):
             _export_transformers_checkpoint(model)
         return
     state_dict, quant_config = _export_transformers_checkpoint(model)
 
     prefix = "model.layers.0.self_attn"
     scales = {float(state_dict[f"{prefix}.{p}_proj.input_scale"]) for p in "qkv"}
-    amax = float(model.model.layers[0].self_attn.q_proj.input_quantizer.amax)
     assert len(scales) == 1
-    assert scales.pop() == pytest.approx(amax / (6 * 448))
+    assert scales.pop() == pytest.approx(float(attn.q_proj.input_quantizer.amax) / (6 * 448))
     assert quant_config["quantization"]["input_quant_algo"] == "NVFP4"
     hf_config = convert_hf_quant_config_format(quant_config)
     assert hf_config["input_activations"]["group_size"] == 16
+
+
+def test_prq_export_refuses_mixed_nvfp4_inputs_on_fused_experts():
+    """The quant config records one activation format per experts module."""
+    pytest.importorskip("transformers")
+    from _test_utils.torch.transformers_models import get_tiny_mixtral
+
+    model = _prq_nvfp4_input_model(
+        get_tiny_mixtral, {"quantizer_name": "*down_proj_input_quantizer", "enable": False}
+    )
+
+    with pytest.raises(NotImplementedError, match="all of its PRQ weights or none"):
+        _export_transformers_checkpoint(model)
 
 
 def _without_search(monkeypatch, num_bits):

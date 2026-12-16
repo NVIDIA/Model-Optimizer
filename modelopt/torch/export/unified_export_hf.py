@@ -164,6 +164,7 @@ from .quant_utils import (
     _get_kv_cache_postprocess_config,
     _get_uncalibrated_static_input_module_names,
     assert_prq_exportable,
+    assert_prq_input_scales,
     fuse_prequant_layernorm,
     fuse_prequant_to_linear,
     get_activation_scaling_factor,
@@ -1291,6 +1292,8 @@ def _prepare_model_for_export(model, dtype, is_modelopt_qlora, keep_fused_expert
     # Sourced from HF's name-based all_tied_weights_keys, so it is correct even under FSDP/offload.
     tied_map = TiedWeightMap(model)
     _prepare_moe_inputs(model, dtype, is_modelopt_qlora)
+    # After the fill above, which gives experts calibration routed no tokens an input amax.
+    assert_prq_input_scales(model)
 
     # Resmooth and requantize fused layers
     # TODO: Handle mixed precision

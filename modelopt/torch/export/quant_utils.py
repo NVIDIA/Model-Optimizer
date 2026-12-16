@@ -37,6 +37,7 @@ from modelopt.torch.quantization.model_calib import (
 )
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
 from modelopt.torch.quantization.prq import (
+    check_input_scale,
     check_weight_packable,
     is_prq_quantizer,
     iter_prq_weights,
@@ -542,6 +543,7 @@ def assert_prq_exportable(model: nn.Module, keep_fused_experts: bool = False) ->
     for name, module in model.named_modules():
         where = name or type(module).__name__
         has_prq_experts = False
+        inputs_enabled = set()
         for weight_name, quantizers, per_expert in iter_prq_weights(module):
             if not (per_expert or (weight_name == "weight" and is_quantlinear(module))):
                 # e.g. convolutions, or Llama4 and GPT-OSS 3-D experts that store K first.
@@ -577,6 +579,8 @@ def assert_prq_exportable(model: nn.Module, keep_fused_experts: bool = False) ->
                     "calibration records for block_sizes of type 'dynamic'."
                 )
             attrs = quantizer_attr_names(weight_name)
+            input_quantizer = getattr(module, attrs.input_quantizer, None)
+            inputs_enabled.add(getattr(input_quantizer, "is_enabled", False))
             for q in quantizers:
                 if is_prq_quantizer(q):
                     check_weight_packable(
@@ -585,6 +589,11 @@ def assert_prq_exportable(model: nn.Module, keep_fused_experts: bool = False) ->
                         getattr(module, attrs.input_quantizer, None),
                         getattr(module, attrs.output_quantizer, None),
                     )
+        if len(inputs_enabled) > 1:
+            raise NotImplementedError(
+                f"{where}: PRQ export needs NVFP4 inputs on all of its PRQ weights or none, as the "
+                "quant config records one activation format per layer."
+            )
         if has_prq_experts:
             experts = [
                 q
@@ -601,6 +610,22 @@ def assert_prq_exportable(model: nn.Module, keep_fused_experts: bool = False) ->
     for name, quantizer in model.named_modules():
         if is_prq_quantizer(quantizer) and id(quantizer) not in packed:
             raise NotImplementedError(f"{name}: PRQ export packs only weight quantizers.")
+
+
+def assert_prq_input_scales(model: nn.Module) -> None:
+    """Refuse NVFP4 inputs of PRQ weights without a usable amax.
+
+    Run once MoE export has filled the input amax of experts that calibration routed no tokens to.
+    """
+    for name, module in model.named_modules():
+        for weight_name, _, _ in iter_prq_weights(module):
+            input_quantizer = getattr(
+                module, quantizer_attr_names(weight_name).input_quantizer, None
+            )
+            try:
+                check_input_scale(input_quantizer)
+            except RuntimeError as e:
+                raise RuntimeError(f"{name}.{weight_name}: {e}") from None
 
 
 def _get_quantization_from_quantizers(
