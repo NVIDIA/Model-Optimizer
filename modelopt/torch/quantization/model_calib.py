@@ -257,13 +257,12 @@ def _sync_fused_projection_global_amax(model: nn.Module) -> None:
                 quantizer.global_amax = shared
 
 
-def _sync_static_nvfp4_global_amax_across_tp(model: nn.Module) -> None:
-    """Give each tensor-parallel static NVFP4 weight its whole weight's global amax (MAX over TP).
+def _tp_static_nvfp4_weight_quantizers(model: nn.Module):
+    """Yield ``(name, tp_group, leaf)`` for each enabled static NVFP4 weight quantizer split over TP > 1.
 
-    Promotion derives it from the rank's own shard. MSE searches the block scales against it, and a
-    checkpoint keeps one rank's copy of it, so every shard must hold the same value.
+    The structure and config decide what it yields, so every TP rank gets the same sequence.
     """
-    for module in model.modules():
+    for name, module in model.named_modules():
         parallel_state = getattr(module, "_parallel_state", None)
         if parallel_state is None or not (
             getattr(module, "_is_column_parallel", False)
@@ -276,13 +275,21 @@ def _sync_static_nvfp4_global_amax_across_tp(model: nn.Module) -> None:
         weight_quantizer = getattr(module, "weight_quantizer", None)
         if weight_quantizer is None:
             continue
-        # The structure and config decide which leaves sync, so every TP rank issues the same all_reduces.
         for leaf in _iter_leaf_quantizers(weight_quantizer):
-            if not (leaf.is_enabled and leaf.is_nvfp4_static):
-                continue
-            global_amax = leaf.global_amax.float().to(_collective_device(tp_group.group))
-            dist.all_reduce(global_amax, op=dist.ReduceOp.MAX, group=tp_group.group)
-            leaf.global_amax = global_amax
+            if leaf.is_enabled and leaf.is_nvfp4_static:
+                yield name, tp_group, leaf
+
+
+def _sync_static_nvfp4_global_amax_across_tp(model: nn.Module) -> None:
+    """Give each tensor-parallel static NVFP4 weight its whole weight's global amax (MAX over TP).
+
+    Promotion derives it from the rank's own shard. MSE searches the block scales against it, and a
+    checkpoint keeps one rank's copy of it, so every shard must hold the same value.
+    """
+    for _, tp_group, leaf in _tp_static_nvfp4_weight_quantizers(model):
+        global_amax = leaf.global_amax.float().to(_collective_device(tp_group.group))
+        dist.all_reduce(global_amax, op=dist.ReduceOp.MAX, group=tp_group.group)
+        leaf.global_amax = global_amax
 
 
 def _finalize_with_shared_state(model: nn.Module, weight_patterns: list[str]) -> None:
@@ -578,6 +585,16 @@ def max_calibrate(
     See :class:`MaxCalibConfig <modelopt.torch.quantization.config.MaxCalibConfig>` for
     details on the remaining arguments.
     """
+    if not distributed_sync:
+        # Without the sync, each shard would keep a global amax of its own; no collectives here.
+        tp_static = next(_tp_static_nvfp4_weight_quantizers(model), None)
+        if tp_static is not None:
+            name, tp_group, _ = tp_static
+            raise NotImplementedError(
+                f"{name}: static NVFP4 weights at tensor-parallel size {tp_group.world_size()} "
+                "need max calibration with distributed_sync=True."
+            )
+
     # Discover fusible sibling groups by name regex and attach the (initially empty) shared
     # state up front, so parent-level runtime hooks can be installed by future concrete
     # states. Discovery is structural (a pattern over the module tree), so it needs no
