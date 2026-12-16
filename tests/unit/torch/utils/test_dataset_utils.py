@@ -384,7 +384,7 @@ def test_forward_loop_runs_under_disabled_use_cache(has_cache_flag):
     data = [{"input_ids": torch.zeros(8, dtype=torch.long)} for _ in range(3)]
     loader = DataLoader(data, batch_size=1, collate_fn=_collate)
 
-    _forward_loop(model, loader)
+    _forward_loop(model, loader, plan=None)
 
     assert seen_use_cache == [False, False, False]
     if has_cache_flag:
@@ -407,16 +407,15 @@ def test_forward_loop_raises_out_of_memory_for_a_model_over_several_ranks(world_
                 raise torch.cuda.OutOfMemoryError
 
     model = _Model()
-    if world_size is not None:
-        set_distribution_plan(model, DistributionPlan(world_size, dense="fsdp"))
+    plan = None if world_size is None else DistributionPlan(world_size, dense="fsdp")
     loader = DataLoader([{"input_ids": torch.zeros(8, dtype=torch.long)}] * 4, batch_size=4)
 
     if world_size == 2:
         with pytest.raises(torch.cuda.OutOfMemoryError):
-            _forward_loop(model, loader)
+            _forward_loop(model, loader, plan=plan)
         assert batch_sizes == [4]
     else:
-        _forward_loop(model, loader)
+        _forward_loop(model, loader, plan=plan)
         assert batch_sizes == [4, 2, 2]
 
 

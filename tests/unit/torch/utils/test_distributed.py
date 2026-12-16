@@ -45,6 +45,7 @@ from modelopt.torch.utils.distributed import (
     distributed_run,
     distribution_plan,
     expert_parallel_state,
+    experts_parallel_state,
     fail_together,
     set_distribution_plan,
 )
@@ -614,9 +615,11 @@ def test_the_routed_experts_state_is_found_by_its_expert_parallel_group():
     model = torch.nn.Module()
     model.attn = torch.nn.Linear(2, 2)
     model.experts = torch.nn.Module()
-    assert expert_parallel_state(model) is None
+    assert experts_parallel_state(model) is None
     for module in model.modules():
         module._parallel_state = _state(expert_parallel=False)
-    assert expert_parallel_state(model) is None
+    assert experts_parallel_state(model) is None
     model.experts._parallel_state = expert = _state(expert_parallel=True)
-    assert expert_parallel_state(model) is expert
+    assert experts_parallel_state(model) is expert
+    with pytest.deprecated_call():
+        assert expert_parallel_state(model) is expert

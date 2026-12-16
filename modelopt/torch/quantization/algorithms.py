@@ -2182,7 +2182,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
     def before_search(self):
         """Prepare the model for search by calibrating the quantizers  and collecting ``AutoQuantize`` score."""
         # Import here to avoid circular import
-        from modelopt.torch.quantization.model_quant import calibrate
+        from modelopt.torch.quantization.model_quant import _calibrate
 
         from .conversion import restore_quantizer_state, update_quantize_metadata
         from .utils import get_quantizer_state_dict, set_quantizer_state_dict
@@ -2485,7 +2485,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
 
                 num_modes = len(ModeloptStateManager(self.model).state_dict())
                 try:
-                    calibrate(
+                    _calibrate(
                         self.model,
                         algorithm=recipe.config.algorithm,
                         forward_loop=forward_loop,

@@ -59,6 +59,7 @@ __all__ = [
     "distributed_run",
     "distribution_plan",
     "expert_parallel_state",
+    "experts_parallel_state",
     "fail_together",
     "fsdp2_wrap",
     "gather_bytes",
@@ -762,7 +763,7 @@ def distributed_run(
             _destroy_group(exc)
 
 
-def expert_parallel_state(model: torch.nn.Module) -> "ParallelState | None":
+def experts_parallel_state(model: torch.nn.Module) -> "ParallelState | None":
     """Return the ``ParallelState`` of the model's routed experts, or ``None`` if none has one.
 
     An expert-parallel load seeds every routed-expert module with a ``ParallelState`` that carries the
@@ -773,6 +774,17 @@ def expert_parallel_state(model: torch.nn.Module) -> "ParallelState | None":
         if state is not None and state.expert_model_parallel_group.is_initialized():
             return state
     return None
+
+
+def expert_parallel_state(model: torch.nn.Module) -> "ParallelState | None":
+    """Deprecated: renamed to :func:`experts_parallel_state`."""
+    warn(
+        "expert_parallel_state is renamed to experts_parallel_state; the old name is deprecated "
+        "and will be removed in 0.51.0.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return experts_parallel_state(model)
 
 
 class _StridedIterableShard(IterableDataset):

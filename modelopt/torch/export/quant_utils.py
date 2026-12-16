@@ -56,6 +56,7 @@ from modelopt.torch.quantization.utils import (
 )
 from modelopt.torch.quantization.utils.core_utils import _weight_quantizer_container
 from modelopt.torch.utils import clear_cuda_cache, warn_rank_0
+from modelopt.torch.utils.distributed import DistributionPlan
 
 from ..quantization.nn import NVFP4StaticQuantizer, SequentialQuantizer, TensorQuantizer
 from .layer_utils import is_quantlinear
@@ -532,11 +533,11 @@ def uses_prq_quantization(module: nn.Module) -> bool:
     return any(is_prq_quantizer(m) for m in module.modules())
 
 
-def assert_prq_exportable(model: nn.Module, keep_fused_experts: bool = False) -> None:
+def assert_prq_exportable(model: nn.Module, sharded_by: DistributionPlan | None = None) -> None:
     """Refuse, before export changes anything, PRQ layers that the packed export cannot write.
 
     ``prq.pack_weight`` repeats the per-weight checks, but by then earlier layers are packed.
-    ``keep_fused_experts`` is the no-gather export's, whose fused experts PRQ cannot pack.
+    ``sharded_by`` is the plan of the no-gather export, whose fused experts PRQ cannot pack.
     """
     packed: set[int] = set()
     for name, module in model.named_modules():
@@ -548,7 +549,7 @@ def assert_prq_exportable(model: nn.Module, keep_fused_experts: bool = False) ->
                 raise NotImplementedError(
                     f"{where}.{weight_name}: PRQ export packs only linear weights."
                 )
-            if per_expert and keep_fused_experts:
+            if per_expert and sharded_by is not None:
                 raise NotImplementedError(
                     f"{where}.{weight_name}: PRQ packs each expert's weight, which the no-gather "
                     "export, keeping experts fused, cannot write."
