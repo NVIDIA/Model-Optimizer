@@ -731,13 +731,6 @@ def _meta(config):
     return model_load_utils.build_meta_causal_lm(None, False, None, config)
 
 
-@pytest.fixture(autouse=True)
-def _no_distribution_knobs(monkeypatch):
-    """A shell that exports the knobs would otherwise steer every decision below."""
-    monkeypatch.delenv("MODELOPT_EP_DEGREE", raising=False)
-    monkeypatch.delenv("MODELOPT_FSDP_SIZE", raising=False)
-
-
 def _gathered_alike(gathered, mine, group=None):
     """Answer a gather as if every rank handed it what this rank did."""
     gathered[:] = [mine] * len(gathered)
@@ -882,27 +875,12 @@ def test_the_class_that_builds_the_whole_model(
 # -------------------------------------------------------------------------------- the decision
 
 
-@pytest.mark.parametrize(
-    "knob",
-    [
-        None,
-        ("MODELOPT_EP_DEGREE", "4"),
-        ("MODELOPT_FSDP_SIZE", "world"),
-        ("MODELOPT_FSDP_SIZE", "2"),
-    ],
-    ids=["no_knob", "ep_degree", "fsdp_world", "fsdp_part"],
-)
 @pytest.mark.parametrize("world_size", [None, 1], ids=["no_process_group", "one_rank"])
-def test_a_single_process_holds_the_whole_model(
-    run_as, serve, monkeypatch, tmp_path, world_size, knob
-):
+def test_a_single_process_holds_the_whole_model(run_as, serve, monkeypatch, tmp_path, world_size):
     """With no ranks to shard over, even an MoE loads whole, and no model is built, nor its spec
-    consulted, to decide it. A shell still exporting a multi-GPU run's knobs must not reshape that:
-    only the caller's own arguments ask for FSDP2 on one rank."""
+    consulted, to decide it. Only an argument asks for FSDP2 on one rank."""
     if world_size is not None:
         run_as(world_size)
-    if knob is not None:
-        monkeypatch.setenv(*knob)
     served = serve(_qwen3_moe())
     monkeypatch.setattr(
         model_load_utils, "build_meta_causal_lm", lambda *a, **k: pytest.fail("built a model")
@@ -947,9 +925,7 @@ def test_an_moe_without_an_ep_plan_is_not_expert_parallel(run_as, serve, tmp_pat
     "degree",
     [pytest.param(None, id="auto", marks=needs_ep_transformers), pytest.param("1", id="set-to-1")],
 )
-def test_an_ep_plan_naming_no_module_of_the_model_is_refused(
-    run_as, serve, monkeypatch, tmp_path, degree
-):
+def test_an_ep_plan_naming_no_module_of_the_model_is_refused(run_as, serve, tmp_path, degree):
     """A plan whose expert containers match no module of the built model (a renamed submodule, a
     hand-written plan) leaves no expert to count or shard: the automatic degree would replicate
     every expert on every rank without a word. A degree of 1 with the dense part replicated asks
@@ -961,14 +937,12 @@ def test_an_ep_plan_naming_no_module_of_the_model_is_refused(
 
     if degree is None:
         with pytest.raises(
-            ValueError,
-            match=r"renamed_experts\) names .* MODELOPT_EP_DEGREE=1 and MODELOPT_FSDP_SIZE=1",
+            ValueError, match=r"renamed_experts\) names .* ep_size=1 and dense='replicate'"
         ):
             resolve_distribution_plan(str(tmp_path))
     else:
-        monkeypatch.setenv("MODELOPT_EP_DEGREE", degree)
-        monkeypatch.setenv("MODELOPT_FSDP_SIZE", "1")
-        assert resolve_distribution_plan(str(tmp_path))[0] == DistributionPlan(4)
+        plan, _ = resolve_distribution_plan(str(tmp_path), ep_size=degree, dense="replicate")
+        assert plan == DistributionPlan(4)
 
 
 @pytest.mark.parametrize(
@@ -989,33 +963,21 @@ def test_routed_experts_the_config_does_not_count_are_refused(
     run_as(4)
 
     if degree is None:
-        with pytest.raises(
-            ValueError, match=r"no expert count .* MODELOPT_EP_DEGREE=1 and MODELOPT_FSDP_SIZE=1"
-        ):
+        with pytest.raises(ValueError, match=r"no expert count .* ep_size=1 and dense='replicate'"):
             resolve_distribution_plan(str(tmp_path))
     else:
-        monkeypatch.setenv("MODELOPT_EP_DEGREE", degree)
-        monkeypatch.setenv("MODELOPT_FSDP_SIZE", "1")
-        assert resolve_distribution_plan(str(tmp_path))[0] == DistributionPlan(4)
+        plan, _ = resolve_distribution_plan(str(tmp_path), ep_size=degree, dense="replicate")
+        assert plan == DistributionPlan(4)
 
 
 @needs_ep_transformers
-@pytest.mark.parametrize("source", ["MODELOPT_EP_DEGREE", "ep_size"])
-def test_an_ep_degree_that_does_not_divide_the_world_names_where_it_came_from(
-    run_as, serve, monkeypatch, tmp_path, source
-):
-    """Every rank belongs to one EP group, so the degree must divide the world; the refusal names
-    the knob or argument the degree came from, as the one for the experts does."""
+def test_an_ep_degree_that_does_not_divide_the_world_is_refused(run_as, serve, tmp_path):
+    """Every rank belongs to one EP group, so the degree must divide the world."""
     run_as(4)
     serve(LlamaConfig(**_TINY))
-    arguments = {}
-    if source == "ep_size":
-        arguments["ep_size"] = 3
-    else:
-        monkeypatch.setenv(source, "3")
 
-    with pytest.raises(ValueError, match=rf"{source}=3 must divide the world size \(4\)"):
-        resolve_distribution_plan(str(tmp_path), **arguments)
+    with pytest.raises(ValueError, match=r"ep_size=3 must divide the world size \(4\)"):
+        resolve_distribution_plan(str(tmp_path), ep_size=3)
 
 
 @pytest.mark.parametrize("value", [[2], 2.9], ids=["a-list", "a-fraction"])
@@ -1029,26 +991,15 @@ def test_an_ep_size_that_is_no_whole_number_is_refused(run_as, serve, tmp_path, 
 
 
 @pytest.mark.parametrize("value", ["world", "-2"], ids=["word", "below-1"])
-@pytest.mark.parametrize(
-    ("world_size", "source"),
-    [(4, "MODELOPT_EP_DEGREE"), (1, "ep_size")],
-    ids=["knob", "argument-in-a-single-process"],
-)
-def test_an_ep_degree_that_is_not_a_number_names_where_it_came_from(
-    run_as, serve, monkeypatch, tmp_path, world_size, source, value
-):
+@pytest.mark.parametrize("world_size", [4, 1], ids=["several-ranks", "a-single-process"])
+def test_an_ep_degree_that_is_not_a_number_is_refused(run_as, serve, tmp_path, world_size, value):
     """A single process takes its own argument as given, but parses it as the decision does, and a
     degree below 1 is no degree either."""
     run_as(world_size)
     serve(LlamaConfig(**_TINY))
-    arguments = {}
-    if source == "ep_size":
-        arguments["ep_size"] = value
-    else:
-        monkeypatch.setenv(source, value)
 
-    with pytest.raises(ValueError, match=f"{source}='{value}'"):
-        resolve_distribution_plan(str(tmp_path), **arguments)
+    with pytest.raises(ValueError, match=f"ep_size='{value}'"):
+        resolve_distribution_plan(str(tmp_path), ep_size=value)
 
 
 @needs_ep_transformers
@@ -1124,10 +1075,7 @@ def test_a_run_without_expert_parallelism_needs_no_spec(
         resolve_distribution_plan(str(tmp_path), ep_size=2)
     plan, _ = resolve_distribution_plan(str(tmp_path), ep_size=1, dense="fsdp")
     assert plan == DistributionPlan(2, dense="fsdp")
-    monkeypatch.setenv("MODELOPT_FSDP_SIZE", "world")
-    assert resolve_distribution_plan(str(tmp_path))[0] == plan
-    monkeypatch.setenv("MODELOPT_EP_DEGREE", "1")
-    assert resolve_distribution_plan(str(tmp_path))[0] == plan
+    assert resolve_distribution_plan(str(tmp_path), dense="fsdp")[0] == plan
 
 
 # The refusal of an MoE left whole on every rank that could be expert-parallel.
@@ -1139,46 +1087,38 @@ _CAN_BE_EP = "can be expert-parallel, but the plan resolved .* divid(?:es|ing) b
     ("config", "ep_degree", "experts"),
     [
         pytest.param(_deepseek_v3(n_routed_experts=3), None, 3, id="auto_finds_no_degree"),
-        pytest.param(_qwen3_moe(num_experts=8), "1", 8, id="explicit_degree_one"),
-        pytest.param(_deepseek_v3(n_routed_experts=8), "1", 8, id="explicit_degree_one_spec_plan"),
-        pytest.param(_qwen3_moe(num_experts=8), 1, 8, id="explicit_degree_one_as_an_argument"),
+        pytest.param(_qwen3_moe(num_experts=8), 1, 8, id="explicit_degree_one"),
+        pytest.param(_deepseek_v3(n_routed_experts=8), 1, 8, id="explicit_degree_one_spec_plan"),
     ],
 )
 def test_an_ep_capable_moe_left_whole_on_every_rank_is_an_error(
-    run_as, serve, monkeypatch, tmp_path, config, ep_degree, experts
+    run_as, serve, tmp_path, config, ep_degree, experts
 ):
     """No EP degree above 1 divides 3 experts over 2 ranks, and an explicit 1 asks for none,
     whether the plan comes with the config (Qwen3-MoE) or only from the model's spec, which an EP
     degree of 1 skips (DeepSeek-V3). With nothing sharded either, every rank would hold the whole
     MoE: that must fail, not run, and name the expert count an EP degree has to divide. An MoE the
     expert-parallel load cannot take loads as a dense model does instead
-    (test_an_moe_its_spec_or_transformers_rules_out_loads_as_a_dense_model). The ways out are
-    named as the caller set the plan, so arguments, which override the knobs, are named."""
+    (test_an_moe_its_spec_or_transformers_rules_out_loads_as_a_dense_model)."""
     if ep_degree is not None:
         if config.model_type == "qwen3_moe" and Version(transformers.__version__) < Version("5.7"):
             pytest.skip("qwen3_moe's base_model_ep_plan ships in transformers 5.7")
-        if isinstance(ep_degree, str):
-            monkeypatch.setenv("MODELOPT_EP_DEGREE", ep_degree)
-    arguments = {"ep_size": ep_degree, "dense": "auto"} if isinstance(ep_degree, int) else {}
     run_as(2)
     serve(config)
 
-    with pytest.raises(ValueError, match=_CAN_BE_EP.format(experts)) as refused:
-        resolve_distribution_plan(str(tmp_path), **arguments)
-    if arguments:  # a knob the arguments override would lead straight back here
-        assert "ep_size=1 with dense='replicate'" in str(refused.value), refused.value
-        assert "MODELOPT_" not in str(refused.value), refused.value
+    with pytest.raises(ValueError, match=_CAN_BE_EP.format(experts)):
+        resolve_distribution_plan(str(tmp_path), ep_size=ep_degree)
 
 
 @needs_qwen3_moe_ep_plan
 @pytest.mark.parametrize(
-    "knobs",
-    [{}, {"MODELOPT_EP_DEGREE": "1"}, {"MODELOPT_EP_DEGREE": "1", "MODELOPT_FSDP_SIZE": "1"}],
+    "arguments",
+    [{}, {"ep_size": 1}, {"ep_size": 1, "dense": "replicate"}],
     ids=["auto", "set-to-1", "both-ask-to-replicate"],
 )
 @pytest.mark.parametrize("refused_by", ["its-plan", "its-format", "its-transformers"])
 def test_an_moe_the_expert_parallel_load_refuses_is_decided_without_it(
-    run_as, serve, monkeypatch, tmp_path, refused_by, knobs
+    run_as, serve, monkeypatch, tmp_path, refused_by, arguments
 ):
     """Left to the decision, an MoE the expert-parallel load would refuse -- by a plan that shards no
     expert weights through grouped_gemm, a checkpoint format it does not load, or a transformers
@@ -1187,9 +1127,7 @@ def test_an_moe_the_expert_parallel_load_refuses_is_decided_without_it(
     whether the decision or the caller made its EP degree 1: it cannot be expert-parallel here, so
     it loads as a dense model does, with a warning saying why, as one its spec rules out does
     (test_an_moe_its_spec_or_transformers_rules_out_loads_as_a_dense_model). A replication both
-    knobs ask for is the caller's choice, and gets no warning."""
-    for knob, value in knobs.items():
-        monkeypatch.setenv(knob, value)
+    arguments ask for is the caller's choice, and gets no warning."""
     run_as(2)
     config = _qwen3_moe(num_experts=8)
     if refused_by == "its-plan":
@@ -1207,14 +1145,14 @@ def test_an_moe_the_expert_parallel_load_refuses_is_decided_without_it(
         "its-transformers": r"transformers >= 5\.7, but 5\.6\.2 is installed\. Upgrade",
     }[refused_by]
 
-    if "MODELOPT_FSDP_SIZE" in knobs:
+    if "dense" in arguments:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            assert resolve_distribution_plan(str(tmp_path))[0] == DistributionPlan(2)
+            assert resolve_distribution_plan(str(tmp_path), **arguments)[0] == DistributionPlan(2)
         assert not [w for w in caught if "without expert parallelism" in str(w.message)], caught
         return
     with pytest.warns(UserWarning, match=f"loads without expert parallelism.*{why}"):
-        assert resolve_distribution_plan(str(tmp_path))[0] == DistributionPlan(2)
+        assert resolve_distribution_plan(str(tmp_path), **arguments)[0] == DistributionPlan(2)
 
 
 def _tiny_nemotron_h_moe():
@@ -1242,25 +1180,23 @@ def _index_checkpoint(path, mtp: bool = True) -> None:
 
 @needs_ep_transformers
 @pytest.mark.parametrize(
-    ("knobs", "has_mtp", "gpu", "plan"),
+    ("layout", "has_mtp", "gpu", "plan"),
     [
         ({}, False, None, DistributionPlan(4, 4)),
         ({}, True, None, DistributionPlan(4)),
-        ({"MODELOPT_EP_DEGREE": "1"}, True, 1, DistributionPlan(4)),
-        ({"MODELOPT_EP_DEGREE": "1", "MODELOPT_FSDP_SIZE": "1"}, True, None, DistributionPlan(4)),
-        ({"MODELOPT_EP_DEGREE": "4"}, True, None, DistributionPlan(4, 4)),
+        ({"ep_size": 1}, True, 1, DistributionPlan(4)),
+        ({"ep_size": 1, "dense": "replicate"}, True, None, DistributionPlan(4)),
+        ({"ep_size": 4}, True, None, DistributionPlan(4, 4)),
     ],
     ids=["no-mtp", "auto", "too-big-for-one-gpu", "both-ask-to-replicate", "ep-asked"],
 )
 def test_a_checkpoint_carrying_an_mtp_head_is_decided_whole(
-    run_as, serve, monkeypatch, tmp_path, knobs, has_mtp, gpu, plan
+    run_as, serve, monkeypatch, tmp_path, layout, has_mtp, gpu, plan
 ):
     """Neither sharded load builds the MTP head a Nemotron-H checkpoint carries, and both refuse it.
     Left to decide, the plan loads such a checkpoint whole on every rank, which builds and quantizes
     the head, rather than an expert-parallel or, by GPU memory, FSDP2 plan the load then refuses; an
     EP degree asked for is kept, for the load to refuse naming the way out."""
-    for knob, value in knobs.items():
-        monkeypatch.setenv(knob, value)
     run_as(4)
     serve(_tiny_nemotron_h_moe())
     _index_checkpoint(tmp_path, has_mtp)
@@ -1272,10 +1208,10 @@ def test_a_checkpoint_carrying_an_mtp_head_is_decided_whole(
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        assert resolve_distribution_plan(str(tmp_path))[0] == plan
+        assert resolve_distribution_plan(str(tmp_path), **layout)[0] == plan
     warned = [w for w in caught if "MTP head" in str(w.message)]
-    # A replication both knobs ask for is the caller's choice, and gets no warning.
-    assert bool(warned) is (plan == DistributionPlan(4) and "MODELOPT_FSDP_SIZE" not in knobs)
+    # A replication both arguments ask for is the caller's choice, and gets no warning.
+    assert bool(warned) is (plan == DistributionPlan(4) and "dense" not in layout)
 
 
 class _WholeLoadReachedError(Exception):
@@ -1329,9 +1265,7 @@ def test_a_config_without_a_type_plans_by_the_checkpoints_loading_hook(
 ):
     """Handed a config with a blank ``model_type`` and no ``model_type`` override, ``load_pretrained``
     runs the hook of the checkpoint's own type, so it plans by that hook too, read before planning:
-    it loads the MTP head whole rather than by the FSDP2 plan GPU memory would pick, which the load
-    refuses."""
-    monkeypatch.setenv("MODELOPT_EP_DEGREE", "1")
+    it loads the MTP head whole rather than by a sharded plan, which the load refuses."""
     run_as(4)
     serve(_tiny_nemotron_h_moe())
     _index_checkpoint(tmp_path)
@@ -1382,24 +1316,27 @@ def test_a_config_without_a_type_is_planned_without_the_checkpoints_config(
 
 @needs_ep_transformers
 @pytest.mark.parametrize(
-    "knobs",
-    [{"MODELOPT_EP_DEGREE": "2"}, {"MODELOPT_EP_DEGREE": "1", "MODELOPT_FSDP_SIZE": "world"}],
+    ("layout", "planned"),
+    [
+        ({"ep_size": 2}, DistributionPlan(2, 2)),
+        ({"ep_size": 1, "dense": "fsdp"}, DistributionPlan(2, dense="fsdp")),
+    ],
     ids=["ep-asked", "fsdp-asked"],
 )
-def test_a_layout_the_knobs_ask_to_shard_still_refuses_an_mtp_checkpoint(
-    run_as, serve, loaders, process_group, monkeypatch, tmp_path, knobs
+def test_a_layout_the_arguments_ask_to_shard_still_refuses_an_mtp_checkpoint(
+    run_as, serve, loaders, process_group, monkeypatch, tmp_path, layout, planned
 ):
-    """The MTP fallback replaces only a layout left to decide. With no plan handed in, one the knobs
-    ask to shard is kept, and the load refuses the checkpoint rather than load it whole unasked."""
-    for knob, value in knobs.items():
-        monkeypatch.setenv(knob, value)
+    """The MTP fallback replaces only a layout left to decide. One the arguments ask to shard is
+    kept, and the load refuses the checkpoint rather than load it whole unasked."""
     run_as(2, rank=1)
     serve(_tiny_nemotron_h_moe())
     _index_checkpoint(tmp_path)
     monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: None)
+    plan, _ = resolve_distribution_plan(str(tmp_path), **layout)
+    assert plan == planned
 
     with pytest.raises(NotImplementedError, match="cannot build the MTP head"):
-        load_pretrained(str(tmp_path))
+        load_pretrained(str(tmp_path), distribution=plan)
     assert loaders == {}
 
 
@@ -1610,7 +1547,6 @@ def test_a_remote_moe_whose_prepare_attaches_its_plan_left_whole_is_an_error(
     spec needs none could be expert-parallel, and they load as a dense model does, with a warning."""
     if Version(transformers.__version__) < Version(_ep_floor(model_type)):
         pytest.skip(f"{model_type} cannot be expert-parallel on this transformers")
-    monkeypatch.setenv("MODELOPT_EP_DEGREE", "1")
     spec = get_spec(model_type).ep_spec
     monkeypatch.setattr(spec, "prepare", lambda *a, **k: pytest.fail("ran prepare"))
     # The build step's own work is tested with each checkpoint's code.
@@ -1620,7 +1556,7 @@ def test_a_remote_moe_whose_prepare_attaches_its_plan_left_whole_is_an_error(
     serve(SimpleNamespace(model_type=model_type, text_config=SimpleNamespace(n_routed_experts=8)))
 
     with pytest.raises(ValueError, match="can be expert-parallel, but the plan resolved"):
-        resolve_distribution_plan(str(tmp_path), trust_remote_code=True)
+        resolve_distribution_plan(str(tmp_path), trust_remote_code=True, ep_size=1)
 
 
 @pytest.mark.parametrize(
@@ -1628,36 +1564,29 @@ def test_a_remote_moe_whose_prepare_attaches_its_plan_left_whole_is_an_error(
     [pytest.param(None, marks=needs_ep_transformers), "1"],  # below it the plan goes without EP
     ids=["auto", "set-to-1"],
 )
-def test_an_ep_capable_moe_may_be_fsdp2_sharded_instead(
-    run_as, serve, monkeypatch, tmp_path, ep_degree
-):
+def test_an_ep_capable_moe_may_be_fsdp2_sharded_instead(run_as, serve, tmp_path, ep_degree):
     """Asked for dense sharding, an MoE left to decide shards its experts expert-parallel and the
     rest with FSDP2; with expert parallelism set to 1, FSDP2 shards it whole. Neither is the waste
     of a replica on every rank."""
-    if ep_degree is not None:
-        monkeypatch.setenv("MODELOPT_EP_DEGREE", ep_degree)
-    monkeypatch.setenv("MODELOPT_FSDP_SIZE", "world")
     run_as(2)
     serve(_deepseek_v3(n_routed_experts=8))
 
     expected = (
         DistributionPlan(2, 2, "fsdp") if ep_degree is None else DistributionPlan(2, dense="fsdp")
     )
-    assert resolve_distribution_plan(str(tmp_path))[0] == expected
+    plan, _ = resolve_distribution_plan(str(tmp_path), ep_size=ep_degree, dense="fsdp")
+    assert plan == expected
 
 
 @needs_qwen3_moe_ep_plan
-def test_an_ep_capable_moe_is_replicated_when_both_knobs_ask_for_it(
-    run_as, serve, monkeypatch, tmp_path
-):
-    """Both knobs asking to shard nothing is a replication the caller chose, not one the plan
+def test_an_ep_capable_moe_is_replicated_when_both_arguments_ask_for_it(run_as, serve, tmp_path):
+    """Both arguments asking to shard nothing is a replication the caller chose, not one the plan
     reached on its own: every rank holds the whole MoE."""
-    monkeypatch.setenv("MODELOPT_EP_DEGREE", "1")
-    monkeypatch.setenv("MODELOPT_FSDP_SIZE", "1")
     run_as(2)
     serve(_qwen3_moe(num_experts=8))
 
-    assert resolve_distribution_plan(str(tmp_path))[0] == DistributionPlan(2)
+    plan, _ = resolve_distribution_plan(str(tmp_path), ep_size=1, dense="replicate")
+    assert plan == DistributionPlan(2)
 
 
 _GPT_OSS_MXFP4 = GptOssConfig(  # MXFP4, as GPT-OSS's checkpoints are
@@ -1666,7 +1595,7 @@ _GPT_OSS_MXFP4 = GptOssConfig(  # MXFP4, as GPT-OSS's checkpoints are
 
 
 @pytest.mark.parametrize(
-    ("config", "version", "knobs", "why"),
+    ("config", "version", "arguments", "why"),
     [
         pytest.param(
             _GPT_OSS_MXFP4, None, {}, "cannot be quantized expert-parallel yet", id="spec"
@@ -1674,14 +1603,14 @@ _GPT_OSS_MXFP4 = GptOssConfig(  # MXFP4, as GPT-OSS's checkpoints are
         pytest.param(
             _GPT_OSS_MXFP4,
             None,
-            {"MODELOPT_EP_DEGREE": "1"},
+            {"ep_size": 1},
             "cannot be quantized expert-parallel yet",
             id="spec-set-to-1",
         ),
         pytest.param(
             _GPT_OSS_MXFP4,
             None,
-            {"MODELOPT_FSDP_SIZE": "1"},
+            {"dense": "replicate"},
             "cannot be quantized expert-parallel yet",
             id="spec-dense-replicated",
         ),
@@ -1695,7 +1624,7 @@ _GPT_OSS_MXFP4 = GptOssConfig(  # MXFP4, as GPT-OSS's checkpoints are
         pytest.param(
             _deepseek_v3(n_routed_experts=8),
             "5.6.2",
-            {"MODELOPT_EP_DEGREE": "1"},
+            {"ep_size": 1},
             r"requires transformers >= 5\.7, but 5\.6\.2 is installed\. Upgrade",
             id="below-the-floor-set-to-1",
         ),
@@ -1709,39 +1638,30 @@ _GPT_OSS_MXFP4 = GptOssConfig(  # MXFP4, as GPT-OSS's checkpoints are
     ],
 )
 def test_an_moe_its_spec_or_transformers_rules_out_loads_as_a_dense_model(
-    run_as, serve, monkeypatch, tmp_path, config, version, knobs, why
+    run_as, serve, monkeypatch, tmp_path, config, version, arguments, why
 ):
     """GPT-OSS's spec refuses expert parallelism, and DeepSeek-V3's needs transformers 5.7: with the
     EP degree left to auto or set to 1, either loads as a dense model does, whole on every rank
     here, and a warning on rank 0 says why, with the upgrade that would let its experts shard where
     there is one, but not the way around expert parallelism the spec's refusal names: the load
-    already takes it. It is not refused for being left whole, whatever the dense part's knob asks:
-    it cannot be expert-parallel here."""
+    already takes it. It is not refused for being left whole, whatever the dense part's argument
+    asks: it cannot be expert-parallel here."""
     if version is not None:
         monkeypatch.setattr(transformers, "__version__", version)
-    for knob, value in knobs.items():
-        monkeypatch.setenv(knob, value)
     monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: None)
     run_as(2)
     serve(config)
 
     with pytest.warns(UserWarning, match=f"loads without expert parallelism.*{why}") as caught:
-        assert resolve_distribution_plan(str(tmp_path))[0] == DistributionPlan(2)
+        assert resolve_distribution_plan(str(tmp_path), **arguments)[0] == DistributionPlan(2)
     warned = [str(w.message) for w in caught]
     assert not [message for message in warned if "quantize it without" in message.lower()], warned
 
 
 @needs_qwen3_moe_ep_plan
-@pytest.mark.parametrize(
-    ("value", "ep_size"),
-    [("0", None), ("", None), (" ", None), ("AUTO", None), (" auto ", None), (None, " auto ")],
-    ids=["zero", "exported-empty", "exported-blank", "capitals", "padded", "padded-argument"],
-)
-def test_an_ep_degree_of_0_is_auto(run_as, serve, monkeypatch, tmp_path, value, ep_size):
-    """And so is one exported empty or blank, and auto in any case or padded, as an argument too:
-    the plan decides."""
-    if value is not None:
-        monkeypatch.setenv("MODELOPT_EP_DEGREE", value)
+@pytest.mark.parametrize("ep_size", ["0", "AUTO", " auto "], ids=["zero", "capitals", "padded"])
+def test_an_ep_degree_of_0_is_auto(run_as, serve, tmp_path, ep_size):
+    """And so is auto in any case or padded: the plan decides."""
     run_as(4)
     serve(_qwen3_moe(num_experts=8))
 
@@ -1813,8 +1733,8 @@ def test_a_dense_part_the_expert_parallel_load_cannot_shard_is_replicated(
     """The expert-parallel load cannot shard the dense part of a block-fp8 checkpoint, which DCP
     cannot dequantize, nor within several EP groups, which the export cannot write. Left to decide,
     the plan replicates it however big, warning with the way out; asked to shard it, it refuses,
-    naming the knob that replicates it, and for block FP8 no EP degree, which cannot help. Without
-    expert parallelism neither rule applies."""
+    naming the argument that replicates it, and for block FP8 no EP degree, which cannot help.
+    Without expert parallelism neither rule applies."""
     run_as(4)
     config = _qwen3_moe(num_experts=num_experts)
     if quantization_config:
@@ -1824,9 +1744,9 @@ def test_a_dense_part_the_expert_parallel_load_cannot_shard_is_replicated(
 
     with pytest.warns(UserWarning, match="may run out of memory"):
         assert resolve_distribution_plan(str(tmp_path))[0] == DistributionPlan(4, ep_size)
-    with pytest.raises(NotImplementedError, match=f"{match}.*MODELOPT_FSDP_SIZE=1") as refused:
+    with pytest.raises(NotImplementedError, match=f"{match}.*dense='replicate'") as refused:
         resolve_distribution_plan(str(tmp_path), dense="fsdp")
-    assert ("MODELOPT_EP_DEGREE" in str(refused.value)) is (quantization_config is None)
+    assert ("ep_size" in str(refused.value)) is (quantization_config is None)
     assert ("unquantized copy" in str(refused.value)) is (quantization_config is not None)
     assert resolve_distribution_plan(str(tmp_path), ep_size=1)[0] == DistributionPlan(
         4, dense="fsdp"
@@ -1835,63 +1755,15 @@ def test_a_dense_part_the_expert_parallel_load_cannot_shard_is_replicated(
 
 @needs_qwen3_moe_ep_plan
 @pytest.mark.parametrize(
-    ("knob", "value", "plan"),
-    [
-        ("MODELOPT_EP_DEGREE", "2", DistributionPlan(4, 2)),
-        ("MODELOPT_FSDP_SIZE", "world", DistributionPlan(4, 4, "fsdp")),
-    ],
-    ids=["ep-degree", "fsdp-size"],
+    ("arguments", "plan"),
+    [({"ep_size": 2}, DistributionPlan(4, 2)), ({"dense": "fsdp"}, DistributionPlan(4, 4, "fsdp"))],
+    ids=["ep-degree", "dense"],
 )
-def test_the_env_knobs_override_the_automatic_plan(
-    run_as, serve, monkeypatch, tmp_path, knob, value, plan
-):
-    monkeypatch.setenv(knob, value)
+def test_the_arguments_override_the_automatic_plan(run_as, serve, tmp_path, arguments, plan):
     run_as(4)
     serve(_qwen3_moe(num_experts=8))
 
-    assert resolve_distribution_plan(str(tmp_path))[0] == plan
-
-
-@needs_qwen3_moe_ep_plan
-def test_arguments_override_the_env_knobs(run_as, serve, monkeypatch, tmp_path):
-    monkeypatch.setenv("MODELOPT_EP_DEGREE", "4")
-    monkeypatch.setenv("MODELOPT_FSDP_SIZE", "world")
-    run_as(4)
-    serve(_qwen3_moe(num_experts=8))
-
-    plan, _ = resolve_distribution_plan(str(tmp_path), ep_size=2, dense="replicate")
-
-    assert plan == DistributionPlan(4, 2, "replicate")
-
-
-@pytest.mark.parametrize(
-    ("value", "dense"),
-    [
-        ("1", "replicate"),
-        ("4", "fsdp"),
-        ("WORLD", "fsdp"),
-        ("", "fsdp"),
-        (" ", "fsdp"),
-        (" world ", "fsdp"),
-        ("2", None),
-    ],
-    ids=["1", "4", "WORLD", "exported-empty", "exported-blank", "padded", "part-of-the-world"],
-)
-def test_the_dense_knob_replicates_or_shards_over_the_whole_world(
-    run_as, serve, gpu_memory, monkeypatch, tmp_path, value, dense
-):
-    """Exported empty or blank, the knob is auto, which shards a model too big for one GPU. Sharding
-    over part of the world is refused: no layout does that."""
-    monkeypatch.setenv("MODELOPT_FSDP_SIZE", value)
-    run_as(4)
-    serve(LlamaConfig(**_TINY))
-    gpu_memory(1)  # too small for the whole model, so only auto tells "" from "1"
-
-    if dense is None:
-        with pytest.raises(ValueError, match=r"expected auto, 1 .* or world"):
-            resolve_distribution_plan(str(tmp_path))
-    else:
-        assert resolve_distribution_plan(str(tmp_path))[0].dense == dense
+    assert resolve_distribution_plan(str(tmp_path), **arguments)[0] == plan
 
 
 @needs_ep_transformers
@@ -2067,23 +1939,9 @@ def test_the_hub_options_locate_the_checkpoint_the_load_reads(tmp_path):
 # ------------------------------------------------------------------------------ rank 0 decides
 
 
-@contextmanager
-def _knobs(**values):
-    """This rank's distribution knobs, exactly ``values``, within the block.
-
-    A pooled worker keeps the environment it was spawned with, so the knobs are cleared first. The
-    environment is restored on the way out.
-    """
-    with mock.patch.dict(os.environ):
-        for name in ("MODELOPT_EP_DEGREE", "MODELOPT_FSDP_SIZE"):
-            os.environ.pop(name, None)
-        os.environ.update(values)
-        yield
-
-
-def _every_rank_takes_rank0s_plan_job(rank, size, ckpt, knobs, expected, spec_applied):
-    with bounded_collectives(), _knobs(**knobs[rank]):
-        plan, hf_config = resolve_distribution_plan(ckpt)
+def _every_rank_takes_rank0s_plan_job(rank, size, ckpt, arguments, expected, spec_applied):
+    with bounded_collectives():
+        plan, hf_config = resolve_distribution_plan(ckpt, **arguments[rank])
     assert plan == expected, (rank, plan)
     if spec_applied is not None:
         spec_plan = get_spec(hf_config.model_type).ep_spec.base_model_ep_plan
@@ -2092,18 +1950,18 @@ def _every_rank_takes_rank0s_plan_job(rank, size, ckpt, knobs, expected, spec_ap
 
 
 @pytest.mark.parametrize(
-    ("config", "knobs", "expected", "spec_applied"),
+    ("config", "arguments", "expected", "spec_applied"),
     [
         pytest.param(
             LlamaConfig(**_TINY),
-            [{}, {"MODELOPT_FSDP_SIZE": "world"}],
+            [{}, {"dense": "fsdp"}],
             DistributionPlan(2),
             None,
             id="rank1-would-shard",
         ),
         pytest.param(
             _deepseek_v3(n_routed_experts=8),
-            [{}, {"MODELOPT_EP_DEGREE": "1"}],
+            [{}, {"ep_size": 1}],
             DistributionPlan(2, 2),
             True,
             marks=needs_ep_transformers,
@@ -2111,7 +1969,7 @@ def _every_rank_takes_rank0s_plan_job(rank, size, ckpt, knobs, expected, spec_ap
         ),
         pytest.param(
             _deepseek_v3(n_routed_experts=8),
-            [{"MODELOPT_EP_DEGREE": "1", "MODELOPT_FSDP_SIZE": "world"}, {}],
+            [{"ep_size": 1, "dense": "fsdp"}, {}],
             DistributionPlan(2, dense="fsdp"),
             False,
             marks=needs_ep_transformers,
@@ -2120,16 +1978,16 @@ def _every_rank_takes_rank0s_plan_job(rank, size, ckpt, knobs, expected, spec_ap
     ],
 )
 def test_every_rank_takes_the_plan_rank0_decided(
-    cpu_dist_workers, tmp_path, config, knobs, expected, spec_applied
+    cpu_dist_workers, tmp_path, config, arguments, expected, spec_applied
 ):
-    """Over real broadcasts. Rank 1's own knobs would decide another plan, or apply the model's spec
-    where rank 0 skipped it, or skip it where rank 0 applied it: ranks loading different plans, or
-    one without the expert-parallel plan the others shard by, build mismatched meshes and hang."""
+    """Over real broadcasts. Rank 1's own arguments would decide another plan, or apply the model's
+    spec where rank 0 skipped it, or skip it where rank 0 applied it: ranks loading different plans,
+    or one without the expert-parallel plan the others shard by, build mismatched meshes and hang."""
     config.save_pretrained(tmp_path)
     cpu_dist_workers.run(
         _every_rank_takes_rank0s_plan_job,
         ckpt=str(tmp_path),
-        knobs=knobs,
+        arguments=arguments,
         expected=expected,
         spec_applied=spec_applied,
     )
@@ -2394,23 +2252,6 @@ def test_a_vlm_the_fsdp2_load_builds_reaches_it(
     assert loaders.pop("fsdp2")["hf_config"] is config
 
 
-@pytest.mark.parametrize("handed", [True, False], ids=["handed", "decided"])
-def test_a_sharded_load_offers_the_knob_only_for_a_plan_it_decided(
-    run_as, serve, loaders, process_group, monkeypatch, tmp_path, handed
-):
-    """MODELOPT_FSDP_SIZE counts only for a plan the load decides: to keep a model whole under a
-    plan of its own, a caller passes a replicated one, which is all the refusal offers it."""
-    run_as(2, rank=1)
-    serve(LlamaConfig(**_TINY))
-    monkeypatch.setenv("MODELOPT_FSDP_SIZE", "world")
-    plan = {"distribution": DistributionPlan(2, dense="fsdp")} if handed else {}
-
-    with pytest.raises(TypeError, match=r"\['device_map'\] do not apply") as refused:
-        load_pretrained(str(tmp_path), device_map="auto", **plan)
-    assert ("MODELOPT_FSDP_SIZE=1" in str(refused.value)) is not handed
-    assert loaders == {}
-
-
 @pytest.mark.parametrize(
     "unset",
     [{}, {"config": None}, {"variant": None}, {"hf_config": None}],
@@ -2421,7 +2262,7 @@ def test_a_load_it_decides_reads_the_config_once(
 ):
     """The config the plan was decided from is the one the FSDP2 load gets, not a second read. An
     option passed as None, its default, is as if not passed, not one the FSDP2 load refuses."""
-    monkeypatch.setenv("MODELOPT_FSDP_SIZE", "world")
+    monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: 1)  # too small: the plan shards
     run_as(2, rank=1)
     config, reads = LlamaConfig(**_TINY), []
     monkeypatch.setattr(
@@ -2442,7 +2283,7 @@ def test_a_config_passed_for_the_load_is_the_one_it_decides_from(
     """No config is read: the plan is decided from the one passed for the load, which the FSDP2
     load then builds from, as it does with a plan handed in. Building writes to that config, so the
     load works on a copy of it."""
-    monkeypatch.setenv("MODELOPT_FSDP_SIZE", "world")
+    monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: 1)  # too small: the plan shards
     run_as(2, rank=1)
     reads: list = []
     monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *a, **k: reads.append(a))
@@ -2460,11 +2301,10 @@ def test_a_config_passed_for_the_load_is_the_one_it_decides_from(
 
 
 def test_hf_config_is_refused_without_the_plan_it_came_with(
-    run_as, serve, loaders, process_group, monkeypatch, tmp_path
+    run_as, serve, loaders, process_group, tmp_path
 ):
     """A sharded load builds from hf_config as given, so the plan must be the one it came with: a
     plan decided from the checkpoint's own config would load a model it was not decided for."""
-    monkeypatch.setenv("MODELOPT_FSDP_SIZE", "world")
     run_as(2, rank=1)
     serve(LlamaConfig(**_TINY))
 
@@ -2480,16 +2320,16 @@ class _OwnConfig(LlamaConfig):
 
 
 @pytest.mark.parametrize(
-    ("fsdp_size", "own_config"),
-    [(None, False), ("world", False), (None, True)],
-    ids=["no-knob", "knob-shards", "own-config-class"],
+    ("dense", "own_config"),
+    [(None, False), ("fsdp", False), (None, True)],
+    ids=["left-to-decide", "asked-to-shard", "own-config-class"],
 )
 def test_a_model_class_of_the_callers_own_loads_whole(
-    run_as, serve, loaders, auto_class, monkeypatch, tmp_path, fsdp_size, own_config
+    run_as, serve, loaders, auto_class, monkeypatch, tmp_path, dense, own_config
 ):
     """The sharded loads build their own model class and refuse another, so with nothing asking to
-    shard, a class of the caller's own loads whole on every rank, and with a knob asking to shard
-    it is refused. Neither builds the model on the meta device, which the decision's own pick of
+    shard, a class of the caller's own loads whole on every rank, and a decision asked to shard it
+    is refused. Neither builds the model on the meta device, which the decision's own pick of
     class may not build (an encoder-decoder loaded through AutoModel), nor applies the model's spec,
     whose prepare could fail every rank, or patch the process, for a load that is never
     expert-parallel. The decision reads the checkpoint's config as the class does, through its own
@@ -2508,44 +2348,40 @@ def test_a_model_class_of_the_callers_own_loads_whole(
     )
     # As on a transformers new enough for expert parallelism, whose floor would rule it out here.
     monkeypatch.setattr(model_load_utils, "_spec_refuses_ep", lambda model_type: False)
-    if fsdp_size is None:
+    if dense is None:
         model = load_pretrained(str(tmp_path), auto_class)
         assert distribution_plan(model) == DistributionPlan(2)
         assert len(auto_class.calls) == 1
     else:
-        monkeypatch.setenv("MODELOPT_FSDP_SIZE", fsdp_size)
         with pytest.raises(NotImplementedError, match="auto_class=Auto "):
-            load_pretrained(str(tmp_path), auto_class)
+            resolve_distribution_plan(str(tmp_path), auto_class=auto_class, dense=dense)
     assert loaders == {}
 
 
 @pytest.mark.parametrize("handed", [True, False], ids=["handed", "decided"])
-def test_a_model_class_given_by_name_is_refused_by_name(
-    run_as, serve, loaders, monkeypatch, tmp_path, handed
-):
+def test_a_model_class_given_by_name_is_refused_by_name(run_as, serve, loaders, tmp_path, handed):
     """A sharded load refuses a model class it does not build, given by name too, rather than fail
-    on the name having no __name__ of its own."""
+    on the name having no __name__ of its own, as does a decision asked to shard."""
     run_as(2)
     serve(LlamaConfig(**_TINY))
-    monkeypatch.setenv("MODELOPT_FSDP_SIZE", "world")
-    plan = {"distribution": DistributionPlan(2, dense="fsdp")} if handed else {}
 
     with pytest.raises(NotImplementedError, match="auto_class='AutoModelForCausalLM'"):
-        load_pretrained(str(tmp_path), "AutoModelForCausalLM", **plan)
+        if handed:
+            plan = DistributionPlan(2, dense="fsdp")
+            load_pretrained(str(tmp_path), "AutoModelForCausalLM", distribution=plan)
+        else:
+            resolve_distribution_plan(
+                str(tmp_path), auto_class="AutoModelForCausalLM", dense="fsdp"
+            )
     assert loaders == {}
 
 
 @needs_qwen3_moe_ep_plan
-@pytest.mark.parametrize("knob", [None, "4"], ids=["left-to-decide", "asked-for"])
-def test_a_load_it_decides_shards_the_experts(
-    run_as, serve, loaders, a_gpu, monkeypatch, tmp_path, knob
-):
+def test_a_load_it_decides_shards_the_experts(run_as, serve, loaders, a_gpu, monkeypatch, tmp_path):
     """An MoE whose EP degree is left to the decision is decided expert-parallel and loads through
-    the expert-parallel load, as one MODELOPT_EP_DEGREE asks for does."""
+    the expert-parallel load."""
     run_as(4)
     serve(_qwen3_moe())
-    if knob is not None:
-        monkeypatch.setenv("MODELOPT_EP_DEGREE", knob)
     monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: None)
 
     model = load_pretrained(str(tmp_path))
@@ -2567,7 +2403,9 @@ def test_an_expert_parallel_plan_loads_through_the_ep_loader(
     returns the model unfrozen, as the other loads do, and an option passed as None asks nothing
     of it, whether the plan replicates the dense part or FSDP2-shards it. A launch that shows each
     process one GPU, bound to cuda:0, gives a rank of any local rank a GPU of its own."""
-    monkeypatch.setenv("MODELOPT_FSDP_SIZE", {"replicate": "1", "fsdp": "world"}[dense])
+    # Rank 0's GPU memory decides the dense part: none known replicates it, too little shards it.
+    memory = {"replicate": None, "fsdp": 1}[dense]
+    monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: memory)
     run_as(4, rank=1 if one_gpu_per_process else 0)
     if one_gpu_per_process:
         monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
@@ -2776,21 +2614,18 @@ def _loaded_in_step(*args, **kwargs):
 _FSDP2_PLAN = DistributionPlan(2, dense="fsdp")
 
 
-def _one_rank_refused_job(
-    rank, size, ckpt, refused_on_1, gpus_on_1, match, knobs_on_1=None, plan=_FSDP2_PLAN
-):
+def _one_rank_refused_job(rank, size, ckpt, refused_on_1, gpus_on_1, match):
     refused = None
     gpus = size if rank == 0 else gpus_on_1  # what this rank's host shows it
     with (
         bounded_collectives(),
         pytest.MonkeyPatch.context() as cuda,
-        mock.patch.dict(os.environ, (knobs_on_1 or {}) if rank == 1 else {}),
         mock.patch.object(model_load_utils, "ensure_local_checkpoint", _fetched_in_step),
         mock.patch.object(model_load_utils, "parallel_load_and_prepare_fsdp2", _loaded_in_step),
     ):
         _pin_cuda(cuda, gpus)  # the pooled worker's own CUDA state is whatever an earlier job left
         try:  # not pytest.raises: its failure would end the pooled worker instead of the job
-            load_pretrained(ckpt, distribution=plan, **(refused_on_1 if rank == 1 else {}))
+            load_pretrained(ckpt, distribution=_FSDP2_PLAN, **(refused_on_1 if rank == 1 else {}))
         except Exception as error:
             refused = str(error)
     # Rank 1's refusal on both ranks, rather than rank 0 failing at the group's timeout.
@@ -2831,21 +2666,6 @@ def test_a_load_refused_on_one_rank_fails_every_rank(
         refused_on_1=refused_on_1,
         gpus_on_1=gpus_on_1,
         match=match,
-    )
-
-
-def test_a_knob_one_rank_cannot_parse_fails_every_rank(cpu_dist_workers, tmp_path):
-    """With no plan handed, rank 1 alone reads a malformed MODELOPT_EP_DEGREE: every rank raises it,
-    rather than leave rank 0 waiting in the plan decision's collectives."""
-    LlamaConfig(**_TINY).save_pretrained(tmp_path)
-    cpu_dist_workers.run(
-        _one_rank_refused_job,
-        ckpt=str(tmp_path),
-        refused_on_1={},
-        gpus_on_1=2,
-        match="MODELOPT_EP_DEGREE='eigth'",
-        knobs_on_1={"MODELOPT_EP_DEGREE": "eigth"},
-        plan=None,
     )
 
 
@@ -3184,10 +3004,10 @@ def test_a_load_refuses_what_it_cannot_load(
 def test_an_automatic_layout_says_so_when_it_refuses_a_placement(
     run_as, serve, loaders, process_group, monkeypatch, tmp_path, device_map
 ):
-    """With neither a plan nor MODELOPT_FSDP_SIZE, rank 0's GPU memory decides to shard a model too
-    big for it, and the sharded load refuses options it does not take. The refusal says the layout
-    was decided rather than asked for, and how to keep the load whole. device_map=None, as hf_ptq
-    passes it, places nothing, and the model is sharded."""
+    """Without a plan, rank 0's GPU memory decides to shard a model too big for it, and the sharded
+    load refuses options it does not take. The refusal says the layout was decided rather than asked
+    for, and how to keep the load whole. device_map=None, as hf_ptq passes it, places nothing, and
+    the model is sharded."""
     run_as(2, rank=1)
     serve(LlamaConfig(**_TINY))
     monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: 1)
@@ -3196,7 +3016,9 @@ def test_an_automatic_layout_says_so_when_it_refuses_a_placement(
         load_pretrained(str(tmp_path), AutoModelForCausalLM, device_map=None, dtype="auto")
         assert "fsdp2" in loaders
         return
-    with pytest.raises(TypeError, match=r"\['device_map'\] do not apply.*MODELOPT_FSDP_SIZE=1"):
+    with pytest.raises(
+        TypeError, match=r"\['device_map'\] do not apply.*no plan asked.*dense='replicate'"
+    ):
         load_pretrained(str(tmp_path), device_map="auto")
     assert loaders == {}
 
@@ -3230,23 +3052,26 @@ def test_a_load_it_decides_inside_init_quantized_weights_is_whole_and_unplaced(
     assert loaders == {}
 
 
-@pytest.mark.parametrize("handed", [False, True], ids=["knob", "handed"])
+@pytest.mark.parametrize("handed", [False, True], ids=["decided", "handed"])
 def test_a_sharded_load_is_refused_inside_init_quantized_weights(
-    run_as, serve, loaders, process_group, monkeypatch, tmp_path, handed
+    run_as, serve, loaders, process_group, tmp_path, handed
 ):
     """init_quantized_weights quantizes and compresses in the from_pretrained it patches, which the
-    FSDP2 load never calls: a knob or a plan asking to shard there is refused rather than return the
-    model unquantized."""
+    FSDP2 load never calls: a plan asking to shard there, handed in or decided as asked, is refused
+    rather than return the model unquantized."""
     run_as(2, rank=1)
     serve(LlamaConfig(**_TINY))
-    monkeypatch.setenv("MODELOPT_FSDP_SIZE", "world")
-    plan = {"distribution": DistributionPlan(2, dense="fsdp")} if handed else {}
 
     with (
         init_quantized_weights(mtq.INT8_DEFAULT_CFG),
         pytest.raises(NotImplementedError, match=r"init_quantized_weights.*dense='replicate'"),
     ):
-        load_pretrained(str(tmp_path), **plan)
+        plan = (
+            DistributionPlan(2, dense="fsdp")
+            if handed
+            else resolve_distribution_plan(str(tmp_path), dense="fsdp")[0]
+        )
+        load_pretrained(str(tmp_path), distribution=plan)
     assert loaders == {}
 
 
@@ -3258,22 +3083,19 @@ def test_a_sharded_load_is_refused_inside_init_quantized_weights(
         (_qwen3_moe(num_experts=8), True),
         (_deepseek_v3(n_routed_experts=8), False),
     ],
-    ids=["knob", "handed", "knob-spec-plan"],
+    ids=["decided", "handed", "decided-spec-plan"],
 )
 def test_an_expert_parallel_load_is_refused_inside_init_quantized_weights(
     run_as, serve, loaders, process_group, monkeypatch, tmp_path, config, handed
 ):
     """The expert-parallel load calls from_pretrained with its own config and device mesh, so
     init_quantized_weights' placement and compression do not apply to it either, and its way to a
-    whole model on every rank sets the EP degree to 1 as well, as the decision refuses to replicate
-    an MoE unasked. An EP degree asked for still applies the model's spec, so the decision finds the
-    experts of an MoE whose plan only its spec supplies (DeepSeek-V3's), and the load is what
-    refuses."""
+    whole model on every rank sets the EP degree to 1 as well. An EP degree asked for still applies
+    the model's spec, so the decision finds the experts of an MoE whose plan only its spec supplies
+    (DeepSeek-V3's), and the load is what refuses."""
     run_as(2, rank=1)
     serve(config)
     monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: None)
-    monkeypatch.setenv("MODELOPT_EP_DEGREE", "2")
-    plan = {"distribution": DistributionPlan(2, 2)} if handed else {}
 
     with (
         init_quantized_weights(mtq.INT8_DEFAULT_CFG),
@@ -3282,7 +3104,12 @@ def test_an_expert_parallel_load_is_refused_inside_init_quantized_weights(
             match=r"expert-parallel load .*init_quantized_weights.*DistributionPlan\(2, 1, 'replicate'\)",
         ),
     ):
-        load_pretrained(str(tmp_path), **plan)
+        plan = (
+            DistributionPlan(2, 2)
+            if handed
+            else resolve_distribution_plan(str(tmp_path), ep_size=2)[0]
+        )
+        load_pretrained(str(tmp_path), distribution=plan)
     assert loaders == {}
 
 
@@ -3295,10 +3122,9 @@ def test_an_expert_parallel_load_is_refused_inside_init_quantized_weights(
 def test_an_automatic_expert_parallel_layout_says_so_when_it_refuses_a_placement(
     run_as, serve, loaders, process_group, monkeypatch, tmp_path, options
 ):
-    """With neither a plan nor MODELOPT_EP_DEGREE, the decision shards an MoE's experts, and the
-    expert-parallel load refuses options that place a whole model. The refusal says the layout was
-    decided rather than asked for, and how to keep the load whole. The load's own options place
-    nothing, and reach it."""
+    """Without a plan, the decision shards an MoE's experts, and the expert-parallel load refuses
+    options that place a whole model. The refusal says the layout was decided rather than asked for,
+    and how to keep the load whole. The load's own options place nothing, and reach it."""
     run_as(2, rank=1)
     serve(_qwen3_moe(num_experts=8))
     monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: None)
@@ -3307,9 +3133,7 @@ def test_an_automatic_expert_parallel_layout_says_so_when_it_refuses_a_placement
         load_pretrained(str(tmp_path), **options)
         assert {name: loaders["ep"][name] for name in options} == options
         return
-    with pytest.raises(
-        TypeError, match=r"\['device_map'\] do not apply.*no plan or MODELOPT_EP_DEGREE"
-    ):
+    with pytest.raises(TypeError, match=r"\['device_map'\] do not apply.*no plan asked"):
         load_pretrained(str(tmp_path), **options)
     assert loaders == {}
 
@@ -3327,7 +3151,7 @@ def test_a_measured_layout_names_the_way_back_when_it_refuses_a_checkpoint(
 
     with pytest.raises(NotImplementedError, match="dequantize") as refused:
         load_pretrained(str(tmp_path))
-    assert "MODELOPT_FSDP_SIZE=1" in str(refused.value)
+    assert "distribution=DistributionPlan(2, dense='replicate')" in str(refused.value)
     assert loaders == {}
 
 
@@ -3452,54 +3276,24 @@ def test_a_launch_that_sets_no_group_up_loads_whole_on_each_process(
 
 
 @pytest.mark.parametrize(
-    ("distribution", "knobs", "error", "match"),
+    ("distribution", "match"),
     [
-        (
-            DistributionPlan(8),
-            {},
-            RuntimeError,
-            r"is for 8 ranks.*distributed_run",
-        ),
-        (
-            DistributionPlan(dense="fsdp"),
-            {},
-            RuntimeError,
-            r"DistributionPlan\(8, dense='fsdp'\)",
-        ),
-        (
-            None,
-            {"MODELOPT_FSDP_SIZE": "world"},
-            RuntimeError,
-            "MODELOPT_FSDP_SIZE=world",
-        ),
-        (None, {"MODELOPT_EP_DEGREE": "4"}, RuntimeError, "MODELOPT_EP_DEGREE=4"),
-        (None, {"MODELOPT_EP_DEGREE": "eigth"}, ValueError, "MODELOPT_EP_DEGREE='eigth'"),
+        (DistributionPlan(8), r"is for 8 ranks.*distributed_run"),
+        (DistributionPlan(dense="fsdp"), r"DistributionPlan\(8, dense='fsdp'\)"),
     ],
-    ids=["several-ranks", "sharded", "fsdp-knob", "ep-knob", "ep-knob-not-a-degree"],
+    ids=["several-ranks", "sharded"],
 )
 def test_what_needs_the_group_is_refused_in_a_launch_that_sets_none_up(
-    launch_without_its_group,
-    serve,
-    loaders,
-    monkeypatch,
-    tmp_path,
-    distribution,
-    knobs,
-    error,
-    match,
+    launch_without_its_group, serve, loaders, monkeypatch, tmp_path, distribution, match
 ):
-    """A plan for several ranks, a sharded load, and knobs asking to shard over the launch need its
-    group, which one rank cannot set up for itself: refused before anything is fetched, rather than
-    leave each process the whole model the knobs did not ask for. A knob that is not one is refused
-    as the plan decision refuses it, not dropped."""
+    """A plan for several ranks and a sharded load need the launch's group, which one rank cannot
+    set up for itself: refused before anything is fetched."""
     serve(LlamaConfig(**_TINY))
-    for name, value in knobs.items():
-        monkeypatch.setenv(name, value)
     monkeypatch.setattr(
         model_load_utils, "ensure_local_checkpoint", lambda *a, **k: pytest.fail("fetched it")
     )
 
-    with pytest.raises(error, match=match):
+    with pytest.raises(RuntimeError, match=match):
         load_pretrained(str(tmp_path), distribution=distribution)
     assert loaders == {}
 
@@ -6718,17 +6512,3 @@ def test_a_plan_that_shards_the_model_is_refused(monkeypatch, tmp_path, plan):
 
     with pytest.raises(ValueError, match="shards the model over the ranks"):
         model_load_utils.get_model(str(tmp_path), device="cuda:1", distribution=plan)
-
-
-def test_without_a_plan_the_load_decides_and_refuses_sharding_knobs_it_cannot_honor(
-    monkeypatch, tmp_path
-):
-    """get_model hands load_pretrained only a plan its caller gave. Without one the load decides
-    as before, so a MODELOPT_* knob asking to shard over a launch whose process group is not set up
-    is refused, rather than ignored for a one-rank plan."""
-    LlamaConfig(architectures=["LlamaForCausalLM"], **_TINY).save_pretrained(tmp_path)
-    monkeypatch.setenv("WORLD_SIZE", "2")
-    monkeypatch.setenv("MODELOPT_FSDP_SIZE", "world")
-
-    with pytest.raises(RuntimeError, match="MODELOPT_FSDP_SIZE=world ask to shard"):
-        model_load_utils.get_model(str(tmp_path), device="cuda:0")

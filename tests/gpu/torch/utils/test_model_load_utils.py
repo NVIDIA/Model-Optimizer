@@ -40,6 +40,7 @@ from modelopt.torch.utils.moe import _EP_MIN_TRANSFORMERS
 from modelopt.torch.utils.plugins.model_load_utils import (
     load_pretrained,
     parallel_load_and_prepare_fsdp2,
+    resolve_distribution_plan,
 )
 
 VOCAB_SIZE = 64
@@ -211,75 +212,71 @@ def _full(tensor):
     return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
 
 
-def _load_and_check(rank, size, ckpt_dir, knobs, expected):
-    """Load on every rank of the run with the plan left to decide, and check what each rank holds.
+def _load_and_check(rank, size, ckpt_dir, dense, expected):
+    """Load on every rank of the run with the plan decided, and check what each rank holds.
 
-    Left to decide, ``load_pretrained`` shards an expert-parallel MoE's experts, FSDP2-shards a dense
-    model when asked to, and otherwise gives every rank the whole model on its own GPU. Whichever
-    load runs, every rank ends up with the checkpoint's weights and the load's record of what it
-    could not place. An expert-parallel model also computes what the whole model does: each rank's
-    tokens reach the ranks holding their experts and come back.
+    Left to decide, ``load_pretrained`` shards an expert-parallel MoE's experts, and otherwise gives
+    every rank the whole model on its own GPU; decided with ``dense="fsdp"``, the plan FSDP2-shards a
+    dense model. Whichever load runs, every rank ends up with the checkpoint's weights and the
+    load's record of what it could not place. An expert-parallel model also computes what the whole
+    model does: each rank's tokens reach the ranks holding their experts and come back.
     """
     device = torch.device(f"cuda:{rank}")
-    os.environ.update(knobs)
-    try:
-        model = load_pretrained(ckpt_dir)
-        whole = AutoModelForCausalLM.from_pretrained(ckpt_dir, dtype=torch.bfloat16)
+    plan = None if dense is None else resolve_distribution_plan(ckpt_dir, dense=dense)[0]
+    model = load_pretrained(ckpt_dir, distribution=plan)
+    whole = AutoModelForCausalLM.from_pretrained(ckpt_dir, dtype=torch.bfloat16)
 
-        params = dict(model.named_parameters())
-        whole_params = dict(whole.named_parameters())
-        assert params.keys() == whole_params.keys()
-        sharded = {name for name, param in params.items() if isinstance(param, DTensor)}
-        if expected == "replicated":
-            assert not sharded
-            assert all(param.device == device for param in params.values())
-        elif expected == "fsdp2":
-            assert {name for name in params if ".layers." in name} <= sharded
-        else:
-            # Each rank holds its contiguous share of the routed experts, and the rest whole.
-            experts = {name for name in params if ".mlp.experts." in name}
-            assert experts and not sharded - experts
-            per_rank = NUM_EXPERTS // size
-            for name in experts:
-                local = params.pop(name)
-                local = local.to_local() if isinstance(local, DTensor) else local
-                assert local.shape[0] == per_rank
-                owned = whole_params[name][rank * per_rank : (rank + 1) * per_rank]
-                torch.testing.assert_close(local.cpu(), owned)
-        for name, param in params.items():  # the same order on every rank: full_tensor gathers
-            torch.testing.assert_close(_full(param).cpu(), whole_params[name])
-        assert model._modelopt_unplaced_source_keys == []
-        assert model._modelopt_source_checkpoint == ckpt_dir
-        assert (
-            distribution_plan(model)
-            == {
-                "replicated": DistributionPlan(size),
-                "fsdp2": DistributionPlan(size, dense="fsdp"),
-                "expert-parallel": DistributionPlan(size, ep_size=size),
-            }[expected]
-        )
-        if expected == "expert-parallel":
-            # Every rank sends its own batch through the experts, as calibration does.
-            whole.to(device)
-            generator = torch.Generator().manual_seed(rank)
-            input_ids = torch.randint(0, _TINY["vocab_size"], (2, 16), generator=generator)
-            with torch.no_grad():
-                sharded = model(input_ids.to(device)).logits
-                reference = whole(input_ids.to(device)).logits
-            torch.testing.assert_close(sharded.float(), reference.float(), atol=2e-2, rtol=2e-2)
-    finally:
-        for knob in knobs:
-            del os.environ[knob]
+    params = dict(model.named_parameters())
+    whole_params = dict(whole.named_parameters())
+    assert params.keys() == whole_params.keys()
+    sharded = {name for name, param in params.items() if isinstance(param, DTensor)}
+    if expected == "replicated":
+        assert not sharded
+        assert all(param.device == device for param in params.values())
+    elif expected == "fsdp2":
+        assert {name for name in params if ".layers." in name} <= sharded
+    else:
+        # Each rank holds its contiguous share of the routed experts, and the rest whole.
+        experts = {name for name in params if ".mlp.experts." in name}
+        assert experts and not sharded - experts
+        per_rank = NUM_EXPERTS // size
+        for name in experts:
+            local = params.pop(name)
+            local = local.to_local() if isinstance(local, DTensor) else local
+            assert local.shape[0] == per_rank
+            owned = whole_params[name][rank * per_rank : (rank + 1) * per_rank]
+            torch.testing.assert_close(local.cpu(), owned)
+    for name, param in params.items():  # the same order on every rank: full_tensor gathers
+        torch.testing.assert_close(_full(param).cpu(), whole_params[name])
+    assert model._modelopt_unplaced_source_keys == []
+    assert model._modelopt_source_checkpoint == ckpt_dir
+    assert (
+        distribution_plan(model)
+        == {
+            "replicated": DistributionPlan(size),
+            "fsdp2": DistributionPlan(size, dense="fsdp"),
+            "expert-parallel": DistributionPlan(size, ep_size=size),
+        }[expected]
+    )
+    if expected == "expert-parallel":
+        # Every rank sends its own batch through the experts, as calibration does.
+        whole.to(device)
+        generator = torch.Generator().manual_seed(rank)
+        input_ids = torch.randint(0, _TINY["vocab_size"], (2, 16), generator=generator)
+        with torch.no_grad():
+            sharded = model(input_ids.to(device)).logits
+            reference = whole(input_ids.to(device)).logits
+        torch.testing.assert_close(sharded.float(), reference.float(), atol=2e-2, rtol=2e-2)
 
 
 def test_a_dense_model_loads_whole_on_every_rank(need_2_gpus, dist_workers, tmp_path):
     _save(LlamaConfig(**_TINY), tmp_path)
-    dist_workers.run(_load_and_check, str(tmp_path), {}, "replicated")
+    dist_workers.run(_load_and_check, str(tmp_path), None, "replicated")
 
 
 def test_a_dense_model_asked_to_shard_loads_fsdp2_sharded(need_2_gpus, dist_workers, tmp_path):
     _save(LlamaConfig(**_TINY), tmp_path)
-    dist_workers.run(_load_and_check, str(tmp_path), {"MODELOPT_FSDP_SIZE": "world"}, "fsdp2")
+    dist_workers.run(_load_and_check, str(tmp_path), "fsdp", "fsdp2")
 
 
 def _qwen3_moe():
@@ -324,4 +321,4 @@ def test_an_expert_parallel_moe_loads_with_its_experts_sharded(
     if NUM_EXPERTS % dist_workers.world_size:
         pytest.skip(f"{NUM_EXPERTS} experts do not shard over {dist_workers.world_size} GPUs")
     _save(config(), tmp_path)
-    dist_workers.run(_load_and_check, str(tmp_path), {}, "expert-parallel")
+    dist_workers.run(_load_and_check, str(tmp_path), None, "expert-parallel")

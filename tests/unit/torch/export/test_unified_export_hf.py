@@ -1438,7 +1438,7 @@ def test_expert_parallel_ranks_agree_on_their_experts_quantization_before_foldin
             DistributionPlan(4, ep_size=2, dense="fsdp"),
             False,
             {},
-            r"MODELOPT_EP_DEGREE=4 .* MODELOPT_FSDP_SIZE=1",
+            r"ep_size=4 .* dense='replicate'",
         ),
     ],
     ids=["modelopt-state", "offloaded", "replicated-dense-shards"],

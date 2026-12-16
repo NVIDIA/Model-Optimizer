@@ -18,7 +18,7 @@
 Every tensor is sent to exactly one owner rank over batched point-to-point sends and
 written from there, so no rank ever materializes the whole model and no unit is
 replicated across ranks. Used for every expert-parallel model; a model sharded by FSDP2 alone opts in
-with ``MODELOPT_FSDP2_EXPORT=nogather``.
+with ``export_hf_checkpoint(..., fsdp2_writer="nogather")``.
 """
 
 import hashlib
