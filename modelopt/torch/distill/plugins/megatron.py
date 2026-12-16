@@ -91,7 +91,7 @@ class DistillationConfig:
     logit_layers: tuple[str, str] = ("output_layer", "output_layer")
     kd_loss_alpha: float = 1.0
     logit_kl_temperature: float = 1.0
-    logit_kl_chunk_size: int | None = None
+    logit_kl_chunk_size: int | None = field(default=None, kw_only=True)
     logit_kl_topk: int | None = None
     logit_kl_top_p: float | None = None
     logit_kl_top_p_min_k: int = 1

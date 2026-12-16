@@ -353,7 +353,8 @@ def get_args():
         "--logit_kl_chunk_size",
         type=_positive_int,
         default=None,
-        help="Bound full-vocabulary KL temporaries by this many tokens.",
+        help="Sequence positions per full-vocabulary KL chunk. Each chunk processes up to "
+        "chunk size * micro-batch size token rows.",
     )
     parser.add_argument(
         "--logit_kl_top_k",

@@ -88,6 +88,8 @@ def test_distill_llm_hf_export(tmp_path, num_gpus, fake_hub_checkpoint):
         },
     )
     distill_cmd_parts.append("--document_boundaries")
+    if num_gpus == 1:
+        distill_cmd_parts.extend(["--logit_kl_chunk_size", "128"])
     run_example_command(distill_cmd_parts, example_path="megatron_bridge")
 
     checkpoint_root = distill_output_dir / "checkpoints"

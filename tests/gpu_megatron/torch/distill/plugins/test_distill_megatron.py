@@ -858,6 +858,12 @@ def test_distillation_config_removed_fields():
     assert DistillationConfig(**dataclasses.asdict(cfg)).kd_loss_alpha == 0.9
 
 
+def test_distillation_config_preserves_positional_topk():
+    cfg = DistillationConfig([], ("output_layer", "output_layer"), 1.0, 1.0, 8)
+    assert cfg.logit_kl_topk == 8
+    assert cfg.logit_kl_chunk_size is None
+
+
 def test_topk_logits_kl_loss_deprecated_alias():
     """The old class name still works and warns."""
     cfg = SimpleNamespace(tensor_model_parallel_size=1)
