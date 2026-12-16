@@ -771,7 +771,7 @@ def max_calibrate_and_encode(model: nn.Module, forward_loop: ForwardLoop | None 
     finally:
         for handle in handles:
             handle.remove()
-    _share_weight_amax(groups)
+    _share_weight_amax(model, names, groups)
     if encoders:
         encoded = _encode_weights(
             model, names, target_modules, encoders, lambda w, q: encoders[id(q)].encode(w, q)
@@ -802,16 +802,22 @@ def _shared_input_groups(modules: list[nn.Module]):
     return groups, [module.register_forward_pre_hook(hook) for module in modules]
 
 
-def _share_weight_amax(groups: list[list[nn.Module]]) -> None:
-    """Give the weight quantizers of each group their largest per-tensor amax, as export does."""
+def _share_weight_amax(model: nn.Module, names, groups: list[list[nn.Module]]) -> None:
+    """Give the weight quantizers of each runtime fusion group their largest amax, as export does."""
+    from .algorithms import runtime_fusion_key  # Local: algorithms imports this module.
+
     for group in groups:
-        quantizers = [module.weight_quantizer for module in group]
-        amaxes = [quantizer.amax for quantizer in quantizers]
-        if len(group) < 2 or any(a is None or a.numel() != 1 for a in amaxes):
-            continue
-        shared = max(float(a) for a in amaxes)
-        for quantizer, amax in zip(quantizers, amaxes):
-            quantizer.amax = torch.full_like(amax, shared)
+        fused: dict[str | None, list[nn.Module]] = defaultdict(list)
+        for module in group:
+            fused[runtime_fusion_key(model, names.module_to_name[id(module)])].append(module)
+        for modules in fused.values():
+            quantizers = [module.weight_quantizer for module in modules]
+            amaxes = [quantizer.amax for quantizer in quantizers]
+            if len(modules) < 2 or any(a is None or a.numel() != 1 for a in amaxes):
+                continue
+            shared = max(float(a) for a in amaxes)
+            for quantizer, amax in zip(quantizers, amaxes):
+                quantizer.amax = torch.full_like(amax, shared)
 
 
 def _is_nvfp4_dynamic_activation_quantizer(module: nn.Module) -> bool:
