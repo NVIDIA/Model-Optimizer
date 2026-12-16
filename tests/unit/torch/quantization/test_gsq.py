@@ -165,6 +165,35 @@ def test_iq_gsq_never_stores_a_gained_payload_worse_than_gptqs(candidate_weights
     assert error(result.payloads[""][2]) <= error(result.payloads[""][0])
 
 
+def test_iq_gsq_keeps_each_rows_best_checkpoint(monkeypatch, iq_gsq_config):
+    # Rows have independent errors, so a row keeps its best checkpoint even when the others don't.
+    errors, payloads = [], []
+    row_errors, unit_gain = gsq._row_errors, gsq._unit_gain
+
+    def record_errors(*args):
+        errors.append(row_errors(*args))
+        return errors[-1]
+
+    def record_payloads(*args):
+        payloads.append(unit_gain(*args)[0])
+        return payloads[-1], errors[-1]
+
+    monkeypatch.setattr(gsq, "_row_errors", record_errors)
+    monkeypatch.setattr(gsq, "_unit_gain", record_payloads)
+    generator = torch.Generator().manual_seed(0)
+    model = torch.nn.Linear(512, 32, bias=False)
+    model.weight.data.copy_(torch.randn(32, 512, generator=generator) / 16)
+    inputs = torch.randn(256, 512, generator=generator)
+    iq_gsq_config["quant_cfg"][1]["cfg"]["num_bits"] = "iq1_m"
+    result = quantize_iq_gsq(model, iq_gsq_config, lambda m: m(inputs), num_steps=(100,), seed=0)
+
+    # The GPTQ payload, then the gained payload of each of the four checkpoints.
+    states = torch.stack([result.payloads[""][0], *payloads])
+    best = torch.stack(errors).argmin(dim=0)
+    assert len(best.unique()) > 1
+    assert torch.equal(result.payloads[""][100], states[best, torch.arange(len(best))])
+
+
 def test_iq_gsq_can_pick_among_every_local_scale_choice(iq_gsq_config):
     model = torch.nn.Linear(256, 4, bias=False)
     inputs = torch.randn(32, 256)

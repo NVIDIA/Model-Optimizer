@@ -299,6 +299,8 @@ def quantize_iq_gsq(
                 _SETTINGS,
                 perc_damp,
                 candidate_weights,
+                # Refuses layers saved when a checkpoint replaced a whole chunk of rows at once.
+                "per-row checkpoints",
                 _fingerprint(teacher),
                 _fingerprint(covariance),
                 # The original weights are the teacher, already fingerprinted.
@@ -371,6 +373,11 @@ def _error(weight: torch.Tensor, teacher: torch.Tensor, covariance: torch.Tensor
     return (delta.mm(covariance) * delta).sum() / delta.shape[0]
 
 
+def _row_errors(weight: torch.Tensor, teacher: torch.Tensor, covariance: torch.Tensor):
+    delta = weight.float() - teacher.float()
+    return (delta.mm(covariance) * delta).sum(dim=1)
+
+
 def _refine_linear(
     teacher,
     hessian,
@@ -432,13 +439,13 @@ def _refine_linear(
 
 @torch.no_grad()
 def _unit_gain(packed, teacher, covariance, h_inv, format_name):
-    """Raise each row's scales to GPTQ's gain of one, and return the payload and its error."""
+    """Raise each row's scales to GPTQ's gain of one, and return the payload and its row errors."""
     fmt = IQ_FORMAT_REGISTRY[format_name]
     shape = torch.tensor(teacher.shape)
     decoded = fmt.dequantize(packed, shape, dtype=torch.float32)
     packed, _ = raise_row_scales(fmt, packed, row_gains(h_inv, teacher, decoded))
     decoded = fmt.dequantize(packed, shape, dtype=teacher.dtype)
-    return packed, float(_error(decoded, teacher, covariance))
+    return packed, _row_errors(decoded, teacher, covariance)
 
 
 def _optimize(teacher, covariance, h_inv, candidates, native, format_name, num_steps):
@@ -448,13 +455,13 @@ def _optimize(teacher, covariance, h_inv, candidates, native, format_name, num_s
     base_scale = candidates.base_scale.detach().float().clone()
     shape = torch.tensor(teacher.shape)
 
-    def hard_error(packed):
-        with torch.no_grad():
-            weight = fmt.dequantize(packed, shape, dtype=teacher.dtype)
-            return float(_error(weight, teacher, covariance))
-
     best_payload = native.clone()
-    initial_error = best_error = hard_error(native)
+    with torch.no_grad():
+        native_weight = fmt.dequantize(native, shape, dtype=teacher.dtype)
+        best_errors = _row_errors(native_weight, teacher, covariance)
+    initial_errors = best_errors.clone()
+    # Bundles each row's best payload moved off GPTQ's.
+    best_changed = torch.zeros_like(best_errors, dtype=torch.long)
     logits = (
         torch.randn(coefficients.shape[:-1], device=teacher.device) * _SETTINGS["logit_noise_std"]
     )
@@ -462,7 +469,6 @@ def _optimize(teacher, covariance, h_inv, candidates, native, format_name, num_s
     logits.requires_grad_()
     relative_scale = torch.zeros_like(base_scale, requires_grad=True)
     moments = [torch.zeros_like(p) for p in (logits, relative_scale)]
-    best_changed = 0
     for step in range(num_steps):
         progress = step / (num_steps - 1)
         first, last = _SETTINGS["temperature"]
@@ -497,9 +503,17 @@ def _optimize(teacher, covariance, h_inv, candidates, native, format_name, num_s
                 choice = logits.masked_fill(~valid, -torch.inf).argmax(dim=-1)
                 packed = candidates.pack(choice, hard_scale)
                 # The gain can raise the fit's error, so checkpoints compete with the native
-                # payload, which GPTQ already gained, as they will be stored.
-                packed, error = _unit_gain(packed, teacher, covariance, h_inv, format_name)
-                if math.isfinite(error) and error < best_error:
-                    best_payload, best_error = packed.clone(), error
-                    best_changed = int(choice.count_nonzero())
-    return best_payload, initial_error, best_error, best_changed
+                # payload, which GPTQ already gained, as they will be stored. Rows have independent
+                # errors and gains, so each keeps its own best checkpoint.
+                packed, errors = _unit_gain(packed, teacher, covariance, h_inv, format_name)
+                better = torch.isfinite(errors) & (errors < best_errors)
+                best_payload[better] = packed[better]
+                best_errors = torch.where(better, errors, best_errors)
+                changed = choice.reshape(len(choice), -1).count_nonzero(dim=1)
+                best_changed = torch.where(better, changed, best_changed)
+    return (
+        best_payload,
+        float(initial_errors.mean()),
+        float(best_errors.mean()),
+        int(best_changed.sum()),
+    )
