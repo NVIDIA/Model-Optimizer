@@ -285,7 +285,7 @@ def _make_tensor_sink(
     kv_cache_max_bound: float,
     kv_cache_format: str | dict[str, dict[str, str]] | None,
     is_modelopt_qlora: bool,
-    kv_scales_on_attention: bool,
+    kv_scales_on_attention: bool = False,
 ):
     """Build the per-tensor step both streaming exporters use.
 
