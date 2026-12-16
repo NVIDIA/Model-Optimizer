@@ -82,6 +82,7 @@ from .mode import (
     get_modelike_from_algo_cfg,
 )
 from .nn import AnyQuantizer, QuantModule, SequentialQuantizer, TensorQuantizer
+from .nn.modules.tensor_quantizer import _force_nearest_rounding
 from .qtensor import QTensorWrapper
 from .utils import is_quantized, weight_attr_names
 from .utils.core_utils import (
@@ -455,7 +456,12 @@ def calibrate(
     }
     model.eval()
     try:
-        with forward_with_reshard(model), model_calib._calibrating(model):
+        quantizers = (m for m in model.modules() if isinstance(m, TensorQuantizer))
+        with (
+            _force_nearest_rounding(quantizers),
+            forward_with_reshard(model),
+            model_calib._calibrating(model),
+        ):
             apply_mode(
                 model,
                 mode=get_modelike_from_algo_cfg(algorithm),
