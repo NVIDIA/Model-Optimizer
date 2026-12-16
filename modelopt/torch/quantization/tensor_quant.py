@@ -42,6 +42,9 @@ mx_format_map = {
 
 DISABLE_TRITON_KERNEL = False
 
+# An amax at or below this overflows the FP8 scale 448 / amax, so FP8 quantization treats it as zero.
+_FP8_ZERO_AMAX_THRESHOLD = 448.0 / torch.finfo(torch.float32).max
+
 
 def _nvfp4_triton_kernel_enabled() -> bool:
     """Whether dynamic NVFP4 fake quant runs on the Triton kernel (compute >= 8.9, not disabled)."""
@@ -57,7 +60,7 @@ def _fp8_eager(x, amax=None):
     if amax is not None:
         amax = amax.to(torch.float32)
         # Like the CUDA extension, only an amax whose FP8 scale overflows is treated as zero.
-        zero_amax_mask = amax <= 448.0 / torch.finfo(torch.float32).max
+        zero_amax_mask = amax <= _FP8_ZERO_AMAX_THRESHOLD
         safe_amax = torch.where(zero_amax_mask, torch.ones_like(amax), amax)
         scale = 448.0 / safe_amax
         scale_inv = 1 / scale
@@ -390,21 +393,26 @@ class FakeTensorQuantFunction(Function):
             # The LegacyFakeTensorQuantFunction support cpu and amax with any shape that can be broadcasted to inputs.
             return _tensor_quant(inputs, amax, num_bits, unsigned, narrow_range)
 
-        if not inputs.is_cuda:
+        def quantize_op_func():
+            return quantize_op(
+                inputs,
+                amax,
+                num_bits=num_bits,
+                exponent_bits=0,
+                unsigned=unsigned,
+                narrow_range=narrow_range,
+                trt_high_precision_dtype=trt_high_precision_dtype,
+                block_size=block_size,
+                axis=axis,
+            )
+
+        if torch.compiler.is_exporting():
+            outputs = quantize_op_func()
+        elif not inputs.is_cuda:
             outputs = legacy_quant_func()
         else:
             try:
-                outputs = quantize_op(
-                    inputs,
-                    amax,
-                    num_bits=num_bits,
-                    exponent_bits=0,
-                    unsigned=unsigned,
-                    narrow_range=narrow_range,
-                    trt_high_precision_dtype=trt_high_precision_dtype,
-                    block_size=block_size,
-                    axis=axis,
-                )
+                outputs = quantize_op_func()
             except (AttributeError, ValueError):
                 # AttributeError: cuda_ext is not imported, possibly due to CPU only installation
                 # ValueError: cuda_ext is installed, but trying to perform multidimensional quantization (amax dim > 1)
@@ -653,6 +661,53 @@ class StackedNVFP4FakeQuantFunction(Function):
         return _fake_quant_backward_function(ctx, grad_outputs, num_args=3)
 
 
+def _nvfp4_fp8_upcast_eager(inputs, amax, block_size):
+    """PyTorch ``fp8_upcast`` fake quant, for CPU and GPUs without the Triton kernel.
+
+    Follows the Triton kernel with exact arithmetic where the kernel, like the engines' NVFP4
+    KV-cache writers, uses approximate reciprocals and two roundings for the block scale; rarely, an
+    E2M1 tie or a block's E4M3 scale rounds differently.
+    """
+    shape, dtype = inputs.shape, inputs.dtype
+    pad = -shape[-1] % block_size
+    x = torch.nn.functional.pad(inputs.float(), (0, pad)).unflatten(-1, (-1, block_size))
+    k_scale = amax.to(device=x.device, dtype=torch.float32) / 448.0
+    # Like the kernel, a zero, inf or NaN amax uses a unit scale.
+    k_scale = torch.where((k_scale > 0) & (k_scale < float("inf")), k_scale, 1.0)
+    block_scale = x.abs().amax(-1, keepdim=True) / (6.0 * k_scale)
+    block_scale = block_scale.clamp(max=448.0).to(torch.float8_e4m3fn).float()
+    out_scale = torch.where(block_scale != 0, torch.reciprocal(block_scale * k_scale), 0.0)
+    scaled = x.abs() * out_scale
+    bounds = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=x.device)
+    codes = torch.searchsorted(bounds, scaled)
+    codes += torch.isin(scaled, bounds[1::2])  # ties at 0.75, 1.75 and 3.5 round to the even code
+    e2m1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=x.device)[codes]
+    # The FP8 read: each E2M1 x block-scale product rounded once to E4M3, saturating.
+    out = (e2m1.copysign(x) * block_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return (out.float() * k_scale).flatten(-2)[..., : shape[-1]].to(dtype)
+
+
+class NVFP4FP8UpcastFakeQuantFunction(Function):
+    """Dynamic NVFP4 fake quantization read back as FP8, as engines that upcast NVFP4 to FP8 do."""
+
+    @staticmethod
+    def forward(ctx, inputs, amax, block_size=16, pass_through_bwd=True):
+        """Forward method; the global scale is the FP8 tensor scale ``amax / 448``."""
+        if amax.numel() != 1:  # one global scale per tensor, as in dynamic_block_quant
+            amax = amax.amax()
+        _save_for_backward_if_needed(ctx, pass_through_bwd, inputs, amax)
+        if inputs.is_cuda and _nvfp4_triton_kernel_enabled():
+            return triton_kernel.fp4_fake_quant_block(
+                inputs, amax, block_size=block_size, fp8_upcast=True
+            )
+        return _nvfp4_fp8_upcast_eager(inputs, amax, block_size)
+
+    @staticmethod
+    def backward(ctx, grad_outputs):
+        """Implements straight through estimation with clipping."""
+        return _fake_quant_backward_function(ctx, grad_outputs, num_args=4)
+
+
 def _tensor_quant(inputs, amax, num_bits=8, unsigned=False, narrow_range=True):
     """Shared function body between TensorQuantFunction and FakeTensorQuantFunction."""
     # Fine scale, per channel scale will be handled by broadcasting, which could be tricky. Pop a warning.
@@ -753,5 +808,6 @@ scaled_e4m3 = ScaledE4M3Function.apply
 dynamic_block_quant = DynamicBlockQuantizationFunction.apply
 static_blockwise_fp4_fake_quant = StaticBlockwiseFP4FakeQuantFunction.apply
 stacked_nvfp4_fake_quant = StackedNVFP4FakeQuantFunction.apply
+nvfp4_fp8_upcast_fake_quant = NVFP4FP8UpcastFakeQuantFunction.apply
 fp4_cast_ste = FP4CastSTEFunction.apply
 int_cast_ste = IntCastSTEFunction.apply

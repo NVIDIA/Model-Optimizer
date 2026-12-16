@@ -34,6 +34,7 @@ import torch
 import torch.nn as nn
 from safetensors import safe_open
 from safetensors.torch import save_file
+from torch.distributed.fsdp import FSDPModule
 
 from modelopt import env
 from modelopt.torch.models import hf_model_type, is_moe
@@ -84,7 +85,7 @@ except ImportError:  # transformers without the layer type renames has nothing t
 
 from modelopt.torch.opt.conversion import ModeloptStateManager, modelopt_state
 from modelopt.torch.opt.plugins.huggingface import _MODELOPT_STATE_SAVE_NAME
-from modelopt.torch.quantization import set_quantizer_by_cfg_context
+from modelopt.torch.quantization import prq, set_quantizer_by_cfg_context
 from modelopt.torch.quantization.algorithms import (
     _linear_attn_ba_group_key,
     _linear_attn_qkvz_group_key,
@@ -102,16 +103,26 @@ from modelopt.torch.quantization.utils import (
     fsdp2_aware_weight_update,
     module_name_maps,
     quantizer_attr_names,
+    weight_attr_names,
 )
-from modelopt.torch.quantization.utils.core_utils import has_accelerate_offload
+from modelopt.torch.quantization.utils.core_utils import (
+    _fsdp2_sharded_alone,
+    _parameter_owner,
+    _weight_quantizer_container,
+    fsdp2_weight_access_and_writeback_context,
+    has_accelerate_offload,
+)
 from modelopt.torch.utils import print_rank_0
 from modelopt.torch.utils.dataset_utils import _disable_use_cache
 from modelopt.torch.utils.distributed import (
     all_reduce,
     broadcast_from,
     distribution_plan,
+    fail_together,
     is_fsdp2_model,
+    recorded_distribution_plan,
 )
+from modelopt.torch.utils.distributed import rank as dist_rank
 from modelopt.torch.utils.fsdp2_utils import fsdp2_root_unsharded
 from modelopt.torch.utils.perf import maybe_clear_cuda_cache
 
@@ -134,6 +145,7 @@ from .quant_aware_conversion import (
 from .quant_format import (
     FUSION_FREE_FORMATS,
     GGML_FORMATS,
+    PRQ_FORMATS,
     QUANTIZATION_FP8,
     QUANTIZATION_FP8_PB_REAL,
     QUANTIZATION_FP8_PC_PT,
@@ -147,8 +159,11 @@ from .quant_format import (
     QUANTIZATION_W4A16_NVFP4,
 )
 from .quant_utils import (
+    PRQ_EXPORT_UNSUPPORTED,
+    _fused_experts_formats,
     _get_kv_cache_postprocess_config,
     _get_uncalibrated_static_input_module_names,
+    assert_prq_exportable,
     fuse_prequant_layernorm,
     fuse_prequant_to_linear,
     get_activation_scaling_factor,
@@ -163,6 +178,7 @@ from .quant_utils import (
     preprocess_linear_fusion,
     sync_tied_input_amax,
     to_quantized_weight,
+    uses_prq_quantization,
 )
 from .registry import ExportContext, ExportModuleRegistry, PrepareMoEInputsRegistry
 
@@ -697,6 +713,19 @@ def _export_quantized_weight(
         maybe_clear_cuda_cache()
         return
 
+    if quantization_format in PRQ_FORMATS:
+        # Encode the module's own weight on its fusion group's amax.
+        packed = prq.pack_weight(
+            weight,
+            getattr(sub_module, quantizer_attrs.weight_quantizer),
+            getattr(sub_module, quantizer_attrs.input_quantizer, None),
+        )
+        setattr(sub_module, weight_name, nn.Parameter(packed["weight"], requires_grad=False))
+        sub_module.register_buffer(quantizer_attrs.weight_scale, packed["weight_scale"])
+        sub_module.register_buffer(quantizer_attrs.weight_scale_2, packed["weight_scale_2"])
+        maybe_clear_cuda_cache()
+        return
+
     weight_quantizer: TensorQuantizer | SequentialQuantizer = getattr(
         sub_module, quantizer_attrs.weight_quantizer
     )
@@ -918,11 +947,11 @@ def _dispatch_export_handler(name: str, sub_module: nn.Module, ctx: ExportContex
     if hasattr(sub_module, "weight_packed"):
         sub_module.unpack_weight()
     elif "QuantFP8Linear" in type(sub_module).__name__ and sub_module.weight.element_size() <= 1:
-        sub_module.unpack_weight()
-        # unpack_weight() dequantizes to torch's default dtype (fp32). A layer the recipe leaves
-        # unquantized is written as-is, so cast it to the export dtype like the rest of the model.
-        if get_quantization_format(sub_module) == QUANTIZATION_NONE:
-            sub_module.weight = nn.Parameter(sub_module.weight.to(ctx.dtype), requires_grad=False)
+        # A layer the recipe leaves unquantized is written as-is, so it dequantizes straight into
+        # the export dtype, like the rest of the model; a quantized one into the model's dtype, the
+        # one its calibration ran in.
+        unquantized = get_quantization_format(sub_module) == QUANTIZATION_NONE
+        sub_module.unpack_weight(ctx.dtype if unquantized else None)
     handler = ExportModuleRegistry.match(sub_module)
     if handler is not None:
         handler(name, sub_module, ctx)
@@ -931,6 +960,11 @@ def _dispatch_export_handler(name: str, sub_module: nn.Module, ctx: ExportContex
 def _resolve_export_dtype(model: nn.Module, dtype: torch.dtype | None) -> torch.dtype:
     """Return the export dtype, defaulting to the model's own and warning on a mismatch."""
     configured_dtype = getattr(model.config, "dtype", None)
+    # transformers' save_pretrained rewrites config.dtype in place as a string, e.g. "bfloat16".
+    if isinstance(configured_dtype, str):
+        configured_dtype = getattr(torch, configured_dtype.removeprefix("torch."), None)
+        if not isinstance(configured_dtype, torch.dtype):
+            configured_dtype = None
     if dtype is None:
         if configured_dtype is not None:
             return configured_dtype
@@ -1053,26 +1087,51 @@ def _convert_custom_backends(model: nn.Module) -> None:
     """Run the export converter of each custom backend that the quantizers of ``model`` use.
 
     See ``export_converter`` of :func:`~modelopt.torch.quantization.nn.register_quant_backend`.
-    Each converter runs once, and only while an enabled quantizer still uses its backend, so a
-    converter that also converts another backend's quantizers leaves nothing for that backend's
-    converter.
+    Under FSDP2 the converters run first on each module with a weight that FSDP2 shards, inside
+    the window that gathers its weights (:func:`_convert_fsdp2_shards`), then on the model.
 
-    A sharded or offloaded model is refused before any converter runs. Under FSDP2 every rank
-    holds the same quantizers, so every rank refuses; the expert-parallel export runs this inside
-    :func:`_process_together`, which raises on every rank if any rank fails.
+    On a model that FSDP2 or expert parallelism holds over several ranks, the converters run on
+    every rank, under expert parallelism each on its own experts, and every rank raises if any
+    rank's converters fail: the export's next step, a forward, is a collective that a failed rank
+    would not join. On an expert-parallel model the ranks then check again that each fused-experts
+    projection is quantized for all its experts or none, since a converter may disable quantizers.
+    An offloaded model is refused before any converter runs.
     """
-    if not _QUANT_BACKEND_EXPORT_CONVERTERS or not (backends := _backends_to_convert(model)):
+    if not _QUANT_BACKEND_EXPORT_CONVERTERS:
         return
-    if any(_hf_shard_flags(model)) or has_accelerate_offload(model):
+    # The recorded plan, not distribution_plan, which raises on a model held in several ranks
+    # without one; an expert-parallel load always records its plan. An FSDP2 model is told by its
+    # modules, so a direct caller's FSDP2 model, which has no plan, converts together too.
+    plan = recorded_distribution_plan(model)
+    expert_parallel = plan is not None and plan.is_expert_parallel
+    if not (expert_parallel or is_fsdp2_model(model)):
+        _run_export_converters(model)
+        return
+    # Outside the FSDP2 windows each rank converts on its own: the quantizers of the modules that
+    # own no sharded weight themselves, such as most attention modules, and under expert
+    # parallelism the experts that no window holds. A converter can fail there on one rank alone.
+    with fail_together("export converters"):
+        _run_export_converters(model)
+    if expert_parallel:
+        # A converter may disable quantizers, so the ranks agree again before any of them folds.
+        _agree_on_fused_expert_quantization(model)
+
+
+def _run_export_converters(model: nn.Module) -> None:
+    """:func:`_convert_custom_backends` on this rank."""
+    if not (backends := _backends_to_convert(model)):
+        return
+    if has_accelerate_offload(model):
         raise NotImplementedError(
             f"The quantizers of the backends {sorted(backends)} need their export converters, "
-            "which the export does not run on a sharded (FSDP2 or expert-parallel) or offloaded "
-            "model. Export the model from a single process, without offload."
+            "which the export does not run on an offloaded model. Export the model without "
+            "offload."
         )
-    converted: set[str] = set()
-    while pending := sorted(_backends_to_convert(model) - converted):
-        converted.add(pending[0])
-        _QUANT_BACKEND_EXPORT_CONVERTERS[pending[0]](model)
+    # The FSDP2 windows (none without FSDP2) first: each is a collective, which a rank whose
+    # converters failed on its own experts would not join. A window can convert the rank's experts
+    # too, below a module that owns a sharded weight; a converter failing in one fails every rank.
+    _convert_fsdp2_shards(model)
+    _run_converters(model)
     if left := _backends_to_convert(model):
         raise RuntimeError(
             f"Enabled quantizers of the backends {sorted(left)} are left after their export "
@@ -1081,12 +1140,147 @@ def _convert_custom_backends(model: nn.Module) -> None:
         )
 
 
-def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
+def _convert_fsdp2_shards(model: nn.Module) -> None:
+    """Run the converters on each module of ``model`` that owns a weight FSDP2 shards.
+
+    Each in the module's window (:func:`fsdp2_weight_access_and_writeback_context`), which gathers
+    its weights whole and writes their in-place changes back to the shards. Every rank holds the
+    same such modules, so all open the same windows, each a collective, in the same order; a
+    converter that fails in one, or rebinds a weight it gathered or changes its layout instead of
+    changing it in place, fails every rank, as
+    :func:`~modelopt.torch.utils.distributed.fail_together` does. The windows leave the
+    expert-parallel experts as they are, since FSDP2 does not shard them: each rank holds its own,
+    which the converters meet in a window when a module above them owns a sharded weight, and
+    otherwise when the export calls them with the model.
+    """
+    shards = _fsdp2_sharded_alone(model)
+    names = None
+    for module in list(model.modules()):
+        if shards.isdisjoint(map(id, module.parameters(recurse=False))):
+            continue
+        if not _backends_to_convert(module):
+            continue
+        if names is None:
+            # The window refuses a unit left unsharded, as a forward leaves the root. Local.
+            for unit in model.modules():
+                if isinstance(unit, FSDPModule):
+                    unit.reshard()
+            names = module_name_maps(model)
+        name = names.module_to_name[id(module)]
+        try:
+            # A module that an earlier window's converters replaced, such as a quantizer, holds its
+            # sharded parameters again, which the window gave back, but is no longer the model's.
+            if model.get_submodule(name) is not module:
+                continue
+        except AttributeError:  # removed, with a module above it
+            continue
+        # Under every name a weight goes by: the window gives it back to each of them.
+        gathered = {
+            name
+            for name, param in module.named_parameters(remove_duplicate=False)
+            if id(param) in shards
+        }
+        # fail_together inside the window, so that the other ranks raise an error naming the rank
+        # that failed and its error, not only the window's failure, and a SystemExit exits them all.
+        with (
+            fsdp2_weight_access_and_writeback_context(module, model, names=names, rollback=True),
+            fail_together(f"export converters in {name}"),
+        ):
+            if rebound := _run_converters_in_place(module, gathered):
+                raise RuntimeError(
+                    f"The export converters rebound {rebound} of {name}, or changed their shape, "
+                    "strides or dtype, instead of changing them in place, so FSDP2 would not "
+                    "write the change back to the shards."
+                )
+
+
+def _run_converters_in_place(module: nn.Module, gathered: set[str]) -> list[str]:
+    """Run the converters on ``module`` in its FSDP2 window; return the gathered weights they rebound.
+
+    The window writes back the tensors it gathered and gives each original parameter back to the
+    module that held it, so each gathered weight must stay the same parameter of that module, under
+    every name it is registered by, viewing them as gathered: a transposed view shares their
+    storage. Not one whose module the converters replaced, as they may replace a quantizer that
+    holds a learned scale, or that they removed, unless a buffer, module or plain attribute now
+    takes its name: the parameter given back would hide a buffer or module, and a plain attribute
+    would hide it. Returned, not raised, so that no gathered tensor outlives the window, which frees
+    them.
+    """
+    views = {
+        n: (*_parameter_owner(module, n), p, _view(p))
+        for n, p in module.named_parameters(remove_duplicate=False)
+        if n in gathered
+    }
+    _run_converters(module)
+    rebound = []
+    for n, (owner, attr, p, view) in views.items():
+        try:
+            if _parameter_owner(module, n)[0] is not owner:
+                continue
+        except AttributeError:  # removed with its module
+            continue
+        if attr in owner._parameters:
+            if owner._parameters[attr] is not p or _view(p) != view:
+                rebound.append(n)
+        elif attr in owner._buffers or attr in owner._modules or attr in owner.__dict__:
+            rebound.append(n)
+    return rebound
+
+
+def _view(tensor: torch.Tensor) -> tuple:
+    """The storage, offset, shape, strides and dtype through which ``tensor`` views its data."""
+    return (
+        tensor.untyped_storage().data_ptr(),
+        tensor.storage_offset(),
+        tensor.shape,
+        tensor.stride(),
+        tensor.dtype,
+    )
+
+
+def _run_converters(module: nn.Module) -> None:
+    """Run the converter of each backend that an enabled quantizer of ``module`` uses.
+
+    Each once, and only while an enabled quantizer still uses its backend, so a converter that also
+    converts another backend's quantizers leaves nothing for that backend's converter.
+    """
+    converted: set[str] = set()
+    while pending := sorted(_backends_to_convert(module) - converted):
+        converted.add(pending[0])
+        _QUANT_BACKEND_EXPORT_CONVERTERS[pending[0]](module)
+
+
+def _check_export_offload(model, *, whole_state=False):
+    """Agree before dispatching an FSDP2 export, and keep whole-state export off offloaded models."""
+    plan = recorded_distribution_plan(model) if isinstance(model, nn.Module) else None
+    if bool(plan is not None and plan.is_fsdp_dense) or (
+        isinstance(model, nn.Module) and is_fsdp2_model(model)
+    ):
+        if all_reduce(
+            "accelerate offload",
+            lambda: has_accelerate_offload(model, include_suspended=True),
+            any,
+        ):
+            raise NotImplementedError(
+                "Reload the FSDP2 model without Accelerate CPU/disk offload before export. "
+                "Closing a weight-access window leaves the offload hooks installed."
+            )
+    elif whole_state and has_accelerate_offload(model):
+        raise NotImplementedError(
+            "_export_transformers_checkpoint does not support disk/CPU-offloaded models. "
+            "Use export_hf_checkpoint() which dispatches to _export_transformers_checkpoint_streaming."
+        )
+
+
+def _prepare_model_for_export(model, dtype, is_modelopt_qlora, keep_fused_experts=False):
     """Run the shared export setup. Packing the weights is a separate step.
 
     Both export paths call this so they cannot drift. Returns the dtype, the tied-weight map and
     the quant config.
     """
+    _check_export_offload(model, whole_state=True)
+    assert_prq_exportable(model, keep_fused_experts)
+
     _convert_custom_backends(model)
     dtype = _resolve_export_dtype(model, dtype)
     # One tied-weight map for the whole export (amax sync + final dedup in postprocess_state_dict).
@@ -1097,14 +1291,6 @@ def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
     # Resmooth and requantize fused layers
     # TODO: Handle mixed precision
     requantize_resmooth_fused_llm_layers(model)
-
-    # Offloaded models need their weights materialized layer-by-layer, which this
-    # whole-state-dict path cannot do; export_hf_checkpoint() streams them instead.
-    if has_accelerate_offload(model):
-        raise NotImplementedError(
-            "_export_transformers_checkpoint does not support disk/CPU-offloaded models. "
-            "Use export_hf_checkpoint() which dispatches to _export_transformers_checkpoint_streaming."
-        )
 
     # Remove all hooks from the model
     try:
@@ -1174,7 +1360,9 @@ def _process_hf_model_for_export(
     there the fused MoE experts stay fused, since each rank folds only its local shard, and the
     writer then splits each rank's experts into per-expert tensors.
     """
-    dtype, _, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
+    dtype, _, quant_config = _prepare_model_for_export(
+        model, dtype, is_modelopt_qlora, keep_fused_experts=True
+    )
     # Only the no-gather writer calls this, and only for a sharded model, so the experts stay fused
     # without reading the plan a second time.
     pack_quantized_weights(model, dtype, is_modelopt_qlora, keep_fused_experts=True)
@@ -1225,10 +1413,10 @@ def _export_transformers_checkpoint(
         quant_config: config information to export hf_quant_cfg.json
 
     Raises:
-        NotImplementedError: if the model has accelerate offload hooks, or is sharded or offloaded
-            and an enabled quantizer uses a custom backend with an export converter.
+        NotImplementedError: if the model has accelerate offload hooks.
         RuntimeError: if an enabled quantizer of a backend with an export converter is left after
-            the converters run.
+            the converters run, or a converter rebinds a weight that FSDP2 gathered for it or
+            changes the weight's shape, strides or dtype.
     """
     dtype, tied_map, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
 
@@ -1446,6 +1634,8 @@ def _export_diffusers_checkpoint(
     }
 
     # Refuse before any component is fused, packed or written.
+    if any(uses_prq_quantization(comp) for comp in module_components.values()):
+        raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
     uncalibrated = {
         name: module_names
         for name, comp in module_components.items()
@@ -2220,7 +2410,10 @@ def export_hf_checkpoint(
 
     Under ``torch.distributed`` (e.g. FSDP2), all ranks participate in the
     collective state-dict gather inside ``_export_transformers_checkpoint``;
-    only rank 0 writes files. A final barrier syncs the other ranks.
+    only rank 0 writes files. A final barrier syncs the other ranks. A model
+    every rank holds whole (neither sharded nor offloaded) is written by rank 0
+    alone, as ``save_pretrained`` does, and the other ranks return without
+    waiting for it.
 
     Args:
         model: The full torch model to export. The actual quantized model may be a submodule.
@@ -2289,6 +2482,7 @@ def export_hf_checkpoint(
             )
         # Each rank holds only its own experts' quantizers, so they are agreed on before any folds.
         _agree_on_fused_expert_quantization(model)
+    _check_export_offload(model)
     # Either form of sharding, including the hybrid where both hold: a model can be FSDP2-dense AND
     # expert-parallel, so these are tracked separately rather than as an either/or.
     _sharded_export = _ep_sharded or _fsdp2_sharded
@@ -2371,8 +2565,8 @@ def export_hf_checkpoint(
     # The rank used to gate the single-writer steps below. It must be the real rank whenever the
     # checkpoint is written cooperatively -- under expert parallelism every process would otherwise
     # read 0 here, all of them would rewrite config.json at once, and one would truncate the file
-    # another was reading. A non-sharded export does write the whole checkpoint from every process,
-    # which is what the 0 is for.
+    # another was reading. The save_pretrained path below sets it to the real rank as well; the
+    # offloaded streaming path writes the whole checkpoint from every process.
     rank = torch.distributed.get_rank() if (is_fsdp2_sharded or is_ep_sharded) else 0
     # Offloaded models take the streaming path: it materializes one layer at a time and
     # writes each straight to a shard file, so peak memory is one layer plus one shard
@@ -2516,16 +2710,21 @@ def export_hf_checkpoint(
             # above replaces it): it can't handle quantized state dicts (RuntimeError on 0-d scalar
             # scale tensors). Patch both the source and importing module since modeling_utils does
             # `from core_model_loading import revert_weight_conversion`.
-            _patches = _patch_revert_weight_conversion()
-            try:
-                model.save_pretrained(
-                    export_dir,
-                    state_dict=export_state_dict,
-                    save_modelopt_state=save_modelopt_state,
-                    max_shard_size=max_shard_size,
-                )
-            finally:
-                _unpatch_revert_weight_conversion(_patches)
+            # Every rank holds the whole model, so rank 0 alone writes it, as save_pretrained does
+            # under torch.distributed (ModelOpt's save_pretrained hook would also write
+            # modelopt_state.pth on every rank).
+            rank = dist_rank()
+            if rank == 0:
+                _patches = _patch_revert_weight_conversion()
+                try:
+                    model.save_pretrained(
+                        export_dir,
+                        state_dict=export_state_dict,
+                        save_modelopt_state=save_modelopt_state,
+                        max_shard_size=max_shard_size,
+                    )
+                finally:
+                    _unpatch_revert_weight_conversion(_patches)
 
         if rank == 0:
             _write_hf_export_config(model, hf_quant_config, export_dir)
@@ -2566,49 +2765,63 @@ def export_hf_checkpoint(
 
 
 def _agree_on_fused_expert_quantization(model: nn.Module) -> None:
-    """Refuse, on every rank, a fused-experts projection quantized for some experts and not others.
+    """Refuse, on every rank, a fused-experts projection whose experts aren't quantized alike.
 
-    The no-gather export writes each projection's experts as one fused tensor, so they must be all
-    quantized or all not. Under expert parallelism a rank holds only its own experts' quantizers
-    and sees only its share: ranks that disagree would fold differently, and only the quantized
-    ones would join the writer's input-scale all-reduce. So every rank's view is gathered, and every
-    rank raises, before any of them folds. Collective.
+    The no-gather export writes each projection's experts as one fused tensor, so they must share
+    one format (the fold cannot stack experts packed differently), or all be unquantized. Under
+    expert parallelism a rank holds only its own experts' quantizers and sees only its share: ranks
+    that disagree would fold differently, or fail to fold alone, and only the quantized ones would
+    join the writer's input-scale all-reduce. So every rank's view is gathered, and every rank
+    raises, before any of them folds. Collective.
     """
 
     def states() -> dict[str, str]:
         found: dict[str, str] = {}
         for name, module in model.named_modules():
-            if _hf_export_handlers._has_fused_experts_quantizers(module):
-                for proj in (getattr(module, "_first_proj_attr", "gate_up_proj"), "down_proj"):
-                    # As iter_weights_for_calibration does: a layout may register only the first.
-                    quantizers = getattr(module, f"{proj}_weight_quantizers", None)
-                    if quantizers is None:
-                        continue
-                    enabled = [q.is_enabled for q in quantizers]
-                    found[f"{name}.{proj}"] = (
-                        "quantized" if all(enabled) else "mixed" if any(enabled) else "unquantized"
+            if not _hf_export_handlers._has_fused_experts_quantizers(module):
+                continue
+            if _backends_to_convert(module):
+                # A custom backend has no export format before its converter, after which
+                # _convert_custom_backends agrees again. A converter may disable a quantizer and
+                # leave its backend set, so only enabled quantizers count.
+                formats = {
+                    proj: ["quantized" if q.is_enabled else None for q in quantizers]
+                    for proj in weight_attr_names(module)
+                    if isinstance(
+                        quantizers := _weight_quantizer_container(module, proj), nn.ModuleList
                     )
+                }
+            else:
+                formats = {
+                    proj: [fmt and "quantized as {} (block {})".format(*fmt) for fmt in fmts]
+                    for proj, fmts in _fused_experts_formats(module).items()
+                }
+            for proj, states in formats.items():
+                found[f"{name}.{proj}"] = (
+                    "mixed" if len(set(states)) > 1 else states[0] or "unquantized"
+                )
         return found
 
-    def agree(per_rank: list[dict[str, str]]) -> dict[str, str]:
-        # A projection's state where every rank reports the same one, else what each rank reported.
-        merged: dict[str, str] = {}
+    def disagree(per_rank: list[dict[str, str]]) -> dict[str, str]:
+        # The projections that are mixed on a rank or differ between ranks, with each rank's state.
+        refused: dict[str, str] = {}
         for key in sorted(set().union(*per_rank)):
             seen = [found.get(key, "absent") for found in per_rank]
-            merged[key] = (
-                seen[0]
-                if len(set(seen)) == 1
-                else ", ".join(f"rank {r}: {state}" for r, state in enumerate(seen))
-            )
-        return merged
+            # A rank whose converter is pending has no format yet: its fully quantized projection
+            # agrees with any other rank's, and the check after converting compares the formats.
+            pending = "quantized" in seen
+            if len({state.split(" as ")[0] if pending else state for state in seen}) > 1:
+                refused[key] = ", ".join(f"rank {r}: {state}" for r, state in enumerate(seen))
+            elif seen[0] == "mixed":
+                refused[key] = seen[0]
+        return refused
 
-    agreed = all_reduce("fused expert quantization", states, agree)
-    unsupported = {k: v for k, v in agreed.items() if v not in ("quantized", "unquantized")}
-    if unsupported:
+    refused = all_reduce("fused expert quantization", states, disagree)
+    if refused:
         raise NotImplementedError(
             "The expert-parallel export writes each fused-experts projection as one tensor, so its "
-            "experts must be all quantized or all unquantized, on every rank: "
-            + "; ".join(f"{key} ({state})" for key, state in unsupported.items())
+            "experts must be quantized alike, or all unquantized, on every rank: "
+            + "; ".join(f"{key} ({state})" for key, state in refused.items())
         )
 
 

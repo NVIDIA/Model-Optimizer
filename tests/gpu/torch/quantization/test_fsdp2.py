@@ -35,7 +35,6 @@ from modelopt.torch.opt.dynamic import _pytorch_managed
 from modelopt.torch.quantization.nn import StaticBlockScaleQuantizer, TensorQuantizer
 from modelopt.torch.quantization.utils import (
     enable_weight_access_and_writeback,
-    fsdp2_weight_access_and_writeback_context,
     persistent_materialization,
 )
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
@@ -377,11 +376,11 @@ def _test_writeback_root_unwrapped(rank, size):
     try:
         with (
             pytest.raises(ValueError),
-            fsdp2_weight_access_and_writeback_context(layer[0], model, rollback=True),
+            enable_weight_access_and_writeback(layer[0], model, rollback=True),
         ):
             pytest.fail("A writable window exposed a temporary native FSDP parameter")
         assert layer[0].weight is native_weight
-        with fsdp2_weight_access_and_writeback_context(layer[0], model, writeback=False):
+        with enable_weight_access_and_writeback(layer[0], model, writeback=False):
             assert layer[0].weight is native_weight
     finally:
         layer.reshard()
@@ -418,7 +417,7 @@ def _test_writeback_root_unwrapped(rank, size):
         try:
             with (
                 pytest.raises(ValueError, match="reshard"),
-                fsdp2_weight_access_and_writeback_context(tp_layer, tp_layer, rollback=True),
+                enable_weight_access_and_writeback(tp_layer, tp_layer, rollback=True),
             ):
                 pytest.fail("Rollback exposed a native-full TP registration")
         finally:
@@ -444,11 +443,11 @@ def _test_writeback_root_unwrapped(rank, size):
         }
         with (
             pytest.raises(ValueError, match="same sharding mesh"),
-            fsdp2_weight_access_and_writeback_context(nested, nested, rollback=True),
+            enable_weight_access_and_writeback(nested, nested, rollback=True),
         ):
             pytest.fail("A parent window exposed a nested HSDP partial shard")
         for owner in (nested[0], nested[1]):
-            with fsdp2_weight_access_and_writeback_context(owner, nested, rollback=True):
+            with enable_weight_access_and_writeback(owner, nested, rollback=True):
                 assert owner.weight.shape == (dim, dim)
         for name, parameter in originals.items():
             assert nested.get_parameter(name) is parameter

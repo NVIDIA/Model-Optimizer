@@ -851,10 +851,8 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
             num_layers = args.recompute_num_layers_per_stage[
                 parallel_state.get_pipeline_model_parallel_rank()
             ]
-            student = unwrap_model(model_chunks[0])
-            if is_vlm:
-                student = student.language_model
-            config = student.decoder.config
+            # Runs after the KD conversion, which leaves only the distilled language model for VLMs.
+            config = unwrap_model(model_chunks[0]).decoder.config
             config.recompute_granularity = "full" if num_layers > 0 else None
             config.recompute_num_layers = num_layers
             return model_chunks

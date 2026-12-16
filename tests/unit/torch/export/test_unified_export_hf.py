@@ -35,6 +35,7 @@ import modelopt.torch.quantization as mtq
 from modelopt.torch.export import distributed_writer, unified_export_hf
 from modelopt.torch.export.model_utils import (
     TiedWeightMap,
+    extract_and_prepare_language_model_from_vl,
     get_language_model_from_vl,
     is_multimodal_model,
 )
@@ -104,6 +105,16 @@ def test_language_model_extraction_rejects_competing_roots_when_strict():
         get_language_model_from_vl(model, strict=True)
 
 
+def test_language_model_preparation_fails_closed_on_competing_roots():
+    full_model = torch.nn.Module()
+    full_model.model = torch.nn.Module()
+    full_model.model.language_model = torch.nn.Module()
+    full_model.language_model = torch.nn.Module()
+
+    with pytest.raises(ValueError, match="multiple language-model roots"):
+        extract_and_prepare_language_model_from_vl(full_model)
+
+
 @pytest.mark.parametrize(
     ("configured_dtype", "dtype", "expected_dtype", "warning_count"),
     [
@@ -112,6 +123,9 @@ def test_language_model_extraction_rejects_competing_roots_when_strict():
         (torch.bfloat16, None, torch.bfloat16, 0),
         (torch.bfloat16, torch.bfloat16, torch.bfloat16, 0),
         (torch.bfloat16, torch.float16, torch.float16, 1),
+        # As transformers' save_pretrained leaves it.
+        ("bfloat16", None, torch.bfloat16, 0),
+        ("bfloat16", torch.float16, torch.float16, 1),
     ],
 )
 def test_resolve_export_dtype(configured_dtype, dtype, expected_dtype, warning_count, recwarn):
@@ -1322,9 +1336,19 @@ class _FusedExpertsQuantizers(torch.nn.Module):
     def __init__(self, enabled, down_enabled=None):
         super().__init__()
         down_enabled = enabled if down_enabled is None else down_enabled
-        self.gate_up_proj_weight_quantizers = [SimpleNamespace(is_enabled=e) for e in enabled]
+        projections = {"gate_up_proj": enabled}
         if down_enabled != "absent":  # a layout may register only the first projection's
-            self.down_proj_weight_quantizers = [SimpleNamespace(is_enabled=e) for e in down_enabled]
+            projections["down_proj"] = down_enabled
+        for proj in ("gate_up_proj", "down_proj"):
+            self.register_parameter(proj, torch.nn.Parameter(torch.zeros(len(enabled), 2, 2)))
+        for proj, flags in projections.items():
+            quantizers = torch.nn.ModuleList(TensorQuantizer() for _ in flags)  # INT8 by default
+            for quantizer, enable in zip(quantizers, flags):
+                if not enable:
+                    quantizer.disable()
+                elif enable == "fp8":
+                    quantizer.num_bits = (4, 3)
+            setattr(self, f"{proj}_weight_quantizers", quantizers)
 
 
 def _expert_quantization_job(rank, size, tmp_dir, enabled_per_rank, down_enabled_per_rank, refused):
@@ -1362,6 +1386,8 @@ def _expert_quantization_job(rank, size, tmp_dir, enabled_per_rank, down_enabled
         (((False, False), (True, True)), None, "experts.gate_up_proj"),
         (((True, False), (False, True)), None, "experts.gate_up_proj"),
         (((True, True), (True, True)), ((False, False), (True, True)), "experts.down_proj"),
+        # Quantized on every rank, but in another format on one: get_quant_config would refuse there.
+        (((True, True), (True, True)), ((True, True), ("fp8", "fp8")), "experts.down_proj"),
         (((True, True), (True, True)), ("absent", "absent"), None),
         (((True, True), (True, True)), None, None),
         (((False, False), (False, False)), None, None),
@@ -1370,6 +1396,7 @@ def _expert_quantization_job(rank, size, tmp_dir, enabled_per_rank, down_enabled
         "ranks-disagree",
         "every-rank-mixed",
         "down-proj-disagrees",
+        "down-proj-format-disagrees",
         "no-down-proj-quantizers",
         "all-quantized",
         "all-unquantized",
@@ -1421,7 +1448,9 @@ def test_an_expert_parallel_export_it_cannot_write_is_refused_before_folding(
     mtq.quantize(model, mtq.FP8_DEFAULT_CFG, lambda m: m(torch.randn(2, 16)))
     set_distribution_plan(model, plan)
     if offloaded:
-        monkeypatch.setattr(unified_export_hf, "has_accelerate_offload", lambda model: True)
+        monkeypatch.setattr(
+            unified_export_hf, "has_accelerate_offload", lambda model, **kwargs: True
+        )
     before = {k: v.clone() for k, v in model.state_dict().items()}
 
     with pytest.raises(NotImplementedError, match=refusal):
