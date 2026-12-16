@@ -11,5 +11,8 @@ test_kimi:
         template: modelopt_fp4
       sglang:
         template: modelopt_fp4
+        engine_kwargs:
+          # 554 GiB weights across TP4 (~139 GiB/GPU) exceed SGLang's default ~0.77 static fraction.
+          mem_fraction_static: 0.9
       trtllm:
         template: pytorch

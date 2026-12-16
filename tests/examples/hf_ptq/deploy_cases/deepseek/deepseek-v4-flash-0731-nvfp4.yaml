@@ -9,6 +9,9 @@ test_deepseek:
     mini_sm: 100
     backends:
       vllm:
+        # Needs vllm-project/vllm#52550 (indexer_kv_dtype replaces use_fp4_indexer_cache);
+        # indexer_kv_dtype='mxfp4' requires SM100 family.
+        sm_family: 100
         engine_kwargs:
           trust_remote_code: true
           max_model_len: 4096
@@ -17,7 +20,7 @@ test_deepseek:
           block_size: 256
           tokenizer_mode: deepseek_v4
           attention_config:
-            use_fp4_indexer_cache: true
+            indexer_kv_dtype: mxfp4
         sampling_kwargs:
           temperature: 0.8
           top_p: 0.9
