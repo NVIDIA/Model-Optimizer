@@ -27,7 +27,7 @@ from .packing import (
     iter_prq_weights,
     pack_weight,
 )
-from .pinning import pin_weight, pinned_encoding
+from .pinning import pinned_encoding
 from .quantize import prq_encode, prq_fake_quant
 
 __all__ = [
@@ -40,7 +40,6 @@ __all__ = [
     "is_prq_quantizer",
     "iter_prq_weights",
     "pack_weight",
-    "pin_weight",
     "pinned_encoding",
     "prq_encode",
     "prq_fake_quant",

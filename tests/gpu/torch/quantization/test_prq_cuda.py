@@ -100,7 +100,7 @@ def _unpinned(model):
 
 
 @pytest.mark.parametrize("fmt", ["prq1", "prq3"])
-def test_max_calibration_pins_codes_that_forwards_and_export_reuse(fmt):
+def test_max_calibration_pins_codes_that_forwards_and_export_reuse(fmt, monkeypatch):
     def net():
         return nn.Sequential(nn.Linear(256, 512), nn.GELU(), nn.Linear(512, 256)).cuda().bfloat16()
 
@@ -118,9 +118,17 @@ def test_max_calibration_pins_codes_that_forwards_and_export_reuse(fmt):
     searched = _unpinned(copy.deepcopy(model))
     linear, quantizer = model[0], model[0].weight_quantizer
 
+    search = prq.quantize._cuda_quantize
+    searches = []
+    monkeypatch.setattr(
+        prq.quantize, "_cuda_quantize", lambda *a, **k: searches.append(1) or search(*a, **k)
+    )
     pinned_out = model(x)
-    assert torch.equal(pinned_out, searched(x))
     packed = prq.pack_weight(linear.weight, quantizer)
+    upcast = quantizer(linear.weight.float())  # as --vllm_fakequant_export hands it over
+    assert not searches
+    assert torch.equal(upcast.bfloat16(), quantizer(linear.weight))
+    assert torch.equal(pinned_out, searched(x))
     fresh = prq.encode_weight(linear.weight, fmt, 128, global_amax=float(quantizer.amax))
     assert prq.pinned_encoding(quantizer, linear.weight, float(quantizer.amax)) is not None
     for name, tensor in fresh.items():
@@ -131,6 +139,9 @@ def test_max_calibration_pins_codes_that_forwards_and_export_reuse(fmt):
     quantizer.num_bits = "prq1" if fmt == "prq3" else "prq3"  # a pin of another format
     assert prq.pinned_encoding(quantizer, linear.weight, float(quantizer.amax)) is None
     quantizer.num_bits = fmt
+    quantizer.set_from_attribute_config({"backend_extra_args": {"sign_scale": False}})
+    assert prq.pinned_encoding(quantizer, linear.weight, float(quantizer.amax)) is None
+    quantizer.set_from_attribute_config({"backend_extra_args": {"sign_scale": True}})
 
     model.float().bfloat16()
     buffer = io.BytesIO()
@@ -142,7 +153,9 @@ def test_max_calibration_pins_codes_that_forwards_and_export_reuse(fmt):
         linear.weight.mul_(1.01)
         searched[0].weight.mul_(1.01)
     assert prq.pinned_encoding(quantizer, linear.weight) is None
+    searches.clear()
     assert torch.equal(model(x), searched(x))
+    assert searches
 
 
 class _GatedMLP(nn.Module):
@@ -155,6 +168,25 @@ class _GatedMLP(nn.Module):
 
     def forward(self, x):
         return self.down_proj(nn.functional.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class _LinearAttn(nn.Module):
+    def __init__(self):
+        super().__init__()
+        for name, scale in [
+            ("in_proj_qkv", 1),
+            ("in_proj_z", 2),
+            ("in_proj_a", 1),
+            ("in_proj_b", 4),
+        ]:
+            setattr(self, name, nn.Linear(256, 256))
+            with torch.no_grad():
+                getattr(self, name).weight.mul_(scale)
+
+    def forward(self, x):
+        return sum(
+            getattr(self, n)(x) for n in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b")
+        )
 
 
 def test_max_calibration_shares_fused_amax_so_export_reuses_every_pin():
@@ -186,3 +218,15 @@ def test_max_calibration_shares_fused_amax_so_export_reuses_every_pin():
     assert not torch.equal(
         gate.weight_quantizer(gate.weight), prq_fake_quant(gate.weight, "prq3", block_size=128)
     )
+
+    # Qwen's linear attention: one input, but vLLM fuses qkv+z and a+b as separate groups.
+    model = nn.Sequential(nn.Module()).cuda()
+    model[0].linear_attn = _LinearAttn()
+    model = mtq.quantize(model.cuda().bfloat16(), config, lambda m: m[0].linear_attn(x))
+    proj = {
+        n: getattr(model[0].linear_attn, n)
+        for n in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b")
+    }
+    amax = {n: float(p.weight_quantizer.amax) for n, p in proj.items()}
+    assert amax["in_proj_qkv"] == amax["in_proj_z"] == float(proj["in_proj_z"].weight.abs().amax())
+    assert amax["in_proj_a"] == amax["in_proj_b"] == float(proj["in_proj_b"].weight.abs().amax())
