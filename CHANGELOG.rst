@@ -269,6 +269,8 @@ Changelog
 - Add ``modelopt.torch.utils.plugins.mbridge.read_megatron_checkpoint_layout`` (needs Megatron-Bridge): call it immediately before Megatron-Bridge's own loader loads a checkpoint into an already quantized model, with the exact checkpoint directory (e.g. ``iter_*``) that load takes, so the model plans that load in the checkpoint's layout. Without Megatron-Bridge, ``modelopt.torch.opt.plugins.restore_sharded_modelopt_state`` does the same for a checkpoint with ModelOpt state.
 - Add ``modelopt.torch.opt.plugins.forget_megatron_checkpoint_layout`` (also in ``modelopt.torch.utils.plugins.mbridge``): call it on every rank right after the load that used a layout ModelOpt's restore or ``read_megatron_checkpoint_layout`` read, so later saves write the model's own layout again.
 
+- Add optional ``logit_kl_chunk_size`` for TP1 full-vocabulary distillation, bounding FP32 temporary memory in both the forward and backward pass. Enable it in the Megatron-Bridge example with ``--logit_kl_chunk_size``; it is disabled by default.
+
 *Sparsity*
 
 - ``mts.sparsify`` now also applies sparse attention: pass a sparse attention config such as ``mts.SKIP_SOFTMAX_CALIB`` in place of the mode, or combine it with weight sparsity in one call, e.g. ``mts.sparsify(model, [("sparsegpt", {}), ("sparse_attention", mts.SKIP_SOFTMAX_DEFAULT)], forward_loop=forward_loop)``. ``mts.export`` now also handles models with sparse attention, which it keeps.
