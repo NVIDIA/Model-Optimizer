@@ -15,15 +15,18 @@
 
 """Plugins for sparse attention integration with various frameworks."""
 
+from typing import Any
+
+from modelopt.torch.utils.network import _call_plugins
+
 # List of model plugins that are called during conversion
-# Each plugin is a callable that takes (model) and performs validation/setup
+# Each plugin is a callable taking (model), plus any facts it names, that performs validation/setup
 CUSTOM_MODEL_PLUGINS: list = []
 
 
-def register_custom_model_plugins_on_the_fly(model):
-    """Applies all registered custom model plugins."""
-    for callback in CUSTOM_MODEL_PLUGINS:
-        callback(model)
+def register_custom_model_plugins_on_the_fly(model, **facts: Any):
+    """Applies all registered custom model plugins, each with those of ``facts`` it names."""
+    _call_plugins(CUSTOM_MODEL_PLUGINS, model, facts)
 
 
 from . import huggingface  # noqa: E402

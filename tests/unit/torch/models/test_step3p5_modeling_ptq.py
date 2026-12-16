@@ -267,7 +267,7 @@ def test_registration_is_not_gated_on_exact_revision_class_name():
     model = _TinyStepModel()
     assert QuantModuleRegistry.get(_SyntheticMoELinear) is None
 
-    register_moe_linear_on_the_fly(model)
+    register_moe_linear_on_the_fly(model, model_type="step3p7")
 
     assert issubclass(QuantModuleRegistry.get(_SyntheticMoELinear), _QuantMoELinear)
 
@@ -286,14 +286,13 @@ def test_non_step_model_with_identical_signature_is_not_registered():
     class _ThirdPartyMoEModel(nn.Module):
         def __init__(self):
             super().__init__()
-            self.config = types.SimpleNamespace(model_type="not_step")
             self.moe = _SyntheticStepMoEMLP()
 
         def forward(self, x):
             return self.moe(x)
 
     model = _ThirdPartyMoEModel()
-    register_moe_linear_on_the_fly(model)
+    register_moe_linear_on_the_fly(model, model_type="not_step")
 
     assert QuantModuleRegistry.get(_SyntheticMoELinear) is None
 

@@ -25,10 +25,12 @@ from typing import Any, cast
 
 import torch.nn as nn
 
+from modelopt.torch.models import hf_model_type
 from modelopt.torch.opt.conversion import ApplyModeError, ModelLikeModule, ModeloptStateManager
 from modelopt.torch.opt.dynamic import _DMRegistryCls
 from modelopt.torch.opt.mode import ConvertReturnType, MetadataDict
 from modelopt.torch.utils import get_unwrapped_name
+from modelopt.torch.utils.distributed import DistributionPlan, recorded_distribution_plan
 
 from .config import (
     QuantizeConfig,
@@ -63,9 +65,17 @@ __all__ = [
 
 
 def convert_to_quantized_model(
-    model: ModelLikeModule, config: QuantizeConfig, *, _post_fc2: bool | None = None
+    model: ModelLikeModule,
+    config: QuantizeConfig,
+    *,
+    _post_fc2: bool | None = None,
+    model_type: str | None = None,
+    plan: DistributionPlan | None = None,
 ) -> ConvertReturnType:
-    """Convert the model to a quantized one as per `config`."""
+    """Convert the model to a quantized one as per `config`.
+
+    ``model_type`` and ``plan`` are the facts about the model :func:`replace_quant_module` takes.
+    """
     # initialize the true module if necessary
     model = model.init_modellike() if isinstance(model, ModelLikeModule) else model
 
@@ -84,7 +94,12 @@ def convert_to_quantized_model(
         for module in experts:
             _PostFC2RouterWeightingMixin._validate_post_fc2_router_weighting(module)
 
-    replace_quant_module(model, version=ModeloptStateManager(model).state_version)
+    replace_quant_module(
+        model,
+        version=ModeloptStateManager(model).state_version,
+        model_type=model_type,
+        plan=plan,
+    )
     set_quantizer_by_cfg(model, config.get("quant_cfg", []))
     _set_router_weighting(model, _post_fc2)
     _validate_linear_attention_quantizers(model)
@@ -271,21 +286,36 @@ def quantizer_state(model: nn.Module) -> dict[str, Any]:
     }
 
 
-def replace_quant_module(model: nn.Module, version=None, registry=QuantModuleRegistry):
-    """Recursively replace the module with quantized module."""
+def replace_quant_module(
+    model: nn.Module,
+    version=None,
+    registry=QuantModuleRegistry,
+    *,
+    model_type: str | None = None,
+    plan: DistributionPlan | None = None,
+):
+    """Recursively replace the module with quantized module.
+
+    The plugin callbacks get those of these facts about ``model`` they name a parameter for, each
+    read off ``model`` when not given: ``model_type``, its HF model type, and ``plan``, the
+    distribution plan recorded on it.
+    """
+    model_type = hf_model_type(model) if model_type is None else model_type
+    plan = recorded_distribution_plan(model) if plan is None else plan
     from .plugins.custom import (
         register_custom_model_plugins_on_the_fly,
         register_custom_post_conversion_plugins,
     )
 
     assert not is_quantized(model), "Model must not be quantized!"
-    register_custom_model_plugins_on_the_fly(model)
+    facts = {"model_type": model_type, "plan": plan}
+    register_custom_model_plugins_on_the_fly(model, **facts)
 
     if type(model) in registry:
         model = registry.convert(model)
 
     _replace_quant_module(model, version=version, registry=registry)
-    register_custom_post_conversion_plugins(model)
+    register_custom_post_conversion_plugins(model, **facts)
     replaced_modules = sum(isinstance(m, TensorQuantizer) for _, m in model.named_modules())
     print(f"Inserted {replaced_modules} quantizers")
 

@@ -26,7 +26,6 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
-from modelopt.torch.models import hf_model_type
 from modelopt.torch.quantization.nn import QuantModule, QuantModuleRegistry
 from modelopt.torch.quantization.plugins.custom import CUSTOM_MODEL_PLUGINS
 
@@ -176,7 +175,7 @@ def _is_expert_indexed_moe_linear(module: nn.Module) -> bool:
 _STEP_FAMILY_RE = re.compile(r"(?i)^step\d")
 
 
-def _is_step_family_model(model: nn.Module) -> bool:
+def _is_step_family_model(model: nn.Module, model_type: str | None) -> bool:
     """Whether ``model`` is a Step-family root model (Step-3.5, Step-3.7, or a future revision).
 
     Matched against the ``step<digit>`` convention shared by ``model_type`` (``"step3p5"``,
@@ -192,17 +191,19 @@ def _is_step_family_model(model: nn.Module) -> bool:
     Step revisions apart without a class-name allowlist, rather than distinguishing Step
     from arbitrary third-party MoE code.
     """
-    model_type = hf_model_type(model) or ""
-    return bool(_STEP_FAMILY_RE.match(model_type) or _STEP_FAMILY_RE.match(type(model).__name__))
+    return bool(
+        _STEP_FAMILY_RE.match(model_type or "") or _STEP_FAMILY_RE.match(type(model).__name__)
+    )
 
 
-def register_moe_linear_on_the_fly(model):
+def register_moe_linear_on_the_fly(model, *, model_type: str | None):
     """Register expert-indexed ``MoELinear`` modules (Step-3.5 / Step-3.7) for quantization.
 
     Without this the routed experts carry no quantizer at all: an experts-only recipe matches
-    nothing and the export writes a checkpoint with ``quant_algo: null``.
+    nothing and the export writes a checkpoint with ``quant_algo: null``. ``model_type`` is the
+    model's HF model type, which conversion passes.
     """
-    if not _is_step_family_model(model):
+    if not _is_step_family_model(model, model_type):
         return
     visited_types = set()
     for name, module in model.named_modules():

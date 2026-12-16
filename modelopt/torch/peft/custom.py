@@ -15,15 +15,19 @@
 
 """Custom PEFT/LoRA plugins registry."""
 
+from typing import Any
+
+from modelopt.torch.utils.network import _call_plugins
+
 # Registry for custom model plugins
 CUSTOM_MODEL_PLUGINS = set()
 
 
-def register_custom_model_plugins_on_the_fly(model):
+def register_custom_model_plugins_on_the_fly(model, **facts: Any):
     """Registers custom PEFT/LoRA plugins on the fly.
 
     This is called before LoRAModule replacement to allow plugins
-    to configure the model (e.g., for distributed checkpointing).
+    to configure the model (e.g., for distributed checkpointing). Each callback gets those of the
+    ``facts`` it names a parameter for.
     """
-    for callback in CUSTOM_MODEL_PLUGINS:
-        callback(model)
+    _call_plugins(CUSTOM_MODEL_PLUGINS, model, facts)
