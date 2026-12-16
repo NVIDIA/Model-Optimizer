@@ -156,6 +156,47 @@ def test_five_dimensional_matmul_requires_unit_batch_axis():
     context.end_layout()
 
 
+def test_split_restores_output_used_as_native_control():
+    """An unchanged Split's control-only half is squeezed back from [1,1,1,2] to [2]."""
+    source = onnx.shape_inference.infer_shapes(
+        helper.make_model(
+            helper.make_graph(
+                [
+                    helper.make_node("Split", ["x"], ["first", "dims"], axis=-1, num_outputs=2),
+                    helper.make_node("ConstantOfShape", ["dims"], ["y"]),
+                ],
+                "split_control",
+                [helper.make_tensor_value_info("x", TensorProto.INT64, [4])],
+                [
+                    helper.make_tensor_value_info("first", TensorProto.INT64, [2]),
+                    helper.make_tensor_value_info("y", TensorProto.FLOAT, None),
+                ],
+            ),
+            opset_imports=[helper.make_opsetid("", 21)],
+            ir_version=10,
+        ),
+        strict_mode=True,
+    )
+    context = DlaGraph(ir.serde.deserialize_model(source))
+    context.begin_layout()
+    context.apply_pass(SplitAxisLayout(context))
+    context.apply_pass(LayoutBoundaryCommit(context))
+    transformed = ir.serde.serialize_model(context.model)
+    context.end_layout()
+
+    onnx.checker.check_model(transformed, full_check=True)
+    producer = {output: node for node in transformed.graph.node for output in node.output}
+    fill = next(node for node in transformed.graph.node if node.op_type == "ConstantOfShape")
+    assert producer[fill.input[0]].op_type == "Squeeze"
+    feeds = {"x": np.array([5, 6, 2, 3], np.int64)}
+    for expected, actual in zip(
+        ReferenceEvaluator(source).run(None, feeds),
+        ReferenceEvaluator(transformed).run(None, feeds),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(actual, expected)
+
+
 def _relu(shape):
     return [helper.make_node("Relu", ["x"], ["y"])], shape, shape, []
 

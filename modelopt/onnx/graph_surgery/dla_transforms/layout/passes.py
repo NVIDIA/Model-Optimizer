@@ -224,8 +224,21 @@ def _axis_output_shapes(
         dims = list(input_shape)
         dims[mapped_axis] = native[native_axis]
         physical.append(tuple(dims))
-        targets.append(tuple(planned_shapes.get(value.name, dims)))
+        # An unplanned output keeps its native view, e.g. a Split half feeding ConstantOfShape.
+        targets.append(tuple(planned_shapes.get(value.name, native)))
     return tuple(physical), tuple(targets)
+
+
+def _output_view(op, value, dims, target, constant, label):
+    """Restore an axis operator's output view from its physical 4D result.
+
+    Squeeze drops the leading ones of promotion, e.g. [1,1,1,2] -> [2] for a shape
+    input; any other view, such as a collapsed 5D output, uses a fixed Reshape.
+    """
+    pad = len(dims) - len(target)
+    if pad > 0 and dims[pad:] == tuple(target) and set(dims[:pad]) == {1}:
+        return op.Squeeze(value, constant(np.arange(pad, dtype=np.int64), label + "_axes"))
+    return op.Reshape(value, constant(np.array(target, np.int64), label))
 
 
 class SplitAxisLayout(ir.passes.InPlacePass):
@@ -271,11 +284,13 @@ class SplitAxisLayout(ir.passes.InPlacePass):
             ):
                 result.type, result.shape = original.type, ir.Shape(dims)
                 if dims != output_target:
-                    result = builder.op.Reshape(
+                    result = _output_view(
+                        builder.op,
                         result,
-                        self.graph.add_initializer(
-                            builder, np.array(output_target, np.int64), "split_output_shape"
-                        ),
+                        dims,
+                        output_target,
+                        lambda array, label: self.graph.add_initializer(builder, array, label),
+                        "split_output_shape",
                     )
                     result.type, result.shape = original.type, ir.Shape(output_target)
                 result.name = original.name
