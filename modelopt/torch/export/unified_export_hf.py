@@ -85,7 +85,7 @@ except ImportError:  # transformers without the layer type renames has nothing t
 
 from modelopt.torch.opt.conversion import ModeloptStateManager, modelopt_state
 from modelopt.torch.opt.plugins.huggingface import _MODELOPT_STATE_SAVE_NAME
-from modelopt.torch.quantization import set_quantizer_by_cfg_context
+from modelopt.torch.quantization import prq, set_quantizer_by_cfg_context
 from modelopt.torch.quantization.algorithms import (
     _linear_attn_ba_group_key,
     _linear_attn_qkvz_group_key,
@@ -103,10 +103,12 @@ from modelopt.torch.quantization.utils import (
     fsdp2_aware_weight_update,
     module_name_maps,
     quantizer_attr_names,
+    weight_attr_names,
 )
 from modelopt.torch.quantization.utils.core_utils import (
     _fsdp2_sharded_alone,
     _parameter_owner,
+    _weight_quantizer_container,
     fsdp2_weight_access_and_writeback_context,
     has_accelerate_offload,
 )
@@ -143,6 +145,7 @@ from .quant_aware_conversion import (
 from .quant_format import (
     FUSION_FREE_FORMATS,
     GGML_FORMATS,
+    PRQ_FORMATS,
     QUANTIZATION_FP8,
     QUANTIZATION_FP8_PB_REAL,
     QUANTIZATION_FP8_PC_PT,
@@ -156,8 +159,11 @@ from .quant_format import (
     QUANTIZATION_W4A16_NVFP4,
 )
 from .quant_utils import (
+    PRQ_EXPORT_UNSUPPORTED,
+    _fused_experts_formats,
     _get_kv_cache_postprocess_config,
     _get_uncalibrated_static_input_module_names,
+    assert_prq_exportable,
     fuse_prequant_layernorm,
     fuse_prequant_to_linear,
     get_activation_scaling_factor,
@@ -172,6 +178,7 @@ from .quant_utils import (
     preprocess_linear_fusion,
     sync_tied_input_amax,
     to_quantized_weight,
+    uses_prq_quantization,
 )
 from .registry import ExportContext, ExportModuleRegistry, PrepareMoEInputsRegistry
 
@@ -703,6 +710,19 @@ def _export_quantized_weight(
             weight, getattr(sub_module, quantizer_attrs.weight_quantizer, None)
         )
         setattr(sub_module, weight_name, nn.Parameter(packed_weight, requires_grad=False))
+        maybe_clear_cuda_cache()
+        return
+
+    if quantization_format in PRQ_FORMATS:
+        # Encode the module's own weight on its fusion group's amax.
+        packed = prq.pack_weight(
+            weight,
+            getattr(sub_module, quantizer_attrs.weight_quantizer),
+            getattr(sub_module, quantizer_attrs.input_quantizer, None),
+        )
+        setattr(sub_module, weight_name, nn.Parameter(packed["weight"], requires_grad=False))
+        sub_module.register_buffer(quantizer_attrs.weight_scale, packed["weight_scale"])
+        sub_module.register_buffer(quantizer_attrs.weight_scale_2, packed["weight_scale_2"])
         maybe_clear_cuda_cache()
         return
 
@@ -1252,13 +1272,14 @@ def _check_export_offload(model, *, whole_state=False):
         )
 
 
-def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
+def _prepare_model_for_export(model, dtype, is_modelopt_qlora, keep_fused_experts=False):
     """Run the shared export setup. Packing the weights is a separate step.
 
     Both export paths call this so they cannot drift. Returns the dtype, the tied-weight map and
     the quant config.
     """
     _check_export_offload(model, whole_state=True)
+    assert_prq_exportable(model, keep_fused_experts)
 
     _convert_custom_backends(model)
     dtype = _resolve_export_dtype(model, dtype)
@@ -1339,7 +1360,9 @@ def _process_hf_model_for_export(
     there the fused MoE experts stay fused, since each rank folds only its local shard, and the
     writer then splits each rank's experts into per-expert tensors.
     """
-    dtype, _, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
+    dtype, _, quant_config = _prepare_model_for_export(
+        model, dtype, is_modelopt_qlora, keep_fused_experts=True
+    )
     # Only the no-gather writer calls this, and only for a sharded model, so the experts stay fused
     # without reading the plan a second time.
     pack_quantized_weights(model, dtype, is_modelopt_qlora, keep_fused_experts=True)
@@ -1611,6 +1634,8 @@ def _export_diffusers_checkpoint(
     }
 
     # Refuse before any component is fused, packed or written.
+    if any(uses_prq_quantization(comp) for comp in module_components.values()):
+        raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
     uncalibrated = {
         name: module_names
         for name, comp in module_components.items()
@@ -2740,49 +2765,63 @@ def export_hf_checkpoint(
 
 
 def _agree_on_fused_expert_quantization(model: nn.Module) -> None:
-    """Refuse, on every rank, a fused-experts projection quantized for some experts and not others.
+    """Refuse, on every rank, a fused-experts projection whose experts aren't quantized alike.
 
-    The no-gather export writes each projection's experts as one fused tensor, so they must be all
-    quantized or all not. Under expert parallelism a rank holds only its own experts' quantizers
-    and sees only its share: ranks that disagree would fold differently, and only the quantized
-    ones would join the writer's input-scale all-reduce. So every rank's view is gathered, and every
-    rank raises, before any of them folds. Collective.
+    The no-gather export writes each projection's experts as one fused tensor, so they must share
+    one format (the fold cannot stack experts packed differently), or all be unquantized. Under
+    expert parallelism a rank holds only its own experts' quantizers and sees only its share: ranks
+    that disagree would fold differently, or fail to fold alone, and only the quantized ones would
+    join the writer's input-scale all-reduce. So every rank's view is gathered, and every rank
+    raises, before any of them folds. Collective.
     """
 
     def states() -> dict[str, str]:
         found: dict[str, str] = {}
         for name, module in model.named_modules():
-            if _hf_export_handlers._has_fused_experts_quantizers(module):
-                for proj in (getattr(module, "_first_proj_attr", "gate_up_proj"), "down_proj"):
-                    # As iter_weights_for_calibration does: a layout may register only the first.
-                    quantizers = getattr(module, f"{proj}_weight_quantizers", None)
-                    if quantizers is None:
-                        continue
-                    enabled = [q.is_enabled for q in quantizers]
-                    found[f"{name}.{proj}"] = (
-                        "quantized" if all(enabled) else "mixed" if any(enabled) else "unquantized"
+            if not _hf_export_handlers._has_fused_experts_quantizers(module):
+                continue
+            if _backends_to_convert(module):
+                # A custom backend has no export format before its converter, after which
+                # _convert_custom_backends agrees again. A converter may disable a quantizer and
+                # leave its backend set, so only enabled quantizers count.
+                formats = {
+                    proj: ["quantized" if q.is_enabled else None for q in quantizers]
+                    for proj in weight_attr_names(module)
+                    if isinstance(
+                        quantizers := _weight_quantizer_container(module, proj), nn.ModuleList
                     )
+                }
+            else:
+                formats = {
+                    proj: [fmt and "quantized as {} (block {})".format(*fmt) for fmt in fmts]
+                    for proj, fmts in _fused_experts_formats(module).items()
+                }
+            for proj, states in formats.items():
+                found[f"{name}.{proj}"] = (
+                    "mixed" if len(set(states)) > 1 else states[0] or "unquantized"
+                )
         return found
 
-    def agree(per_rank: list[dict[str, str]]) -> dict[str, str]:
-        # A projection's state where every rank reports the same one, else what each rank reported.
-        merged: dict[str, str] = {}
+    def disagree(per_rank: list[dict[str, str]]) -> dict[str, str]:
+        # The projections that are mixed on a rank or differ between ranks, with each rank's state.
+        refused: dict[str, str] = {}
         for key in sorted(set().union(*per_rank)):
             seen = [found.get(key, "absent") for found in per_rank]
-            merged[key] = (
-                seen[0]
-                if len(set(seen)) == 1
-                else ", ".join(f"rank {r}: {state}" for r, state in enumerate(seen))
-            )
-        return merged
+            # A rank whose converter is pending has no format yet: its fully quantized projection
+            # agrees with any other rank's, and the check after converting compares the formats.
+            pending = "quantized" in seen
+            if len({state.split(" as ")[0] if pending else state for state in seen}) > 1:
+                refused[key] = ", ".join(f"rank {r}: {state}" for r, state in enumerate(seen))
+            elif seen[0] == "mixed":
+                refused[key] = seen[0]
+        return refused
 
-    agreed = all_reduce("fused expert quantization", states, agree)
-    unsupported = {k: v for k, v in agreed.items() if v not in ("quantized", "unquantized")}
-    if unsupported:
+    refused = all_reduce("fused expert quantization", states, disagree)
+    if refused:
         raise NotImplementedError(
             "The expert-parallel export writes each fused-experts projection as one tensor, so its "
-            "experts must be all quantized or all unquantized, on every rank: "
-            + "; ".join(f"{key} ({state})" for key, state in unsupported.items())
+            "experts must be quantized alike, or all unquantized, on every rank: "
+            + "; ".join(f"{key} ({state})" for key, state in refused.items())
         )
 
 

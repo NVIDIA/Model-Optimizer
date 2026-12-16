@@ -70,6 +70,7 @@ from megatron.core.parallel_state import (
 )
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
 from megatron.core.transformer import MegatronModule, TransformerConfig
+from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
@@ -1756,6 +1757,40 @@ def _mamba_hybrid_forward_step(model, batch):
         attention_mask=attention_mask,
         labels=labels,
     )
+
+
+def _feed_extra(layer, args, output):
+    layer.extra(torch.ones(8, device="cuda"))
+
+
+def _test_uncheckpointed_quantizer_state_rejected(rank, size):
+    initialize_for_megatron(seed=SEED)
+    for disable in (False, True):
+        model = get_mcore_gpt_model(num_layers=1, hidden_size=64, num_attention_heads=4).cuda()
+        layer = model.decoder.layers[0]
+        # A plain module no parent saves ModelOpt's extra state for, as Megatron's GatedDeltaNet
+        # conv1d was until GatedDeltaNet became a QuantModule.
+        layer.extra = torch.nn.Linear(8, 8).cuda()
+        # Only rank 0 calibrates its input quantizer: every rank must refuse, after the amax sync.
+        if rank == 0:
+            layer.register_forward_hook(_feed_extra)
+        config = copy.deepcopy(mtq.FP8_DEFAULT_CFG)
+        config["quant_cfg"].append({"quantizer_name": "*extra.weight_quantizer", "enable": False})
+        if disable:
+            config["quant_cfg"].append({"quantizer_name": "*extra*", "enable": False})
+            mtq.quantize(model, config, get_forward(model))
+            continue
+        with pytest.raises(NotImplementedError, match=r"extra\.input_quantizer"):
+            mtq.quantize(model, config, get_forward(model))
+        # Disabling them afterwards keeps their unsaved buffers.
+        mtq.disable_quantizer(model, "*extra*")
+        with pytest.raises(NotImplementedError, match=r"extra\.input_quantizer"):
+            mtq.calibrate(model, forward_loop=get_forward(model))
+
+
+def test_uncheckpointed_quantizer_state_rejected(dist_workers):
+    """Calibration refuses state a Megatron distributed checkpoint wouldn't save."""
+    dist_workers.run(_test_uncheckpointed_quantizer_state_rejected)
 
 
 @pytest.mark.skipif(not HAS_MAMBA, reason="Mamba not installed")
@@ -3454,6 +3489,11 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
 @pytest.mark.parametrize("case", list(_REJECTED))
 def test_ggml_payload_tp_reshard_rejected(dist_workers_size_2, tmp_path, case):
     """GGML pins that can't be loaded fail at restore instead of loading misplaced blocks."""
+    if case.endswith("_mlm"):
+        from megatron.core.post_training.modelopt import checkpointing as mlm_checkpointing
+
+        if hasattr(mlm_checkpointing, "_modelopt_hooks"):
+            pytest.skip("Megatron-LM restores through megatron_hooks, as the other cases do")
     dist_workers_size_2.run(partial(_test_ggml_payload_tp_reshard_rejected, tmp_path, case))
 
 
@@ -4722,3 +4762,47 @@ def test_moe_fc2_calibrates_unweighted_activation(
     assert resumed._modelopt_router_weight_after_fc2 == enabled
     resumed_output, _ = resumed(hidden, counts, probs)
     torch.testing.assert_close(resumed_output, qad_output, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not HAS_TE, reason="Transformer Engine attention is required")
+def test_kv_quant_keeps_qkv_layout_consistent(distributed_setup_size_1):
+    """Quantizing only K/V must not change what Transformer Engine attention computes.
+
+    Megatron passes Q, K and V as strided views of one fused QKV buffer. KV-cache
+    quantization replaces only K and V with new contiguous tensors, and TE attention
+    misreads that mix of layouts: wrong outputs, no error.
+    """
+    initialize_for_megatron(seed=SEED)
+    heads, groups, head_dim = 4, 1, 64
+    model = get_mcore_gpt_model(
+        num_layers=1,
+        hidden_size=heads * head_dim,
+        num_attention_heads=heads,
+        num_query_groups=groups,
+        transformer_impl="modelopt",
+    ).cuda()
+    mtq.quantize(model, copy.deepcopy(KV_ONLY_FP8_CFG), get_forward(model))
+    model.eval()  # no attention dropout, so the two calls below are comparable
+    core = model.decoder.layers[0].self_attention.core_attention
+    assert core.k_bmm_quantizer.is_enabled and not core.q_bmm_quantizer.is_enabled
+
+    seq, batch = 32, 2
+    fused = torch.randn(
+        seq, batch, (heads + 2 * groups) * head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    q_end, k_end = heads * head_dim, (heads + groups) * head_dim
+    query = fused[..., :q_end].view(seq, batch, heads, head_dim)
+    key = fused[..., q_end:k_end].view(seq, batch, groups, head_dim)
+    value = fused[..., k_end:].view(seq, batch, groups, head_dim)
+    assert not key.is_contiguous()
+
+    with torch.no_grad():
+        from_views = core(query, key, value, None, attn_mask_type=AttnMaskType.causal)
+        from_copies = core(
+            query.contiguous(),
+            key.contiguous(),
+            value.contiguous(),
+            None,
+            attn_mask_type=AttnMaskType.causal,
+        )
+    torch.testing.assert_close(from_views, from_copies, rtol=0, atol=0)

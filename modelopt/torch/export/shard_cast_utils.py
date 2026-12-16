@@ -15,6 +15,7 @@
 
 """Shared primitives for streaming checkpoint casts and export."""
 
+import math
 import os
 import shutil
 from collections import defaultdict
@@ -24,6 +25,7 @@ from pathlib import Path
 import torch
 
 from modelopt.torch.quantization.qtensor import MXFP4QTensor, NVFP4QTensor
+from modelopt.torch.quantization.utils import reduce_block_amax, reduce_block_padding
 from modelopt.torch.quantization.utils.numeric_utils import (
     E2M1_MAX,
     E4M3_KMAX,
@@ -41,8 +43,10 @@ from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
 __all__ = [
     "build_w13_amax_overrides",
     "build_w13_kmax_overrides",
+    "dequantize_fp8_ue8m0_to_bf16",
     "dequantize_mxfp4_to_bf16",
     "mxfp4_kmax",
+    "quantize_bf16_to_fp8_ue8m0",
     "quantize_mxfp4_to_nvfp4",
     "quantize_mxfp4_to_nvfp4_lossless",
 ]
@@ -50,6 +54,85 @@ __all__ = [
 _MXFP4_BLOCK = 32
 _MXFP4_BYTES_PER_BLOCK = 16
 _NVFP4_BLOCK = 16
+
+
+@torch.no_grad()
+def dequantize_fp8_ue8m0_to_bf16(
+    weight: torch.Tensor, scale: torch.Tensor, block: int = 128, *, validate_scales: bool = True
+) -> torch.Tensor:
+    """Decode a native DSV4 FP8 matrix with square UE8M0 blocks into BF16.
+
+    Uses square blocks of size ``block``, including partial trailing blocks.
+    Scales are uint8/int8 exponent bytes or float8_e8m0fnu, with no NaN scale codes.
+    Set ``validate_scales=False`` only for immutable scales already checked at load time,
+    to avoid synchronizing CUDA on repeated calls. Shape and dtype checks always run.
+    """
+    if weight.ndim != 2 or weight.dtype != torch.float8_e4m3fn or not weight.numel():
+        raise ValueError(
+            f"Expected a nonempty FP8 E4M3 matrix, got shape {tuple(weight.shape)} ({weight.dtype})"
+        )
+    if not isinstance(block, int) or block <= 0:
+        raise ValueError(f"FP8 block size must be a positive integer, got {block}")
+    m, n = weight.shape
+    expected = ((m + block - 1) // block, (n + block - 1) // block)
+    if scale.shape != expected or scale.dtype not in (
+        torch.uint8,
+        torch.int8,
+        torch.float8_e8m0fnu,
+    ):
+        raise ValueError(
+            f"Expected UE8M0 scales with shape {expected}, got {tuple(scale.shape)} ({scale.dtype})"
+        )
+    scale = scale.to(device=weight.device).contiguous().view(torch.uint8)
+    if validate_scales and (scale == 255).any():
+        raise ValueError("Native checkpoint scales must not contain NaN codes")
+    exp = scale.to(torch.int32) - E8M0_BIAS
+    exp = exp.repeat_interleave(block, 0).repeat_interleave(block, 1)[:m, :n]
+    # Some PyTorch CUDA ldexp kernels use the current device rather than the tensor's device.
+    with torch.cuda.device_of(weight):
+        return torch.ldexp(weight.to(torch.float32), exp).to(torch.bfloat16)
+
+
+@torch.no_grad()
+def quantize_bf16_to_fp8_ue8m0(
+    weight: torch.Tensor, block: int = 128
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Encode a finite BF16 matrix as native DSV4 FP8 weights and uint8 UE8M0 scales.
+
+    Uses square blocks of size ``block`` and recomputes scales for the trained weights.
+    Rejects values whose FP8 rounding would decode to nonfinite BF16.
+    """
+    if weight.ndim != 2 or weight.dtype != torch.bfloat16 or not weight.numel():
+        raise ValueError(
+            f"Expected a nonempty BF16 matrix, got shape {tuple(weight.shape)} ({weight.dtype})"
+        )
+    if not isinstance(block, int) or block <= 0:
+        raise ValueError(f"FP8 block size must be a positive integer, got {block}")
+    blocks = {-2: block, -1: block}
+    padded = reduce_block_padding(weight, blocks)
+    amax = reduce_block_amax(padded, blocks).float()
+    # At exponent 120, FP8 rounds 248 up to 256, which decodes to overflowing 2**128.
+    if not (torch.isfinite(amax) & (amax < math.ldexp(248.0, 120))).all():
+        raise ValueError("BF16 weights must be finite and remain finite after native FP8 rounding")
+    # Choose the smallest power-of-two scale that fits E4M3, without log2 rounding.
+    max_mantissa, max_exponent = math.frexp(E4M3_MAX)
+    mantissa, exponent = torch.frexp(amax)
+    exponent = (exponent - max_exponent + (mantissa > max_mantissa)).clamp(min=-E8M0_BIAS)
+    exponent.masked_fill_(amax == 0, -E8M0_BIAS)
+    # The reciprocal stays normal in FP32 even when the scale is subnormal (2**-127).
+    with torch.cuda.device_of(weight):
+        reciprocal = torch.ldexp(torch.ones_like(amax), -exponent)
+    row_blocks, col_blocks = amax.shape
+    blocked = padded.reshape(row_blocks, block, col_blocks, block)
+    quantized = (blocked * reciprocal[:, None, :, None]).to(
+        torch.float8_e4m3fn, memory_format=torch.contiguous_format
+    )
+    quantized = quantized.view(padded.shape)
+    if padded.shape != weight.shape:
+        # A row-only crop can be contiguous while still retaining the padded storage.
+        rows, cols = weight.shape
+        quantized = quantized[:rows, :cols].clone(memory_format=torch.contiguous_format)
+    return quantized, (exponent + E8M0_BIAS).to(torch.uint8)
 
 
 def dequantize_mxfp4_to_bf16(
@@ -144,27 +227,25 @@ def quantize_mxfp4_to_nvfp4_lossless(
     device: str,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
     """Closed-form MXFP4-to-NVFP4 cast with lossless-block accounting."""
-    # A representable MX block keeps its E2M1 codes and splits its scale between
-    # two NV blocks. Stay within normal FP32/BF16 intermediates of the reference
-    # cast; unusual exponents and blocks needing rounding follow that path below.
+    # Splitting a 32-value MX block into two NV blocks preserves every E2M1
+    # code, including signed zero, when both scale factors are exact.
     e8m0 = mxfp4_scale.to(device).contiguous().view(torch.uint8)
-    packed = mxfp4_weight.to(device).contiguous().view(torch.uint8)
+    packed = mxfp4_weight.contiguous().view(torch.uint8)
     if (
         e8m0.numel()
         and packed.shape[:-1] == e8m0.shape[:-1]
         and packed.shape[-1] == e8m0.shape[-1] * _MXFP4_BYTES_PER_BLOCK
         and 1 - E8M0_BIAS + E4M3_KMAX <= k_max <= E8M0_BIAS - 2
     ):
+        # Keep the reference cast's BF16 values and FP32 scales in normal range.
         lower = max(k_max - (E4M3_KMAX - E4M3_KMIN), 2 - E8M0_BIAS)
         if ((e8m0 >= lower + E8M0_BIAS) & (e8m0 <= k_max + E8M0_BIAS)).all():
-            scale_2 = packed.new_tensor(2.0 ** (k_max - E4M3_KMAX), dtype=torch.float32)
+            scale_2 = e8m0.new_tensor(2.0 ** (k_max - E4M3_KMAX), dtype=torch.float32)
             scales = torch.exp2(e8m0.float() - (E8M0_BIAS + k_max - E4M3_KMAX))
             scales = scales.to(torch.float8_e4m3fn).repeat_interleave(2, dim=-1)
-            # Normalize E2M1 negative zero as _cast_fp4 does. Adding seven to
-            # each magnitude sets that nibble's sign-mask bit iff it is nonzero.
-            packed = packed & (((packed & 0x77) + 0x77) | 0x77)
-            return packed, scales, scale_2, e8m0.numel(), e8m0.numel()
+            return packed.to(device, copy=True), scales, scale_2, e8m0.numel(), e8m0.numel()
 
+    packed = packed.to(device)
     bf16 = dequantize_mxfp4_to_bf16(packed, e8m0, device)
     blocks = packed.view(*packed.shape[:-1], e8m0.shape[-1], _MXFP4_BYTES_PER_BLOCK)
     per_block_amax = mxfp4_to_nvfp4_per_block_amax(blocks, e8m0)

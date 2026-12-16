@@ -21,7 +21,7 @@
 imports:
   base_disabled_layers: configs/auto_quantize/units/base_disabled_layers
   fp8: configs/numerics/fp8
-  nvfp4: configs/numerics/nvfp4
+  nvfp4: configs/numerics/nvfp4_fp8_upcast
 
 metadata:
   description: Layer-wise FP8-cast/NVFP4-cast KV-cache AutoQuantize at 5.4 bits using forward KL.
