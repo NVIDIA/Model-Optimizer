@@ -27,6 +27,7 @@ Changelog
 
 *Quantization - QAT / QAD*
 
+- Add a batched, differentiable K128 decode window with optional CUDA graph capture.
 - Add an experimental packed K128 page implementation for recurrent decode.
   Match prompt-tail normalization to the active page layout.
 - Add an experimental GDN state reference for E2M1 with FP32 scales over 128 keys.
