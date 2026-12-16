@@ -58,6 +58,7 @@ Changelog
 - External draft training on a dumped teacher policy can hold out an eval set with ``data.sparse_eval_fraction`` (with ``training.eval_strategy=steps``), which logs ``eval_loss``. Evaluation in ``examples/speculative_decoding/main.py``, which previously failed at the first eval step, now runs.
 - Add native MTP offline training recipes with FSDP2, Trainer checkpoint resume, and DSV4 Pro MTP-only FP8/MXFP4 export for serving alongside the original target checkpoint.
 - Add ``examples/speculative_decoding/collect_hidden_states/compute_sparse_policy_vllm.py``: it generates the target's responses with vLLM and records its top-k policy in the same pass, writing the shards external draft training reads, so the target no longer runs a second time to score its own responses.
+- Add ``dflash_lilicorr_w_tv`` (default ``0.0``, off), a LiLiCorr loss term that maximizes the expected number of accepted draft tokens.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
