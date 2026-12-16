@@ -32,7 +32,7 @@ from modelopt.torch.utils import safe_save
 
 @pytest.fixture(scope="module")
 def autoquant():
-    return _load_example_module("megatron_autoquant.py", "megatron_lm")
+    return _load_example_module("megatron_autoquant.py", "megatron")
 
 
 def _recipe(patterns):

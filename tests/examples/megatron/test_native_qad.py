@@ -77,7 +77,7 @@ def test_native_online_qad_resume(tmp_path):
         calib_batch_size=1,
         seq_length=16,
     )
-    run_example_command(ptq_cmd, "megatron_lm")
+    run_example_command(ptq_cmd, "megatron")
     assert has_modelopt_state(str(ptq), checkpoint=CheckpointConfig())
 
     output = tmp_path / "qad"
@@ -98,13 +98,13 @@ def test_native_online_qad_resume(tmp_path):
         exit_interval=1,
         log_interval=1,
     )
-    _assert_finite_kd_loss(run_example_command(qad_cmd, "megatron_lm"))
+    _assert_finite_kd_loss(run_example_command(qad_cmd, "megatron"))
     state = read_train_state(str(checkpoint_dir / "latest_train_state.pt"))
     assert (state.iteration, state.consumed_train_samples) == (1, 1)
     assert has_modelopt_state(str(checkpoint_dir), checkpoint=CheckpointConfig())
 
     resume_cmd = [*torchrun, "distill.py", "--resume", "--output_dir", str(output)]
-    _assert_finite_kd_loss(run_example_command(resume_cmd, "megatron_lm"))
+    _assert_finite_kd_loss(run_example_command(resume_cmd, "megatron"))
     state = read_train_state(str(checkpoint_dir / "latest_train_state.pt"))
     assert (state.iteration, state.consumed_train_samples) == (2, 2)
     assert has_modelopt_state(str(checkpoint_dir), checkpoint=CheckpointConfig())

@@ -22,7 +22,7 @@ import pytest
 
 from modelopt.recipe.presets import resolve_ptq_config
 
-_SCRIPT = Path(__file__).resolve().parents[3] / "examples" / "megatron_lm" / "quantize.py"
+_SCRIPT = Path(__file__).resolve().parents[3] / "examples" / "megatron" / "quantize.py"
 _SPEC = importlib.util.spec_from_file_location("native_megatron_ptq", _SCRIPT)
 assert _SPEC is not None and _SPEC.loader is not None
 ptq = importlib.util.module_from_spec(_SPEC)

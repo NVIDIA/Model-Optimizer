@@ -9,7 +9,7 @@ the torchrun topology. Virtual pipeline parallelism and GTP weight rematerializa
 are unsupported.
 
 ```bash
-torchrun --nproc-per-node=1 examples/megatron_lm/quantize.py \
+torchrun --nproc-per-node=1 examples/megatron/quantize.py \
     --megatron_checkpoint /path/to/native-checkpoint \
     --recipe general/ptq/fp8_default-kv_fp8 \
     --calib_dataset_name /path/to/calibration.jsonl \
@@ -32,7 +32,7 @@ unquantized model, tokenizer and metadata to a fresh `--hf_import_path` and
 uses that checkpoint for the native PTQ workflow.
 
 ```bash
-torchrun --standalone --nproc-per-node=1 examples/megatron_lm/quantize.py \
+torchrun --standalone --nproc-per-node=1 examples/megatron/quantize.py \
     --hf_model_name_or_path /path/to/hf-model \
     --hf_import_path /path/to/new-native-checkpoint \
     --recipe general/ptq/fp8_default-kv_fp8 \
@@ -55,7 +55,7 @@ and share the format selected for their search group. Use `--tp_size` and
 layout and calibration data when reusing scores.
 
 ```bash
-torchrun --standalone --nproc-per-node=1 examples/megatron_lm/quantize.py \
+torchrun --standalone --nproc-per-node=1 examples/megatron/quantize.py \
     --megatron_checkpoint /path/to/native-checkpoint \
     --recipe general/auto_quantize/nvfp4_fp8_at_5p4bits \
     --calib_dataset_name /path/to/calibration.jsonl \
