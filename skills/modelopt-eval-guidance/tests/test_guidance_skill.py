@@ -26,6 +26,7 @@ import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 _SKILLS = Path(__file__).resolve().parents[2]
 _ROOT = _SKILLS.parent
@@ -51,8 +52,10 @@ def test_guidance_has_the_expected_files():
         "run-validity.md",
         "running-with-gym.md",
     }
-    frontmatter = _text(_GUIDANCE / "SKILL.md").split("---", 2)[1]
-    assert re.findall(r"^name: (.+)$", frontmatter, re.MULTILINE) == ["modelopt-eval-guidance"]
+    # the frontmatter must parse as YAML (an unquoted ": " in a description does not)
+    for skill in ("modelopt-eval-guidance", "eval-guidance"):
+        frontmatter = yaml.safe_load(_text(_SKILLS / skill / "SKILL.md").split("---", 2)[1])
+        assert frontmatter["name"] == skill
 
 
 @pytest.mark.parametrize("path", _GUIDANCE_FILES, ids=lambda p: str(p.relative_to(_GUIDANCE)))
