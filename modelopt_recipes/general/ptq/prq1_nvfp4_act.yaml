@@ -17,11 +17,24 @@
 
 # modelopt-schema: modelopt.recipe.config.ModelOptPTQRecipe
 imports:
-  preset: configs/ptq/presets/model/prq1_nvfp4_act
+  base_disable_all: configs/ptq/units/base_disable_all
+  default_disabled_quantizers: configs/ptq/units/default_disabled_quantizers
+  nvfp4: configs/numerics/nvfp4
+  prq1: configs/numerics/prq1
 
 metadata:
   description: >-
     Applies PRQ1 weights (1.0625 bits per weight) and dynamic NVFP4 activations to every linear
     layer that the default exclusions leave quantized.
 quantize:
-  $import: preset
+  # Max calibration records each weight's amax and each input's per-tensor amax.
+  algorithm: max
+  quant_cfg:
+    - $import: base_disable_all
+    - quantizer_name: '*weight_quantizer'
+      cfg:
+        $import: prq1
+    - quantizer_name: '*input_quantizer'
+      cfg:
+        $import: nvfp4
+    - $import: default_disabled_quantizers

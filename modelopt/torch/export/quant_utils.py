@@ -613,15 +613,19 @@ def assert_prq_exportable(model: nn.Module, keep_fused_experts: bool = False) ->
 
 
 def assert_prq_input_scales(model: nn.Module) -> None:
-    """Refuse NVFP4 inputs of PRQ weights without a usable amax.
+    """Refuse NVFP4 inputs of PRQ weights with a zero or non-finite amax.
 
     Run once MoE export has filled the input amax of experts that calibration routed no tokens to.
+    A missing amax is left to :func:`~modelopt.torch.quantization.prq.pack_weight`, as export
+    handlers such as Step's MoE linears fill theirs only when they run.
     """
     for name, module in model.named_modules():
         for weight_name, _, _ in iter_prq_weights(module):
             input_quantizer = getattr(
                 module, quantizer_attr_names(weight_name).input_quantizer, None
             )
+            if getattr(input_quantizer, "amax", None) is None:
+                continue
             try:
                 check_input_scale(input_quantizer)
             except RuntimeError as e:
@@ -1822,6 +1826,13 @@ def preprocess_linear_fusion(modules: list[torch.nn.Module], resmooth_only=False
     """
     quantization_format_list = [get_quantization_format(module) for module in modules]
     assert all_items_same(quantization_format_list), "Modules have different quantization formats"
+    # A PRQ format names only the weights, so also match the inputs of the weights fused into one GEMM.
+    if quantization_format_list[0] in PRQ_FORMATS and not all_items_same(
+        [getattr(getattr(m, "input_quantizer", None), "is_enabled", False) for m in modules]
+    ):
+        raise NotImplementedError(
+            "PRQ export needs NVFP4 inputs on all of the weights fused into one GEMM or none."
+        )
 
     # Activation
     if hasattr(modules[0], "input_quantizer"):

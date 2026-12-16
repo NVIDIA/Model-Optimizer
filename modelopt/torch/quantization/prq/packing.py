@@ -181,14 +181,18 @@ def iter_prq_weights(module: nn.Module) -> Iterator[tuple[str, list[TensorQuanti
 def is_nvfp4_input(quantizer: TensorQuantizer) -> bool:
     """Whether ``quantizer`` quantizes activations as the NVFP4 whose ``input_scale`` export writes.
 
-    Dynamic E2M1 with E4M3 scales per 16 values under amax / (6 * 448); ``four_over_six`` scales
-    top out below 448, and a custom backend or bias is not recorded.
+    Dynamic E2M1 with E4M3 scales per 16 values under its calibrated amax / (6 * 448).
+    ``four_over_six`` scales top out below 448, ``use_constant_amax`` quantizes under 448 rather
+    than the calibrated amax, ``fp8_upcast`` is a KV-cache mode, and a custom backend or bias is
+    not recorded.
     """
     block_sizes = quantizer.block_sizes or {}
     return (
         quantizer.is_nvfp4_dynamic
         and block_sizes.get(-1) == 16
         and not block_sizes.get("four_over_six", False)
+        and not quantizer._use_constant_amax
+        and not quantizer.is_nvfp4_fp8_upcast
         and getattr(quantizer, "backend", None) is None
         and quantizer.bias is None
     )

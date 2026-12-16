@@ -223,7 +223,16 @@ def _prq_nvfp4_input_model(get_model, *extra_entries):
 
 
 @pytest.mark.parametrize(
-    "case", ["exports", "output-quantized", "zero-input-amax", "missing-input-amax"]
+    "case",
+    [
+        "exports",
+        "output-quantized",
+        "constant-amax-cast-input",
+        "fp8-upcast-input",
+        "mixed-qkv-inputs",
+        "zero-input-amax",
+        "missing-input-amax",
+    ],
 )
 def test_prq_export_carries_nvfp4_input_scales(case):
     """NVFP4 inputs export a per-tensor input_scale and descriptor; unusable ones refuse."""
@@ -237,15 +246,23 @@ def test_prq_export_carries_nvfp4_input_scales(case):
     )
     model = _prq_nvfp4_input_model(get_tiny_llama, *extra)
     attn = model.model.layers[0].self_attn
-    if case == "zero-input-amax":
+    if case == "constant-amax-cast-input":  # quantizes under 448, not the calibrated amax
+        attn.o_proj.input_quantizer.set_from_attribute_config({"use_constant_amax": True})
+    elif case == "fp8-upcast-input":
+        attn.o_proj.input_quantizer.set_from_attribute_config(
+            {"block_sizes": {**_NVFP4_INPUT["block_sizes"], "fp8_upcast": True}}
+        )
+    elif case == "mixed-qkv-inputs":  # q/k/v are one fused GEMM
+        attn.k_proj.input_quantizer.disable()
+    elif case == "zero-input-amax":
         attn.o_proj.input_quantizer.amax = torch.zeros(())
     elif case == "missing-input-amax":
         delattr(attn.o_proj.input_quantizer, "_amax")
-        # Checked only after MoE export fills the input amax of experts that saw no tokens.
+        # Left to the weight's packing, as export handlers may fill a missing input amax.
         assert_prq_exportable(model)
 
     if case != "exports":
-        error = NotImplementedError if case == "output-quantized" else RuntimeError
+        error = RuntimeError if case.endswith("input-amax") else NotImplementedError
         with pytest.raises(error, match=r"NVFP4 inputs|positive, finite"):
             _export_transformers_checkpoint(model)
         return
@@ -260,17 +277,39 @@ def test_prq_export_carries_nvfp4_input_scales(case):
     assert hf_config["input_activations"]["group_size"] == 16
 
 
-def test_prq_export_refuses_mixed_nvfp4_inputs_on_fused_experts():
-    """The quant config records one activation format per experts module."""
+@pytest.mark.parametrize("recipe", [True, False])
+def test_prq_nvfp4_input_export_of_fused_experts(recipe):
+    """A shipped recipe exports gate/up on their shared input range and down on its own; the quant
+    config records one activation format per experts module, so mixed inputs refuse."""
     pytest.importorskip("transformers")
     from _test_utils.torch.transformers_models import get_tiny_mixtral
 
-    model = _prq_nvfp4_input_model(
-        get_tiny_mixtral, {"quantizer_name": "*down_proj_input_quantizer", "enable": False}
-    )
+    from modelopt.recipe import load_recipe
 
-    with pytest.raises(NotImplementedError, match="all of its PRQ weights or none"):
-        _export_transformers_checkpoint(model)
+    if not recipe:
+        model = _prq_nvfp4_input_model(
+            get_tiny_mixtral, {"quantizer_name": "*down_proj_input_quantizer", "enable": False}
+        )
+        with pytest.raises(NotImplementedError, match="all of its PRQ weights or none"):
+            _export_transformers_checkpoint(model)
+        return
+    model = get_tiny_mixtral(num_hidden_layers=1, hidden_size=128, intermediate_size=128)
+    config = load_recipe("general/ptq/prq3_nvfp4_act").quantize.model_dump(exclude_unset=True)
+    mtq.quantize(model, config, lambda m: m(torch.randint(0, 32, (4, 16))))
+    experts = model.model.layers[0].mlp.experts
+    gate_up = float(experts.gate_up_proj_input_quantizer.amax) / (6 * 448)
+    down = float(experts.down_proj_input_quantizer.amax) / (6 * 448)
+
+    state_dict, quant_config = _export_transformers_checkpoint(model)
+
+    prefix = "model.layers.0.mlp.experts"
+    for idx in range(4):
+        for proj, scale in (("gate", gate_up), ("up", gate_up), ("down", down)):
+            assert float(state_dict[f"{prefix}.{idx}.{proj}_proj.input_scale"]) == pytest.approx(
+                scale
+            )
+            assert state_dict[f"{prefix}.{idx}.{proj}_proj.weight"].dtype == torch.uint8
+    assert quant_config["quantization"]["input_quant_algo"] == "NVFP4"
 
 
 def _without_search(monkeypatch, num_bits):
