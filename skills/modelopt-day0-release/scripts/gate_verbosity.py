@@ -339,6 +339,8 @@ class _TokenStaysOnOrigin(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(_TokenStaysOnOrigin)
+# MLflow JSON decides the verdict, so only https, or plain http to this machine, may carry it
+_LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 
 
 def _mlflow_http(uri):
@@ -353,7 +355,7 @@ def _mlflow_http(uri):
 
     def _get(path):
         req = urllib.request.Request(base + path, headers=headers)
-        # main() admits only http:// and https:// tracking URIs, so no file: or custom scheme
+        # main() admits only https:// and loopback http:// tracking URIs, so no file: or custom scheme
         with _OPENER.open(req, timeout=30) as r:  # nosec B310
             return json.load(r)
 
@@ -492,14 +494,15 @@ def main(argv=None):
                     )
                 )
                 return 2
-        if urllib.parse.urlparse(args.mlflow_uri).scheme not in ("http", "https"):
+        uri = urllib.parse.urlsplit(args.mlflow_uri)
+        if not (uri.scheme == "https" or (uri.scheme == "http" and uri.hostname in _LOOPBACK)):
             print(
                 json.dumps(
                     {
                         "pass": False,
                         "failure_class": "USER_CONFIG_ERROR",
-                        "detail": "no MLflow server: pass --mlflow-uri or set MLFLOW_TRACKING_URI "
-                        "to an http:// or https:// URL",
+                        "detail": "no usable MLflow server: pass --mlflow-uri or set MLFLOW_TRACKING_URI "
+                        "to an https:// URL (http:// only for localhost)",
                     }
                 )
             )
