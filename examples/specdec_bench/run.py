@@ -363,9 +363,10 @@ if __name__ == "__main__":
         default=None,
         help=(
             "DFLASH draft size, used instead of --draft_length. vLLM takes it as "
-            "num_speculative_tokens: pass the drafter's block size minus 1 (7 for a "
-            "block-8 drafter). SGLang takes it as speculative_num_draft_tokens, the "
-            "block size itself."
+            "num_speculative_tokens: pass the drafter's block size minus 1 for a "
+            "fill-in drafter, as ModelOpt exports (7 for block 8), or, from vLLM "
+            "v0.35.0, the block size for one whose config sets sample_from_anchor: "
+            "true. SGLang takes it as speculative_num_draft_tokens, the block size itself."
         ),
     )
     parser.add_argument(

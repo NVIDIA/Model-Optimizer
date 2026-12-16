@@ -74,8 +74,10 @@ streaming EAGLE3, splitting nodes into serve replicas plus DDP trainers. See
 
 **Benchmark** (`specdec_bench_dflash_vllm.yaml`) — `common/specdec_bench/run.sh` with
 `--speculative_algorithm DFLASH` and `--block_size`. On vLLM that flag is
-`num_speculative_tokens`, the drafter's block size minus 1 as in `NUM_SPEC_TOKENS`
-(7 for block 8); on SGLang it is the block size.
+`num_speculative_tokens`: for a fill-in drafter, which is what ModelOpt exports, the
+block size minus 1 as in `NUM_SPEC_TOKENS` (7 for block 8); from vLLM v0.35.0, a
+drafter whose config sets `sample_from_anchor: true` takes the block size (8). On
+SGLang it is the block size.
 
 ## Recipe and training knobs
 
