@@ -34,7 +34,8 @@ trials can hit timeouts and change scores.
    are readable. `saturated` (waiting in >5% of samples, preemptions, or KV p95 >80%): stop and
    relaunch with lower per-shard concurrency. `headroom`: before going denser, rerun step 2
    (with `check`'s `tokens_per_step` if MTP is on) and stay within its
-   `max_per_shard_concurrency`. `incomplete`: a shard has no metrics or load yet, or the shard
-   count is unknown (pass `--expected-shards`); check again.
+   `max_per_shard_concurrency`. `incomplete`: a shard has no metrics or load yet (check
+   again), reports `unknown: missing <metric>` (the server must export it), or the shard count
+   is unknown (pass `--expected-shards`).
 5. Comparisons: use the same shards, per-shard concurrency and MTP setting for the baseline
    and every candidate, and record them with the scores; trial speed changes timeout rates.

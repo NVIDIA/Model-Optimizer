@@ -158,7 +158,12 @@ def test_check_counts_across_a_restart_and_flags_unknown_coverage(tmp_path):
     partial = {"num_requests_waiting": (0, None, None, None)}
     loaded = _scrape(**(busy | partial), num_preemptions_total=0)
     _shard(tmp_path, "shard_1", idle, loaded, loaded)
-    (tmp_path / "full_config.yaml").write_text("cluster:\n  shards: 3\n")
+    # Queueing in 10 of 199 samples is above 5% even though it rounds to 0.050.
+    calm, queued = (
+        _scrape(**(busy | {"num_requests_waiting": w}), num_preemptions_total=0) for w in (0, 1)
+    )
+    _shard(tmp_path, "shard_3", *[calm] * 189, *[queued] * 10)
+    (tmp_path / "full_config.yaml").write_text("cluster:\n  shards: 4\n")
 
     out = _run("check", str(tmp_path))
     s0 = out["shards"]["shard_0"]
@@ -168,7 +173,8 @@ def test_check_counts_across_a_restart_and_flags_unknown_coverage(tmp_path):
     assert s0["tokens_per_step"] == 2.74  # 1 + (200 + 165) / (100 + 110)
     assert out["shards"]["shard_1"]["verdict"] == "unknown: missing vllm:num_requests_waiting"
     assert out["shards"]["shard_2"]["verdict"] == "unknown: no metrics"
-    assert out["verdict"].startswith("incomplete")
+    assert out["shards"]["shard_3"]["verdict"].startswith("saturated")
+    assert out["verdict"] == "saturated: shard_0, shard_3"  # saturation outranks missing shards
 
     # A resume no counter reveals, (100, 150) -> (110, 220): both spec-decode counters lose the
     # first lifetime alike, so the ratio is the latest server's own, 1 + 220 / 110.

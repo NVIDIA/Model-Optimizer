@@ -320,14 +320,19 @@ def check(run_dir, expected_shards=None):
     shards = {
         n: shard_load(found[n]) if n in found else {"verdict": "unknown: no metrics"} for n in names
     }
+    saturated = [n for n, v in shards.items() if v["verdict"].startswith("saturated")]
     unknown = sum(v["verdict"].startswith("unknown") for v in shards.values())
     gaps = [f"{unknown} shard(s) unknown"] if unknown else []
     if not expected_shards:
         gaps.append("shard count unknown, pass --expected-shards")
+    if saturated:  # actionable whatever the coverage
+        verdict = f"saturated: {', '.join(saturated)}"
+    else:
+        verdict = f"incomplete: {'; '.join(gaps)}" if gaps else "complete"
     return {
         "run_dir": run_dir,
         "expected_shards": expected_shards,
-        "verdict": f"incomplete: {'; '.join(gaps)}" if gaps else "complete",
+        "verdict": verdict,
         "shards": shards,
     }
 
@@ -362,15 +367,19 @@ def shard_load(path):
     kv_m, wait_m = "vllm:kv_cache_usage_perc", "vllm:num_requests_waiting"
     kv = sorted(max(s[kv_m].values()) for s in load if kv_m in s)
     waiting = [sum(s[wait_m].values()) > 0 for s in load if wait_m in s]
+    # Thresholds apply to these unrounded values; the stats below are rounded for display.
+    run_p95 = running[int(0.95 * (len(running) - 1))]
+    wait_share = sum(waiting) / len(waiting) if waiting else None
+    kv_p95 = kv[int(0.95 * (len(kv) - 1))] if kv else None
     c = counter_increases(samples, COUNTERS)
     drafts = c["vllm:spec_decode_num_drafts_total"]
     accepted = c["vllm:spec_decode_num_accepted_tokens_total"]
     itl_n = c["vllm:inter_token_latency_seconds_count"]
     stats = {
         "running_per_engine_mean": round(sum(running) / len(running), 2),
-        "running_per_engine_p95": round(running[int(0.95 * (len(running) - 1))], 2),
-        "waiting_share": round(sum(waiting) / len(waiting), 3) if waiting else None,
-        "kv_usage_p95": round(kv[int(0.95 * (len(kv) - 1))], 3) if kv else None,
+        "running_per_engine_p95": round(run_p95, 2),
+        "waiting_share": None if wait_share is None else round(wait_share, 3),
+        "kv_usage_p95": None if kv_p95 is None else round(kv_p95, 3),
         "preemptions": c["vllm:num_preemptions_total"],
         "itl_ms": round(1e3 * c["vllm:inter_token_latency_seconds_sum"] / itl_n, 1)
         if itl_n
@@ -385,15 +394,11 @@ def shard_load(path):
         for m in SATURATION_SERIES
         if any(s["vllm:num_requests_running"].keys() - s.get(m, {}).keys() for s in load)
     ]
-    if (
-        (stats["waiting_share"] or 0) > 0.05
-        or stats["preemptions"] > 0
-        or (stats["kv_usage_p95"] or 0) > 0.8
-    ):
+    if (wait_share or 0) > 0.05 or stats["preemptions"] > 0 or (kv_p95 or 0) > 0.8:
         stats["verdict"] = "saturated: lower per-shard concurrency"
     elif missing:
         stats["verdict"] = f"unknown: missing {', '.join(missing)}"
-    elif stats["running_per_engine_p95"] < 2 and stats["kv_usage_p95"] < 0.3:
+    elif run_p95 < 2 and kv_p95 < 0.3:
         stats["verdict"] = "headroom: rerun estimate before going denser"
     else:
         stats["verdict"] = "ok"
