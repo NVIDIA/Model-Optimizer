@@ -24,29 +24,6 @@ configuration, trainable weights and ModelOpt quantizer state.
 Use the Megatron-LM ModelOpt restore hook before loading the weights and start
 with a fresh optimizer.
 
-## Import a Hugging Face checkpoint
-
-Use a supported Hugging Face model ID or local model directory. Install
-Megatron-LM with its `bridge` extra. The command writes the
-unquantized model, tokenizer and metadata to a fresh `--hf_import_path` and
-uses that checkpoint for the native PTQ workflow.
-
-```bash
-torchrun --standalone --nproc-per-node=1 examples/megatron/quantize.py \
-    --hf_model_name_or_path /path/to/hf-model \
-    --hf_import_path /path/to/new-native-checkpoint \
-    --recipe general/ptq/fp8_default-kv_fp8 \
-    --calib_dataset_name /path/to/calibration.jsonl \
-    --calib_num_samples 16 --seq_length 512 \
-    --export_megatron_path /path/to/new-ptq-checkpoint
-```
-
-For multi-rank launches, use a shared filesystem path for the import and
-export. Rank 0 writes the import checkpoint before the PTQ ranks load it.
-You can reuse the unquantized checkpoint with `--megatron_checkpoint`.
-
-## Tests
-
 With the checked-out Megatron-LM source on `PYTHONPATH`, run the synthetic
 one-GPU save, restore and backward test from the ModelOpt repository root.
 
