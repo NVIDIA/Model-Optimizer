@@ -19,7 +19,9 @@ trials can hit timeouts and change scores.
 
    It keeps every live session's context cached and picks the densest load within
    `--max-trial-slowdown` (default 1.3x) and `--max-running-per-engine` (default 6, the
-   calibrated range), or exits if none fits. With MTP on, rerun it after the canary with
+   calibrated range), or exits if none fits. Raise that cap only up to the
+   `running_busiest_engine_p99` of an `ok` `check` on the same GPU, vLLM version and model
+   family. With MTP on, rerun it after the canary with
    `check`'s `tokens_per_step` as `--tokens-per-step`; until then the estimate is
    conservative. Defaults are Terminal-Bench 2.1 / terminus-2; for other workloads set
    `--context-tokens`, `--output-tokens-per-call` and `--sandbox-seconds-per-call`. Not

@@ -177,13 +177,14 @@ def test_check_counts_across_a_restart_and_flags_unknown_coverage(tmp_path):
     assert out["verdict"] == "saturated: shard_0, shard_3"  # saturation outranks missing shards
 
     # A resume no counter reveals, (100, 150) -> (110, 220): both spec-decode counters lose the
-    # first lifetime alike, so the ratio is the latest server's own, 1 + 220 / 110.
+    # first lifetime alike, so the ratio is the latest server's own, 1 + 220 / 110. Engines run
+    # unevenly here, so the busiest engine (6) is above the mean (3).
     _shard(
         tmp_path / "solo",
         "shard_0",
         *(
             _scrape(
-                **busy,
+                **(busy | {"num_requests_running": (1, 2, 3, 6)}),
                 num_preemptions_total=0,
                 spec_decode_num_drafts_total=d,
                 spec_decode_num_accepted_tokens_total=a,
@@ -193,5 +194,7 @@ def test_check_counts_across_a_restart_and_flags_unknown_coverage(tmp_path):
     )
     solo = _run("check", str(tmp_path / "solo"))
     assert solo["shards"]["shard_0"]["tokens_per_step"] == 3.0
+    assert solo["shards"]["shard_0"]["running_per_engine_p95"] == 3
+    assert solo["shards"]["shard_0"]["running_busiest_engine_p99"] == 6
     # Without full_config.yaml or --expected-shards, one healthy shard is not full coverage.
     assert "shard count unknown" in solo["verdict"]

@@ -103,7 +103,10 @@ def main():
     )
     e.add_argument("--bw-efficiency", type=float, default=0.7)
     e.add_argument(
-        "--max-running-per-engine", type=float, default=6, help="calibrated range of the model"
+        "--max-running-per-engine",
+        type=float,
+        default=6,
+        help="calibrated range; raise only to an ok `check` run's running_busiest_engine_p99",
     )
     e.add_argument("--json", action="store_true")
     c = sub.add_parser("check", help="summarize a run's vLLM load per shard")
@@ -367,6 +370,8 @@ def shard_load(path):
     kv_m, wait_m = "vllm:kv_cache_usage_perc", "vllm:num_requests_waiting"
     kv = sorted(max(s[kv_m].values()) for s in load if kv_m in s)
     waiting = [sum(s[wait_m].values()) > 0 for s in load if wait_m in s]
+    # Busiest engine per scrape: the load this setup has been seen to serve (calibrated range).
+    busiest = sorted(max(s["vllm:num_requests_running"].values()) for s in load)
     # Thresholds apply to these unrounded values; the stats below are rounded for display.
     run_p95 = running[int(0.95 * (len(running) - 1))]
     wait_share = sum(waiting) / len(waiting) if waiting else None
@@ -378,6 +383,7 @@ def shard_load(path):
     stats = {
         "running_per_engine_mean": round(sum(running) / len(running), 2),
         "running_per_engine_p95": round(run_p95, 2),
+        "running_busiest_engine_p99": busiest[int(0.99 * (len(busiest) - 1))],
         "waiting_share": None if wait_share is None else round(wait_share, 3),
         "kv_usage_p95": None if kv_p95 is None else round(kv_p95, 3),
         "preemptions": c["vllm:num_preemptions_total"],
