@@ -1204,8 +1204,13 @@ def test_mlflow_http_builds_encoded_urls_and_sends_the_token(monkeypatch):
     ("target", "kept"),
     [
         ("https://mlflow.invalid/api/other", True),
+        ("https://mlflow.invalid:443/api/other", True),
+        ("https://MLflow.Invalid/api/other", True),
         ("https://collector.invalid/", False),
+        ("https://mlflow.invalid:8443/api/other", False),
+        ("https://mlflow.invalid:99999/", False),
         ("http://mlflow.invalid/api/other", False),
+        ("http://mlflow.invalid:443/api/other", False),
     ],
 )
 def test_mlflow_redirect_keeps_the_token_on_its_origin(target, kept):
