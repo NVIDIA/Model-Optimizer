@@ -125,3 +125,43 @@ def test_five_dimensional_operands_follow_output_collapse(op, shapes, attrs):
     expected = ReferenceEvaluator(source).run(None, feeds)[0]
     actual = ReferenceEvaluator(transformed).run(None, feeds)[0]
     np.testing.assert_array_equal(actual, expected)
+
+
+def _relu(shape):
+    return [helper.make_node("Relu", ["x"], ["y"])], shape, shape, []
+
+
+def _empty_slice_sum():
+    """An empty intermediate whose public input and output are both nonempty."""
+    nodes = [
+        helper.make_node("Slice", ["x", "zero", "zero", "one"], ["empty"]),
+        helper.make_node("ReduceSum", ["empty", "one"], ["y"]),
+    ]
+    controls = [
+        numpy_helper.from_array(np.array([0], np.int64), "zero"),
+        numpy_helper.from_array(np.array([1], np.int64), "one"),
+    ]
+    return nodes, (1, 3, 4, 5), (1, 1, 4, 5), controls
+
+
+@pytest.mark.parametrize(
+    "graph",
+    [_relu((1, 0, 1, 4, 5)), _relu((3, 1, 0, 4, 5)), _relu((0, 1, 3)), _empty_slice_sum()],
+)
+def test_zero_sized_data_is_rejected(graph):
+    """Zero-sized data, including intermediates, stops at planning; empty controls do not."""
+    nodes, input_shape, output_shape, controls = graph
+    source = helper.make_model(
+        helper.make_graph(
+            nodes,
+            "zero_layout",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, input_shape)],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, output_shape)],
+            controls,
+        ),
+        opset_imports=[helper.make_opsetid("", 21)],
+        ir_version=10,
+    )
+    model = ir.serde.deserialize_model(onnx.shape_inference.infer_shapes(source, strict_mode=True))
+    with pytest.raises(NotImplementedError, match="zero-sized"):
+        DlaGraph(model).begin_layout()

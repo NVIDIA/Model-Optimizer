@@ -124,6 +124,8 @@ def data_ports(node: ir.Node) -> tuple[int, ...]:
 
 def canonical_shape(shape: tuple[int, ...]) -> tuple[int, ...]:
     """Use leading singleton promotion and the supported singleton 5D collapse."""
+    if 0 in shape:
+        raise NotImplementedError(f"TODO: zero-sized DLA data tensor with shape {shape}")
     if len(shape) <= 4:
         return (1,) * (4 - len(shape)) + shape
     if len(shape) == 5 and 1 in shape:
