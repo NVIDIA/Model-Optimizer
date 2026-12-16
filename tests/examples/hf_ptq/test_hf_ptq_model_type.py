@@ -227,11 +227,15 @@ def test_post_quantize_decodes_through_the_processor_when_there_is_no_tokenizer(
 def test_make_calib_dataloader_takes_a_model_types_own_calibration_data(
     hf_ptq, monkeypatch: pytest.MonkeyPatch, calib_pack
 ):
-    """--calib_pack, which packs text, is refused rather than ignored."""
+    """--calib_pack, which packs text, is refused rather than ignored, before any speech is read."""
+    reads = []
+
+    def get_speech_dataset_dataloader(**kwargs):
+        reads.append(kwargs)
+        return "loader", "transcript"
+
     monkeypatch.setattr(
-        whisper_calibration,
-        "get_speech_dataset_dataloader",
-        lambda **kwargs: ("loader", "transcript"),
+        whisper_calibration, "get_speech_dataset_dataloader", get_speech_dataset_dataloader
     )
     args = SimpleNamespace(
         specdec_offline_dataset=None,
@@ -257,5 +261,29 @@ def test_make_calib_dataloader_takes_a_model_types_own_calibration_data(
     if calib_pack:
         with pytest.raises(ValueError, match="--calib_pack"):
             build()
+        assert not reads
     else:
         assert build() == ("loader", "transcript")
+
+
+def test_make_calib_dataloader_refuses_calib_pack_for_a_vlms_default_image_calibration(
+    hf_ptq, monkeypatch: pytest.MonkeyPatch
+):
+    """load_model turns on image-text calibration for a VLM wrapper without --calib_with_images,
+    the flag parse_args refuses with --calib_pack."""
+
+    def get_vlm_dataset_dataloader(**kwargs):
+        raise AssertionError("refused too late: images were requested")
+
+    monkeypatch.setattr(hf_ptq, "get_vlm_dataset_dataloader", get_vlm_dataset_dataloader)
+    args = SimpleNamespace(
+        specdec_offline_dataset=None,
+        calib_with_images=True,  # as load_model sets it for a VLM wrapper
+        calib_size=[8],
+        batch_size=2,
+        calib_pack=True,
+    )
+    with pytest.raises(ValueError, match="--calib_pack"):
+        hf_ptq.make_calib_dataloader(
+            args, _Model(None), object(), None, torch.device("cpu"), "qwen3_vl"
+        )

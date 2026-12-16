@@ -739,6 +739,7 @@ def test_image_calibration_data_is_sharded_once_by_its_loader(hf_ptq, monkeypatc
     args = SimpleNamespace(
         specdec_offline_dataset=None,
         calib_with_images=True,
+        calib_pack=False,
         batch_size=1,
         calib_size=[8],
         use_fsdp2=plan.is_fsdp_dense and not plan.is_expert_parallel,

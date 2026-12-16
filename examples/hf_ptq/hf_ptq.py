@@ -169,6 +169,14 @@ def make_calib_dataloader(
     model_type: str | None,
     autoquant_gradient_recipe: bool = False,
 ) -> tuple[DataLoader | DeviceDataLoader, str | None]:
+    # Refused before any data is read. parse_args refuses the flags that ask for other data; this
+    # catches a VLM wrapper, which load_model sets to image-text calibration by default, and a model
+    # type that brings its own calibration data, the only other kind that has a processor here.
+    if args.calib_pack and (args.calib_with_images or processor is not None):
+        data = "image-text data" if args.calib_with_images else "its own calibration data"
+        raise ValueError(
+            f"--calib_pack packs calibration text; a {model_type} model calibrates on {data}."
+        )
     # Every distributed plan is data-parallel over the world: each rank calibrates on its own shard,
     # and the quantizers' amax is synced across the ranks.
     world_size = distribution_plan(language_model).world_size
@@ -230,10 +238,6 @@ def make_calib_dataloader(
         )
     ) is not None:
         # The model type brings its own calibration data (speech features, not token ids).
-        if args.calib_pack:
-            raise ValueError(
-                f"--calib_pack packs calibration text; a {model_type} model calibrates on its own data."
-            )
         calib_dataloader, preview_input_text = provided
     else:
         assert tokenizer is not None and isinstance(
@@ -481,8 +485,11 @@ def sparsity_main(
     device: torch.device,
 ):
     if args.batch_size == 0:
-        # Sparse algorithm takes more GPU memory so we reduce the batch_size by 4.
-        args.batch_size = max(get_max_batch_size(full_model) // 4, 1)
+        # Sparse algorithm takes more GPU memory so we reduce the batch_size by 4. Rows are up to
+        # --calib_seq tokens long, and exactly that long under --calib_pack.
+        args.batch_size = max(
+            get_max_batch_size(full_model, max_sample_length=args.calib_seq) // 4, 1
+        )
         args.batch_size = min(args.batch_size, sum(args.calib_size))
 
     print(f"Use calib batch_size {args.batch_size}")
