@@ -183,6 +183,11 @@ def get_args():
         ),
     )
     parser.add_argument(
+        "--preserve_checkpoint_dtype",
+        action="store_true",
+        help="Restore floating-point dtypes from --student_megatron_path before loading weights.",
+    )
+    parser.add_argument(
         "--trainable_params",
         "--trainable_parameter_patterns",
         nargs="+",
@@ -685,6 +690,9 @@ class FakeQuantWeightCache(Callback):
 
 def main(args: argparse.Namespace, owns_the_run: bool = True):
     """Build the student and teacher providers, then run Megatron-Bridge distillation."""
+    student_path = args.student_megatron_path
+    if args.preserve_checkpoint_dtype and not student_path:
+        raise ValueError("--preserve_checkpoint_dtype requires --student_megatron_path.")
     # --student_hf_path stays as given. The student is built and exported from the local copy of
     # the whole checkpoint in student_local_checkpoint_path, since the HF export reads the source's
     # files from local disk only; student_hub_model_id is the Hub ID, or None for a local path.
@@ -693,7 +701,6 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
     )
     # NullTokenizer's EOD defaults to vocab_size - 1, which pre-tokenized data never contains.
     eod_id = _document_eod_id(args) if args.document_boundaries else None
-    student_path = args.student_megatron_path
     checkpoint_layout = None
     if student_path:
         student_path, checkpoint_layout = resolve_megatron_moe_layout(student_path)
@@ -834,7 +841,9 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
         def _restore_student_hook(model_chunks):
             print_rank_0(f"Loading student weights from Megatron checkpoint {student_path}")
             student = unwrap_model(model_chunks[0])
-            loaded = load_modelopt_megatron_checkpoint([student], student_path)
+            loaded = load_modelopt_megatron_checkpoint(
+                [student], student_path, preserve_checkpoint_dtype=args.preserve_checkpoint_dtype
+            )
             if is_vlm and student_has_modelopt_state and loaded[0] is student:
                 # PTQ stores the state on the VLM root (it quantizes and saves the whole VLM), but
                 # only ``language_model`` is distilled and checkpointed here, so move it there to

@@ -163,6 +163,11 @@ def get_args() -> argparse.Namespace:
         help="Path to the quantized Megatron checkpoint produced by quantize.py.",
     )
     parser.add_argument(
+        "--preserve_checkpoint_dtype",
+        action="store_true",
+        help="Restore floating-point dtypes from --megatron_path before loading weights.",
+    )
+    parser.add_argument(
         "--exclude_mtp",
         action="store_true",
         help="Omit MTP blocks from the model and exported HF configuration with either writer.",
@@ -633,7 +638,9 @@ def load_quantized_checkpoint(
     ):
         bridge.load_hf_weights(model, args.local_checkpoint_path)
     print_rank_0(f"Loading quantized Megatron checkpoint from {checkpoint_path}...")
-    load_modelopt_megatron_checkpoint(model, checkpoint_path)
+    load_modelopt_megatron_checkpoint(
+        model, checkpoint_path, preserve_checkpoint_dtype=args.preserve_checkpoint_dtype
+    )
 
 
 @contextmanager

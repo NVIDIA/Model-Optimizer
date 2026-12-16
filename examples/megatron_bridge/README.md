@@ -465,6 +465,10 @@ It supports GPTModel-based models such as Qwen3.5 / Qwen3.6 with `--pp_size 1`.
 
 The distilled checkpoint retains the ModelOpt quantization state, so it can be converted to a deployable HuggingFace checkpoint with [export_quantized_megatron_to_hf.py](export_quantized_megatron_to_hf.py) (point `--megatron_path` at `${OUTPUT_ROOT:-/output}/qwen3_8b_nvfp4_qad/checkpoints`), exactly like the PTQ checkpoint in [step 2 above](#post-training-quantization).
 
+For a mixed-precision Megatron checkpoint, pass `--preserve_checkpoint_dtype` to `distill.py` or
+`export_quantized_megatron_to_hf.py` to restore saved floating-point dtypes before copying weights.
+This preserves saved FP32 values when the model is constructed in BF16.
+
 #### Evaluating a QAD checkpoint in vLLM with fake quantization
 
 For **fake-quantized evaluation** of a format vLLM has no kernels for (e.g. NVFP4 on Hopper, GGML IQ2, or a custom research format), export with `--vllm_fakequant_export`. ModelOpt folds weight quantizers into floating-point weights, then saves them with Megatron-Bridge. Use a matching HF reference for `--hf_model_name_or_path`; encoded references need the dtype-preserving Bridge API described below. Trained weights and ModelOpt state come from `--megatron_path`; the reference is not a GPTQ parent checkpoint. This supports TP / EP / PP and VLMs. Enabled activation and KV-cache quantizers go to `quantizer_state.pth` (ranges) and `quant_recipe.yaml` (settings), both under HF names:

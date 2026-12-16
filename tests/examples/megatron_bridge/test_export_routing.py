@@ -46,7 +46,11 @@ def _export_script():
 
 
 def _args(**kwargs):
-    defaults = {"modelopt_megatron_exporter": False, "export_extra_modules": False}
+    defaults = {
+        "modelopt_megatron_exporter": False,
+        "export_extra_modules": False,
+        "preserve_checkpoint_dtype": False,
+    }
     return argparse.Namespace(**{**defaults, "tp_size": 1, "pp_size": 1, **kwargs})
 
 
@@ -242,7 +246,9 @@ def _load_checkpoint(iterations, language_model_only, **arg_overrides):
         patch.object(export, "resolve_modelopt_megatron_checkpoint", resolve_checkpoint),
         # The real load resolves the path it gets, as here.
         patch.object(
-            export, "load_modelopt_megatron_checkpoint", lambda m, p: loaded.append(resolve(p))
+            export,
+            "load_modelopt_megatron_checkpoint",
+            lambda m, p, **kw: loaded.append(resolve(p)),
         ),
     ):
         path, _ = export.resolve_megatron_moe_layout(args.megatron_path)
@@ -273,7 +279,8 @@ def test_a_language_model_only_checkpoint_loads_over_the_hf_weights_for_bridge_o
     assert preloaded == expect_preload
 
 
-def test_checkpoint_load_restores_selected_checkpoint_once():
+@pytest.mark.parametrize("preserve_checkpoint_dtype", [False, True])
+def test_checkpoint_load_restores_selected_checkpoint_once(preserve_checkpoint_dtype):
     export = _export_script()
     model = [torch.nn.Linear(4, 4)]
     loads = []
@@ -281,6 +288,7 @@ def test_checkpoint_load_restores_selected_checkpoint_once():
         megatron_path="trained",
         local_checkpoint_path="hf",
         vllm_fakequant_export=False,
+        preserve_checkpoint_dtype=preserve_checkpoint_dtype,
     )
 
     def load(chunks, path, **kwargs):
@@ -297,7 +305,7 @@ def test_checkpoint_load_restores_selected_checkpoint_once():
     ):
         export.load_quantized_checkpoint(_Bridge(), model, args, args.megatron_path)
 
-    assert loads == [("trained/resolved", {})]
+    assert loads == [("trained/resolved", {"preserve_checkpoint_dtype": preserve_checkpoint_dtype})]
 
 
 @pytest.fixture
