@@ -49,6 +49,7 @@ _ALL_DATA_INPUTS = {
     "LessOrEqual",
     "MatMul",
 }
+_ALIGNED_OPERATORS = _ALL_DATA_INPUTS - {"MatMul"}
 _PREPARED_OPERATORS = _ALL_DATA_INPUTS | {
     "Abs",
     "ArgMax",
@@ -262,7 +263,7 @@ class SplitAxisLayout(ir.passes.InPlacePass):
             replacement = ir.Node(
                 "", "Split", node.inputs, attrs.values(), num_outputs=len(node.outputs)
             )
-            replacement.meta["dla_native_inputs"] = inputs
+            replacement.meta["dla_native_shapes"] = inputs, outputs
             model.graph.insert_before(node, replacement)
             for original, result, dims, output_target in zip(
                 node.outputs, replacement.outputs, physical, targets, strict=True
@@ -374,22 +375,26 @@ def _commit(model: ir.Model, *, native_shapes: dict, planned_shapes: dict, publi
     # A shared tensor may also supply a native shape/index/weight port.
     for node in tuple(graph):
         # Same-operator replacements retain native control contracts outside the eligibility snapshot.
-        inputs = (
-            native_shapes[node][0]
-            if node in native_shapes
-            else node.meta.get("dla_native_inputs", ())
-        )
-        promoted = "dla_native_inputs" in node.meta or any(
+        inputs, outputs = native_shapes.get(node) or node.meta.get("dla_native_shapes", ((), ()))
+        promoted = "dla_native_shapes" in node.meta or any(
             value.name in planned_shapes for value in node.outputs
         )
+        # 5D broadcast and Concat operands drop the output's collapsed axis, not their own first
+        # singleton: [1,3,1,4,5] + [3,3,1,4,5] needs [1,3,4,5], not [3,1,4,5].
+        output = outputs[0] if promoted and outputs else None
+        axis = None
+        if node.op_type in _ALIGNED_OPERATORS and output and len(output) == 5:
+            axis = output.index(1)
         for port, source in enumerate(inputs):
             value = node.inputs[port]
-            if (
-                value is not None
-                and (not promoted or port not in data_ports(node))
-                and source is not None
-                and static_shape(value) != source
-            ):
+            if value is None or source is None:
+                continue
+            if promoted and port in data_ports(node):
+                if axis is None or not source:
+                    continue
+                source = (1,) * (5 - len(source)) + source
+                source = source[:axis] + source[axis + 1 :]
+            if static_shape(value) != source:
                 node.replace_input_with(port, reshape(value, source))
 
     for index, (name, source, dtype) in enumerate(public_outputs):

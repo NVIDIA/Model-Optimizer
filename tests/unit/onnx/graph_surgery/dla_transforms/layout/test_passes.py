@@ -74,3 +74,54 @@ def test_split_axis_layout(output_count, shape, axis, mapped_axis):
         strict=True,
     ):
         np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    ("op", "shapes", "attrs"),
+    [
+        ("Add", [(3, 3, 1, 4, 5), (1, 3, 1, 4, 5)], {}),
+        ("Add", [(3, 3, 1, 4, 5), (3, 1, 4, 5)], {}),
+        ("Where", [(1, 3, 1, 4, 5), (3, 3, 1, 4, 5), (3, 1, 1, 1, 5)], {}),
+        ("Concat", [(2, 3, 1, 4, 5), (1, 3, 1, 4, 5)], {"axis": 0}),
+    ],
+)
+def test_five_dimensional_operands_follow_output_collapse(op, shapes, attrs):
+    """Each operand drops its output's collapsed axis, not its own first singleton."""
+    names = [f"x{i}" for i in range(len(shapes))]
+    types = [
+        TensorProto.BOOL if op == "Where" and i == 0 else TensorProto.FLOAT
+        for i in range(len(shapes))
+    ]
+    source = onnx.shape_inference.infer_shapes(
+        helper.make_model(
+            helper.make_graph(
+                [helper.make_node(op, names, ["y"], **attrs)],
+                "aligned_layout",
+                [
+                    helper.make_tensor_value_info(name, dtype, shape)
+                    for name, dtype, shape in zip(names, types, shapes)
+                ],
+                [helper.make_tensor_value_info("y", TensorProto.FLOAT, None)],
+            ),
+            opset_imports=[helper.make_opsetid("", 21)],
+            ir_version=10,
+        ),
+        strict_mode=True,
+    )
+    context = DlaGraph(ir.serde.deserialize_model(source))
+    context.begin_layout()
+    context.apply_pass(LayoutBoundaryCommit(context))
+    transformed = ir.serde.serialize_model(context.model)
+    context.end_layout()
+
+    onnx.checker.check_model(transformed, full_check=True)
+    rng = np.random.default_rng(0)
+    feeds = {
+        name: rng.random(shape) > 0.5
+        if dtype == TensorProto.BOOL
+        else rng.random(shape, np.float32)
+        for name, dtype, shape in zip(names, types, shapes)
+    }
+    expected = ReferenceEvaluator(source).run(None, feeds)[0]
+    actual = ReferenceEvaluator(transformed).run(None, feeds)[0]
+    np.testing.assert_array_equal(actual, expected)
