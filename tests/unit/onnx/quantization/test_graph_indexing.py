@@ -135,6 +135,48 @@ def test_dynamic_pointwise_input_remains_quantizable_through_wrappers(wrapper):
     assert has_path_type(add, graph, ["NonBiasAdd"], is_forward=False)
 
 
+@pytest.mark.parametrize("recursive_site", ["identity", "clip_data", "clip_bound"])
+def test_producerless_exp_inputs_remain_dynamic_through_recursive_checks(recursive_site):
+    x = gs.Variable("x", dtype=np.float32, shape=[1])
+    y = gs.Variable("y", dtype=np.float32, shape=[1])
+    constant = gs.Constant("constant", values=np.array([1.0], dtype=np.float32))
+    nodes = []
+
+    if recursive_site == "identity":
+        exp_output = gs.Variable("exp_output", dtype=np.float32, shape=[1])
+        nodes.append(gs.Node("Exp", "exp", inputs=[x], outputs=[exp_output]))
+        dynamic = gs.Variable("identity_output", dtype=np.float32, shape=[1])
+        nodes.append(gs.Node("Identity", "identity", inputs=[exp_output], outputs=[dynamic]))
+    else:
+        clip_data = constant
+        clip_min = constant
+        if recursive_site == "clip_data":
+            clip_data = gs.Variable("exp_data", dtype=np.float32, shape=[1])
+            nodes.append(gs.Node("Exp", "inner_exp", inputs=[x], outputs=[clip_data]))
+        else:
+            clip_min = gs.Variable("exp_min", dtype=np.float32, shape=[1])
+            nodes.append(gs.Node("Exp", "inner_exp", inputs=[x], outputs=[clip_min]))
+
+        clip_output = gs.Variable("clip_output", dtype=np.float32, shape=[1])
+        nodes.append(
+            gs.Node(
+                "Clip",
+                "clip",
+                inputs=[clip_data, clip_min, constant],
+                outputs=[clip_output],
+            )
+        )
+        dynamic = gs.Variable("exp_output", dtype=np.float32, shape=[1])
+        nodes.append(gs.Node("Exp", "outer_exp", inputs=[clip_output], outputs=[dynamic]))
+
+    output = gs.Variable("output", dtype=np.float32, shape=[1])
+    add = gs.Node("Add", "add", inputs=[dynamic, y], outputs=[output])
+    graph = gs.Graph(nodes=[*nodes, add], inputs=[x, y], outputs=[output])
+
+    assert not is_const_input(dynamic)
+    assert find_quantizable_nodes(graph, [], set(), ["Add"]) == [add]
+
+
 @pytest.mark.parametrize("op", ["Add", "Mul"])
 @pytest.mark.parametrize("wrapper", ["constant", "identity", "clip_exp"])
 def test_constant_pointwise_input_remains_excluded_from_quantization(op, wrapper):

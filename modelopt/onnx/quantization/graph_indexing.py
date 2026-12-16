@@ -65,6 +65,8 @@ def is_const_input(tensor: Tensor) -> bool:
 
     # Const -> Clip -> Exp -> Mul pattern matching for swin_v2
     if producer_node.op == "Exp":
+        if not producer_node.inputs or not producer_node.inputs[0].inputs:
+            return False
         clip_node = producer_node.i()
         if (
             clip_node.op == "Clip"
