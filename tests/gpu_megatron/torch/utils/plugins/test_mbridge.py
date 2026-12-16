@@ -14,9 +14,12 @@
 # limitations under the License.
 
 import copy
+import json
 from functools import partial
 
 import pytest
+import torch
+import torch.distributed.checkpoint as dcp
 import yaml
 from megatron.bridge.models.hybrid.hybrid_provider import HybridModelProvider
 from megatron.bridge.utils.instantiate_utils import instantiate, register_allowed_target_prefix
@@ -28,6 +31,7 @@ from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.spec_utils import ModuleSpec, get_submodules
 
+from modelopt.torch.utils.plugins import mbridge
 from modelopt.torch.utils.plugins.mbridge import set_moe_expert_layout
 from modelopt.torch.utils.plugins.megatron_layer_specs import hybrid_stack_spec_sequential_mlp
 
@@ -128,6 +132,84 @@ def local_custom_hybrid_stack_spec():
         get_moe_module_spec(use_te=False, num_experts=8, moe_grouped_gemm=False)
     ).experts
     return spec
+
+
+@pytest.fixture
+def bridge_only_moe(tmp_path):
+    config = {
+        "model_type": "qwen3_next",
+        "architectures": ["Qwen3NextForCausalLM"],
+        "num_experts": 4,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    return str(tmp_path)
+
+
+@pytest.mark.parametrize("grouped", [True, False])
+def test_bridge_only_moe_keeps_provider_layout(bridge_only_moe, grouped):
+    provider = HybridModelProvider(num_layers=2, hidden_size=64, num_attention_heads=4)
+    provider.moe_grouped_gemm = grouped
+    factory = custom_hybrid_stack_spec if grouped else local_custom_hybrid_stack_spec
+    provider.hybrid_stack_spec = factory
+
+    set_moe_expert_layout(provider, mbridge.use_moe_grouped_gemm(bridge_only_moe))
+    assert provider.moe_grouped_gemm is grouped
+    assert provider.hybrid_stack_spec is factory
+
+    set_moe_expert_layout(
+        provider, mbridge.use_moe_grouped_gemm(bridge_only_moe, force_sequential=True)
+    )
+    assert not provider.moe_grouped_gemm
+
+
+@pytest.mark.parametrize(
+    ("targets", "expected"),
+    [
+        (["*.linear_qkv", "*.linear_proj", "*.linear_fc1", "*.linear_fc2"], False),
+        (["*.local_experts.*.linear_fc[12]"], False),
+        (["*.linear_qkv", "*.linear_proj"], None),
+    ],
+)
+def test_bridge_only_moe_lora_layout(bridge_only_moe, targets, expected):
+    assert mbridge.use_moe_grouped_gemm(bridge_only_moe, lora_target_modules=targets) is expected
+
+
+@pytest.mark.parametrize(
+    ("key", "config", "grouped"),
+    [
+        ("mlp.experts.local_experts.0.linear_fc1.weight", None, False),
+        ("mlp.experts.linear_fc1.weight0", {"moe_grouped_gemm": False}, True),
+        ("mlp.experts.experts.0.linear_fc2.weight", {"moe_grouped_gemm": False}, False),
+        ("mlp.experts.experts.0.linear_fc2.weight", None, None),
+        (
+            "mlp.experts.experts.0.linear_fc2.weight",
+            {"transformer": {"moe_grouped_gemm": True}},
+            True,
+        ),
+        ("mlp.linear_fc2.weight", {"moe_grouped_gemm": True}, None),
+    ],
+)
+def test_saved_moe_layout_takes_precedence(tmp_path, bridge_only_moe, key, config, grouped):
+    checkpoint = tmp_path / "iter_0000001"
+    dcp.save({key: torch.ones(1)}, checkpoint_id=checkpoint, no_dist=True)
+    if config:
+        (checkpoint / "run_config.yaml").write_text(yaml.safe_dump({"model": config}))
+    _, layout = mbridge.resolve_megatron_moe_layout(str(checkpoint))
+    assert layout is grouped
+    assert mbridge.use_moe_grouped_gemm(bridge_only_moe, checkpoint_layout=layout) is grouped
+    # A full-precision student defaults to grouped when the layout is unknown.
+    assert mbridge.use_moe_grouped_gemm(
+        bridge_only_moe, checkpoint_layout=layout, quantized=False
+    ) is (True if grouped is None else grouped)
+    if ".experts.experts." in key:
+        assert not mbridge.use_moe_grouped_gemm(
+            bridge_only_moe, force_sequential=True, checkpoint_layout=layout, quantized=False
+        )
+    if grouped:
+        with pytest.raises(ValueError):
+            mbridge.use_moe_grouped_gemm(
+                bridge_only_moe, force_sequential=True, checkpoint_layout=layout
+            )
 
 
 def module_spec_custom_hybrid_stack_spec():

@@ -128,6 +128,11 @@ torchrun --nproc_per_node 2 quantize.py \
 
 Set `--megatron_path` to the PTQ checkpoint or saved QAD iteration, including its
 ModelOpt reconstruction state and tensor shards.
+For MoE models, keep the iteration's `run_config.yaml` when copying a checkpoint.
+Megatron can save grouped and sequential expert weights under identical names.
+If a sequential checkpoint lacks this file and the expert names are ambiguous,
+pass `--no_moe_grouped_gemm` to QAD or export.
+
 Packed deployment uses `AutoBridge.save_hf_pretrained_modelopt()` when the installed
 Megatron-Bridge supports the checkpoint. ModelOpt's deprecated native exporter remains
 a compatibility fallback for unsupported formats, layouts, or extra modules.
@@ -572,6 +577,10 @@ are `modelopt.torch.quantization.enable_quant_lora` and `merge_quant_lora`.
 Supported targets are fake-quantized dense PyTorch and Megatron/Transformer Engine linear
 layers, including tensor-parallel row/column and fused layer-normalization linear layers.
 Grouped MoE experts, shared target weights, and compressed quantized weights are unsupported.
+On MoE architectures without a ModelOpt export mapping, PTQ keeps sequential experts
+for the default LoRA targets and for wildcards in the final module name.
+To keep the provider's layout for attention-only LoRA,
+use `--lora_target_modules '*.linear_qkv' '*.linear_proj'`.
 Merge adapters with `merge_quant_lora` before using weight-folding APIs. Full activation
 recomputation is supported without unfreezing the backbone. The backbone remains
 in floating point and the implementation forms dense weight updates, so memory savings come
