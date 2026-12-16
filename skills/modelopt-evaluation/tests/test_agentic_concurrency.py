@@ -55,6 +55,8 @@ def test_estimate_counts_only_full_attention_kv_and_fits_concurrency(tmp_path):
         "GB300",
         "--total-concurrency",
         "100",
+        "--max-running-per-gpu",
+        "100",
     )
 
     assert out["kv_kib_per_token"] == 64.0  # 16 layers x 2 x 4 x 256 x 2 bytes
@@ -65,6 +67,19 @@ def test_estimate_counts_only_full_attention_kv_and_fits_concurrency(tmp_path):
     assert out["vllm_max_num_seqs"] >= out["max_sessions_per_engine"]
 
 
+def test_mtp_raises_capacity_up_to_the_calibrated_cap(tmp_path):
+    model = _checkpoint(tmp_path, 52)
+    plain = _run("estimate", "--model", model, "--max-running-per-gpu", "100")
+    mtp = _run(
+        "estimate", "--model", model, "--max-running-per-gpu", "100", "--tokens-per-step", "2.5"
+    )
+    capped = _run("estimate", "--model", model, "--tokens-per-step", "2.5")
+
+    assert mtp["max_sessions_per_engine"] > plain["max_sessions_per_engine"]
+    assert capped["limited_by"].startswith("calibrated range")
+    assert capped["est_running_per_gpu"] <= 6
+
+
 def test_estimate_is_memory_bound_on_a_small_gpu(tmp_path):
     out = _run("estimate", "--model", _checkpoint(tmp_path, 52), "--gpu", "H100", "--hbm-gb", "80")
 
@@ -72,20 +87,23 @@ def test_estimate_is_memory_bound_on_a_small_gpu(tmp_path):
     assert out["max_sessions_per_engine"] == out["memory_limit_sessions_per_engine"]
 
 
-def test_check_flags_a_saturated_shard(tmp_path):
-    def sample(running, waiting):
+def test_check_flags_saturation_and_reports_mtp_tokens_per_step(tmp_path):
+    def sample(i):
         text = "\n".join(
-            f'vllm:num_requests_running{{engine="{e}"}} {running}\n'
-            f'vllm:num_requests_waiting{{engine="{e}"}} {waiting}\n'
-            f'vllm:kv_cache_usage_perc{{engine="{e}"}} 0.5'
+            f'vllm:num_requests_running{{engine="{e}"}} 16\n'
+            f'vllm:num_requests_waiting{{engine="{e}"}} 3\n'
+            f'vllm:kv_cache_usage_perc{{engine="{e}"}} 0.5\n'
+            f'vllm:spec_decode_num_drafts_total{{engine="{e}"}} {100 * i}\n'
+            f'vllm:spec_decode_num_accepted_tokens_total{{engine="{e}"}} {150 * i}'
             for e in range(4)
         )
         return json.dumps({"text": text})
 
     shard = tmp_path / "shard_0"
     shard.mkdir()
-    (shard / "model_engine_metrics.jsonl").write_text("\n".join(sample(16, 3) for _ in range(20)))
+    (shard / "model_engine_metrics.jsonl").write_text("\n".join(sample(i) for i in range(20)))
 
-    out = _run("check", str(tmp_path))
+    out = _run("check", str(tmp_path))["shards"]["shard_0"]
 
-    assert out["shards"]["shard_0"]["verdict"].startswith("saturated")
+    assert out["verdict"].startswith("saturated")
+    assert out["tokens_per_step"] == 2.5  # 1 verified + 1.5 accepted draft tokens per step

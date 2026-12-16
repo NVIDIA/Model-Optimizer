@@ -44,8 +44,6 @@ GPUS = {
     "GB200": (186, 8.0, 4),
     "GB300": (288, 8.0, 4),
 }
-# Beyond this many running requests per GPU the latency model is extrapolated.
-CALIBRATED_RUNNING_PER_GPU = 6
 
 
 @dataclass
@@ -87,6 +85,9 @@ def main():
         "--context-tokens", type=float, default=80e3, help="mean live context per session"
     )
     e.add_argument("--output-tokens-per-call", type=float, default=1300)
+    e.add_argument(
+        "--tokens-per-step", type=float, default=1.0, help="tokens per decode step; >1 with MTP"
+    )
     e.add_argument("--sandbox-seconds-per-call", type=float, default=20)
     # vLLM constants measured on GB300 (vLLM 0.29); recalibrate with `check` on a real run.
     e.add_argument("--gpu-memory-utilization", type=float, default=0.9)
@@ -95,6 +96,9 @@ def main():
         "--per-request-ms", type=float, default=1.0, help="min latency added per running request"
     )
     e.add_argument("--bw-efficiency", type=float, default=0.7)
+    e.add_argument(
+        "--max-running-per-gpu", type=float, default=6, help="calibrated range of the model"
+    )
     e.add_argument("--json", action="store_true")
     c = sub.add_parser("check", help="summarize a run's vLLM load per shard")
     c.add_argument("run_dir")
@@ -138,7 +142,8 @@ def estimate(args):
         )
 
     def call_seconds(running):
-        return args.output_tokens_per_call * itl_ms(running) / 1e3 + args.sandbox_seconds_per_call
+        decode_s = args.output_tokens_per_call / args.tokens_per_step * itl_ms(running) / 1e3
+        return decode_s + args.sandbox_seconds_per_call
 
     def running_at(sessions):  # sessions per engine -> running requests (fixed point)
         running = sessions * 0.3
@@ -166,9 +171,17 @@ def estimate(args):
         o
         for o in options
         if o["trial_slowdown"] <= args.max_trial_slowdown
+        and o["running_per_gpu"] <= args.max_running_per_gpu
         and (not args.max_itl_ms or o["itl_ms"] <= args.max_itl_ms)
     ]
     pick = ok[-1] if ok else options[0]
+    nxt = options[options.index(pick) + 1] if pick is not options[-1] else None
+    if nxt is None:
+        limited_by = "memory"
+    elif nxt["running_per_gpu"] > args.max_running_per_gpu:
+        limited_by = "calibrated range (--max-running-per-gpu)"
+    else:
+        limited_by = "latency"
     per_shard = pick["sessions_per_engine"] * engines
     out = {
         "model": args.model,
@@ -183,19 +196,13 @@ def estimate(args):
         "est_running_per_gpu": round(pick["running_per_gpu"], 1),
         "est_itl_ms": round(pick["itl_ms"], 1),
         "est_trial_slowdown": round(pick["trial_slowdown"], 2),
-        "limited_by": "memory" if pick["sessions_per_engine"] == mem_limit else "latency",
-        "warnings": [],
+        "limited_by": limited_by,
     }
     if args.total_concurrency:
         shards = math.ceil(args.total_concurrency / per_shard)
         out["cluster_shards"] = shards
         # Spread the total evenly rather than filling all but the last shard.
         out["per_shard_concurrency"] = math.ceil(args.total_concurrency / shards)
-    if pick["running_per_gpu"] > CALIBRATED_RUNNING_PER_GPU:
-        out["warnings"].append(
-            f"~{pick['running_per_gpu']:.0f} running requests/GPU is beyond the calibrated range "
-            f"(<= {CALIBRATED_RUNNING_PER_GPU}); confirm with `check` early in the run"
-        )
     return out
 
 
@@ -286,6 +293,8 @@ def check(run_dir):
         )
         kv = sorted(max(s.get("vllm:kv_cache_usage_perc", [0])) for s in busy)
         waiting = sum(sum(s.get("vllm:num_requests_waiting", [0])) > 0 for s in busy) / len(busy)
+        drafts = counter_increase(busy, "vllm:spec_decode_num_drafts_total")
+        accepted = counter_increase(busy, "vllm:spec_decode_num_accepted_tokens_total")
         itl_s = counter_increase(busy, "vllm:inter_token_latency_seconds_sum")
         itl_n = counter_increase(busy, "vllm:inter_token_latency_seconds_count")
         stats = {
@@ -295,6 +304,8 @@ def check(run_dir):
             "kv_usage_p95": round(kv[int(0.95 * (len(kv) - 1))], 3),
             "preemptions": counter_increase(samples, "vllm:num_preemptions_total"),
             "itl_ms": round(1e3 * itl_s / itl_n, 1) if itl_n else None,
+            # pass as `estimate --tokens-per-step` when speculative decoding (MTP) is on
+            "tokens_per_step": round(1 + accepted / drafts, 2) if drafts else 1.0,
         }
         if stats["waiting_share"] > 0.05 or stats["preemptions"] > 0 or stats["kv_usage_p95"] > 0.8:
             stats["verdict"] = "saturated: lower per-shard concurrency"
@@ -319,7 +330,6 @@ def format_report(out):
     return "\n".join(
         f"{k}: {json.dumps(v)}" if isinstance(v, (dict, list)) else f"{k}: {v}"
         for k, v in out.items()
-        if v != []
     )
 
 
