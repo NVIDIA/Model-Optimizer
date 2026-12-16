@@ -2225,14 +2225,14 @@ def _try_stacked_fake_quant(weight: torch.Tensor, quantizers: nn.ModuleList) -> 
         or weight.shape[0] != len(quantizers)
     ):
         return None
-    quantize = _stacked_fake_quant_fn(quantizers, weight)
-    return quantize(weight) if quantize is not None else None
+    params = _stacked_fake_quant_params(quantizers, weight)
+    return tensor_quant.stacked_nvfp4_fake_quant(weight, *params) if params is not None else None
 
 
-def _stacked_fake_quant_fn(
+def _stacked_fake_quant_params(
     quantizers: nn.ModuleList, like: torch.Tensor, *, allow_forward_pre_hooks: bool = False
-) -> Callable[[torch.Tensor], torch.Tensor] | None:
-    """Check eligibility before allocating a stack of separate expert weights."""
+) -> tuple[torch.Tensor, bool] | None:
+    """Return per-expert maxima and the shared backward mode for compatible quantizers."""
     plain = []
     for q in quantizers:
         if not _is_plain_fake_quant(q, allow_forward_pre_hooks=allow_forward_pre_hooks):
@@ -2262,11 +2262,6 @@ def _stacked_fake_quant_fn(
             # change it.
             if not pass_through_bwd and amax.dtype != like.dtype:
                 return None
-            amaxes.append(amax)
-
-        def quantize(weight: torch.Tensor) -> torch.Tensor:
-            amax = torch.cat([a.reshape(1) for a in amaxes])
-            return tensor_quant.stacked_nvfp4_fake_quant(weight, amax, pass_through_bwd)
-
-        return quantize
+            amaxes.append(amax.reshape(1))
+        return torch.cat(amaxes), pass_through_bwd
     return None

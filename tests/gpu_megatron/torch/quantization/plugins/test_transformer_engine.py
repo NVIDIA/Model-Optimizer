@@ -161,9 +161,15 @@ def _assert_experts_quantize_their_weights(model, x):
 @pytest.mark.skipif(
     not tensor_quant._nvfp4_triton_kernel_enabled(), reason="needs the Triton NVFP4 kernel"
 )
-def test_grouped_nvfp4_stacked_fake_quant(distributed_setup_size_1, monkeypatch):
+def test_grouped_nvfp4_direct_fake_quant(distributed_setup_size_1, monkeypatch):
     """One launch must preserve per-expert scales, weight gradients and DDP pre-hooks."""
     initialize_for_megatron()
+    # Autograd's gradient accumulators must warm up on the same side stream used for capture.
+    with torch.cuda.stream(torch.cuda.Stream()):
+        _check_grouped_nvfp4_direct_fake_quant(monkeypatch)
+
+
+def _check_grouped_nvfp4_direct_fake_quant(monkeypatch):
     model = TEGroupedLinearNoBias().cuda()
     x = model.get_input().cuda()
     weights = [getattr(model.net, f"weight{i}") for i in range(model.num_gemms)]
@@ -173,20 +179,20 @@ def test_grouped_nvfp4_stacked_fake_quant(distributed_setup_size_1, monkeypatch)
     mtq.quantize(model, mtq.NVFP4_DEFAULT_CFG, lambda m: m(x))
     quantizers = model.net.weight_quantizer
     events = []
-    stacked = tensor_quant.stacked_nvfp4_fake_quant
+    grouped = tensor_quant.grouped_nvfp4_fake_quant
 
-    def record_stacked(*args):
-        events.append("stacked")
-        return stacked(*args)
+    def record_grouped(*args):
+        events.append("grouped")
+        return grouped(*args)
 
-    monkeypatch.setattr(tensor_quant, "stacked_nvfp4_fake_quant", record_stacked)
+    monkeypatch.setattr(tensor_quant, "grouped_nvfp4_fake_quant", record_grouped)
 
     def forward_backward(module):
         out = module(x)
         return out, torch.autograd.grad(out.sum(), weights)
 
     actual = forward_backward(model)
-    assert events == ["stacked"]
+    assert events == ["grouped"]
     events.clear()
     # A user hook on one expert forces the whole projection through the per-expert loop.
     with quantizers[-1].register_forward_pre_hook(lambda q, args: events.append(q)):
@@ -222,7 +228,28 @@ def test_grouped_nvfp4_stacked_fake_quant(distributed_setup_size_1, monkeypatch)
         monkeypatch.setitem(quantizer._forward_pre_hooks, key, record_hook)
 
     torch.testing.assert_close(forward_backward(ddp), reference, rtol=0, atol=0)
-    assert events == [*quantizers, "stacked"]
+    assert events == [*quantizers, "grouped"]
+
+    # Capture must read the packed DDP weights directly, including updates between replays.
+    events.clear()
+    stack = torch.stack
+
+    def record_stack(tensors, *args, **kwargs):
+        if tensors[0] is weights[0]:
+            events.append("stacked")
+        return stack(tensors, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "stack", record_stack)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+        captured = forward_backward(ddp)
+    assert events == [*quantizers, "grouped"]
+    graph.replay()
+    torch.testing.assert_close(captured, reference, rtol=0, atol=0)
+    with torch.no_grad():
+        weights[-1].neg_()
+    graph.replay()
+    torch.testing.assert_close(captured, forward_backward(ddp), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("pinned_per_channel", [False, True])

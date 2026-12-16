@@ -26,13 +26,14 @@ import transformer_engine.pytorch.module.layernorm_linear as te_layernorm_linear
 import transformer_engine.pytorch.module.linear as te_linear
 
 from modelopt import env
+from modelopt.torch.quantization import tensor_quant
 from modelopt.torch.quantization.utils import is_torch_export_mode, replace_function
 from modelopt.torch.quantization.utils.core_utils import apply_without_qdq
 from modelopt.torch.quantization.utils.weight_cache import _has_active_weight_cache
 
 from ..ggml.common import pin_names
 from ..nn import GroupedQuantizer, QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
-from ..nn.modules.tensor_quantizer import _stacked_fake_quant_fn
+from ..nn.modules.tensor_quantizer import _stacked_fake_quant_params
 from .custom import _ParallelLinear
 
 
@@ -77,7 +78,7 @@ def _try_grouped_weight_quant(quantizers: GroupedQuantizer, weights: tuple[torch
         or torch_module._global_backward_pre_hooks
         or torch_module._global_backward_hooks
         or not getattr(quantizers[0], "is_nvfp4_dynamic", False)
-        # A clipped backward would retain the extra stack until backward.
+        # The direct kernel passes gradients through to the individual weights.
         or not getattr(quantizers[0], "_pass_through_bwd", False)
         or _has_active_weight_cache(quantizers)
     ):
@@ -94,10 +95,6 @@ def _try_grouped_weight_quant(quantizers: GroupedQuantizer, weights: tuple[torch
         for w in weights
     ):
         return None
-    quantize = _stacked_fake_quant_fn(quantizers, first, allow_forward_pre_hooks=True)
-    if quantize is None:
-        return None
-
     # Megatron DDP installs parameter-gather hooks on every submodule. Only those hooks
     # can run ahead of the batch. User hooks may depend on the per-expert call order.
     hooks = [
@@ -110,12 +107,16 @@ def _try_grouped_weight_quant(quantizers: GroupedQuantizer, weights: tuple[torch
         for hook, _, _ in hooks
     ):
         return None
+    params = _stacked_fake_quant_params(quantizers, first, allow_forward_pre_hooks=True)
+    if params is None:
+        return None
     for hook, q, weight in hooks:
         if hook(q, (weight,)) is not None:
             raise RuntimeError(
                 "Megatron DDP parameter-gather hook unexpectedly replaced its input."
             )
-    return quantize(torch.stack(weights)).unbind(0)
+    amax, _ = params
+    return tensor_quant.grouped_nvfp4_fake_quant(amax, *weights)
 
 
 @QuantModuleRegistry.register({te.pytorch.Linear: "te_Linear"})
