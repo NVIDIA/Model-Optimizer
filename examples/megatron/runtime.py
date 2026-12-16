@@ -15,7 +15,6 @@
 
 """Load and save builder-backed torch_dist checkpoints with Megatron-LM."""
 
-from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
@@ -139,12 +138,9 @@ def load_native_model(
     *,
     tokenizer_model: str | None,
     trust_remote_code: bool,
-    configure_model: Callable[[ModelConfig], None] | None = None,
 ):
     """Load one language-model chunk per rank and its calibration tokenizer."""
     directory, checkpoint = _checkpoint_source(source)
-    if directory.name.startswith("iter_") and directory.name[5:].isdigit():
-        checkpoint.ckpt_step = int(directory.name[5:])
     checkpoint.save = str(destination.resolve())
     if Path(checkpoint.save).exists():
         raise FileExistsError(f"Choose a fresh output directory: {checkpoint.save}")
@@ -157,8 +153,6 @@ def load_native_model(
         raise ValueError("ModelOpt torch_dist save requires one model chunk per rank.")
     if transformer.gtp_weight_remat_size > 1 or transformer.expert_gtp_weight_remat_size > 1:
         raise ValueError("Fixed PTQ does not support GTP weight-rematerialization groups.")
-    if configure_model is not None:
-        configure_model(config)
     if hasattr(config, "trust_remote_code"):
         config.trust_remote_code = trust_remote_code
 
@@ -201,7 +195,7 @@ def load_native_model(
     model = _build_model(config, device=initialize_on)
     load_checkpoint([model], None, None)
     model.eval()
-    return model, run_config, tokenizer, directory
+    return model, run_config, tokenizer
 
 
 def save_native_model(model, run_config: InferenceConfigContainer, tokenizer) -> None:
