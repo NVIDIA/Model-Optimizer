@@ -586,7 +586,7 @@ def assert_prq_exportable(model: nn.Module, keep_fused_experts: bool = False) ->
                     check_weight_packable(
                         weight.shape[-1],
                         q,
-                        getattr(module, attrs.input_quantizer, None),
+                        input_quantizer,
                         getattr(module, attrs.output_quantizer, None),
                     )
         if len(inputs_enabled) > 1:
