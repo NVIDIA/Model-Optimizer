@@ -231,12 +231,12 @@ def _quant_algo_to_group_config(
             "block_payload_bytes": payload_bytes,
         }
     elif quant_algo.lower() in PRQ_FORMATS:
-        config = {"quant_algo": quant_algo, "group_size": group_size}
+        prq_config: dict[str, Any] = {"quant_algo": quant_algo, "group_size": group_size}
         if input_quant_algo is not None:
-            config["input_activations"] = _quant_algo_to_group_config(input_quant_algo)[
+            prq_config["input_activations"] = _quant_algo_to_group_config(input_quant_algo)[
                 "input_activations"
             ]
-        return config
+        return prq_config
     else:
         warnings.warn(
             f"Unsupported quantization algorithm '{quant_algo}' in "
