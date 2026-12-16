@@ -104,29 +104,49 @@ def test_weights_come_from_the_index_not_every_file(tmp_path):
     assert _run("estimate", "--model", model, *GB300_TP1)["weights_gb"] == 52.0
 
 
-def test_check_catches_preemptions_across_a_restart_and_reports_missing_shards(tmp_path):
-    def scrape(preemptions, drafts):
-        text = "\n".join(
-            f'vllm:num_requests_running{{engine="{e}"}} 2\n'
-            f'vllm:num_requests_waiting{{engine="{e}"}} 0\n'
-            f'vllm:kv_cache_usage_perc{{engine="{e}"}} 0.1\n'
-            f'vllm:num_preemptions_total{{engine="{e}"}} {preemptions if e == 0 else 0}\n'
-            f'vllm:spec_decode_num_drafts_total{{engine="{e}"}} {drafts}\n'
-            f'vllm:spec_decode_num_accepted_tokens_total{{engine="{e}"}} {1.5 * drafts}'
-            for e in range(4)
-        )
-        return json.dumps({"text": text})
+def _scrape(**metrics):  # the same values on each of 4 engines
+    text = "\n".join(f'vllm:{m}{{engine="{e}"}} {v}' for e in range(4) for m, v in metrics.items())
+    return json.dumps({"text": text})
 
-    (tmp_path / "full_config.yaml").write_text("cluster:\n  shards: 2\n")
-    shard = tmp_path / "shard_0"
-    shard.mkdir()
-    # Engine 0 preempts 5 times, the server restarts, then it preempts twice more (5 -> 5 -> 2).
-    scrapes = [scrape(5, 100), scrape(5, 200), scrape(2, 100)]
-    (shard / "model_engine_metrics.jsonl").write_text("\n".join(scrapes))
+
+def _shard(run_dir, name, *scrapes):
+    (run_dir / name).mkdir(parents=True)
+    (run_dir / name / "model_engine_metrics.jsonl").write_text("\n".join(scrapes))
+
+
+def test_check_counts_across_a_restart_and_flags_unknown_coverage(tmp_path):
+    busy = {"num_requests_running": 2, "num_requests_waiting": 0, "kv_cache_usage_perc": 0.1}
+    # The server restarts before the last scrape: preemptions go 5 -> 5 -> 2 and accepted tokens
+    # drop while drafts still rise, so both spec-decode counters must restart together.
+    _shard(
+        tmp_path,
+        "shard_0",
+        *(
+            _scrape(
+                **busy,
+                num_preemptions_total=p,
+                spec_decode_num_drafts_total=d,
+                spec_decode_num_accepted_tokens_total=a,
+            )
+            for p, d, a in ((5, 50, 100), (5, 100, 200), (2, 110, 165))
+        ),
+    )
+    # The waiting gauge shows up only while idle, so loaded scrapes cannot rule out queueing.
+    idle = _scrape(**(busy | {"num_requests_running": 0}), num_preemptions_total=0)
+    loaded = _scrape(num_requests_running=1, kv_cache_usage_perc=0.1, num_preemptions_total=0)
+    _shard(tmp_path, "shard_1", idle, loaded, loaded)
+    (tmp_path / "full_config.yaml").write_text("cluster:\n  shards: 3\n")
 
     out = _run("check", str(tmp_path))
+    s0 = out["shards"]["shard_0"]
 
-    assert out["shards"]["shard_0"]["verdict"].startswith("saturated")
-    assert out["shards"]["shard_0"]["tokens_per_step"] == 2.5
-    assert out["shards"]["shard_1"]["verdict"] == "unknown: no metrics"
+    assert s0["verdict"].startswith("saturated")
+    assert s0["preemptions"] == 28  # 7 on each engine
+    assert s0["tokens_per_step"] == 2.74  # 1 + (200 + 165) / (100 + 110)
+    assert out["shards"]["shard_1"]["verdict"] == "unknown: missing vllm:num_requests_waiting"
+    assert out["shards"]["shard_2"]["verdict"] == "unknown: no metrics"
     assert out["verdict"].startswith("incomplete")
+
+    # Without full_config.yaml or --expected-shards, one healthy shard is not full coverage.
+    _shard(tmp_path / "solo", "shard_0", _scrape(**busy, num_preemptions_total=0))
+    assert "shard count unknown" in _run("check", str(tmp_path / "solo"))["verdict"]

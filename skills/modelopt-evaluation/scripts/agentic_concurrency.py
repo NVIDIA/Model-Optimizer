@@ -290,6 +290,13 @@ SATURATION_SERIES = (
     "vllm:kv_cache_usage_perc",
     "vllm:num_preemptions_total",
 )
+COUNTERS = (
+    "vllm:spec_decode_num_drafts_total",
+    "vllm:spec_decode_num_accepted_tokens_total",
+    "vllm:inter_token_latency_seconds_sum",
+    "vllm:inter_token_latency_seconds_count",
+    "vllm:num_preemptions_total",
+)
 
 
 def check(run_dir, expected_shards=None):
@@ -306,10 +313,13 @@ def check(run_dir, expected_shards=None):
         n: shard_load(found[n]) if n in found else {"verdict": "unknown: no metrics"} for n in names
     }
     unknown = sum(v["verdict"].startswith("unknown") for v in shards.values())
+    gaps = [f"{unknown} shard(s) unknown"] if unknown else []
+    if not expected_shards:
+        gaps.append("shard count unknown, pass --expected-shards")
     return {
         "run_dir": run_dir,
         "expected_shards": expected_shards,
-        "verdict": f"incomplete: {unknown} shard(s) unknown" if unknown else "complete",
+        "verdict": f"incomplete: {'; '.join(gaps)}" if gaps else "complete",
         "shards": shards,
     }
 
@@ -342,21 +352,24 @@ def shard_load(path):
     )
     kv = sorted(max(s.get("vllm:kv_cache_usage_perc", {0: 0}).values()) for s in load)
     waiting = sum(sum(s.get("vllm:num_requests_waiting", {}).values()) > 0 for s in load)
-    drafts = counter_increase(samples, "vllm:spec_decode_num_drafts_total")
-    accepted = counter_increase(samples, "vllm:spec_decode_num_accepted_tokens_total")
-    itl_s = counter_increase(samples, "vllm:inter_token_latency_seconds_sum")
-    itl_n = counter_increase(samples, "vllm:inter_token_latency_seconds_count")
+    c = counter_increases(samples, COUNTERS)
+    drafts = c["vllm:spec_decode_num_drafts_total"]
+    accepted = c["vllm:spec_decode_num_accepted_tokens_total"]
+    itl_n = c["vllm:inter_token_latency_seconds_count"]
     stats = {
         "running_per_engine_mean": round(sum(running) / len(running), 2),
         "running_per_engine_p95": round(running[int(0.95 * (len(running) - 1))], 2),
         "waiting_share": round(waiting / len(load), 3),
         "kv_usage_p95": round(kv[int(0.95 * (len(kv) - 1))], 3),
-        "preemptions": counter_increase(samples, "vllm:num_preemptions_total"),
-        "itl_ms": round(1e3 * itl_s / itl_n, 1) if itl_n else None,
+        "preemptions": c["vllm:num_preemptions_total"],
+        "itl_ms": round(1e3 * c["vllm:inter_token_latency_seconds_sum"] / itl_n, 1)
+        if itl_n
+        else None,
         # pass as `estimate --tokens-per-step` when speculative decoding (MTP) is on
         "tokens_per_step": round(1 + accepted / drafts, 2) if drafts else 1.0,
     }
-    missing = [m for m in SATURATION_SERIES if not any(m in s for s in samples)]
+    # A gauge absent from any loaded scrape would read as zero load, i.e. false headroom.
+    missing = [m for m in SATURATION_SERIES if not all(m in s for s in load)]
     if stats["waiting_share"] > 0.05 or stats["preemptions"] > 0 or stats["kv_usage_p95"] > 0.8:
         stats["verdict"] = "saturated: lower per-shard concurrency"
     elif missing:
@@ -368,19 +381,27 @@ def shard_load(path):
     return stats
 
 
-def counter_increase(samples, name):
-    """Increase of a Prometheus counter since the server started, summed over its series.
+def counter_increases(samples, names):
+    """Increase of each counter since the server started, summed over its series.
 
-    Each series is differenced on its own; a drop means the server restarted (auto-resume), so
-    the post-restart value is the increase since then.
+    A drop in any counter series marks a server restart (auto-resume). Every counter then
+    restarts from zero, so ratios such as accepted/drafts compare the same window.
     """
-    total, last = 0.0, {}
+    totals, last = dict.fromkeys(names, 0.0), {}
     for s in samples:
-        for labels, v in s.get(name, {}).items():
-            prev = last.get(labels)
-            total += v if prev is None or v < prev else v - prev
-            last[labels] = v
-    return total
+        cur = {
+            (name, labels): v
+            for name, series in s.items()
+            if name.endswith(("_total", "_sum", "_count"))
+            for labels, v in series.items()
+        }
+        if any(v < last.get(k, v) for k, v in cur.items()):
+            last = {}
+        for (name, labels), v in cur.items():
+            if name in totals:
+                totals[name] += v - last.get((name, labels), 0.0)
+        last |= cur
+    return totals
 
 
 def configured_shards(run_dir):
