@@ -50,6 +50,7 @@ def get_megatron_calibration_dataloader(
     device: torch.device | str | None = "cuda",
     apply_chat_template: bool = True,
     pack: bool = False,
+    replicate: bool = False,
 ) -> torch.utils.data.DataLoader:
     """Build a DP-sharded calibration dataloader for Megatron-Core models.
 
@@ -58,7 +59,8 @@ def get_megatron_calibration_dataloader(
     ``mtq.auto_quantize`` or any other API that iterates batches directly.
 
     All kwargs are forwarded to :func:`get_dataset_dataloader`; ``seq_length``
-    maps to that function's ``max_sample_length``.
+    maps to that function's ``max_sample_length``. Set ``replicate`` when a calibration
+    algorithm needs identical samples on ranks holding replicas of a weight.
     """
     # Deepcopy before mutating pad_token so the caller's tokenizer isn't silently changed.
     if getattr(tokenizer, "pad_token", None) is None:
@@ -76,7 +78,7 @@ def get_megatron_calibration_dataloader(
         device=device,
         apply_chat_template=apply_chat_template,
         pack=pack,
-        distributed=dp_size > 1,
+        distributed=dp_size > 1 and not replicate,
         sampler_kwargs={
             "num_replicas": dp_size,
             "rank": mpu.get_data_parallel_rank(),
