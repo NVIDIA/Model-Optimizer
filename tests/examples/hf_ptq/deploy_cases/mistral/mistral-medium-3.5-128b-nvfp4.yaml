@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Source: https://huggingface.co/nvidia/Mistral-Medium-3.5-128B-NVFP4
+# Mixed-precision checkpoint (config.json declares quant_method=modelopt);
+# config_format=hf forces vLLM to read config.json instead of params.json.
+test_mistral:
+  - model_id: nvidia/Mistral-Medium-3.5-128B-NVFP4
+    tensor_parallel_size: 4
+    mini_sm: 100
+    backends:
+      vllm:
+        engine_kwargs:
+          trust_remote_code: true
+          config_format: hf
+          dtype: auto
+          gpu_memory_utilization: 0.9
+          max_model_len: 4096
+        sampling_kwargs:
+          temperature: 0.7
+          top_p: 0.95

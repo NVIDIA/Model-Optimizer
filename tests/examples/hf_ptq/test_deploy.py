@@ -347,3 +347,19 @@ def test_nvidia_nemotron_3_ultra_550b_a55b_bf16(command):
 
 def test_deepseek_v41_flash_1017(command):
     command.run()
+
+
+def test_mimo(command):
+    command.run()
+
+
+def test_muse_glimmer(command):
+    command.run()
+
+
+def test_mistral(command):
+    command.run()
+
+
+def test_nemotron_dory(command):
+    command.run()
