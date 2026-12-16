@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import json
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -40,11 +41,20 @@ def _run(*args, check=True):
     return json.loads(out.stdout) if check else out
 
 
-def _checkpoint(tmp_path, weights_gb, extra_files=()):
-    (tmp_path / "config.json").write_text(json.dumps(HYBRID_CONFIG))
+def _checkpoint(tmp_path, weights_gb, extra_files=(), tensors=None, config=HYBRID_CONFIG):
+    """A config.json plus safetensors files with real headers and sparse data (GB per tensor)."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    header, offset = {}, 0
+    for name, gb in (tensors or {"model.layers.0.self_attn.q_proj.weight": weights_gb}).items():
+        size = int(gb * 1e9)
+        header[name] = {"dtype": "U8", "shape": [size], "data_offsets": [offset, offset + size]}
+        offset += size
+    blob = json.dumps(header).encode()
     for name in ("model.safetensors", *extra_files):
         with open(tmp_path / name, "wb") as f:
-            f.truncate(int(weights_gb * 1e9))  # sparse: only the size matters
+            f.write(struct.pack("<Q", len(blob)) + blob)
+            f.truncate(8 + len(blob) + offset)
     return str(tmp_path)
 
 
@@ -108,6 +118,29 @@ def test_memory_bound_plan_and_impossible_limits(tmp_path):
     assert fp8["kv_kib_per_token_per_engine"] == small["kv_kib_per_token_per_engine"] / 2
     assert impossible.returncode != 0
     assert "no concurrency meets the limits" in impossible.stderr
+
+
+def test_moe_streams_touched_experts_not_embeddings(tmp_path):
+    moe = HYBRID_CONFIG | {"num_experts": 256, "num_experts_per_tok": 8}
+    layers = {
+        "model.layers.0.mlp.experts.0.w": 64,
+        "model.layers.0.self_attn.q_proj.weight": 3.6,
+        "lm_head.weight": 1,  # untied, so embed_tokens is only a lookup table
+    }
+    args = [*GB300_TP1, "--max-running-per-engine", "100"]
+    base = _run(
+        "estimate", "--model", _checkpoint(tmp_path / "a", 0, tensors=layers, config=moe), *args
+    )
+    big = tmp_path / "b"
+    embed = _checkpoint(big, 0, tensors=layers | {"model.embed_tokens.weight": 42}, config=moe)
+    with_embed = _run("estimate", "--model", embed, *args)
+    mtp = _run("estimate", "--model", embed, *args, "--speculative-tokens", "3")
+
+    # An embedding table costs memory but is not streamed every step.
+    assert with_embed["memory_limit_sessions_per_engine"] < base["memory_limit_sessions_per_engine"]
+    assert with_embed["light_load_ms_per_token"] == base["light_load_ms_per_token"]
+    # Verifying 4 positions per request touches more experts, so fewer sessions fit the slowdown.
+    assert mtp["max_sessions_per_engine"] < with_embed["max_sessions_per_engine"]
 
 
 def test_weights_come_from_the_index_not_every_file(tmp_path):

@@ -34,6 +34,7 @@ import json
 import math
 import os
 import re
+import struct
 import sys
 from dataclasses import dataclass
 
@@ -55,7 +56,6 @@ class Arch:
     sliding_kv_bytes: float  # per token, all sliding-window layers
     window: int
     kv_heads: int  # 0 for MLA, whose latent every TP rank caches in full
-    expert_fraction: float  # share of weight bytes in routed experts
     experts: int
     active_experts: int
 
@@ -70,7 +70,11 @@ def main():
     e.add_argument(
         "--model", required=True, help="checkpoint dir with config.json (+ *.safetensors)"
     )
-    e.add_argument("--weights-gb", type=float, help="weight size on GPU; default: from the index")
+    e.add_argument(
+        "--weights-gb",
+        type=float,
+        help="weight size on GPU, all read every step; default: per tensor from the index",
+    )
     e.add_argument("--gpu", choices=sorted(GPUS), required=True)
     e.add_argument("--hbm-gb", type=float, help="override HBM per GPU")
     e.add_argument("--bw-tbs", type=float, help="override HBM bandwidth per GPU")
@@ -81,7 +85,7 @@ def main():
         "--kv-dtype",
         choices=["auto", "bf16", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2"],
         default="auto",
-        help="the service's --kv-cache-dtype; auto: from the checkpoint",
+        help="the service's --kv-cache-dtype; auto: the model dtype",
     )
     e.add_argument("--total-concurrency", type=int, help="trials in flight across all shards")
     e.add_argument("--max-trial-slowdown", type=float, default=1.3, help="trial time vs light load")
@@ -93,6 +97,9 @@ def main():
     e.add_argument("--output-tokens-per-call", type=float, default=1300)
     e.add_argument(
         "--tokens-per-step", type=float, default=1.0, help="tokens per decode step; >1 with MTP"
+    )
+    e.add_argument(
+        "--speculative-tokens", type=int, default=0, help="the service's num_speculative_tokens"
     )
     e.add_argument("--sandbox-seconds-per-call", type=float, default=20)
     # vLLM constants measured on GB300 TP1 engines (vLLM 0.29); recalibrate with `check`.
@@ -121,12 +128,13 @@ def main():
 def estimate(args):
     """Return per-shard capacity and the deployment plan within the latency and memory limits."""
     cfg = json.load(open(os.path.join(args.model, "config.json")))
-    if args.kv_dtype == "auto":
-        kv_bytes = kv_dtype_bytes(args.model, cfg)
-    else:
-        kv_bytes = 1 if args.kv_dtype.startswith("fp8") else 2
+    kv_bytes = 1 if args.kv_dtype.startswith("fp8") else 2  # auto: the model's 16-bit dtype
     arch = read_arch(cfg, kv_bytes)
-    weights = args.weights_gb * 1e9 if args.weights_gb else safetensors_bytes(args.model)
+    if args.weights_gb:  # no per-tensor sizes: assume every weight is read each step
+        weights, routed, lookup = args.weights_gb * 1e9, 0.0, 0.0
+    else:
+        weights, routed, lookup = weight_bytes(args.model)
+    streamed = weights - routed - lookup  # read in full every decode step
     hbm, bw_tbs, gpus_per_node = GPUS[args.gpu]
     hbm, bw_tbs = args.hbm_gb or hbm, args.bw_tbs or bw_tbs
     gpus_per_node = args.gpus_per_node or gpus_per_node
@@ -149,10 +157,10 @@ def estimate(args):
         sys.exit("KV cache cannot hold one session's context; raise --tp or use an FP8 KV cache")
 
     def step_ms(running):
-        touched = (
-            1 - (1 - arch.active_experts / arch.experts) ** max(running, 1) if arch.experts else 1
-        )
-        weights_read = weights * (1 - arch.expert_fraction + arch.expert_fraction * touched)
+        # Each request verifies 1 + speculative tokens per step; each token routes on its own.
+        tokens = max(running * (1 + args.speculative_tokens), 1)
+        touched = 1 - (1 - arch.active_experts / arch.experts) ** tokens if arch.experts else 1
+        weights_read = streamed + routed * touched
         return max(args.step_floor_ms, weights_read / bw * 1e3) + running * max(
             session_kv / bw * 1e3, args.per_request_ms
         )
@@ -250,38 +258,22 @@ def read_arch(cfg, kv_bytes):
 
     experts = t.get("num_experts") or t.get("n_routed_experts") or t.get("num_local_experts") or 0
     active = t.get("num_experts_per_tok") or t.get("num_experts_per_token") or 0
-    expert_fraction = 0.0
-    if experts and active:
-        h = t["hidden_size"]
-        inter = t.get("moe_intermediate_size") or t["intermediate_size"]
-        expert_params = (layers - t.get("first_k_dense_replace", 0)) * experts * 3 * h * inter
-        other_params = layers * 4 * h * h + 2 * t["vocab_size"] * h
-        expert_fraction = expert_params / (expert_params + other_params)
     return Arch(
         full * per_layer,
         sliding * per_layer,
         t.get("sliding_window") or 0,
         kv_heads,
-        expert_fraction,
         experts,
         active,
     )
 
 
-def kv_dtype_bytes(model_dir, cfg):
-    """Bytes per KV element: 1 for an FP8 KV cache, else 2."""
-    hf_quant = os.path.join(model_dir, "hf_quant_config.json")
-    algo = (
-        json.load(open(hf_quant)).get("quantization", {}).get("kv_cache_quant_algo")
-        if os.path.exists(hf_quant)
-        else None
-    )
-    algo = algo or (cfg.get("quantization_config") or {}).get("kv_cache_quant_algo")
-    return 1 if algo and "FP8" in str(algo).upper() else 2
+def weight_bytes(model_dir):
+    """Weight bytes the server loads, from the safetensors headers: (total, routed experts, lookup).
 
-
-def safetensors_bytes(model_dir):
-    """Size of the safetensors files the server loads: those the index lists, if there is one."""
+    Lookup tensors (embedding tables, vision/audio towers) are not streamed every decode step;
+    ``embed_tokens`` is when the checkpoint has no separate ``lm_head`` (tied embeddings).
+    """
     index = os.path.join(model_dir, "model.safetensors.index.json")
     if os.path.exists(index):
         files = sorted(set(json.load(open(index))["weight_map"].values()))
@@ -292,7 +284,24 @@ def safetensors_bytes(model_dir):
             sys.exit(f"several *.safetensors and no index in {model_dir}; pass --weights-gb")
     if not files:
         sys.exit(f"no *.safetensors in {model_dir}; pass --weights-gb")
-    return sum(os.path.getsize(f) for f in files)
+    total = routed = lookup = embed_tokens = 0
+    has_lm_head = False
+    for path in files:
+        with open(path, "rb") as f:
+            header = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
+        for name, meta in header.items():
+            if name == "__metadata__":
+                continue
+            size = meta["data_offsets"][1] - meta["data_offsets"][0]
+            total += size
+            has_lm_head |= "lm_head" in name
+            if ".experts." in name:  # routed; shared experts are named shared_expert(s)
+                routed += size
+            elif "embed_tokens" in name:
+                embed_tokens += size
+            elif any(k in name for k in ("embed", "visual", "vision", "audio")):
+                lookup += size
+    return total, routed, lookup + (embed_tokens if has_lm_head else 0)
 
 
 METRIC = re.compile(r"^(vllm:[a-z_]+)(\{[^}]*\})?\s+([0-9.eE+-]+)", re.MULTILINE)
