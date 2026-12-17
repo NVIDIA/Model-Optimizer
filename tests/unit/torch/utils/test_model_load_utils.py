@@ -6265,7 +6265,7 @@ def test_get_model_offloads_dense_weights_under_memory_budget(
         torch.testing.assert_close(loaded(input_ids).logits, source(input_ids).logits)
 
 
-def _rank_local_placement_job(rank, size, ckpt, spill, rank0_plan):
+def _rank_local_placement_job(rank, size, ckpt, spill, plan_on):
     budget = 1 if spill and rank == 1 else 64 * 1024**2
     placement = importlib.import_module(modeling_utils._get_device_map.__module__)
 
@@ -6282,22 +6282,26 @@ def _rank_local_placement_job(rank, size, ckpt, spill, rank0_plan):
             with pytest.raises(error_type, match="offload_folder"):
                 model_load_utils.get_model(ckpt, device="cuda")
         else:
-            plan = DistributionPlan(size) if rank0_plan and rank == 0 else None
+            plan = (
+                DistributionPlan(size)
+                if plan_on == "all" or (plan_on == "rank0" and rank == 0)
+                else None
+            )
             model = model_load_utils.get_model(
-                ckpt, device="cpu" if rank0_plan else "cuda", distribution=plan
+                ckpt, device="cpu" if plan_on else "cuda", distribution=plan
             )
             assert next(model.parameters()).device.type == "cpu"
 
 
 @pytest.mark.parametrize(
-    ("spill", "rank0_plan"),
-    [(False, False), (True, False), (False, True)],
-    ids=["both_fit", "one_rank_spills", "rank0_plan"],
+    ("spill", "plan_on"),
+    [(False, None), (True, None), (False, "rank0"), (False, "all")],
+    ids=["both_fit", "one_rank_spills", "rank0_plan", "all_ranks_plan"],
 )
-def test_get_model_coordinates_rank_local_placement(cpu_dist_workers, tmp_path, spill, rank0_plan):
+def test_get_model_coordinates_rank_local_placement(cpu_dist_workers, tmp_path, spill, plan_on):
     LlamaForCausalLM(LlamaConfig(**_TINY)).save_pretrained(tmp_path)
     cpu_dist_workers.run(
-        _rank_local_placement_job, ckpt=str(tmp_path), spill=spill, rank0_plan=rank0_plan
+        _rank_local_placement_job, ckpt=str(tmp_path), spill=spill, plan_on=plan_on
     )
 
 
