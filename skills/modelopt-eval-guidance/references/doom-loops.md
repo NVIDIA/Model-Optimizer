@@ -12,7 +12,8 @@ a default.
   effort, is not a loop.
 
 **The setting and where it goes belong to the tool.** Its values and the place in its config (and what its client
-needs) are in the tool's reference; if the tool cannot pass the field, say so instead of editing the evaluation.
+needs) are in [running-with-gym.md](running-with-gym.md); if the tool cannot pass the field, say so instead of editing
+the evaluation.
 
 ## Guards
 

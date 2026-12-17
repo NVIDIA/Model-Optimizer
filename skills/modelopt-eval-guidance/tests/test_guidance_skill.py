@@ -13,11 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Deterministic checks for the tool-neutral evaluation guidance and the skills that point at it.
+"""Deterministic checks for the NeMo Gym evaluation guidance and the skills that point at it.
 
 The behavior cases in each skill's ``evals/evals.json`` are judged by a model; these tests pin the
-structure they depend on: the guidance stays tool-neutral, the skills that must reach it still do,
-and the NEL files keep the rules NEL runs rely on.
+structure they depend on: the guidance covers Gym only and routes to no tool, its generic references
+stay tool-neutral, the skills that must reach it still do, and the NEL files keep the rules NEL runs
+rely on.
 """
 
 import json
@@ -30,13 +31,10 @@ _SKILLS = Path(__file__).resolve().parents[2]
 _ROOT = _SKILLS.parent
 _GUIDANCE = _SKILLS / "modelopt-eval-guidance"
 _GUIDANCE_FILES = sorted(p for p in _GUIDANCE.rglob("*.md") if "tests" not in p.parts)
-# the guidance covers the Gym path, so its entry file may name Gym; its references stay worded for any tool
-_GENERIC_FILES = [
-    p
-    for p in _GUIDANCE_FILES
-    if "tools" not in p.relative_to(_GUIDANCE).parts and p.name != "SKILL.md"
-]
-_TOOL_FILES = [p for p in _GUIDANCE_FILES if "tools" in p.relative_to(_GUIDANCE).parts]
+# the guidance covers the Gym path: its entry file and the two Gym references may name Gym; the other
+# references stay worded for any tool
+_GYM_FILES = {"SKILL.md", "running-with-gym.md", "interpreting-results.md"}
+_GENERIC_FILES = [p for p in _GUIDANCE_FILES if p.name not in _GYM_FILES]
 
 
 def _text(path):
@@ -48,11 +46,22 @@ def test_guidance_has_the_expected_files():
     assert names >= {
         "doom-loops.md",
         "external-baseline-check.md",
+        "interpreting-results.md",
         "quantization-benchmarks.md",
         "run-validity.md",
+        "running-with-gym.md",
     }
-    frontmatter = _text(_GUIDANCE / "SKILL.md").split("---", 2)[1]
-    assert re.findall(r"^name: (.+)$", frontmatter, re.MULTILINE) == ["modelopt-eval-guidance"]
+    # skill tests are stdlib-only, so check the YAML rule that broke here: a plain one-line value
+    # must not contain ": " (block and quoted values may)
+    for skill in ("modelopt-eval-guidance", "eval-guidance"):
+        frontmatter = _text(_SKILLS / skill / "SKILL.md").split("---", 2)[1]
+        assert f"\nname: {skill}\n" in frontmatter
+        for key, _, value in (
+            line.partition(": ") for line in frontmatter.splitlines() if line[:1].isalpha()
+        ):
+            value = value.strip()
+            if value and value[0] not in "|>'\"":
+                assert ": " not in value, f"{skill}: unquoted ': ' in {key}"
 
 
 @pytest.mark.parametrize("path", _GUIDANCE_FILES, ids=lambda p: str(p.relative_to(_GUIDANCE)))
@@ -63,8 +72,7 @@ def test_guidance_relative_links_resolve(path):
         assert (path.parent / target).resolve().exists(), f"{path.name}: broken link {target}"
 
 
-# The guidance is read by runs of every tool, so it must not instruct tool-specific commands.
-# NEL appears only as a named exception that points at the NEL skill.
+# NEL runs follow their own skills, so the guidance must not instruct NEL commands.
 _TOOL_SPECIFIC = [
     r"`nel (run|status|info|ls)",
     r"\bnemo-evaluator-launcher (run|status)",
@@ -79,8 +87,9 @@ def test_guidance_is_tool_neutral(path):
         assert not re.search(pattern, text, re.IGNORECASE), f"{path.name}: matches {pattern}"
 
 
-# Generic guidance names no tool at all: every tool-specific fact is in references/tools/<tool>.md, so
-# retiring a tool is deleting its file, not editing the generic text.
+# Generic text names no tool at all: the guidance keeps its Gym facts in the two Gym references and the
+# other skills keep theirs in references/tools/<tool>.md, so retiring a tool is deleting its files, not
+# editing the generic text.
 _NAMED_TOOLS = [
     r"\bNEL\b",
     r"\bnemo[- ]?gym\b",
@@ -131,35 +140,27 @@ def test_skills_with_tool_facts_keep_one_file_per_tool(name):
     assert {"nel.md", "gym.md"} <= names
 
 
-def test_guidance_makes_the_tool_reference_the_first_read():
-    # Agents that loaded the guidance did not open their tool's file; step 0 must say to read it first
+def test_guidance_reads_running_with_gym_before_the_first_run():
+    # Agents that loaded the guidance did not open the Gym file; step 1 must say to read it first
     text = _text(_GUIDANCE / "SKILL.md")
-    assert re.search(r"^0\. \*\*First, the Gym reference file\*\*", text, re.MULTILINE)
-    assert "references/tools/gym.md" in text
-    assert (
-        "Do not guess its" in text and "references/tools/index.md" in text
-    )  # a tool file was once guessed wrongly
+    assert re.search(
+        r"^1\. \*\*Before the first run:\*\* \[running-with-gym\.md\]", text, re.MULTILINE
+    )
+    assert "Do not guess its name" in text  # a tool file was once guessed wrongly
+    after_run = text.index("**After each run finishes")
+    assert text.index("run-validity.md", after_run) < text.index(
+        "interpreting-results.md", after_run
+    )
 
 
-def test_each_tool_has_a_reference_and_the_index_lists_it():
-    names = {p.name for p in _TOOL_FILES}
-    assert names == {"index.md", "gym.md"}  # the guidance covers the Gym path only
-    index = _text(_GUIDANCE / "references/tools/index.md")
-    # the default tool's runs use their own skills
-    assert "gym.md" in index and "modelopt-evaluation" in index
-
-
-def test_guidance_is_the_entry_and_routes_to_the_tool():
-    # anyone asking for an evaluation lands here: the guidance names the tool and where its skills come from
+def test_guidance_covers_gym_only_and_routes_to_no_tool():
+    # NEL runs load modelopt-evaluation directly; the guidance neither starts every evaluation nor picks a tool
     skill = _text(_GUIDANCE / "SKILL.md")
     description = skill.split("---", 2)[1]
-    assert "Start here for any accuracy evaluation" in description
-    start = skill.index("## Start here: the tool and its skills")
-    assert start < skill.index("## What to read, in order")
-    index = _text(_GUIDANCE / "references/tools/index.md")
-    assert "https://github.com/NVIDIA-NeMo/Gym" in index and "`skills/` directory" in index
-    for name in ("nemo-gym-run-and-babysit-eval", "nemo-gym-analyzing-results"):
-        assert name in index
+    assert "NeMo Gym evaluations" in description and "Start here" not in description
+    assert "about to run" in description and "results are being judged" in description
+    assert not re.search(r"\bNEL\b|modelopt-evaluation|modelopt-launching-evals", skill)
+    assert not (_GUIDANCE / "references/tools").exists()
 
 
 def test_run_validity_leaves_the_fault_rule_to_the_tool():
@@ -237,7 +238,9 @@ def test_evaluator_role_holds_no_evaluation_logic(path):
 
 
 def test_the_moved_rules_are_in_the_guidance():
-    guidance = _text(_GUIDANCE / "SKILL.md").lower()
+    guidance = " ".join(
+        _text(_GUIDANCE / name).lower() for name in ("SKILL.md", "references/running-with-gym.md")
+    )
     for phrase in _MOVED_FROM_THE_ROLE:
         assert phrase.lower() in guidance, phrase
 
@@ -268,7 +271,7 @@ def test_compare_results_keeps_each_tools_rules_in_its_reference():
 
 def test_gym_score_texts_defer_to_the_headline_table():
     # mean/reward is SciCode's whole-problem accuracy; calling it the headline led an agent to report 12.86, not ~47
-    gym = _text(_GUIDANCE / "references/tools/gym.md")
+    gym = _text(_GUIDANCE / "references/interpreting-results.md")
     assert "headline score is the metric `<agent>/mean/reward`" not in gym
     assert "secondary" not in _text(_GUIDANCE / "references/run-validity.md").lower()
     compare = _text(_SKILLS / "modelopt-compare-results/references/tools/gym.md")
@@ -277,8 +280,9 @@ def test_gym_score_texts_defer_to_the_headline_table():
 
 def test_guidance_names_the_current_gym_skills():
     # Gym renamed nemo-gym-score-triage and promoted run-and-babysit-eval; the old names are one-line redirects
-    gym = _text(_GUIDANCE / "references/tools/gym.md")
+    gym = _text(_GUIDANCE / "references/running-with-gym.md")
     assert "nemo-gym-run-and-babysit-eval" in gym and "nemo-gym-analyzing-results" in gym
+    assert "https://github.com/NVIDIA-NeMo/Gym" in gym and "`skills/` directory" in gym
 
 
 def test_recipe_search_points_at_each_tools_evaluation_skills():
