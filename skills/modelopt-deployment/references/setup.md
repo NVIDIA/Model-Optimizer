@@ -83,7 +83,7 @@ squeue -u $USER -o "%j %N %S"  # Get the node name
 1. The checkpoint's smoke test already pinned an image → reuse it for baseline and candidate.
 2. X isn't released and the page names a model-specific image (e.g. `:amazon-fmr-ergo`) → that image.
 3. X is released → the latest vLLM release (`gh release list -R vllm-project/vllm`).
-4. Otherwise → today's nightly (the page's install uses the nightly wheel).
+4. Otherwise → the latest nightly, if the page's install uses the nightly wheel (its sign that main supports the model).
 
 Pin a model-specific or nightly image by digest: `vllm/vllm-openai:<tag>@sha256:<digest>`, digest from `https://hub.docker.com/v2/repositories/vllm/vllm-openai/tags/<tag>`. Never `:latest` or bare `:nightly`: they move between runs and don't record which vLLM ran. Reuse the resolved image for baseline, candidate, every shard and retry.
 
