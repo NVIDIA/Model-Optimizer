@@ -407,7 +407,7 @@ class TensorQuantizer(nn.Module):
         """Return maxbound for quantization."""
         if self._num_bits == (4, 3):
             return 448.0
-        if self._num_bits == (2, 1) and self._block_sizes.get("scale_bits") == (4, 3):
+        if self._num_bits == (2, 1):
             return 6.0
         return (1 << (self._num_bits - 1 + int(self._unsigned))) - 1
 
