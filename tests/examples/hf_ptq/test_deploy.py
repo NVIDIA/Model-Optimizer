@@ -254,7 +254,6 @@ def test_qwen3_8_flash_next(command):
     command.run()
 
 
-@pytest.mark.timeout(7200)
 def test_qwen_image_nvfp4(command, tmp_path):
     command.run(tmp_path)
 

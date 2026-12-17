@@ -338,3 +338,64 @@ def test_draft_revision_resolves_pinned_snapshot_across_backends(
     )
     assert extract(local_deployer._engine_arguments()) == str(staged)
     assert len(calls) == 1
+
+
+def _load_root_conftest(request):
+    root_conftest = Path(__file__).resolve().parents[2] / "conftest.py"
+    for plugin in request.config.pluginmanager.get_plugins():
+        if getattr(plugin, "__file__", None) and Path(plugin.__file__).resolve() == root_conftest:
+            return plugin
+    spec = importlib.util.spec_from_file_location("modelopt_tests_conftest", root_conftest)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _FakeItem:
+    def __init__(self, path: Path, markers=()):
+        self.path = path
+        self.keywords = {mark.name: mark for mark in markers}
+        self._markers = list(markers)
+
+    def get_closest_marker(self, name: str):
+        for mark in self._markers:
+            if mark.name == name:
+                return mark
+        return None
+
+    def add_marker(self, marker):
+        self._markers.append(marker)
+        self.keywords[marker.name] = marker
+
+
+@pytest.mark.parametrize(
+    ("env_timeout", "expected_deploy", "expected_sibling"),
+    [(None, 14400, 300), ("7200", 7200, 7200), ("21600", 21600, 21600)],
+    ids=["default", "override-shorter", "override-longer"],
+)
+def test_deploy_timeout_resolution(
+    request, monkeypatch, env_timeout, expected_deploy, expected_sibling
+):
+    if env_timeout is None:
+        monkeypatch.delenv("MODELOPT_QA_TEST_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("MODELOPT_QA_TEST_TIMEOUT", env_timeout)
+    root_conftest = _load_root_conftest(request)
+    deploy_path = Path(deploy.__file__).resolve()
+    sibling_path = deploy_path.with_name("test_hf_ptq_args.py")
+    deploy_item = _FakeItem(deploy_path, markers=[pytest.mark.release])
+    sibling_item = _FakeItem(sibling_path)
+    explicit_item = _FakeItem(deploy_path, markers=[pytest.mark.release, pytest.mark.timeout(900)])
+    config = SimpleNamespace(getoption=lambda name: name == "--run-release")
+
+    root_conftest.pytest_collection_modifyitems(config, [deploy_item, sibling_item, explicit_item])
+
+    assert deploy_item.get_closest_marker("timeout").args == (expected_deploy,)
+    assert sibling_item.get_closest_marker("timeout").args == (expected_sibling,)
+    assert explicit_item.get_closest_marker("timeout").args == (900,)
+    raw_marks = (
+        deploy.pytestmark if isinstance(deploy.pytestmark, (list, tuple)) else [deploy.pytestmark]
+    )
+    assert {mark.name for mark in raw_marks} == {"release"}
+    qwen_marks = getattr(deploy.test_qwen_image_nvfp4, "pytestmark", [])
+    assert all(mark.name != "timeout" for mark in qwen_marks)
