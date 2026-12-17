@@ -45,10 +45,13 @@ pipeline:
       gpus_per_node: 4
 
   # 2) MMLU (10% sample) on the exported NVFP4 checkpoint via vLLM, gated on a lower bound.
+  #    nemo:26.12 has no vLLM: run in vLLM's multi-arch image (python3 only), with nvidia-modelopt
+  #    installed for lm_eval_hf.py's imports (the checkout's modelopt is mounted over it).
   task_1:
-    reqs_file: modules/Model-Optimizer/examples/llm_eval/requirements.txt
     inline: >-
-      python modules/Model-Optimizer/examples/llm_eval/lm_eval_hf.py
+      python3 -m pip install -r modules/Model-Optimizer/examples/llm_eval/requirements.txt nvidia-modelopt
+      &&
+      python3 modules/Model-Optimizer/examples/llm_eval/lm_eval_hf.py
       --model vllm
       --model_args pretrained=<<global_vars.output_dir>>/Nemotron-3.5-Lightning-30B-A3B-NVFP4-hf,tensor_parallel_size=4
       --trust_remote_code
@@ -59,4 +62,6 @@ pipeline:
       --accuracy_lower_bound 0.75
     slurm_config:
       <<: *sc
+      container: vllm/vllm-openai:v0.31.0@sha256:c1c9f6fd5c109ba7f0546a59f5b2f15fb87f64c77782e90a27b648b42a8e67c3
+      modelopt_install_path: /usr/local/lib/python3.12/dist-packages/modelopt
       ntasks_per_node: 1

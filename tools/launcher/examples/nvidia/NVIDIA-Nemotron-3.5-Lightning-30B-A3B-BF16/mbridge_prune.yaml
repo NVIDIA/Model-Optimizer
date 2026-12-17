@@ -44,13 +44,16 @@ pipeline:
       ntasks_per_node: 4
       gpus_per_node: 4
 
-  # 2) vLLM sanity generation on the pruned checkpoint.
+  # 2) vLLM sanity generation on the pruned checkpoint (in vLLM's multi-arch image: nemo:26.12 has
+  #    no vLLM).
   task_1:
     inline: >-
-      python modules/Model-Optimizer/examples/megatron_bridge/generate_vllm.py
+      python3 modules/Model-Optimizer/examples/megatron_bridge/generate_vllm.py
       --model <<global_vars.output_dir>>
       --trust_remote_code
       --tensor_parallel_size 4
     slurm_config:
       <<: *sc
+      container: vllm/vllm-openai:v0.31.0@sha256:c1c9f6fd5c109ba7f0546a59f5b2f15fb87f64c77782e90a27b648b42a8e67c3
+      modelopt_install_path: /usr/local/lib/python3.12/dist-packages/modelopt
       ntasks_per_node: 1
