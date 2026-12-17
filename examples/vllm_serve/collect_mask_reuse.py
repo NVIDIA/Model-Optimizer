@@ -78,6 +78,11 @@ from modelopt.torch.sparsity.attention_sparsity.calibration.source_manifest impo
     VerifiedSourceManifest,
     verify_source_manifest,
 )
+from modelopt.torch.sparsity.attention_sparsity.calibration.staged_capture import (
+    CaptureStageFiles,
+    load_stage_receipt,
+    verify_controller_bridge,
+)
 from modelopt.torch.sparsity.attention_sparsity.plugins.mask_reuse_capture import (
     MAX_QUERY_CHUNK_TOKENS,
     CaptureContractError,
@@ -163,6 +168,18 @@ def _parser() -> argparse.ArgumentParser:
         help="Sparsity menu for every prompt",
     )
     parser.add_argument("--output", required=True, help="Compact normalized capture JSONL")
+    parser.add_argument(
+        "--phase",
+        choices=("monolithic", "prepare", "collect", "finalize"),
+        default="monolithic",
+        help="Opt-in whole-prefill host stages; no runtime policy is exported",
+    )
+    parser.add_argument("--stage-receipt", type=Path, help="Trusted prior-stage receipt")
+    parser.add_argument(
+        "--stage-receipt-sha256", help="Separately pinned prior-stage receipt SHA256"
+    )
+    parser.add_argument("--source-bridge", type=Path, help="Reviewed old/new controller bridge")
+    parser.add_argument("--source-bridge-sha256", help="Separately pinned source-bridge SHA256")
     parser.add_argument(
         "--resume-from",
         type=Path,
@@ -435,7 +452,7 @@ class _CaptureJournal:
             os.fsync(handle.fileno())
         self.replayed = iter(self._records(self.resume_path)) if self.resume_path else iter(())
 
-    def _load_resume(self, prior):
+    def _load_resume(self, prior, *, on_record=None):
         if _strict_progress_json((prior / "capture.request.json").read_bytes()) != self.request:
             raise CaptureContractError("resume identity differs: inputs/source/checkpoint/runtime")
         self.resume_path = prior / "capture.progress.jsonl"
@@ -450,7 +467,11 @@ class _CaptureJournal:
                 "capture.collected.json",
             )
         )
-        self.resume_count, self.resume_digest = self._validate_prefix(self.resume_path)
+        if self._allow_torn_resume:
+            self._resume_file_sha = stable_file_sha256(self.resume_path, label="resume journal")
+        self.resume_count, self.resume_digest = self._validate_prefix(
+            self.resume_path, on_record=on_record
+        )
         for name in ("capture.partial.json", "capture.complete.json"):
             receipt = prior / name
             if receipt.exists():
@@ -474,7 +495,31 @@ class _CaptureJournal:
             ):
                 raise CaptureContractError("prior failure invalidated this capture prefix")
 
+    @classmethod
+    def existing(cls, directory, request, invocations, *, prepared=None, on_record=None):
+        """Read a prior journal or adopt a separately verified prepared prefix."""
+        self = cls.__new__(cls)
+        self.directory = Path(directory).resolve()
+        self.request, self.invocations = request, invocations
+        self.request_sha = sha256(_canonical_capture_line(request)).hexdigest()
+        self.path = self.directory / "capture.progress.jsonl"
+        self.resume_path, self.resume_digest = None, None
+        self.resume_spool_digests = {}
+        self.count = self.resume_count = 0
+        self.previous = self.request_sha
+        if prepared is None:
+            self._load_resume(self.directory, on_record=on_record)
+            self.replayed = iter(self._records(self.path))
+        else:
+            self.count = self.resume_count = prepared["completed_capture_count"]
+            self.previous = prepared["chain_tail_sha256"]
+            self.replayed = iter(())
+            self.expected_runtime = prepared.get("expected_runtime")
+        return self
+
     def bind_runtime(self, geometry):
+        if getattr(self, "expected_runtime", None) not in (None, geometry):
+            raise CaptureContractError("prepared actual runtime geometry differs")
         evidence = {"request_sha256": self.request_sha, "geometry": geometry}
         if self.resume_path is not None:
             prior = self.resume_path.parent / "capture.runtime.json"
@@ -491,7 +536,8 @@ class _CaptureJournal:
                     raise CaptureContractError("capture journal has a partial final line")
                 yield line, _strict_progress_json(line)
 
-    def _validate_prefix(self, path):
+    def _validate_prefix(self, path, *, on_record=None):
+        self._validated_prefix = None
         digest = sha256()
         previous = self.request_sha
         count = 0
@@ -512,7 +558,37 @@ class _CaptureJournal:
             previous = actual
             digest.update(line)
             count += 1
-        return count, digest.hexdigest()
+            if on_record is not None:
+                on_record(record)
+        digest = digest.hexdigest()
+        self._validated_prefix = (
+            path,
+            self.request_sha,
+            sha256(_canonical_capture_line(self.invocations)).hexdigest(),
+            count,
+            digest,
+            previous,
+        )
+        return count, digest
+
+    def _recheck_validated_prefix(self):
+        """Recheck exact bytes against a full scan retained only in this process."""
+        validated = getattr(self, "_validated_prefix", None)
+        current = (
+            self.path,
+            sha256(_canonical_capture_line(self.request)).hexdigest(),
+            sha256(_canonical_capture_line(self.invocations)).hexdigest(),
+            self.resume_count,
+            self.resume_digest,
+        )
+        if validated is None or validated[:-1] != current or self.request_sha != current[1]:
+            raise CaptureContractError("journal has no matching in-process prefix validation")
+        expected_bytes = (
+            self._resume_file_sha if getattr(self, "_allow_torn_resume", False) else validated[4]
+        )
+        if stable_file_sha256(self.path, label="validated capture journal") != expected_bytes:
+            raise CaptureContractError("validated capture journal changed before completion")
+        return validated[3:]
 
     def replay(self):
         _, record = next(self.replayed)
@@ -535,9 +611,16 @@ class _CaptureJournal:
             os.fsync(handle.fileno())
         _fsync_directory(self.directory)
 
-    def finish(self, status, *, identity_verified, stage, error=None):
-        count, digest = self._validate_prefix(self.path)
-        self._write(
+    def finish(
+        self, status, *, identity_verified, stage, error=None, write=None, _validated_bytes=False
+    ):
+        if _validated_bytes:
+            count, digest, tail = self._recheck_validated_prefix()
+            if (self.count, self.previous) != (count, tail):
+                raise CaptureContractError("journal count/tail differs from its validated prefix")
+        else:
+            count, digest = self._validate_prefix(self.path)
+        (self._write if write is None else write)(
             f"capture.{status}.json",
             {
                 "schema_version": 1,
@@ -572,6 +655,18 @@ class _CaptureJournal:
 
 def run(args: argparse.Namespace) -> tuple[Path, Path] | None:
     """Collect complete evidence, or preserve a separately typed resumable prefix."""
+    if getattr(args, "phase", "monolithic") != "monolithic":
+        return _run_staged(args)
+    if any(
+        getattr(args, field, None) is not None
+        for field in (
+            "stage_receipt",
+            "stage_receipt_sha256",
+            "source_bridge",
+            "source_bridge_sha256",
+        )
+    ):
+        raise CaptureContractError("stage arguments require an explicit staged phase")
     state = {}
     try:
         result = _run(args, state)
@@ -759,7 +854,7 @@ def _spool_sha256(path):
     return digest.hexdigest()
 
 
-def _prepare_capture_inputs(args):
+def _prepare_capture_inputs(args, *, prepared_request=None):
     """Prepare source-bound inputs without loading a model."""
     provider = getattr(args, "capture_provider", "fa4")
     whole_prefill = getattr(args, "capture_scope", "final-chunk") == "whole-prefill"
@@ -836,21 +931,33 @@ def _prepare_capture_inputs(args):
             )
     coverage_ranges = sorted({p.bucket for p in prompts}) if whole_prefill else []
     streams = (
-        [
-            build_capture_stream(
-                model=model_id,
-                checkpoint_manifest_sha256=checkpoint.sha256,
-                prompt=prompt,
-                target_sparsity=target,
-                threshold_scale_factor=threshold_scale_factor,
-                coverage_ranges=coverage_ranges,
-            )
-            for prompt in prompts
-            for target in targets
-        ]
-        if whole_prefill
-        else []
+        prepared_request["stream_requests"]
+        if prepared_request is not None
+        else (
+            [
+                build_capture_stream(
+                    model=model_id,
+                    checkpoint_manifest_sha256=checkpoint.sha256,
+                    prompt=prompt,
+                    target_sparsity=target,
+                    threshold_scale_factor=threshold_scale_factor,
+                    coverage_ranges=coverage_ranges,
+                )
+                for prompt in prompts
+                for target in targets
+            ]
+            if whole_prefill
+            else []
+        )
     )
+    if prepared_request is not None and [
+        (
+            stream["parent_invocation"]["prompt_id"],
+            stream["parent_invocation"]["target_sparsity_hex"],
+        )
+        for stream in streams
+    ] != [(prompt.prompt_id, target.hex()) for prompt in prompts for target in targets]:
+        raise CaptureContractError("prepared stream targets or parent order differ from CLI inputs")
     if whole_prefill and not any(
         chunk["dense_reason"] is None for request in streams for chunk in request["chunks"]
     ):
@@ -866,7 +973,7 @@ def _prepare_capture_inputs(args):
     )
     if output_path.resolve() == manifest_path.resolve():
         raise CaptureContractError("observation and manifest output paths must differ")
-    if (
+    if getattr(args, "phase", "monolithic") != "finalize" and (
         output_path.exists()
         or output_path.is_symlink()
         or manifest_path.exists()
@@ -970,7 +1077,7 @@ def _load_capture_engine(args, inputs, journal):
     return llm, sampling, observed_page
 
 
-def _normalize_stream_file(path, streams, fit, manifests):
+def _normalize_stream_file(path, streams, fit, manifests, *, destination=None):
     """Sort row offsets and stream payloads without copying the capture into a sort database."""
     digest = sha256()
     ordered_manifests = []
@@ -1028,7 +1135,13 @@ def _normalize_stream_file(path, streams, fit, manifests):
                     ordered_manifests.append(metadata)
                 target.flush()
                 os.fsync(target.fileno())
-        os.replace(ordered, path)
+        if destination is None:
+            os.replace(ordered, path)
+        elif destination.exists():
+            if _spool_sha256(destination) != digest.hexdigest():
+                raise CaptureContractError("existing normalized solver input differs")
+        else:
+            os.link(ordered, destination, follow_symlinks=False)
     return digest.hexdigest(), ordered_manifests
 
 
@@ -1152,6 +1265,341 @@ def _verify_capture_inputs(args, inputs, controller):
         or (controller is not None and _controller_identity() != controller)
     ):
         raise CaptureContractError("capture input or controller identity changed")
+
+
+def _prepare_stage(args, inputs, request, invocations, files):
+    prior = None
+    bridge = None
+    runtime = None
+    prior_receipts = {}
+    if args.resume_from is not None:
+        old = _strict_progress_json((args.resume_from / "capture.request.json").read_bytes())
+        bridge = verify_controller_bridge(
+            old,
+            request,
+            args.source_bridge,
+            args.source_bridge_sha256,
+            parse=_strict_progress_json,
+            serialize=_canonical_capture_line,
+        )
+        if files.directory == args.resume_from.resolve() or files.directory.is_relative_to(
+            args.resume_from.resolve()
+        ):
+            raise CaptureContractError("prepared output must be outside the prior directory")
+        if (args.resume_from / "capture.collected.json").exists() and not any(
+            (args.resume_from / f"capture.{name}.json").exists() for name in ("partial", "complete")
+        ):
+            raise CaptureContractError("staged collection requires CPU finalization before resume")
+    elif args.source_bridge is not None or args.source_bridge_sha256 is not None:
+        raise CaptureContractError("source bridge requires a prior journal")
+    journal = _CaptureJournal(files.directory, request, invocations)
+    with files.normalized.open("xb") as handle:
+        handle.flush()
+        os.fsync(handle.fileno())
+    if args.resume_from is not None:
+
+        def inherit_record(record):
+            journal.append(record["capture"], record["manifest"])
+            files.append_normalized(record["capture"])
+
+        # Provisional writes become prepared only after the full scan and late byte proof.
+        prior = _CaptureJournal.existing(
+            args.resume_from, old, invocations, on_record=inherit_record
+        )
+        runtime_receipt = _strict_progress_json(
+            (args.resume_from / "capture.runtime.json").read_bytes()
+        )
+        if runtime_receipt.get("request_sha256") != prior.request_sha:
+            raise CaptureContractError("prior runtime request differs")
+        runtime = runtime_receipt["geometry"]
+        for name in (
+            "request",
+            "runtime",
+            "prepared",
+            "collected",
+            "partial",
+            "complete",
+            "finalized",
+        ):
+            path = args.resume_from / f"capture.{name}.json"
+            if path.exists():
+                prior_receipts[path.name] = stable_file_sha256(path, label="prior stage receipt")
+        if "capture.collected.json" in prior_receipts:
+            collected = _strict_progress_json(
+                (args.resume_from / "capture.collected.json").read_bytes()
+            )
+            if collected.get("prepared_receipt_sha256") != prior_receipts.get(
+                "capture.prepared.json"
+            ):
+                raise CaptureContractError("prior collection lost its prepared provenance")
+        if "capture.finalized.json" in prior_receipts:
+            finalized = _strict_progress_json(
+                (args.resume_from / "capture.finalized.json").read_bytes()
+            )
+            if (
+                finalized.get("prepared_receipt_sha256")
+                != prior_receipts.get("capture.prepared.json")
+                or finalized.get("collected_receipt_sha256")
+                != prior_receipts.get("capture.collected.json")
+                or finalized.get("status") not in ("partial", "complete")
+                or finalized.get("typed_receipt_sha256")
+                != prior_receipts.get(f"capture.{finalized.get('status')}.json")
+            ):
+                raise CaptureContractError("prior finalized provenance chain differs")
+    if prior is not None:
+        for capture, manifest in _stream_records(
+            args, inputs, prior, None, None, replay_prefix=False, recover_only=True
+        ):
+            journal.append(capture, manifest)
+            files.append_normalized(capture)
+        prior._recheck_validated_prefix()
+        if any(
+            _spool_sha256(path) != digest for path, digest in prior.resume_spool_digests.items()
+        ):
+            raise CaptureContractError("prior spool changed during preparation")
+        if any(
+            stable_file_sha256(args.resume_from / name, label="prior stage receipt") != digest
+            for name, digest in prior_receipts.items()
+        ):
+            raise CaptureContractError("prior stage provenance changed during preparation")
+    _verify_capture_inputs(args, inputs, request["controller"])
+    receipt = files.seal(
+        journal,
+        "prepared",
+        runtime=False,
+        expected_runtime=runtime,
+        migration=bridge,
+        inherited_from=None
+        if prior is None
+        else {
+            "directory": str(args.resume_from.resolve()),
+            "request_sha256": prior.request_sha,
+            "journal_sha256": prior.resume_digest,
+            "journal_count": prior.resume_count,
+            "inherited_count": journal.count,
+            "receipt_sha256": prior_receipts,
+            "recovered_rank_spools": {
+                str(path): digest for path, digest in prior.resume_spool_digests.items()
+            },
+        },
+    )
+    return files.normalized, receipt
+
+
+def _collect_stage(args, inputs, request, invocations, files, receipt, started):
+    if args.max_wall_seconds is None or not 0 < args.max_wall_seconds < float("inf"):
+        raise CaptureContractError("staged collection requires a finite positive wall budget")
+    if time.monotonic() - started >= args.max_wall_seconds:
+        raise CaptureContractError(
+            "collection budget exhausted before engine load; prepared state unchanged"
+        )
+    journal = _CaptureJournal.existing(files.directory, request, invocations, prepared=receipt)
+    if (files.directory / "capture.collection-started.json").exists():
+        raise CaptureContractError("collection was already attempted; finalize or recover on CPU")
+    journal._write(
+        "capture.collection-started.json", {"prepared_sha256": args.stage_receipt_sha256}
+    )
+    error = None
+    identity_verified = False
+    llm = None
+    try:
+        llm, sampling, _ = _load_capture_engine(args, inputs, journal)
+        for capture, manifest in _stream_records(
+            args, inputs, journal, llm, sampling, replay_prefix=False
+        ):
+            journal.append(capture, manifest)
+            files.append_normalized(capture)
+            if time.monotonic() - started >= args.max_wall_seconds and journal.count < len(
+                invocations
+            ):
+                raise _CapturePauseError()
+    except BaseException as failure:
+        error = failure
+    try:
+        _verify_capture_inputs(args, inputs, request["controller"])
+        files.verify_inherited_bytes(receipt)
+        identity_verified = True
+    except BaseException as failure:
+        error = failure
+    # A failed model/runtime contract is sticky; restoring files cannot qualify it.
+    runtime_bound = (files.directory / "capture.runtime.json").exists()
+    path = files.seal(
+        journal,
+        "collected",
+        runtime=runtime_bound,
+        prepared_receipt_sha256=args.stage_receipt_sha256,
+        identity_verification="passed" if identity_verified else "failed",
+        runtime_bound=runtime_bound,
+        resumable_prefix=runtime_bound
+        and identity_verified
+        and not isinstance(error, CaptureContractError),
+        error_type=None if error is None else type(error).__name__,
+    )
+    if error is not None and not isinstance(error, _CapturePauseError):
+        raise error
+    return files.normalized, path
+
+
+def _finalize_stage(args, inputs, request, invocations, files, receipt):
+    if receipt.get("resumable_prefix") is not True:
+        raise CaptureContractError("collection failed its runtime contract; prefix cannot qualify")
+    prepared = load_stage_receipt(
+        files.directory / "capture.prepared.json",
+        receipt.get("prepared_receipt_sha256"),
+        _strict_progress_json,
+    )
+    files.verify_inherited_bytes(prepared)
+    digest, manifests = sha256(), []
+    chain_tail = None
+
+    def summarize_record(record):
+        nonlocal chain_tail
+        chain_tail = record["record_sha256"]
+        if not record["capture"].get("dense_exclusion"):
+            digest.update(_canonical_capture_line(record["capture"]))
+            manifests.append(record["manifest"])
+            cells = record["manifest"]["candidate_cell_count"]
+            if type(cells) is not int or cells < 0:
+                raise CaptureContractError("invalid candidate count in journal")
+
+    # Summarize validated records; finish() checks their exact bytes again.
+    journal = _CaptureJournal.existing(
+        files.directory, request, invocations, on_record=summarize_record
+    )
+    journal.count = journal.resume_count
+    if chain_tail is not None:
+        journal.previous = chain_tail
+    if (
+        journal.count != receipt["completed_capture_count"]
+        or journal.resume_digest != receipt["files"]["capture.progress.jsonl"]
+    ):
+        raise CaptureContractError("collection count differs from validated journal")
+    if journal.previous != receipt["chain_tail_sha256"]:
+        raise CaptureContractError("collection chain tail differs from validated journal")
+    normalized = files.normalized
+    if digest.hexdigest() != receipt["files"][files.NORMALIZED]:
+        if receipt.get("error_type") is None:
+            raise CaptureContractError(
+                "normalized staged prefix differs from the validated journal"
+            )
+        # The journal is authoritative; an interrupted derived append must not strand it.
+        normalized = files.directory / "capture.normalized.recovered.jsonl"
+        files.publish_derived(
+            normalized,
+            (
+                _canonical_capture_line(record["capture"])
+                for _, record in journal._records(journal.path)
+                if not record["capture"].get("dense_exclusion")
+            ),
+            digest.hexdigest(),
+        )
+        files.write_derived(
+            "capture.normalization-recovery.json",
+            {
+                "collected_receipt_sha256": args.stage_receipt_sha256,
+                "journal_sha256": journal.resume_digest,
+                "original_normalized_sha256": receipt["files"][files.NORMALIZED],
+                "recovered_normalized_sha256": digest.hexdigest(),
+            },
+        )
+    _verify_capture_inputs(args, inputs, request["controller"])
+    files.verify(receipt, request, stage="collected")
+
+    def finish(status, *, stage, error=None):
+        journal.finish(
+            status,
+            identity_verified=True,
+            stage=stage,
+            error=error,
+            write=files.write_derived,
+            _validated_bytes=True,
+        )
+        files.write_derived(
+            "capture.finalized.json",
+            {
+                "stage_schema_version": 1,
+                "prepared_receipt_sha256": receipt["prepared_receipt_sha256"],
+                "collected_receipt_sha256": args.stage_receipt_sha256,
+                "typed_receipt_sha256": _spool_sha256(files.directory / f"capture.{status}.json"),
+                "normalized_file": normalized.name,
+                "normalized_sha256": _spool_sha256(normalized),
+                "status": status,
+            },
+        )
+
+    if journal.count != len(invocations):
+        finish("partial", stage="collection", error=_CapturePauseError())
+        return normalized, files.directory / "capture.partial.json"
+    runtime = _strict_progress_json((files.directory / "capture.runtime.json").read_bytes())
+    if runtime.get("request_sha256") != journal.request_sha:
+        raise CaptureContractError("collected runtime request differs")
+    geometry = runtime["geometry"]
+    if not isinstance(geometry, dict):
+        raise CaptureContractError("collected runtime geometry must be an object")
+    # Preserve the journal-normalized receipt bytes; this is a derived solver input.
+    calibrated = files.directory / "capture.calibration.jsonl"
+    capture_sha, manifests = _normalize_stream_file(
+        normalized, inputs.streams, inputs.threshold_scale_factor, manifests, destination=calibrated
+    )
+    normalized = calibrated
+    manifest = _capture_manifest(args, inputs, geometry["kv_page_tokens"], manifests, capture_sha)
+    manifest_stage = files.directory / "capture.manifest.staged.json"
+    files.write_derived(manifest_stage.name, manifest)
+    # Keep staged evidence, even after publication; never move or replace inherited files.
+    for source, destination in (
+        (normalized, inputs.output_path),
+        (manifest_stage, inputs.manifest_path),
+    ):
+        if destination.exists() or destination.is_symlink():
+            if _spool_sha256(destination) != _spool_sha256(source):
+                raise CaptureContractError("existing published capture bytes differ")
+        else:
+            os.link(source, destination, follow_symlinks=False)
+    _fsync_directory(inputs.output_path.parent)
+    _fsync_directory(inputs.manifest_path.parent)
+    finish("complete", stage="publication")
+    return inputs.output_path, inputs.manifest_path
+
+
+def _run_staged(args):
+    started = time.monotonic()
+    if args.capture_scope != "whole-prefill" or args.capture_provider != "reference":
+        raise CaptureContractError("staged capture supports reference whole-prefill only")
+    files = CaptureStageFiles(
+        Path(args.output).parent, serialize=_canonical_capture_line, parse=_strict_progress_json
+    )
+    files.directory.mkdir(parents=True, exist_ok=True)
+    with files.exclusive():
+        receipt = prepared_request = None
+        if args.phase == "prepare":
+            if args.stage_receipt is not None or args.stage_receipt_sha256 is not None:
+                raise CaptureContractError("preparation uses --resume-from, not a stage receipt")
+        else:
+            if (
+                args.resume_from is not None
+                or args.source_bridge is not None
+                or args.source_bridge_sha256 is not None
+            ):
+                raise CaptureContractError("collection/finalization cannot change resume lineage")
+            if args.stage_receipt is None or args.stage_receipt.resolve().parent != files.directory:
+                raise CaptureContractError("stage receipt must belong to this output directory")
+            receipt = load_stage_receipt(
+                args.stage_receipt, args.stage_receipt_sha256, _strict_progress_json
+            )
+            snapshot = read_stable_file_snapshot(
+                files.directory / "capture.request.json", label="prepared request"
+            )
+            if snapshot.sha256 != receipt.get("request_sha256"):
+                raise CaptureContractError("prepared request SHA differs")
+            prepared_request = _strict_progress_json(snapshot.payload)
+        inputs = _prepare_capture_inputs(args, prepared_request=prepared_request)
+        request, invocations = _capture_request(args, inputs, _controller_identity())
+        if args.phase == "prepare":
+            return _prepare_stage(args, inputs, request, invocations, files)
+        files.verify(receipt, request, stage="prepared" if args.phase == "collect" else "collected")
+        if args.phase == "collect":
+            return _collect_stage(args, inputs, request, invocations, files, receipt, started)
+        return _finalize_stage(args, inputs, request, invocations, files, receipt)
 
 
 def _capture_records(args, inputs, journal, llm, sampling):
