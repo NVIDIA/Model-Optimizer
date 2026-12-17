@@ -38,6 +38,23 @@ from modelopt.torch.utils.plugins.megatron_layer_specs import hybrid_stack_spec_
 register_allowed_target_prefix(f"{__name__}.")
 
 
+def test_padded_vocab_size_uses_checkpoint_tensors(tmp_path):
+    for step, output_rows in enumerate((384, 256, None), start=1):
+        tensors = {"decoder.layers.input_layernorm.weight": torch.ones(4, 8)}
+        if output_rows:
+            tensors["embedding.word_embeddings.weight"] = torch.ones(384, 8)
+            tensors["output_layer.weight"] = torch.ones(output_rows, 8)
+        dcp.save(tensors, checkpoint_id=tmp_path / f"iter_{step:07d}", no_dist=True)
+    marker = tmp_path / "latest_checkpointed_iteration.txt"
+    marker.write_text("1")
+    pinned, _ = mbridge.resolve_megatron_moe_layout(str(tmp_path))
+    for step in (2, 3):
+        marker.write_text(str(step))
+        with pytest.raises(ValueError):
+            mbridge.get_checkpoint_vocab_size(str(tmp_path))
+    assert mbridge.get_checkpoint_vocab_size(pinned) == 384
+
+
 def _round_trip(value):
     """Serialize through the writer used for run_config.yaml, then reload."""
     node = yaml.safe_load(dump_dataclass_to_yaml({"spec": value}))["spec"]
