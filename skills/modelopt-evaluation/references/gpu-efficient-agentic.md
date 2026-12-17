@@ -8,12 +8,19 @@ trials can hit timeouts and change scores.
    `--speculative-config.num_speculative_tokens=3` to the service `extra_args`. It speeds
    decoding without changing the sampling distribution. If the canary cannot load the MTP
    weights (some quantized exports drop them), remove both flags.
-2. Start each shard's hardest tasks first: copy the patch to the cluster
-   (`rsync -a "$SKILL_DIR/scripts/nel_next_task_order/" <login>:<lustre>/nel_next_task_order/`),
-   then add `<lustre>/nel_next_task_order:/opt/modelopt/nel_next_task_order:ro` to
-   `cluster.container_mounts` and `PYTHONPATH: /opt/modelopt/nel_next_task_order`,
-   `MODELOPT_NEL_TASK_ORDER: hardest_first` to `cluster.container_env`. Shards keep their
-   tasks and scores are unchanged; the eval log shows `[modelopt task order] hardest first: …`.
+2. Start each shard's hardest tasks first. Stage the patch at a path you own, one per version,
+   so the baseline, candidates and auto-resumes share a copy:
+
+   ```bash
+   D=<lustre>/nel_next_task_order/$(sha256sum "$SKILL_DIR/scripts/nel_next_task_order/sitecustomize.py" | cut -c1-12)
+   ssh <login> mkdir -p "$D" && rsync -a "$SKILL_DIR/scripts/nel_next_task_order/" "<login>:$D/"
+   ```
+
+   Add `$D:/opt/modelopt/nel_next_task_order:ro` to `cluster.container_mounts` and
+   `PYTHONPATH: /opt/modelopt/nel_next_task_order`, `MODELOPT_NEL_TASK_ORDER: hardest_first` to
+   `cluster.container_env`. Each full run's eval log must show `[modelopt task order] hardest
+   first: …`; without it (canaries, or an evaluator the patch doesn't recognize) the run used
+   nel-next's order. Record which order each compared run used.
 3. Estimate where the checkpoint is readable (stdlib only), with values from the resolved
    service and node pool; add `--kv-dtype` if the service sets `--kv-cache-dtype`:
 

@@ -18,15 +18,24 @@ Mounted into the eval container, found through ``PYTHONPATH`` and active when
 ``MODELOPT_NEL_TASK_ORDER=hardest_first``. nel-next shuffles tasks with
 ``shuffle_seed`` and splits the permutation into contiguous shards; this keeps that split, so each
 shard runs the same tasks, and sorts each shard's slice by task.toml ``[metadata]`` difficulty,
-then ``expert_time_estimate_min``, so long tasks start first. ``problem_idx`` and scores are
-unchanged. Runs with ``max_problems`` (canaries), an explicit problem range, or no shuffle keep
+then ``expert_time_estimate_min``, so long tasks start first. ``problem_idx`` and the trial set
+are unchanged. Runs with ``max_problems`` (canaries), an explicit problem range, or no shuffle keep
 nel-next's order.
+
+nel-next has no task-order option and its eval image is built outside ModelOpt, so this hooks the
+pinned evaluator at import time. It checks the evaluator's layout first and, on any mismatch or
+error, keeps nel-next's order.
 """
 
+import contextvars
 import importlib.machinery
 import importlib.util
+import inspect
 import os
+import random
 import sys
+import tomllib
+import types
 
 TARGET = "nemo_evaluator.engine.eval_loop"
 DIFFICULTY = {"easy": 0, "medium": 1, "hard": 2}
@@ -38,8 +47,6 @@ def _say(msg):
 
 def _task_keys(env):
     """Sort key per dataset index from Harbor task.toml metadata, or None for other envs."""
-    import tomllib
-
     tasks = getattr(env, "_tasks", None)
     if not tasks or not all(hasattr(t, "joinpath") for t in tasks):
         return None
@@ -58,14 +65,25 @@ def _task_keys(env):
     return keys
 
 
-def _patch(eval_loop):
-    import contextvars
-    import random
-    import types
+# What the hook relies on in run_evaluation: its keyword names, one seeded shuffle, then the split.
+REQUIRED_PARAMS = {"shard_info", "shuffle_seed", "max_problems", "problem_range"}
+REQUIRED_SOURCE = (
+    "random.Random(shuffle_seed).shuffle(perm)",
+    "get_shard_range(ds_size, shard_idx, total_shards)",
+)
 
+
+def _patch(eval_loop):
+    """Install the ordering if the evaluator matches the layout it was written for; else keep it."""
     from nemo_evaluator.engine.sharding import get_shard_range
 
-    if not hasattr(eval_loop, "run_evaluation") or getattr(eval_loop, "random", None) is not random:
+    run = getattr(eval_loop, "run_evaluation", None)
+    if (
+        run is None
+        or getattr(eval_loop, "random", None) is not random
+        or not set(inspect.signature(run).parameters) >= REQUIRED_PARAMS
+        or not all(line in inspect.getsource(run) for line in REQUIRED_SOURCE)
+    ):
         _say(f"{TARGET} layout not recognized; nel-next order kept")
         return
     plan: contextvars.ContextVar[list | None] = contextvars.ContextVar(
@@ -118,7 +136,10 @@ class _PatchOnImport:
 
         def patched_exec_module(module):
             exec_module(module)
-            _patch(module)
+            try:
+                _patch(module)
+            except Exception as e:  # never break a working evaluator
+                _say(f"not applied ({type(e).__name__}: {e}); nel-next order kept")
 
         spec.loader.exec_module = patched_exec_module
         return spec

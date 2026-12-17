@@ -21,18 +21,19 @@ from pathlib import Path
 
 PATCH_DIR = Path(__file__).parents[1] / "scripts" / "nel_next_task_order"
 
-# The parts of nemo_evaluator 0.5's eval loop the patch relies on: a seeded shuffle, truncation to
-# max_problems, then a contiguous shard split.
+# The parts of nemo_evaluator 0.5's eval loop the patch relies on, with its exact source lines: a
+# seeded shuffle, truncation to max_problems, then a contiguous shard split.
 EVAL_LOOP = """
 import random
 from nemo_evaluator.engine.sharding import get_shard_range
 
-async def run_evaluation(env, solver, *, max_problems=None, shard_info=None, shuffle_seed=None):
+async def run_evaluation(env, solver, *, max_problems=None, problem_range=None, shard_info=None, shuffle_seed=None):
     perm = list(range(len(env._tasks)))
     random.Random(shuffle_seed).shuffle(perm)
-    perm = perm[:max_problems] if max_problems else perm
-    start, end = get_shard_range(len(perm), *shard_info)
-    return perm[start:end]
+    ds_size = len(perm[:max_problems] if max_problems else perm)
+    shard_idx, total_shards = shard_info
+    problem_range = get_shard_range(ds_size, shard_idx, total_shards)
+    return perm[slice(*problem_range)]
 """
 SHARDING = """
 def get_shard_range(total, shard_idx, total_shards):
@@ -54,8 +55,17 @@ print(json.dumps([asyncio.run(run_evaluation(Env(), None, shard_info=(s, 3), shu
 """
 
 
-def _shards(tmp_path, order, **kwargs):
-    env = {**os.environ, "PYTHONPATH": f"{PATCH_DIR}{os.pathsep}{tmp_path / 'pkg'}"}
+def _package(root, helper="get_shard_range"):
+    engine = root / "nemo_evaluator" / "engine"
+    engine.mkdir(parents=True)
+    (engine.parent / "__init__.py").write_text("")
+    (engine / "__init__.py").write_text("")
+    (engine / "eval_loop.py").write_text(EVAL_LOOP.replace("get_shard_range", helper))
+    (engine / "sharding.py").write_text(SHARDING.replace("get_shard_range", helper))
+
+
+def _shards(tmp_path, order, pkg="pkg", **kwargs):
+    env = {**os.environ, "PYTHONPATH": f"{PATCH_DIR}{os.pathsep}{tmp_path / pkg}"}
     env.pop("MODELOPT_NEL_TASK_ORDER", None)
     if order:
         env["MODELOPT_NEL_TASK_ORDER"] = order
@@ -70,12 +80,10 @@ def _shards(tmp_path, order, **kwargs):
 
 
 def test_each_shard_keeps_its_tasks_and_runs_the_hardest_first(tmp_path):
-    engine = tmp_path / "pkg" / "nemo_evaluator" / "engine"
-    engine.mkdir(parents=True)
-    (engine.parent / "__init__.py").write_text("")
-    (engine / "__init__.py").write_text("")
-    (engine / "eval_loop.py").write_text(EVAL_LOOP)
-    (engine / "sharding.py").write_text(SHARDING)
+    _package(tmp_path / "pkg")
+    _package(
+        tmp_path / "renamed", helper="shard_range"
+    )  # a working evaluator the patch doesn't know
     (tmp_path / "driver.py").write_text(DRIVER)
     keys = []
     for i in range(20):
@@ -97,3 +105,6 @@ def test_each_shard_keeps_its_tasks_and_runs_the_hardest_first(tmp_path):
     assert ordered != default
     assert "hardest first: 20 tasks in 3 shard(s)" in log
     assert canary == _shards(tmp_path, None, max_problems=6)[0]  # truncated runs keep nel's order
+    unknown, log = _shards(tmp_path, "hardest_first", pkg="renamed")
+    assert unknown == default  # an unrecognized evaluator still runs, in nel-next's order
+    assert "nel-next order kept" in log
