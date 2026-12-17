@@ -1730,6 +1730,9 @@ def get_model(
                     gguf_file=None,
                     use_safetensors=None,
                     user_agent=None,
+                    transformers_explicit_filename=getattr(
+                        config_for_init, "transformers_weights", None
+                    ),
                     is_remote_code=type(config_for_init).__module__.startswith(
                         "transformers_modules"
                     ),

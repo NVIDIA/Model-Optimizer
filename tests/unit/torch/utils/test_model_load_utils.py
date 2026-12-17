@@ -6225,6 +6225,9 @@ def test_get_model_checks_final_placement_before_loading(monkeypatch, tmp_path, 
         data = json.loads(config_file.read_text())
         data.pop("dtype", None)
         data.pop("torch_dtype", None)
+        if placement == "missing_dtype_cpu":
+            data["transformers_weights"] = "custom.safetensors"
+            (tmp_path / "model.safetensors").rename(tmp_path / data["transformers_weights"])
         config_file.write_text(json.dumps(data))
         memory = {"cpu": int(size * (0.75 if placement == "missing_dtype_spill" else 1.05))}
     if placement == "integrated_gpu_spill":
