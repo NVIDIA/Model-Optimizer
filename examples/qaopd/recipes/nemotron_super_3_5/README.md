@@ -25,13 +25,11 @@ export GPUS_PER_NODE=4
 export NCCL_PXN_DISABLE=1
 ```
 
-The commands below opt into text-only calibration. This requires the companion
-native NeMo RL feature described under [Text-only calibration](#text-only-calibration).
-Validate that support before downloading weights or allocating GPUs:
+Validate the recipe before downloading weights or allocating GPUs:
 
 ```bash
 uv run --locked --no-sync python "$QAOPD_EXAMPLE_DIR/run_qaopd.py" \
-  --config "$QAOPD_CONFIG" --text-only-calibration --validate-only
+  --config "$QAOPD_CONFIG" --validate-only
 ```
 
 ## Prepare the model and data
@@ -52,26 +50,32 @@ Its source weights and licenses are recorded in this recipe's manifest.
 The shared helper removes the final reference answer, preserves earlier context
 and creates disjoint training/held-out splits with prompt-only calibration data.
 
-## Train
+## Prepare PTQ and train
 
-On a compatible Ray cluster, run:
+Run the shared [PTQ command](../../README.md#generate-the-ptq-student-checkpoint)
+across this recipe's 4-node × 4-GPU allocation. It saves the trainable student
+under `$QAOPD_PTQ_CHECKPOINT/iter_0000000`. Calibration uses the inner language
+model; the full checkpoint retains protected BF16 vision/audio modules.
+The PTQ and training stages use the same mixed-precision map from this recipe.
+
+After PTQ completes, on a compatible Ray cluster run:
 
 ```bash
 uv run --locked --no-sync python "$QAOPD_EXAMPLE_DIR/run_qaopd.py" \
-  --config "$QAOPD_CONFIG" --text-only-calibration
+  --config "$QAOPD_CONFIG"
 ```
 
-For Slurm, use the [common launcher](../../README.md#slurm) with this recipe's
-allocation variables. Include `--text-only-calibration` in `COMMAND` and
-add `NCCL_PXN_DISABLE` to `--container-env` so its explicit value reaches
-every node container.
+For Slurm, the [common launcher](../../README.md#slurm) runs PTQ followed by
+QAOPD in one allocation using this recipe's allocation variables.
+Add `NCCL_PXN_DISABLE` to `--container-env` for both
+stages so its explicit value reaches every node container.
 
 The defaults run one update. To exercise rollout after an optimizer update and
 save a checkpoint after two consecutive updates:
 
 ```bash
 uv run --locked --no-sync python "$QAOPD_EXAMPLE_DIR/run_qaopd.py" \
-  --config "$QAOPD_CONFIG" --text-only-calibration \
+  --config "$QAOPD_CONFIG" \
   distillation.max_num_steps=2 distillation.max_num_epochs=2 checkpointing.save_period=2
 ```
 
@@ -93,6 +97,9 @@ offload. This layout is not a measured hardware minimum.
 
 A functional smoke completed two consecutive updates with the settings above:
 
+These measurements used the earlier in-process calibration path. The separate
+PTQ generation and checkpoint handoff described here have not yet been GPU-validated.
+
 | Setting or result | Value |
 | --- | --- |
 | Hardware | 16 GB300 GPUs across 4 nodes |
@@ -112,25 +119,8 @@ Checkpoint resume was not exercised. CUDA graphs remained enabled; Nsight was
 disabled, so this result does not independently verify kernel selection or graph replay.
 
 The tested setup used the containing ModelOpt checkout, NeMo RL
-`200dc86e48e6688fec3456ed964e4d2bc46c4915` with the text-only calibration feature
-below, Megatron Bridge `c9451327102e19cffb8f7702425160e37e78c9d5`, and Megatron Core
+`200dc86e48e6688fec3456ed964e4d2bc46c4915` with the earlier in-process initialization,
+Megatron Bridge `c9451327102e19cffb8f7702425160e37e78c9d5`, and Megatron Core
 `d6679f488a4091ed5fd2622cc3aadf08bb402569`. Installed packages were vLLM `0.33.0`,
 PyTorch `2.14.0+cu130`, Ray `2.58.0`, and Python `3.13.14`. These record the tested
 setup; the installer does not enforce these source revisions.
-
-## Text-only calibration
-
-`--text-only-calibration` explicitly opts into ModelOpt's no-media mask
-for VLM text inputs. It preserves text IDs that the model may otherwise interpret
-as media markers. Combining the option with image inputs raises an error.
-
-This option requires the companion native NeMo RL source change exposing
-`policy.megatron_cfg.quant_calib_text_only`; NeMo RL's current public main does not yet
-contain that API. For development, mount a writable NeMo RL clone containing
-the source fix, initialize its submodules, and pass
-`-e NEMO_RL_HOME=/workspace/nemo-rl` to the existing-container
-setup. The Dockerfile's NeMo RL checkout must include the feature before using
-this option. Unsupported opt-ins are rejected before training.
-
-The option is false by default. Omit it from the validation and training commands
-to use the runtime's default calibration behavior.

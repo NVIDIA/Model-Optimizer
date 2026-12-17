@@ -95,15 +95,13 @@ def get_megatron_calibration_forward_loop(
     device: torch.device | str | None = "cuda",
     apply_chat_template: bool = True,
     pack: bool = False,
-    text_only: bool = False,
 ) -> Callable[[torch.nn.Module], None]:
     """Build a Megatron-Core calibration ``forward_loop(model)``.
 
     Iterates a dataloader built via :func:`get_megatron_calibration_dataloader`
     and drives a logits-free prefill pass through the model so activation hooks
-    fire on every layer. Set ``text_only=True`` to mark inputs as non-media even when
-    a VLM reuses text IDs as media markers. Other kwargs follow
-    :func:`get_megatron_calibration_dataloader`.
+    fire on every layer. All kwargs are forwarded 1:1 — see
+    :func:`get_megatron_calibration_dataloader` for their semantics.
 
     Returns:
         A ``forward_loop(model)`` callable to pass into ``mtq.quantize``,
@@ -124,16 +122,13 @@ def get_megatron_calibration_forward_loop(
         cp_size = mpu.get_context_parallel_world_size()
         cp_group = mpu.get_context_parallel_group()
         for sample in tqdm(dataloader, disable=not dist.is_master()):
-            input_ids, position_ids = sample["input_ids"], None
             if cp_size > 1:
-                input_ids, position_ids = cp_split_sequence(input_ids, cp_group)
-            megatron_prefill(
-                model,
-                input_ids,
-                position_ids=position_ids,
-                skip_return_logits=True,
-                text_only=text_only,
-            )
+                input_ids, position_ids = cp_split_sequence(sample["input_ids"], cp_group)
+                megatron_prefill(
+                    model, input_ids, position_ids=position_ids, skip_return_logits=True
+                )
+            else:
+                megatron_prefill(model, sample["input_ids"], skip_return_logits=True)
 
     return _forward_loop
 

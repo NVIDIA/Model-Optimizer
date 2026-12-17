@@ -35,10 +35,13 @@ policy:
     enabled: false
   # The entrypoint materializes the recipe's quantization config for native workers.
   quant_cfg: embedded
-  quant_calib_data: ${oc.env:QAOPD_DATA_DIR}/calibration.jsonl
-  quant_calib_size: 16
-  quant_batch_size: 1
-  quant_sequence_length: 512
+  # Match the native Bridge layer layout saved by the PTQ stage.
+  disable_modelopt_layer_spec: true
+  pretrained_checkpoint:
+    path: ${oc.env:QAOPD_PTQ_CHECKPOINT}/iter_0000000
+    format: megatron_bridge
+  quant_calib_data:
+  quant_calib_size: 0
   megatron_cfg:
     empty_unused_memory_level: 1
     activation_checkpointing: true
@@ -157,3 +160,20 @@ cluster:
   gpus_per_node: ???
 
 quantization_recipe: ???
+
+# Used only by --prepare-ptq; removed before native training schema validation.
+ptq:
+  checkpoint_dir: ${oc.env:QAOPD_PTQ_CHECKPOINT}
+  calibration_data: ${oc.env:QAOPD_DATA_DIR}/calibration.jsonl
+  num_samples: 16
+  batch_size: 1
+  sequence_length: 512
+  model_overrides:
+    tensor_model_parallel_size: ${policy.megatron_cfg.tensor_model_parallel_size}
+    pipeline_model_parallel_size: ${policy.megatron_cfg.pipeline_model_parallel_size}
+    expert_model_parallel_size: ${policy.megatron_cfg.expert_model_parallel_size}
+    expert_tensor_parallel_size: ${policy.megatron_cfg.expert_tensor_parallel_size}
+    context_parallel_size: ${policy.megatron_cfg.context_parallel_size}
+    sequence_parallel: ${policy.megatron_cfg.sequence_parallel}
+    seq_length: ${ptq.sequence_length}
+    gradient_accumulation_fusion: false

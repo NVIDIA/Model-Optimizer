@@ -29,6 +29,7 @@ ENV QAOPD_WORKSPACE=/opt/qaopd-runtime \
     NEMO_RL_HOME=/opt/qaopd-runtime/nemo-rl \
     QAOPD_DATA_DIR=/workspace/data \
     QAOPD_MODEL=/workspace/models/student \
+    QAOPD_PTQ_CHECKPOINT=/workspace/models/student-ptq \
     QAOPD_OUTPUT_DIR=/workspace/output \
     NRL_MEGATRON_CHECKPOINT_DIR=/workspace/megatron
 
@@ -38,10 +39,9 @@ RUN <<'SYSTEM'
 set -euo pipefail
 export PIP_CONSTRAINT=""
 apt-get update
-apt-get install -y --no-install-recommends build-essential curl git jq protobuf-compiler libibverbs-dev
+apt-get install -y --no-install-recommends build-essential git jq protobuf-compiler libibverbs-dev
 rm -rf /var/lib/apt/lists/*
-curl -LsSf https://astral.sh/uv/install.sh | \
-    env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
+python3 -m pip install --no-cache-dir --only-binary=:all: uv
 getent group "$QAOPD_GID" >/dev/null || groupadd --gid "$QAOPD_GID" "qaopd-$QAOPD_GID"
 getent passwd "$QAOPD_UID" >/dev/null || useradd --no-log-init \
     --uid "$QAOPD_UID" --gid "$QAOPD_GID" --home-dir "$QAOPD_WORKSPACE" \

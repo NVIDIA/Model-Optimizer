@@ -11,7 +11,6 @@ policy:
       enable_thinking: false
   hf_config_overrides:
     router_aux_loss_coef: 0
-  disable_modelopt_layer_spec: true
   megatron_cfg:
     tensor_model_parallel_size: 2
     expert_model_parallel_size: 8
@@ -52,6 +51,22 @@ teacher:
     moe_shared_expert_overlap: false
     bias_activation_fusion: false
 
+ptq:
+  model_overrides:
+    mtp_num_layers: ${policy.megatron_cfg.mtp_num_layers}
+    freeze_vision_model: ${policy.megatron_cfg.freeze_vision_model}
+    freeze_vision_projection: ${policy.megatron_cfg.freeze_vision_projection}
+    freeze_sound_encoder: ${policy.megatron_cfg.freeze_sound_encoder}
+    freeze_sound_projection: ${policy.megatron_cfg.freeze_sound_projection}
+    freeze_moe_router: ${policy.megatron_cfg.freeze_moe_router}
+    moe_router_dtype: ${policy.megatron_cfg.moe_router_dtype}
+    moe_router_load_balancing_type: ${policy.megatron_cfg.moe_router_load_balancing_type}
+    moe_router_bias_update_rate: ${policy.megatron_cfg.moe_router_bias_update_rate}
+    moe_enable_deepep: ${policy.megatron_cfg.moe_enable_deepep}
+    moe_token_dispatcher_type: ${policy.megatron_cfg.moe_token_dispatcher_type}
+    moe_shared_expert_overlap: ${policy.megatron_cfg.moe_shared_expert_overlap}
+    bias_activation_fusion: ${policy.megatron_cfg.bias_activation_fusion}
+
 # Example topology, not a measured hardware minimum.
 cluster:
   num_nodes: 4
@@ -59,6 +74,9 @@ cluster:
 
 # NVFP4 experts, FP8 projections/head, BF16 attention BMMs and multimodal modules.
 quantization_recipe:
+  metadata:
+    recipe_type: ptq
+    description: Nemotron 3.5 Super mixed NVFP4 and FP8 student
   imports:
     nvfp4: configs/numerics/nvfp4
     fp8: configs/numerics/fp8

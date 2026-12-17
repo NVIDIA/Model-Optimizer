@@ -43,6 +43,8 @@ def normalized(text):
 
 
 def convert(raw, source, max_prompt_chars):
+    if not isinstance(raw, dict):
+        raise ValueError("non-object record")
     if str(raw.get("license", "")).lower() != source["license"].lower():
         raise ValueError("license")
     if raw.get("tools") or raw.get("tool"):

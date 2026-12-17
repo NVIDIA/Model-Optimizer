@@ -56,9 +56,8 @@ if [[ $EUID == 0 ]]; then
     }
     export PIP_CONSTRAINT=""
     apt-get update
-    apt-get install -y --no-install-recommends build-essential curl git jq protobuf-compiler libibverbs-dev
-    curl -LsSf https://astral.sh/uv/install.sh | \
-        env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
+    apt-get install -y --no-install-recommends build-essential git jq protobuf-compiler libibverbs-dev
+    python3 -m pip install --no-cache-dir --only-binary=:all: uv
     getent group "$QAOPD_GID" >/dev/null || groupadd --gid "$QAOPD_GID" "qaopd-$QAOPD_GID"
     getent passwd "$QAOPD_UID" >/dev/null || useradd --no-log-init \
         --uid "$QAOPD_UID" --gid "$QAOPD_GID" --home-dir "$QAOPD_WORKSPACE" \
