@@ -310,7 +310,6 @@ QUANT_DESC_8BIT_CONVTRANSPOSE2D_WEIGHT_PER_CHANNEL = QuantizerAttributeConfig(nu
 QUANT_DESC_8BIT_CONVTRANSPOSE3D_WEIGHT_PER_CHANNEL = QuantizerAttributeConfig(num_bits=8, axis=(0))
 
 
-@torch.jit.script
 def _fake_tensor_quant_backward(inputs, amax: torch.Tensor | None, grad_outputs):
     # Skip clip for MX formats
     if amax is None:
