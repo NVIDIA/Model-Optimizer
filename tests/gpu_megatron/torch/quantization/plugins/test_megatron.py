@@ -44,6 +44,7 @@ from _test_utils.torch.megatron.utils import (
     load_distributed_checkpoint,
     run_mcore_inference,
     save_distributed_checkpoint,
+    save_sharded_modelopt_state_with_hooks,
     sharded_state_dict_test_helper,
 )
 from _test_utils.torch.misc import set_seed
@@ -81,6 +82,7 @@ import modelopt.torch.peft as mtpeft
 import modelopt.torch.quantization as mtq
 from modelopt.recipe import load_recipe
 from modelopt.torch.opt.dynamic import DynamicModule
+from modelopt.torch.opt.plugins import megatron_hooks
 from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
     restore_sharded_modelopt_state,
     save_sharded_modelopt_state,
@@ -95,6 +97,7 @@ from modelopt.torch.quantization.ggml.common import (
 )
 from modelopt.torch.quantization.nn import QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
+from modelopt.torch.quantization.plugins import megatron as megatron_quant_plugin
 from modelopt.torch.quantization.plugins.megatron import (
     _checkpoint_tp_group,
     _has_swiglu_rows,
@@ -4134,6 +4137,76 @@ def test_dsa_kv_cache_quant(dist_workers_size_1, tmp_path):
     """DSAttention gets calibrated K/V KV-cache quantizers that survive a checkpoint round-trip."""
     pytest.importorskip("megatron.core.transformer.experimental_attention_variant.dsa")
     dist_workers_size_1.run(partial(_test_dsa_kv_cache_quant_helper, tmp_path))
+
+
+@pytest.mark.parametrize("downstream_adapter", [False, True], ids=["default", "downstream"])
+def test_sparse_attention_operand_checkpoint(
+    distributed_setup_size_1, tmp_path, monkeypatch, downstream_adapter
+):
+    """Keep distinct operand scales and preserve the child's checkpoint key."""
+    initialize_for_megatron(seed=SEED)
+    config = TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=1)
+
+    class Indexer(MegatronModule):
+        def __init__(self):
+            super().__init__(config)
+            self.weight = torch.nn.Parameter(torch.randn(16, device="cuda"))
+
+        def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+            state = super().sharded_state_dict(prefix, sharded_offsets, metadata)
+            state[f"{prefix}weight"].key = f"{prefix}native_weight"
+            return state
+
+    class SparseAttentionCore(MegatronModule):
+        def __init__(self):
+            super().__init__(config)
+            self.indexer = Indexer()
+            self.device = self.indexer.weight.device
+            self.dtype = torch.bfloat16
+
+        def forward(self, query, key, value):
+            return query + key + value
+
+    monkeypatch.setattr(megatron_quant_plugin, "SimplifiedSparseAttentionCore", SparseAttentionCore)
+    adapter = megatron_quant_plugin._QuantSimplifiedSparseAttentionCore
+    if downstream_adapter:
+
+        class DownstreamAdapter(adapter):
+            pass
+
+        adapter = DownstreamAdapter
+        QuantModuleRegistry.register({SparseAttentionCore: "downstream_sparse_attention"})(adapter)
+
+    quantize_config = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*[kv]_bmm_quantizer", "cfg": {"num_bits": (4, 3), "axis": None}},
+        ],
+        "algorithm": "max",
+    }
+    query = torch.zeros(16, device="cuda", dtype=torch.bfloat16)
+    try:
+        core = mtq.quantize(
+            SparseAttentionCore(), quantize_config, lambda model: model(query, query + 3, query + 6)
+        )
+        assert isinstance(core, adapter)
+        assert core.sharded_state_dict()["indexer.weight"].key == "indexer.native_weight"
+        save_distributed_checkpoint(tmp_path, core)
+        save_sharded_modelopt_state_with_hooks(core, tmp_path)
+
+        restored = [SparseAttentionCore()]
+        megatron_hooks.restore_sharded(restored, tmp_path)
+        try:
+            loaded = load_distributed_checkpoint(tmp_path, restored[0])
+        finally:
+            megatron_hooks.forget_checkpoint_layout(restored)
+        assert loaded.k_bmm_quantizer.amax.item() == 3
+        assert loaded.v_bmm_quantizer.amax.item() == 6
+        assert loaded.indexer.weight.dtype is torch.float32
+        torch.testing.assert_close(loaded.indexer.weight, core.indexer.weight)
+    finally:
+        if SparseAttentionCore in QuantModuleRegistry:
+            QuantModuleRegistry.unregister(SparseAttentionCore)
 
 
 def _test_kv_cache_amax_sync_helper(config, rank, size, tensor_model_parallel_size=1):
