@@ -111,14 +111,17 @@ class NVFP4QTensor(BaseQuantizedTensor):
         return global_amax
 
     @classmethod
-    def get_weights_scaling_factor_2_from_quantizer(cls, weight_quantizer):
+    def get_weights_scaling_factor_2_from_quantizer(
+        cls, weight_quantizer, *, weight: torch.Tensor | None = None
+    ):
         """Returns per tensor weight scaling factor from the weight_quantizer.
 
         Handles both static NVFP4 quantizers (using global_amax) and
-        dynamic quantizers (using _amax).
+        dynamic quantizers (using the live weight when amax is absent).
 
         Args:
             weight_quantizer: The weight quantizer (static or dynamic).
+            weight: Current weight tensor for an uncalibrated dynamic quantizer.
 
         Returns:
             The global scaling factor as a float tensor.
@@ -126,13 +129,12 @@ class NVFP4QTensor(BaseQuantizedTensor):
         _reject_fp8_upcast(weight_quantizer)
         m_fp8 = fp8_max_for_normalization(weight_quantizer)
         global_amax = cls._get_static_global_amax(weight_quantizer)
-        if global_amax is not None:
-            return global_amax.float() / (E2M1_MAX * m_fp8)
-        else:
-            assert hasattr(weight_quantizer, "_amax"), (
-                "Weight quantizer does not have attribute amax"
-            )
-            return weight_quantizer._amax.float() / (E2M1_MAX * m_fp8)
+        if global_amax is None:
+            global_amax = getattr(weight_quantizer, "_amax", None)
+        if global_amax is None and weight is not None and weight_quantizer._dynamic:
+            global_amax = weight_quantizer._get_amax(weight.detach()).float().clamp_min(1e-8)
+        assert global_amax is not None, "Weight quantizer does not have attribute amax"
+        return global_amax.float() / (E2M1_MAX * m_fp8)
 
     @classmethod
     def get_weights_scaling_factor_from_quantizer(
