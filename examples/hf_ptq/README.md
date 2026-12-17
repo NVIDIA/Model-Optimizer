@@ -860,10 +860,19 @@ evaluation. HF PTQ saves the checkpoint before deployment export packs the weigh
 If you used AutoQuantize, the checkpoint preserves the selected formats so you can reuse
 them without repeating the search.
 
-Reserve a new or empty directory for this run, separate from the source and export directories.
+| What you want | Flags to add to `hf_ptq.py` |
+| --- | --- |
+| Save only the calibrated checkpoint | `--save_pretrained_path ./calibrated --skip_export` |
+| Save both checkpoints | `--save_pretrained_path ./calibrated --export_path ./deployed` |
+| Export for deployment only | `--export_path ./deployed` |
+| Skip generation previews with any of the above | `--skip_generate` |
+
+Choose a new or empty directory for `--save_pretrained_path`, separate from the source and export directories.
 Keep the source checkpoint unchanged until the command finishes because HF PTQ copies tokenizer
 files after calibration. These files must be readable within the checkpoint or its Hugging Face
 cache. For a local folder, replace links to external tokenizer files with local copies.
+
+For example, this command saves only the calibrated checkpoint.
 
 ```bash
 python hf_ptq.py --pyt_ckpt_path Qwen/Qwen3-0.6B \
@@ -871,18 +880,19 @@ python hf_ptq.py --pyt_ckpt_path Qwen/Qwen3-0.6B \
     --save_pretrained_path ./calibrated --skip_export
 ```
 
-Use the absolute path to `./calibrated` for `DIR` if you switch example directories.
+To reuse the checkpoint, replace `DIR` with the absolute path to `./calibrated` in the flags below.
 
-- For [QAT](../llm_qat/README.md#qat) with a supported causal LM, skip the quantization step and pass `--model_name_or_path DIR` to `train.py`.
-- For [evaluation](../llm_qat/README.md#native-fake-quantized-evaluation), set `--model_args pretrained=DIR` in the `lm_eval_hf.py` command.
-- [QAD](../llm_qat/README.md#qad) uses `--model_name_or_path DIR` for the student and `--teacher_model` for the teacher. Only the QAT training path has been validated end to end with a checkpoint from `hf_ptq.py`.
+| What you want | Script | Flags to use |
+| --- | --- | --- |
+| Start [QAT](../llm_qat/README.md#qat) from a supported causal LM | `train.py` | `--model_name_or_path DIR` |
+| [Evaluate](../llm_qat/README.md#native-fake-quantized-evaluation) without deployment export | `lm_eval_hf.py` | `--model hf --model_args pretrained=DIR` |
+| Use the checkpoint as the [QAD](../llm_qat/README.md#qad) student | `train.py` | `--model_name_or_path DIR --teacher_model TEACHER` |
+| Export later without the calibration dataset | `hf_ptq.py` | `--pyt_ckpt_path DIR --recipe PTQ_RECIPE --skip_generate --export_path ./deployed` |
 
-To also export for deployment in the same run, replace `--skip_export` with
-`--export_path ./deployed`. Use `--skip_generate` separately to skip generation previews.
+For QAT and QAD, start at the training step in the linked example and keep its `--config`.
+Only the QAT training path has been validated end to end with a checkpoint from `hf_ptq.py`.
 
-To export later without access to the calibration dataset, pass the saved directory to
-`hf_ptq.py` with `--skip_generate`. For a checkpoint produced by AutoQuantize, use a PTQ recipe.
-
+For later export, use a PTQ recipe even if you used AutoQuantize to produce the checkpoint.
 Repeat the flags that selected the original export format. For example, keep
 `--qformat int8_smoothquant` for TensorRT-LLM SmoothQuant or `--vllm_fakequant_export` for
 vLLM fake quantization. The recipe alone does not select these formats.
