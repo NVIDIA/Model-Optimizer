@@ -281,7 +281,7 @@ def replace_quant_module(model: nn.Module, version=None, registry=QuantModuleReg
     assert not is_quantized(model), "Model must not be quantized!"
     register_custom_model_plugins_on_the_fly(model)
 
-    if type(model) in registry:
+    if _can_replace_quant_module(model, registry):
         model = registry.convert(model)
 
     _replace_quant_module(model, version=version, registry=registry)
@@ -290,10 +290,17 @@ def replace_quant_module(model: nn.Module, version=None, registry=QuantModuleReg
     print(f"Inserted {replaced_modules} quantizers")
 
 
+def _can_replace_quant_module(module: nn.Module, registry) -> bool:
+    wrapper = registry.get(type(module))
+    return wrapper is not None and (
+        not issubclass(wrapper, QuantModule) or wrapper._can_quantize(module)
+    )
+
+
 def _replace_quant_module(model: nn.Module, version=None, registry=QuantModuleRegistry):
     """Helper function of replace_quant_module."""
     for name, child in model.named_children():
-        if type(child) in registry:
+        if _can_replace_quant_module(child, registry):
             # REPLACE on the parent (model), not on child
             quantized = registry.convert(child)
             setattr(model, name, quantized)
