@@ -979,6 +979,10 @@ def run_jobs(
                         experiment_title,
                     )
                     task_env = {**default_slurm_env, **task_env}
+                    # srun starts one process per task: a task's local launcher (e.g. torchrun) must not
+                    # start more (see docs/configuration.md).
+                    if "LAUNCH_SCRIPT" in default_slurm_env:
+                        task_env["LAUNCH_SCRIPT"] = default_slurm_env["LAUNCH_SCRIPT"]
 
                 if assets:
                     if hf_local is not None:
