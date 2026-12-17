@@ -37,7 +37,7 @@ pipeline:
       --export_unified_hf_path <<global_vars.output_dir>>/Nemotron-3.5-Lightning-30B-A3B-NVFP4-hf
     slurm_config: &sc
       _factory_: "slurm_factory"
-      container: nvcr.io/nvidia/nemo:26.08
+      container: nvcr.io/nvidia/nemo:26.12
       modelopt_install_path: /opt/venv/lib/python3.12/site-packages/modelopt
       docker_user: root
       nodes: 1
