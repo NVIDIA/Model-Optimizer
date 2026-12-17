@@ -78,7 +78,7 @@ squeue -u $USER -o "%j %N %S"  # Get the node name
 | SGLang | `lmsysorg/sglang:latest` | <https://hub.docker.com/r/lmsysorg/sglang> |
 | TRT-LLM | `nvcr.io/nvidia/tensorrt-llm/release:latest` | <https://catalog.ngc.nvidia.com/orgs/nvidia/teams/tensorrt-llm/containers/release/> |
 
-**vLLM tag:** Fetch `https://recipes.vllm.ai/<org>/<model>.md?hardware=<gpu>&variant=<variant>` for the exact model. Its image (version on its `Requires vLLM >= X` line) is the minimum — never go below it. Use the latest vLLM release at or above it (`gh release list -R vllm-project/vllm`); if the model needs a vLLM that isn't released yet, use the latest nightly pinned by digest (`vllm/vllm-openai:nightly@sha256:<digest>`, digest from `https://hub.docker.com/v2/repositories/vllm/vllm-openai/tags/nightly`). Never `:latest`: it moves between runs and doesn't record which vLLM ran.
+**vLLM tag:** Fetch `https://recipes.vllm.ai/<org>/<model>.md?hardware=<gpu>&variant=<variant>` for the exact model. Its image (version on its `Requires vLLM >= X` line) is the minimum — never go below it. Use the latest vLLM release at or above it (`gh release list -R vllm-project/vllm`). If X isn't released yet, use the latest nightly pinned by digest (`vllm/vllm-openai:nightly@sha256:<digest>`, digest from `https://hub.docker.com/v2/repositories/vllm/vllm-openai/tags/nightly`); if the page offers no pip install (its image carries kernels not in vLLM main), use the recipe's image pinned by digest instead. Never `:latest`: it moves between runs and doesn't record which vLLM ran. Resolve the image once and reuse it for baseline, candidate, every shard and retry.
 
 Example with the official vLLM image:
 

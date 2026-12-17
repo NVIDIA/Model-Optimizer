@@ -24,7 +24,7 @@ Use WebSearch to find the model card (HuggingFace, build.nvidia.com). Read it ca
   - reasoning effort/budget (if configurable, e.g. DeepSeek V4 `reasoning_effort`): **default to `max`** (the highest effort the card documents), honoring any tied requirement (e.g. V4 Think Max needs `--max-model-len >= 393216`). AskUserQuestion only if the user signals a cost/latency preference.
   - etc.
 - Deployment-specific `extra_args` for vLLM/SGLang (look for the vLLM/SGLang deployment command); take only the allowlisted settings in Step 3 of `launcher-workflow.md`; anything else needs Step 8 approval
-- Deployment-specific vLLM/SGLang versions (the image is the latest release ≥ the recipe min, set in `deployment.image`; e.g. vLLM above `vllm/vllm-openai:v0.11.0` stopped supporting `rope-scaling` arg used by Qwen models)
+- Deployment-specific vLLM/SGLang versions (vLLM: latest release ≥ the recipe min, per `launcher-workflow.md` Step 3; SGLang: per its cookbook; set in `deployment.image`; e.g. vLLM above `vllm/vllm-openai:v0.11.0` stopped supporting `rope-scaling` arg used by Qwen models)
 - ARM64 / non-standard GPU compatibility: The default `vllm/vllm-openai` image only supports common GPU architectures. For ARM64 platforms or GPUs with non-standard compute capabilities (e.g., NVIDIA GB10 with sm_121), use NGC vLLM images instead:
   - Example: `deployment.image: nvcr.io/nvidia/vllm:26.01-py3`
   - AskUserQuestion about their GPU architecture if the model card doesn't specify deployment constraints
