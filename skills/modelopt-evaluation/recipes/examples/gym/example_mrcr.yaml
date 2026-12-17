@@ -83,7 +83,7 @@ deployment:
   checkpoint_path: ???           # prefer a path already on the cluster over hf_model_handle
   hf_model_handle:
   served_model_name: ???
-  image: vllm/vllm-openai:v0.26.0   # bump to the EXACT model's recipes.vllm.ai minimum (SKILL Step 3)
+  image: vllm/vllm-openai:v0.26.0   # example; use the latest release ≥ the model's recipe min, else nightly by digest (Step 3)
   # 1M: golden raises this from 0.85 to fit the 1M KV cache; 128K: the model's usual value.
   # Reaches vLLM only through the flag in `command:` below — replacing `command:` drops the
   # launcher's default --gpu-memory-utilization.

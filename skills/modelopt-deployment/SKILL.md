@@ -125,22 +125,9 @@ python -m vllm.entrypoints.openai.api_server \
 
 For NVFP4 checkpoints, use `--quantization modelopt_fp4`.
 
-> **NVFP4 on Blackwell B300/GB300 (sm_103) needs a CUDA-13 image.** From v0.20.0
-> on, release tags are CUDA-13 unsuffixed (e.g. `vllm/vllm-openai:v0.26.0`) with
-> `-cu129` the CUDA-12 opt-out; v0.19.x and earlier were the other way round
-> (`-cu130` = CUDA 13), and `-cu130` no longer exists after v0.20.0. Don't trust
-> the tag name — select a tag reporting `CUDA_VERSION` >= 13 in the config blob
-> of your platform's child manifest (arm64 Grace/GB300, amd64 x86);
-> `TORCH_CUDA_ARCH_LIST` differs between the two. A cu12 build has **no sm_103
-> FP4 kernel**, so vLLM loads the checkpoint then dies at engine init with `CUDA
-> error: no kernel image is available for execution on the device` (affects the
-> `flashinfer` and `cutlass` NVFP4 backends; `marlin` separately fails on
-> non-64-divisible layer dims).
-> Cross-check via
-> `recipes.vllm.ai/<org>/<model>?hardware=b300` (JS-rendered — fetch the raw
-> markdown at `github.com/vllm-project/recipes/blob/main/<org>/<model>.md`). For
-> multimodal models on sm_103, also pass `--mm-encoder-attn-backend TRITON_ATTN`
-> (the default CuTe ViT flash-attn asserts "Only SM 10.x and 11.x").
+> **B300/GB300 (sm_103):** NVFP4 needs a CUDA-13 image, which every vLLM release from v0.20.0 is by default — don't use an older tag or a `-cu129` one. A cu12 build has no sm_103 FP4 kernel, so engine init dies with
+> `CUDA error: no kernel image is available for execution on the device`. Multimodal models on sm_103 may also need
+> `--mm-encoder-attn-backend TRITON_ATTN`.
 
 > **ARM64 or a non-standard compute capability (e.g. sm_121):** check that the chosen image has a build for the
 > host architecture and the GPU's compute capability; when no upstream or site image does, use an NGC vLLM image
@@ -216,7 +203,7 @@ token shapes, and how to read `profile_export_aiperf.json`.
 Only for a new evaluation whose tool needs a caller-supplied deployment (image, parallelism, serve flags).
 
 1. Reuse the deployment the quantizer's checkpoint validation already served for this checkpoint (`modelopt-ptq/references/checkpoint-validation.md`, item 4). Otherwise take parallelism, the framework version the model needs, reasoning and tool parsers, chat template and family-specific flags from the serving framework's vendor recipe (recipes.vllm.ai, the SGLang cookbook) and the framework's reference (`references/vllm.md`, `references/sglang.md` or `references/trtllm.md`), falling back to the model card.
-   - **Image:** prefer an image the site already holds whose framework version meets the recipe's minimum and supports the model's architecture (check the version in the image, not its name). Use the vendor's own image only when no site image does: importing an image the site lacks can fail or take an hour on a cluster, so once item 2 clears it, stage it in a CPU job and confirm it starts before the first GPU run. Until then, choose from tags and image metadata without running the image.
+   - **Image:** for vLLM, fetch `https://recipes.vllm.ai/<org>/<model>.md?hardware=<gpu>&variant=<variant>` for the exact model. Its image (version on its `Requires vLLM >= X` line) is the minimum — never go below it. Use the latest vLLM release at or above it (`gh release list -R vllm-project/vllm`); if the model needs a vLLM that isn't released yet, use the latest nightly pinned by digest (`vllm/vllm-openai:nightly@sha256:<digest>`, digest from `https://hub.docker.com/v2/repositories/vllm/vllm-openai/tags/nightly`). Never `:latest`: it moves between runs and doesn't record which vLLM ran. Use the site's copy if it already holds that version and supports the model's architecture (check the version in the image, not its name); otherwise pull the vendor's: importing an image the site lacks can fail or take an hour on a cluster, so once item 2 clears it, stage it in a CPU job and confirm it starts before the first GPU run. Until then, choose from tags and image metadata without running the image.
    - **Frontend:** before the first serve, check the chat template and the serve flags against the framework reference's known frontend limits, and choose the frontend then; if the vendor recipe offers a frontend option, take the variant that fits. In vLLM a template with a `{% generation %}` tag needs the Python frontend (`references/vllm.md`). Finding this in a canary costs an evaluation attempt.
    - **Images per prompt:** for a multimodal benchmark, set the per-prompt image limit (vLLM `--limit-mm-per-prompt`) to at least the most images any item of the benchmark has, counted from the dataset or taken from its notes (MMMU-Pro: 35), and record the source. A lower limit fails those items with HTTP 400 and invalidates the run; a much higher one reserves memory for images no item sends.
    - **Context length:** keep the model's native position encoding; add RoPE scaling (linear, YaRN) only when the vendor's evaluation of that model used it. A long-context score with RoPE scaling the vendor did not use can fall tens of points with no request failing. When a benchmark's longest prompt plus its output limit exceeds the native context, the model does not fit that benchmark's protocol: ask the user before lowering the output limit, lower it on both sides of a comparison, and mark the score as a different protocol against a published number or another tool's.

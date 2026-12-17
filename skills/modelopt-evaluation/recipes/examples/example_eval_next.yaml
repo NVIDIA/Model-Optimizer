@@ -23,7 +23,7 @@ services:
     tensor_parallel_size: 8          # STRUCTURED fields — don't repeat parallelism in extra_args
     data_parallel_size: 1
     num_nodes: 1
-    image: vllm/vllm-openai:v0.26.0  # vLLM SERVING image (≠ eval_image); bump to the model's recipes.vllm.ai min
+    image: vllm/vllm-openai:v0.26.0  # vLLM SERVING image (≠ eval_image); use the latest release ≥ the model's recipe min, else nightly by digest (Step 3)
     startup_timeout: 3600.0
     extra_args:                      # raw vllm flags (cross-check model card + recipes.vllm.ai)
       # - "--trust-remote-code"     # only if the checkpoint has custom code and the user approves running it
