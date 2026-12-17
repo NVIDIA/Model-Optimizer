@@ -51,6 +51,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+mask-reuse = [
+    "highspy>=1.16.1,<2", # MIT; offline mask-reuse selection
+]
 onnx = [
     "cppimport",
     "lief",
@@ -132,6 +135,7 @@ dev-test = [
     "sybil~=10.1.0",
     "uv",
     # test-specific dependencies
+    "nvidia-modelopt[mask-reuse]",
     "psutil", # tools/resource_monitor.py sidecar (tests/unit/tools)
     "timm",
     "torchprofile==0.0.4", # optional dependency for modelopt.torch
