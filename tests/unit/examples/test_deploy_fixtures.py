@@ -652,3 +652,42 @@ def test_deploy_subprocess_streams_python_output_before_exit(monkeypatch, tmp_pa
 
     deploy_utils._run_deploy_via_subprocess("vllm", model_id="org/model")
     assert gate.exists()
+
+
+@pytest.mark.parametrize(
+    ("backend", "installed_version", "should_skip"),
+    [
+        ("vllm", "0.29.0", True),
+        ("sglang", "0.5.19", True),
+        ("trtllm", "1.4.0rc1", True),
+        ("trtllm", "1.4.0rc0.dev5", True),
+        ("vllm", "0.30.0", False),
+        ("vllm", "0.30.0rc1.dev4+g1234", False),
+        ("sglang", "1.0.0", False),
+        ("trtllm", "1.4.0rc2", False),
+        ("trtllm", "1.4.0rc6", False),
+        ("vllm", None, False),
+        ("vllm", "custom-nightly", False),
+    ],
+)
+def test_glm_5_3_flash_engine_version_gate(monkeypatch, backend, installed_version, should_skip):
+    def _fake_version(package):
+        if installed_version is None:
+            raise importlib.metadata.PackageNotFoundError(package)
+        return installed_version
+
+    monkeypatch.setattr(importlib.metadata, "version", _fake_version)
+    ran = []
+    command = SimpleNamespace(
+        model_id="nvidia/GLM-5.3-Flash-NVFP4",
+        backend=backend,
+        run=lambda: ran.append(backend),
+    )
+
+    if should_skip:
+        with pytest.raises(pytest.skip.Exception):
+            deploy.test_glm_5_3_flash(command)
+        assert not ran
+    else:
+        deploy.test_glm_5_3_flash(command)
+        assert ran == [backend]

@@ -307,6 +307,7 @@ def test_glm(command):
 
 
 def test_glm_5_3_flash(command):
+    _skip_if_engine_older(command, {"vllm": "0.30.0", "sglang": "0.5.20", "trtllm": "1.4.0rc2"})
     command.run()
 
 
