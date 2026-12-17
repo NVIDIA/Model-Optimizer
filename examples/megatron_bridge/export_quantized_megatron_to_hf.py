@@ -165,7 +165,11 @@ def get_args() -> argparse.Namespace:
     parser.add_argument(
         "--preserve_checkpoint_dtype",
         action="store_true",
-        help="Restore floating-point dtypes from --megatron_path before loading weights.",
+        help=(
+            "Restore floating-point dtypes from --megatron_path before loading weights. "
+            "The legacy ModelOpt exporter can still cast unquantized FP32 weights and biases "
+            "to BF16 when writing Hugging Face files."
+        ),
     )
     parser.add_argument(
         "--exclude_mtp",
@@ -673,6 +677,12 @@ def export_bridge_hf(bridge, model: list, args: argparse.Namespace) -> None:
 
 def export_unified_hf(unwrapped_model, args: argparse.Namespace, trust_remote_code: bool) -> None:
     """Export the quantized model to a unified HF checkpoint with ModelOpt's Megatron exporter."""
+    if args.preserve_checkpoint_dtype:
+        warn_rank_0(
+            "--preserve_checkpoint_dtype applies during checkpoint loading. "
+            "ModelOpt's Megatron exporter can still cast unquantized FP32 weights and biases "
+            "to BF16 in the exported Hugging Face checkpoint."
+        )
     print_rank_0(
         f"Exporting to HuggingFace (unified) checkpoint at {args.export_unified_hf_path}..."
     )

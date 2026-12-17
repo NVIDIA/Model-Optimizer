@@ -467,7 +467,9 @@ The distilled checkpoint retains the ModelOpt quantization state, so it can be c
 
 For a mixed-precision Megatron checkpoint, pass `--preserve_checkpoint_dtype` to `distill.py` or
 `export_quantized_megatron_to_hf.py` to restore saved floating-point dtypes before copying weights.
-This preserves saved FP32 values when the model is constructed in BF16.
+This preserves saved FP32 values when the model is constructed in BF16. For packed Hugging Face
+export, the legacy ModelOpt writer can still cast unquantized FP32 weights and biases to BF16.
+The export script warns if it uses that writer with the flag enabled.
 
 #### Evaluating a QAD checkpoint in vLLM with fake quantization
 

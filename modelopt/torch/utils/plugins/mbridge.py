@@ -552,10 +552,17 @@ def load_modelopt_megatron_checkpoint(
     param_names = [name for m in unwrap_model(model) for name, _ in m.named_parameters()]
     model_has_experts = any(".experts." in name for name in param_names)
     model_grouped = any(_GROUPED_EXPERTS.search(name) for name in param_names)
-    model_has_experts, model_grouped = dist.all_reduce(
-        "Built model expert layout",
-        lambda: (model_has_experts, model_grouped),
-        combine=lambda values: tuple(map(any, zip(*values))),
+
+    def combine_load_options(values: list[tuple[bool, bool, bool]]) -> tuple[bool, bool, bool]:
+        has_experts, grouped, preserve_dtype = zip(*values)
+        if len(set(preserve_dtype)) != 1:
+            raise ValueError("preserve_checkpoint_dtype must agree across all ranks.")
+        return any(has_experts), any(grouped), preserve_dtype[0]
+
+    model_has_experts, model_grouped, preserve_checkpoint_dtype = dist.all_reduce(
+        "Checkpoint load options and built expert layout",
+        lambda: (model_has_experts, model_grouped, preserve_checkpoint_dtype),
+        combine=combine_load_options,
     )
     if model_has_experts and (
         (ckpt_grouped and not model_grouped) or (ckpt_sequential and model_grouped)
@@ -713,10 +720,12 @@ def _restore_checkpoint_dtypes(
                 "Cannot restore a common checkpoint dtype for mixed-dtype storage views."
             )
 
+    converted_count = 0
     for storage, dtype in dtypes.items():
         tensors = list(targets[storage].values())
         first = tensors[0]
         if first.dtype != dtype:
+            converted_count += 1
             if len(tensors) == 1:
                 first.data = first.data.to(dtype=dtype)
             else:
@@ -729,3 +738,8 @@ def _restore_checkpoint_dtypes(
                     )
         for tensor in tensors:
             tensor.keep_in_fp32 = dtype == torch.float32
+    print_rank_0(
+        f"Checkpoint dtype restore on rank 0 matched {len(dtypes)} local storages "
+        f"({converted_count} converted, {sum(dtype == torch.float32 for dtype in dtypes.values())} "
+        "marked to keep FP32)."
+    )

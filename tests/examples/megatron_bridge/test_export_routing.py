@@ -663,9 +663,19 @@ def test_main_routes_fake_export_through_dtype_preserving_bridge(tmp_path, case,
 
 
 @pytest.mark.parametrize(
-    "route", ["bridge", "draft-only", "native-fallback", "invalid-native-fallback"]
+    ("route", "preserve_dtype"),
+    [
+        ("bridge", True),
+        ("draft-only", False),
+        ("native-fallback", False),
+        ("native-fallback", True),
+        ("forced-native", True),
+        ("invalid-native-fallback", True),
+    ],
 )
-def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_policy, route):
+def test_main_prefers_bridge_for_packed_main_model_export(
+    tmp_path, native_policy, recwarn, route, preserve_dtype
+):
     export = _export_script()
     source_config = {
         "architectures": ["NativePolicyForCausalLM"],
@@ -674,13 +684,16 @@ def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_polic
         "num_nextn_predict_layers": 3,
     }
     bridge_route = route == "bridge"
+    native_route = route in {"native-fallback", "forced-native"}
     args = _export_args(
         tmp_path,
         source_config=source_config,
-        tp_size=1 if route == "native-fallback" else 2,
-        pp_size=1 if route == "native-fallback" else 2,
+        tp_size=1 if native_route else 2,
+        pp_size=1 if native_route else 2,
         no_moe_grouped_gemm=route != "bridge",
         export_extra_modules=route == "draft-only",
+        modelopt_megatron_exporter=route == "forced-native",
+        preserve_checkpoint_dtype=preserve_dtype,
     )
     bridge = _Bridge()
     bridge.hf_pretrained.config = SimpleNamespace(**source_config)
@@ -716,7 +729,7 @@ def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_polic
         patch.object(export, "load_quantized_checkpoint"),
         patch.object(export, "use_bridge_export", return_value=bridge_route) as choose,
         patch.object(bridge, "save_hf_pretrained_modelopt", side_effect=packed_save) as packed,
-        patch.object(export, "export_unified_hf") as native,
+        patch.object(export._native_exporter(), "export_mcore_gpt_to_hf", create=True) as native,
         patch.object(export, "copy_non_model_files"),
         patch.object(
             export,
@@ -730,9 +743,12 @@ def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_polic
         else:
             export.main(args)
     assert build.call_args.kwargs["provider_overrides"]["mtp_num_layers"] == 0
-    assert not args.modelopt_megatron_exporter
     assert packed.call_count == int(bridge_route)
-    assert native.call_count == int(route == "native-fallback")
+    assert native.call_count == int(native_route)
+    dtype_warnings = [
+        warning for warning in recwarn if "--preserve_checkpoint_dtype" in str(warning.message)
+    ]
+    assert len(dtype_warnings) == int(native_route and preserve_dtype)
     assert args.checkpoint_exported == (route != "invalid-native-fallback")
     assert model.eagle_module is draft
     # The draft alone, at any parallelism.
