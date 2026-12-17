@@ -8,16 +8,18 @@ trials can hit timeouts and change scores.
    `--speculative-config.num_speculative_tokens=3` to the service `extra_args`. It speeds
    decoding without changing the sampling distribution. If the canary cannot load the MTP
    weights (some quantized exports drop them), remove both flags.
-2. Start each shard's hardest tasks first. Stage the hook once in a directory you own, named by
-   its hash and never overwritten, so the baseline, candidates and auto-resumes run one copy:
+2. Start each shard's hardest tasks first. Stage the hook once, read-only, in a directory you own
+   named by its hash, so the baseline, candidates and auto-resumes run one copy:
 
    ```bash
-   F="$SKILL_DIR/scripts/nel_next_task_order/sitecustomize.py"
-   D=<lustre>/nel_next_task_order/$(sha256sum "$F" | cut -c1-12)
-   ssh <login> mkdir -p "$D" && rsync --ignore-existing "$F" "<login>:$D/"
+   F="$SKILL_DIR/scripts/nel_next_task_order/sitecustomize.py"; H=$(sha256sum "$F" | cut -c1-12)
+   D=<lustre>/nel_next_task_order/$H
+   ssh <login> mkdir -p "$D" && rsync --ignore-existing --chmod=F444 "$F" "<login>:$D/" && ssh <login> chmod 555 "$D"
    ```
 
-   Add `$D:/opt/modelopt/nel_next_task_order:ro` to `cluster.container_mounts` and
+   Python imports the staged bytes, not the skill's copy: before each submit or `eval resume`,
+   check that `ssh <login> sha256sum "$D/sitecustomize.py"` starts with `$H`. Add
+   `$D:/opt/modelopt/nel_next_task_order:ro` to `cluster.container_mounts` and
    `PYTHONPATH: /opt/modelopt/nel_next_task_order`, `MODELOPT_NEL_TASK_ORDER: hardest_first` to
    `cluster.container_env`.
 3. Estimate where the checkpoint is readable (stdlib only), with values from the resolved
@@ -53,5 +55,6 @@ trials can hit timeouts and change scores.
    is unknown (pass `--expected-shards`).
 6. Comparisons: use the same shards, per-shard concurrency, MTP and task-order settings for
    the baseline and every candidate, and record them with the scores; trial speed changes
-   timeout rates. A full run used hardest-first only if its eval log shows `[modelopt task
-   order] hardest first: …` (canaries never do); compare only runs that used the same order.
+   timeout rates. A full run used hardest-first only if every shard's eval log, in every attempt,
+   shows `[modelopt task order] hardest first: …` (canaries never do); compare only runs that
+   used the same order.
