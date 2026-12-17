@@ -17,7 +17,6 @@ import json
 import os
 import subprocess
 import sys
-from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -61,9 +60,10 @@ print(json.dumps([asyncio.run(run_evaluation(Env(), None, shard_info=(s, 3), shu
                   for s in range(3)]))
 """
 # Drives the installed nemo-evaluator's real run_evaluation with a fake Harbor-style environment.
-# The solver answers with the task name and can kill the process mid-run, like a job at its limit.
+# The solver records each trial's (problem_idx, repeat) from the eval loop's _run_step frame, answers
+# with the task name, and can kill the process mid-run, like a job at its time limit.
 PROBE = """
-import asyncio, json, os, sys
+import asyncio, inspect, json, os, sys
 from pathlib import Path
 from nemo_evaluator.engine.eval_loop import run_evaluation
 from nemo_evaluator.environments.base import EvalEnvironment, SeedResult, VerifyResult
@@ -83,11 +83,17 @@ class Env(EvalEnvironment):
     async def verify(self, response, expected, sandbox=None, **metadata):
         return VerifyResult(reward=1.0)
 
+def trial():
+    frame = inspect.currentframe()
+    while frame.f_code.co_name != "_run_step":
+        frame = frame.f_back
+    return frame.f_locals["idx"], frame.f_locals["rep"]
+
 class Solver:
     async def solve(self, task):
         if len(solved) == stop_after:
             os._exit(3)
-        solved.append(task.prompt)
+        solved.append([*trial(), task.prompt])
         return SolveResult(response=task.prompt)
 
 bundle = asyncio.run(run_evaluation(Env(), Solver(), n_repeats=2, shard_info=(1, 2), shuffle_seed=42,
@@ -178,14 +184,16 @@ def test_real_evaluator_keeps_trial_identity_and_resumes_a_partial_run(tmp_path)
     hooked = probe("hooked", "hardest_first")
     assert hooked["records"] == default["records"]  # same (task, problem_idx, repeat) trials
     assert all(names[idx] == name for name, idx, _ in hooked["records"])
-    first = [keys[names.index(n)] for n in dict.fromkeys(hooked["solved"])]
+    assert all(names[idx] == name for idx, _, name in hooked["solved"])
+    first = [keys[idx] for idx in dict.fromkeys(idx for idx, _, _ in hooked["solved"])]
     assert first == sorted(first, reverse=True)
 
     probe("partial", None, stop_after=5)  # a default-order run killed after 5 trials
-    log = (tmp_path / "partial" / "verified_log.jsonl").read_text().splitlines()
-    done = {(r["problem_idx"], r["repeat"]) for r in map(json.loads, log) if "problem_idx" in r}
-    resumed = probe("partial", "hardest_first")  # resumed with the hook on
+    lines = (tmp_path / "partial" / "verified_log.jsonl").read_text().splitlines()
+    done = {(r["problem_idx"], r["repeat"]) for r in map(json.loads, lines) if "problem_idx" in r}
     todo = {(idx, rep) for _, idx, rep in default["records"]} - done
-    assert done
-    assert Counter(resumed["solved"]) == Counter(names[idx] for idx, _ in todo)
+    assert any((idx, 1 - rep) in todo for idx, rep in done)  # a task with one repeat left
+    resumed = probe("partial", "hardest_first")  # resumed with the hook on
+    ran = [(idx, rep) for idx, rep, _ in resumed["solved"]]
+    assert sorted(ran) == sorted(todo)  # exactly the unfinished repeats, each once
     assert resumed["records"] == default["records"]

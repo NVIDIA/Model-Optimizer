@@ -13,13 +13,13 @@ trials can hit timeouts and change scores.
 
    ```bash
    F="$SKILL_DIR/scripts/nel_next_task_order/sitecustomize.py"; H=$(sha256sum "$F" | cut -c1-12)
-   D=<lustre>/nel_next_task_order/$H
+   D=<your Lustre user dir, writable only by you>/nel_next_task_order/$H; echo "$D"
    ssh <login> mkdir -p "$D" && rsync --ignore-existing --chmod=F444 "$F" "<login>:$D/" && ssh <login> chmod 555 "$D"
    ```
 
    Python imports the staged bytes, not the skill's copy: before each submit or `eval resume`,
-   check that `ssh <login> sha256sum "$D/sitecustomize.py"` starts with `$H`. Add
-   `$D:/opt/modelopt/nel_next_task_order:ro` to `cluster.container_mounts` and
+   check that `ssh <login> sha256sum "$D/sitecustomize.py"` starts with `$H`. Add the printed
+   absolute path as `<D>:/opt/modelopt/nel_next_task_order:ro` to `cluster.container_mounts` and
    `PYTHONPATH: /opt/modelopt/nel_next_task_order`, `MODELOPT_NEL_TASK_ORDER: hardest_first` to
    `cluster.container_env`.
 3. Estimate where the checkpoint is readable (stdlib only), with values from the resolved
