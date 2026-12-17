@@ -186,7 +186,14 @@ Conventions: always start `vllm serve /checkpoint` (NEL mounts here); always `--
 
 For how to choose `--tensor-parallel-size` / `--data-parallel-size` / `--pipeline-parallel-size` (and EP) from the model size and your GPU count, read `references/parallelism.md` — cross-check the layout against `recipes.vllm.ai`, then adapt to the GPUs you actually have via the fit math there.
 
-**Image / vLLM version.** The examples' `image:` is a placeholder. Fetch `https://recipes.vllm.ai/<org>/<model>.md?hardware=<gpu>&variant=<variant>` for the exact model. Its image (version on its `Requires vLLM >= X` line) is the minimum — never go below it. Use the latest vLLM release at or above it (`gh release list -R vllm-project/vllm`). If X isn't released yet, use the latest nightly pinned by digest (`vllm/vllm-openai:nightly@sha256:<digest>`, digest from `https://hub.docker.com/v2/repositories/vllm/vllm-openai/tags/nightly`); if the page offers no pip install (its image carries kernels not in vLLM main), use the recipe's image pinned by digest instead. Never `:latest`: it moves between runs and doesn't record which vLLM ran. Resolve the image once and reuse it for baseline, candidate, every shard and retry. Running below minimum is a trap — the server starts, then a worker dies mid-inference with `CUDA error: an illegal memory access`, easy to misread as a kernel bug. Surface version bumps to the user.
+**Image / vLLM version.** The examples' `image:` is a placeholder. Fetch `https://recipes.vllm.ai/<org>/<model>.md?hardware=<gpu>&variant=<variant>` for the exact model; its `Requires vLLM >= X` line is the minimum (no page → take X from the model card). Use the first that applies:
+
+1. The checkpoint's smoke test already pinned an image → reuse it.
+2. X isn't released and the page names a model-specific image (e.g. `:amazon-fmr-ergo`) → that image.
+3. X is released → the latest vLLM release (`gh release list -R vllm-project/vllm`).
+4. Otherwise → today's nightly.
+
+Pin a model-specific or nightly image by digest: `vllm/vllm-openai:<tag>@sha256:<digest>`, digest from `https://hub.docker.com/v2/repositories/vllm/vllm-openai/tags/<tag>`. Never `:latest` or bare `:nightly`: they move between runs and don't record which vLLM ran. Reuse the resolved image for baseline, candidate, every shard and retry. Running below minimum is a trap — the server starts, then a worker dies mid-inference with `CUDA error: an illegal memory access`, easy to misread as a kernel bug. Surface version bumps to the user.
 
 NVFP4 on B300/GB300 needs a CUDA-13 image, which every vLLM release from v0.20.0 is by default — don't use an older tag or a `-cu129` one. Multimodal on sm_103 may also need `--mm-encoder-attn-backend TRITON_ATTN`.
 
