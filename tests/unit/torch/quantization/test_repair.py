@@ -986,7 +986,7 @@ def test_legacy_first_projection_quantizer_is_detected_by_export():
     projections = list(_fused_expert_projections(module))
     assert len(projections) == 1 and projections[0][2][0] is quantizer
 
-    # Functional export must reach its explicit GGML-backend refusal, not miss the iterator.
+    # Functional export must reach its explicit per-expert-view refusal, not miss the iterator.
     from modelopt.torch.export.quantized_weight_export import (
         _UnsupportedQuantizedWeightExportFormatError,
         capture_quantized_weight_export_state,
@@ -994,9 +994,7 @@ def test_legacy_first_projection_quantizer_is_detected_by_export():
     )
 
     for exporter in (capture_quantized_weight_export_state, get_quantized_weight_export_spec):
-        with pytest.raises(
-            _UnsupportedQuantizedWeightExportFormatError, match="custom quantization"
-        ):
+        with pytest.raises(_UnsupportedQuantizedWeightExportFormatError, match="per-expert view"):
             exporter(module, "up_proj")
 
 

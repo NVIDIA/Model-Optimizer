@@ -66,7 +66,8 @@ prints the resolved spec, so check there if a run behaves unexpectedly.
 | task sandboxes + grading | **remote AWS ECS Fargate** (acct `463701203462`), reached over SSH tunnels |
 
 `shards: N` → N compute nodes, each running its own vLLM + eval_image pair on 1/N
-of the trials; the sbatch auto-merges when all shards finish.
+of the trials; the sbatch auto-merges when all shards finish. To serve the same trials on
+fewer nodes (only when the user asks), see `gpu-efficient-agentic.md`.
 
 ## Config schema (self-contained)
 
@@ -223,6 +224,8 @@ with its own `run_id`, copying the shared `services:` block.
   makes a same-named experiment here and `modelopt_run_url` is the only route back.
 
 ## Run (dry-run → canary → full) → push to MLflow
+
+Before each `--submit` or `eval resume`, apply `launcher-workflow.md` Step 8's **Hook trust** to the config rendered by `--dry-run`: code-loading settings not from this skill's template (`extra_args` such as `--trust-remote-code`, `image`/`cluster.eval_image`, code-supplying mounts, `PYTHONPATH`-style env values) need the user's OK; show env names, not credential values.
 
 ```bash
 set -a && source .env && set +a; NEL="$SKILL_DIR/scripts/nel-next.sh"

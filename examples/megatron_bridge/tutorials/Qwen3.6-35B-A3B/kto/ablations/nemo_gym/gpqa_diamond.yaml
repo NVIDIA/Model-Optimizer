@@ -1,0 +1,15 @@
+# Saved 198-question cohort with frozen choice order; 16 repeats.
+config_paths:
+  - common.yaml
+  - benchmarks/gpqa/config.yaml
+gpqa_mcqa_simple_agent:
+  responses_api_agents:
+    simple_agent:
+      datasets:
+        - name: gpqa
+          type: benchmark
+          jsonl_fpath: ${oc.env:GYM_DATA_DIR}/gpqa_frozen_v2.jsonl
+          prompt_config: benchmarks/prompts/eval/aai/mcq-4choices.yaml
+          prepare_script:
+          num_repeats: 16
+num_repeats: 16

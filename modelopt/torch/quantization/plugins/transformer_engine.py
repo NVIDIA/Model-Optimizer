@@ -19,17 +19,21 @@ import inspect
 import warnings
 
 import torch
+import torch.nn.modules.module as torch_module
 import transformer_engine as te
 import transformer_engine.pytorch.module.grouped_linear as te_grouped_linear
 import transformer_engine.pytorch.module.layernorm_linear as te_layernorm_linear
 import transformer_engine.pytorch.module.linear as te_linear
 
 from modelopt import env
-from modelopt.torch.quantization.utils import replace_function
+from modelopt.torch.quantization import tensor_quant
+from modelopt.torch.quantization.utils import is_torch_export_mode, replace_function
 from modelopt.torch.quantization.utils.core_utils import apply_without_qdq
+from modelopt.torch.quantization.utils.weight_cache import _has_active_weight_cache
 
 from ..ggml.common import pin_names
 from ..nn import GroupedQuantizer, QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
+from ..nn.modules.tensor_quantizer import _stacked_fake_quant_params
 from .custom import _ParallelLinear
 
 
@@ -49,10 +53,70 @@ def _assert_te_fp8_enabled():
 
 
 def _is_calibrating(quantizer):
-    """Return whether a tensor or sequential quantizer is collecting calibration stats."""
-    if isinstance(quantizer, SequentialQuantizer):
-        return any(getattr(q, "_if_calib", False) for q in quantizer)
-    return getattr(quantizer, "_if_calib", False)
+    """Return whether a tensor or sequential quantizer collects stats or has quantization off.
+
+    Max calibration stops the weight quantizers collecting after its direct weight pass, but keeps
+    their quantization off until it finishes.
+    """
+    quantizers = quantizer if isinstance(quantizer, SequentialQuantizer) else (quantizer,)
+    return any(
+        getattr(q, "_if_calib", False) or not getattr(q, "_if_quant", True) for q in quantizers
+    )
+
+
+def _try_grouped_weight_quant(quantizers: GroupedQuantizer, weights: tuple[torch.Tensor, ...]):
+    """Batch the expert weights while preserving Megatron's parameter-gather pre-hooks."""
+    if (
+        len(weights) < 2
+        or len(weights) != len(quantizers)
+        or torch.compiler.is_compiling()
+        or is_torch_export_mode()
+        or torch.jit.is_tracing()
+        or torch.onnx.is_in_onnx_export()
+        or torch_module._global_forward_pre_hooks
+        or torch_module._global_forward_hooks
+        or torch_module._global_backward_pre_hooks
+        or torch_module._global_backward_hooks
+        or not getattr(quantizers[0], "is_nvfp4_dynamic", False)
+        # The direct kernel passes gradients through to the individual weights.
+        or not getattr(quantizers[0], "_pass_through_bwd", False)
+        or _has_active_weight_cache(quantizers)
+    ):
+        return None
+    first = weights[0]
+    if not all(
+        type(w) in (torch.Tensor, torch.nn.Parameter)
+        and w.is_cuda
+        and w.numel()
+        and w.device == first.device
+        and w.shape == first.shape
+        and w.dtype == first.dtype
+        and w.requires_grad == first.requires_grad
+        for w in weights
+    ):
+        return None
+    # Megatron DDP installs parameter-gather hooks on every submodule. Only those hooks
+    # can run ahead of the batch. User hooks may depend on the per-expert call order.
+    hooks = [
+        (hook, q, weight)
+        for q, weight in zip(quantizers, weights)
+        for hook in q._forward_pre_hooks.values()
+    ]
+    if any(
+        getattr(hook, "__module__", None) != "megatron.core.distributed.distributed_data_parallel"
+        for hook, _, _ in hooks
+    ):
+        return None
+    params = _stacked_fake_quant_params(quantizers, first, allow_forward_pre_hooks=True)
+    if params is None:
+        return None
+    for hook, q, weight in hooks:
+        if hook(q, (weight,)) is not None:
+            raise RuntimeError(
+                "Megatron DDP parameter-gather hook unexpectedly replaced its input."
+            )
+    amax, _ = params
+    return tensor_quant.grouped_nvfp4_fake_quant(amax, *weights)
 
 
 @QuantModuleRegistry.register({te.pytorch.Linear: "te_Linear"})
@@ -124,10 +188,10 @@ def _per_channel_amax_shape(quantizer: TensorQuantizer, weight: torch.Tensor) ->
     return torch.Size(1 if a == 1 else w for a, w in zip(amax.shape, weight.shape))
 
 
-def _per_channel_amax_misfits(quantizer: torch.nn.Module, weight: torch.Tensor) -> list:
-    """``quantizer``'s leaves whose per-channel amax doesn't fit the channels of ``weight``."""
-    # A quantizer that doesn't quantize with its amax (disabled, quantization off, or
-    # use_constant_amax) keeps the shape it was saved with.
+def _amax_leaves(quantizer: torch.nn.Module) -> list:
+    """``quantizer``'s leaves that quantize with their amax."""
+    # A quantizer that doesn't (disabled, quantization off, or use_constant_amax) keeps the shape it
+    # was saved with.
     return [
         leaf
         for leaf in quantizer.modules()
@@ -135,8 +199,34 @@ def _per_channel_amax_misfits(quantizer: torch.nn.Module, weight: torch.Tensor) 
         and leaf.is_enabled
         and leaf._if_quant
         and not leaf._use_constant_amax
-        and _per_channel_amax_shape(leaf, weight) is not None
     ]
+
+
+def _per_channel_amax_misfits(quantizer: torch.nn.Module, weight: torch.Tensor) -> list:
+    """``quantizer``'s leaves whose per-channel amax doesn't fit the channels of ``weight``."""
+    return [
+        leaf
+        for leaf in _amax_leaves(quantizer)
+        if _per_channel_amax_shape(leaf, weight) is not None
+    ]
+
+
+def _block_amax_misfits(quantizer: torch.nn.Module, weight: torch.Tensor) -> bool:
+    """Whether a static block amax of ``quantizer`` doesn't hold one entry per block of ``weight``."""
+    for leaf in _amax_leaves(quantizer):
+        amax, block_sizes = getattr(leaf, "_amax", None), leaf.block_sizes
+        if amax is None or not block_sizes or block_sizes.get("type") == "dynamic":
+            continue
+        if leaf._constant_amax is not None:
+            # A configured constant amax is one value for every block.
+            continue
+        blocks = 1
+        for ax, size in enumerate(weight.shape):
+            block = block_sizes.get(ax) or block_sizes.get(ax - weight.dim())
+            blocks *= -(-size // block) if block else size
+        if amax.numel() != blocks:
+            return True
+    return False
 
 
 # Register the public te.pytorch.GroupedLinear class
@@ -261,8 +351,11 @@ class _QuantTEGroupedLinear(_ParallelLinear):
                 with torch.no_grad():
                     for buffer, _ in held:
                         buffer.fill_(1)
-                wq_i(weight_i)  # dry-run: succeeds iff the loaded amax fits this weight
-                shape_ok = True
+                # The block kernels index a block amax unchecked, like the per-channel ones above
+                # (a device-side assert), so its size is checked here.
+                shape_ok = not _block_amax_misfits(wq_i, weight_i)
+                if shape_ok:
+                    wq_i(weight_i)  # dry-run: succeeds iff the loaded amax fits this weight
             except Exception as e:
                 # Only a genuine amax/weight shape mismatch (a TP/EP change between save and
                 # restore) may fall through to the max|W| recompute below. A CUDA/OOM/device or
@@ -295,7 +388,11 @@ class _QuantTEGroupedLinear(_ParallelLinear):
                 f"MSE/static/QAD amax for this expert."
             )
             wq_i.reset_amax()
-            max_calibrate(wq_i, lambda wq, w=weight_i: wq(w), distributed_sync=False)
+            # A sharded restore runs before the weights load (e.g. Megatron-Bridge's), so NaNs in
+            # that memory must not fail calibration; the checkpoint's amax replaces it.
+            max_calibrate(
+                wq_i, lambda wq, w=weight_i: wq(torch.nan_to_num(w)), distributed_sync=False
+            )
 
     def iter_weights_for_calibration(self):
         """Yield ``(weight_i, weight_quantizer)`` for each of the ``num_gemms`` grouped weights."""
@@ -360,10 +457,14 @@ class _QuantTEGroupedLinear(_ParallelLinear):
         if use_compiled_loop:
             quantized_weights = self._compiled_weight_quantizer_loop(*weights)
         else:
-            quantized_weights = tuple(
-                (self.weight_quantizer[gemm_idx] if grouped else self.weight_quantizer)(weight)
-                for gemm_idx, weight in enumerate(weights)
+            quantized_weights = (
+                _try_grouped_weight_quant(self.weight_quantizer, weights) if grouped else None
             )
+            if quantized_weights is None:
+                quantized_weights = tuple(
+                    (self.weight_quantizer[gemm_idx] if grouped else self.weight_quantizer)(weight)
+                    for gemm_idx, weight in enumerate(weights)
+                )
         for gemm_idx, quantized_weight in enumerate(quantized_weights):
             new_args[weights_start + gemm_idx] = quantized_weight
         output = getattr(package, func_name)(*new_args)
@@ -375,6 +476,24 @@ class _QuantTEGroupedLinear(_ParallelLinear):
 
     # Override the quantized linear function
     _quantized_linear_fn = te_grouped_quantized_linear_fn
+
+
+def _has_transforms(quantizer) -> bool:
+    """Whether ``quantizer`` scales or rotates its input before QDQ."""
+    members = list(quantizer) if isinstance(quantizer, SequentialQuantizer) else [quantizer]
+    return any(q.pre_quant_scale is not None or q.rotate_is_enabled for q in members)
+
+
+def _transform_vjp(quantizer, grad: torch.Tensor) -> torch.Tensor:
+    """Apply the VJP of ``quantizer``'s transforms (STE through QDQ) along ``grad``'s last dim."""
+    members = list(quantizer) if isinstance(quantizer, SequentialQuantizer) else [quantizer]
+    for member in reversed(members):
+        # The normalized Hadamard transform is symmetric; rotated back after QDQ, it cancels.
+        if member.rotate_is_enabled and not member.rotate_back_is_enabled:
+            grad = member._rotate_inputs(grad)
+        if member.pre_quant_scale is not None:
+            grad = (grad * member.pre_quant_scale).to(grad.dtype)
+    return grad
 
 
 class _QuantLayerNormLinearFunc(torch.autograd.Function):
@@ -402,6 +521,7 @@ class _QuantLayerNormLinearFunc(torch.autograd.Function):
         if ctx is not None:
             # We need to recompute the quantized input for the backward pass, so we save the input_quantizer
             ctx.modelopt_input_quantizer = input_quantizer
+            ctx.modelopt_weight_quantizer = weight_quantizer
             ctx.modelopt_unquantized_rows = unquantized_rows
 
         original_gemm = te_layernorm_linear.general_gemm
@@ -440,13 +560,32 @@ class _QuantLayerNormLinearFunc(torch.autograd.Function):
         gemm_call_counter = {"count": 0}
 
         original_gemm = te_layernorm_linear.general_gemm
+        input_quantizer = ctx.modelopt_input_quantizer
+        weight_quantizer = ctx.modelopt_weight_quantizer
 
         def _patched_general_gemm(a, b, *gemm_args, **gemm_kwargs):
             # The first time, gemm is used for dgrad calculation
             # dgrad GEMM; dx = dy * qw; Called as gemm(qw, dy, ...)
             if gemm_call_counter["count"] == 0:
                 gemm_call_counter["count"] += 1
-                return original_gemm(a, b, *gemm_args, **gemm_kwargs)
+                if not input_transforms:
+                    return original_gemm(a, b, *gemm_args, **gemm_kwargs)
+                # The input transforms' VJP goes on this rank's dgrad before TE reduces it across
+                # TP ranks, whose transforms can differ (e.g. SmoothQuant scales of standalone
+                # column-parallel layers aren't synced), which is why _QuantTELayerNormLinear turns
+                # off TE's userbuffer dgrad reduce-scatter. A quantized output (TE FP8) leaves no such
+                # point: there it goes on the weight instead, at the cost of rounding the transformed
+                # weight.
+                if (
+                    gemm_kwargs.get("extra_output") is not None
+                    or gemm_kwargs.get("quantization_params") is not None
+                ):
+                    a = _transform_vjp(input_quantizer, a)
+                    return original_gemm(a, b, *gemm_args, **gemm_kwargs)
+                outputs = original_gemm(a, b, *gemm_args, **gemm_kwargs)
+                # In place: TE may read the dgrad from the buffer the GEMM wrote (userbuffers).
+                outputs[0].copy_(_transform_vjp(input_quantizer, outputs[0]))
+                return outputs
 
             # The second time, gemm is used for wgrad calculation
             # wgrad GEMM; dqw = dy^T * x; Called as gemm(x, dy, ..);
@@ -454,35 +593,53 @@ class _QuantLayerNormLinearFunc(torch.autograd.Function):
             # x should be quantized input (qinput) for the backward pass as per chain rule,
             # but gemm is called with the unquantized input (a)
             # So lets first get the quantized input (qinput) and then call the gemm
-            qinput = ctx.modelopt_input_quantizer(a)
+            qinput = input_quantizer(a)
+            # The transform VJP applies to this GEMM's gradient only, not to one it accumulates into
+            # (fused wgrad accumulation).
+            main_grad = gemm_kwargs.get("out") if weight_transforms else None
+            accumulate = gemm_kwargs.get("accumulate", False)
+            if main_grad is not None:
+                gemm_kwargs = {**gemm_kwargs, "out": None, "accumulate": False}
             outputs = original_gemm(qinput, b, *gemm_args, **gemm_kwargs)
+            if outputs[0] is None:
+                return outputs
             rows = ctx.modelopt_unquantized_rows
-            if rows is not None and outputs[0] is not None:
+            if rows is not None:
                 # The forward computed these rows from the unquantized input.
-                x = apply_without_qdq(ctx.modelopt_input_quantizer, a)
+                x = apply_without_qdq(input_quantizer, a)
                 dy = b[..., rows].reshape(-1, rows.stop - rows.start)
                 outputs[0][rows] = (dy.t() @ x.reshape(dy.shape[0], -1).to(dy.dtype)).to(
                     outputs[0].dtype
                 )
-            return outputs
+            if not weight_transforms:
+                return outputs
+            # This is the gradient of the transformed weight; chain it to the stored weight.
+            wgrad = _transform_vjp(weight_quantizer, outputs[0])
+            if main_grad is not None:
+                wgrad = main_grad.add_(wgrad) if accumulate else main_grad.copy_(wgrad)
+            return (wgrad, *outputs[1:])
 
-        with replace_function(
-            te_layernorm_linear,
-            "general_gemm",
-            _patched_general_gemm,
-        ):
+        weight_transforms = _has_transforms(weight_quantizer)
+        input_transforms = _has_transforms(input_quantizer)
+        with replace_function(te_layernorm_linear, "general_gemm", _patched_general_gemm):
             # During backward, the patch does not exist; autograd will automatically use
             # _QuantLayerNormLinearFunc.backward
             outputs = te_layernorm_linear._LayerNormLinear.backward(ctx, *grad_outputs)
 
-        delattr(ctx, "modelopt_input_quantizer")
-        delattr(ctx, "modelopt_unquantized_rows")
+        for name in (
+            "modelopt_input_quantizer",
+            "modelopt_weight_quantizer",
+            "modelopt_unquantized_rows",
+        ):
+            delattr(ctx, name)
         return outputs
 
 
 @QuantModuleRegistry.register({te.pytorch.LayerNormLinear: "te_LayerNormLinear"})
 class _QuantTELayerNormLinear(_ParallelLinear):
     _functionals_to_replace = []
+    # The GEMM reads the normalized forward argument: calibration reads it from the input quantizer.
+    _fused_input_norm = True
 
     def _setup(self):
         super()._setup()
@@ -492,6 +649,15 @@ class _QuantTELayerNormLinear(_ParallelLinear):
                 "Setting fuse_wgrad_accumulation to False."
             )
             self.fuse_wgrad_accumulation = False
+        if getattr(self, "ub_overlap_rs_dgrad", False):
+            # The backward applies the input transforms' VJP (e.g. a pre-quant scale) to each TP
+            # rank's dgrad between its GEMM and the reduce-scatter, which this fuses. Set here, so
+            # all ranks agree whatever transforms each has, with no collective in the backward.
+            warnings.warn(
+                "ub_overlap_rs_dgrad is not supported with ModelOpt quantization of LayerNormLinear. "
+                "Setting ub_overlap_rs_dgrad to False: the dgrad is reduce-scattered after its GEMM."
+            )
+            self.ub_overlap_rs_dgrad = False
 
     def fold_weight(self, keep_attrs: bool = False):
         """Fold the weight quantizer, keeping the rows the forward pass leaves unquantized."""

@@ -88,6 +88,8 @@ def test_distill_llm_hf_export(tmp_path, num_gpus, fake_hub_checkpoint):
         },
     )
     distill_cmd_parts.append("--document_boundaries")
+    if num_gpus == 1:
+        distill_cmd_parts.extend(["--logit_kl_chunk_size", "128"])
     run_example_command(distill_cmd_parts, example_path="megatron_bridge")
 
     checkpoint_root = distill_output_dir / "checkpoints"
@@ -398,7 +400,11 @@ def test_distill_vlm(tmp_path, num_gpus, fake_hub_checkpoint, pp_size):
         eval_interval=train_iters,
         eval_iters=1,
         log_interval=1,
+        recompute_granularity="full",
+        recompute_method="block",
     )
+    # Different recompute depth per stage on the KD-converted VLM student.
+    distill_cmd_parts += ["--recompute_num_layers_per_stage", "1"] + ["0"] * (pp_size - 1)
     run_example_command(distill_cmd_parts, example_path="megatron_bridge")
 
     megatron_ckpt = distill_output_dir / f"checkpoints/iter_{train_iters:07d}"

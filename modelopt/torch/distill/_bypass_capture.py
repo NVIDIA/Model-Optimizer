@@ -347,7 +347,7 @@ class ModuleBypassAdapter:
             else None
         )
         if length is not None and length > config.sequence_length:
-            raise ValueError("Training input length exceeds Bypass sequence_length")
+            raise ValueError("Input length exceeds Bypass sequence_length")
         if self.batch_size(batch) < 1:
             raise ValueError("Bypass batches cannot be empty")
 

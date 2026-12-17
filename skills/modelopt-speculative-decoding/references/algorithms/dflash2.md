@@ -124,11 +124,9 @@ task_2 (`vllm_smoke_test.sh`, gate `MIN_ACCEPTANCE_LENGTH=1.2`); the online exam
 ships no such step, so benchmark its export separately on the serving stack
 (vLLM PR #52816) or via the offline acceptance-length harness.
 
-The training-regression gate from `dflash.md` applies. The online example sets
-`MAX_FINAL_LOSS=7.0` (DFlash2's loss runs higher than DFlash's, so 5.0 fails healthy
-runs) and `MIN_FINAL_ACC=0.15` for its 2000-step convergence check, and runs it strict
-(`REGRESSION_STRICT=1`): a missed threshold, or no metrics to check, fails the
-training task.
+Online only: `MAX_FINAL_LOSS=7.0` (DFlash2's loss runs higher than DFlash's, so 5.0
+fails healthy runs), `MIN_FINAL_ACC=0.15`, `REGRESSION_STRICT=1` (see `dflash.md`). Do
+not reuse these thresholds for streaming.
 
 ## Known failures
 
@@ -146,4 +144,4 @@ failures (`seq_len` divisibility, offline eval, mask token, chat template) are i
 | `DFlash2 selector_rank must be >= 1` / `selector_top_k must be in [1, vocab_size=V]` | Selector geometry out of range | Correct the value |
 | `dflash_lk_loss_type=... needs the draft's probability of the gold token, which the KD path never forms` | A non-`ce` `dflash_lk_loss_type` alongside `dflash_self_logit_distillation: true` | Keep `dflash_self_logit_distillation: false`, or set `dflash_lk_loss_type: ce` to keep distillation. **Not `null`** — the field is `Literal["ce", "tv", "lambda"]` and rejects it |
 | DDP hangs or complains about unused parameters | `dflash_selector_loss_alpha` set to 0, leaving the selector untrained | Keep `training.ddp_find_unused_parameters: true`, as the recipe does |
-| Benchmark reports a poor acceptance length | `--draft_length` was passed. The DFlash family reads `--block_size`, and it must match the drafter's | Pass `--block_size <N>` matching the drafter |
+| Benchmark reports a poor acceptance length | `--draft_length` was passed with `--speculative_algorithm DFLASH` | Pass `--block_size`, sized as `dflash.md` *Pipeline tasks* (Benchmark) says |
