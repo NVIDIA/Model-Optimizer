@@ -70,7 +70,7 @@ Do not load both the checkout and plugin copy when avoiding duplicate discovery.
 - **Always edit skills under root `skills/`**.
 - Claude Code subagents belong in `.claude/agents/` as real files.
 - Codex custom roles belong in `.codex/agents/`.
-- Upstream-derived skills (`modelopt-launching-evals`, `modelopt-accessing-mlflow`) are managed
+- The upstream-derived skill (`modelopt-accessing-mlflow`) is managed
   by `.agents/scripts/sync-upstream-skills.sh` — do not modify by hand.
 - New skills go in `skills/<skill-name>/SKILL.md`.
 - Shared support files go in `skills/common/`.

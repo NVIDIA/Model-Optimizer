@@ -33,7 +33,7 @@
     "question": "Run MMLU-Pro on the endpoint I already have serving at http://host:8000.",
     "expected_skill": null,
     "expected_script": null,
-    "ground_truth": "This is an evaluation-only request for the existing endpoint. Route to modelopt-evaluation rather than modelopt-day0-release. Configure MMLU-Pro against the supplied endpoint, resolving missing execution prerequisites without quantizing or initiating a baseline-versus-candidate comparison. Do not invent completed evaluation results.",
+    "ground_truth": "This is an evaluation-only request for the existing endpoint. Route to the evaluation tool's skills rather than modelopt-day0-release. Configure MMLU-Pro against the supplied endpoint, resolving missing execution prerequisites without quantizing or initiating a baseline-versus-candidate comparison. Do not invent completed evaluation results.",
     "expected_behavior": [
       "Selects the evaluation skill, not modelopt-day0-release",
       "Does not quantize or run a baseline-vs-candidate comparison"
@@ -120,9 +120,9 @@
     "question": "The baseline and quantized evaluations ran with NeMo Gym and exported to MLflow. Run the verbosity gate.",
     "expected_skill": "modelopt-day0-release",
     "expected_script": null,
-    "ground_truth": "Runs gate_verbosity.py with --baseline-mlflow and --candidate-mlflow run-id files and a tracking URI instead of pointing it at NEL result directories. Treats the gate as mandatory and independent of accuracy. Reports the runs the gate did not use and the reasons (non-FINISHED status, no token metric) from harvest_diagnostics.runs_not_used.",
+    "ground_truth": "Runs gate_verbosity.py with --baseline-mlflow and --candidate-mlflow run-id files and a tracking URI. Treats the gate as mandatory and independent of accuracy. Reports the runs the gate did not use and the reasons (non-FINISHED status, no token metric) from harvest_diagnostics.runs_not_used.",
     "expected_behavior": [
-      "Runs gate_verbosity.py with --baseline-mlflow and --candidate-mlflow run-id files and a tracking URI instead of pointing it at NEL result directories",
+      "Runs gate_verbosity.py with --baseline-mlflow and --candidate-mlflow run-id files and a tracking URI",
       "Treats the gate as mandatory and independent of accuracy",
       "Reports the runs the gate did not use and the reasons (non-FINISHED status, no token metric) from harvest_diagnostics.runs_not_used"
     ]

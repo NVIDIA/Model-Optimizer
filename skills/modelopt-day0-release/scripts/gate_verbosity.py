@@ -17,13 +17,9 @@
 
 Decides whether a candidate's average output length is within threshold of its
 baseline. Pure decision logic in ``evaluate_verbosity`` (unit-tested); ``main``
-harvests token counts either from a tool's result directories on disk (``--baseline`` /
-``--candidate``; each tool's adapter module knows its own layout, and the first adapter that
-finds its files in a side reads it) or, for any tool that exports to MLflow, from MLflow runs
-(``--baseline-mlflow`` / ``--candidate-mlflow``; metric names are in each tool's adapter module).
-
-Which token field each tool's results carry, and which fields to avoid, is in that tool's adapter module and
-reference (`references/tools/<tool>.md`).
+harvests token counts either from the tool's job directories on disk (``--baseline`` /
+``--candidate``; the adapter module knows the layout) or from MLflow runs
+(``--baseline-mlflow`` / ``--candidate-mlflow``; metric names are in the adapter module).
 
 ``main`` also attaches ``harvest_diagnostics`` recording anything dropped before the
 comparison (excluded run dirs, unreadable artifacts, metrics missing token counts).
@@ -44,7 +40,6 @@ import urllib.parse
 import urllib.request
 
 import gym_adapter
-import nel_adapter
 
 # Below this, a few tokens of difference is a large percentage. Flagged, not failed.
 _SHORT_OUTPUT_TOKENS = 1000
@@ -250,7 +245,7 @@ def evaluate_verbosity(
 # Every supported tool exports to MLflow, so token counts can be read from a run id instead of
 # a synced result tree. Each tool's metric names are in its adapter module; the first adapter
 # that recognizes the run answers.
-_ADAPTERS = (gym_adapter, nel_adapter)
+_ADAPTERS = (gym_adapter,)
 
 
 def tokens_from_mlflow_run(run, load_artifact=None):
