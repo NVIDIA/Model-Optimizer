@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib.metadata
 import importlib.util
 import os
 import sys
@@ -399,3 +400,38 @@ def test_deploy_timeout_resolution(
     assert {mark.name for mark in raw_marks} == {"release"}
     qwen_marks = getattr(deploy.test_qwen_image_nvfp4, "pytestmark", [])
     assert all(mark.name != "timeout" for mark in qwen_marks)
+
+
+@pytest.mark.parametrize(
+    ("installed_version", "should_skip"),
+    [
+        ("0.32.0", True),
+        ("0.32.0+cu128", True),
+        ("0.33.0", False),
+        ("0.33.0rc1.dev2+g1234", False),
+        ("0.35.0", False),
+        (None, False),
+        ("custom-nightly", False),
+    ],
+)
+def test_nemotron_dory_engine_version_gate(monkeypatch, installed_version, should_skip):
+    def _fake_version(package):
+        if installed_version is None:
+            raise importlib.metadata.PackageNotFoundError(package)
+        return installed_version
+
+    monkeypatch.setattr(importlib.metadata, "version", _fake_version)
+    ran = []
+    command = SimpleNamespace(
+        model_id="nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4",
+        backend="vllm",
+        run=lambda: ran.append("vllm"),
+    )
+
+    if should_skip:
+        with pytest.raises(pytest.skip.Exception):
+            deploy.test_nemotron_dory(command)
+        assert not ran
+    else:
+        deploy.test_nemotron_dory(command)
+        assert ran == ["vllm"]
