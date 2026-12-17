@@ -85,7 +85,7 @@ services:
     tensor_parallel_size: 8     # STRUCTURED — don't repeat parallelism in extra_args
     data_parallel_size: 1
     num_nodes: 1
-    image: vllm/vllm-openai:<ver>   # the vLLM SERVING image (≠ eval_image); use the latest release ≥ the model's recipe min, else nightly by digest (Step 3)
+    image: vllm/vllm-openai:<ver>   # the vLLM SERVING image (≠ eval_image); pick per launcher-workflow Step 3
     startup_timeout: 3600.0
     extra_args: [...]           # raw vllm flags — everything EXCEPT parallelism/served-model-name/port (see "vLLM deployment" below)
     extra_env: {...}            # VLLM_* backend env (e.g. NVFP4 MoE flags)
@@ -132,7 +132,7 @@ SKILL.md Step 3 (same vLLM). The 0.2.6 `command:` maps to structured `services.<
 | `--tensor/-data/-pipeline-parallel-size`, multi-node | `tensor_parallel_size`/`data_parallel_size`/`pipeline_parallel_size` + `num_nodes` (**not** in `extra_args`) |
 | all other serve flags (`--max-model-len`, `--max-num-seqs`, parsers, `--enable-*`, `--model-loader-extra-config`, …) | `extra_args:` |
 | `env_vars` (`VLLM_*`, NVFP4 MoE flags) | `extra_env:` |
-| `image:` (latest release ≥ the model's recipe min, else nightly by digest (Step 3)) | `image:` (serving image, ≠ `eval_image`) |
+| `image:` (pick per launcher-workflow Step 3) | `image:` (serving image, ≠ `eval_image`) |
 
 Size TP/DP + backend defaults (`--max-num-seqs = ceil(max_parallelism/DP)`, MoE
 `--enable-expert-parallel`, …) per `references/parallelism.md` + Step 3. **Sampling

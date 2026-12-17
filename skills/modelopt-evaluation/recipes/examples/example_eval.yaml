@@ -82,7 +82,7 @@ deployment:
   checkpoint_path: ???
   hf_model_handle:
   served_model_name: ???
-  image: vllm/vllm-openai:v0.26.0  # example; use the latest release ≥ the model's recipe min, else nightly by digest (Step 3)
+  image: vllm/vllm-openai:v0.26.0  # example; pick per launcher-workflow Step 3
   # NVFP4 on B300/GB300 needs CUDA-13: the default from v0.20.0 (not `-cu129`).
   # Multimodal on sm_103 may also need `--mm-encoder-attn-backend TRITON_ATTN`
   # (ViT flash-attn workaround; drop if the encoder loads without it).

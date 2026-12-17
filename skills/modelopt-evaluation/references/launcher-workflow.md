@@ -188,14 +188,14 @@ For how to choose `--tensor-parallel-size` / `--data-parallel-size` / `--pipelin
 
 **Image / vLLM version.** The examples' `image:` is a placeholder. Fetch `https://recipes.vllm.ai/<org>/<model>.md?hardware=<gpu>&variant=<variant>` for the exact model; its `Requires vLLM >= X` line is the minimum (no page → take X from the model card). Use the first that applies:
 
-1. The checkpoint's smoke test already pinned an image → reuse it.
+1. The checkpoint's smoke test already pinned an image → reuse it for baseline and candidate (if they pinned different images, ask the user).
 2. X isn't released and the page names a model-specific image (e.g. `:amazon-fmr-ergo`) → that image.
 3. X is released → the latest vLLM release (`gh release list -R vllm-project/vllm`).
-4. Otherwise → today's nightly.
+4. Otherwise → today's nightly, if the page's install uses the nightly wheel; else ask the user.
 
 Pin a model-specific or nightly image by digest: `vllm/vllm-openai:<tag>@sha256:<digest>`, digest from `https://hub.docker.com/v2/repositories/vllm/vllm-openai/tags/<tag>`. Never `:latest` or bare `:nightly`: they move between runs and don't record which vLLM ran. Reuse the resolved image for baseline, candidate, every shard and retry. Running below minimum is a trap — the server starts, then a worker dies mid-inference with `CUDA error: an illegal memory access`, easy to misread as a kernel bug. Surface version bumps to the user.
 
-NVFP4 on B300/GB300 needs a CUDA-13 image, which every vLLM release from v0.20.0 is by default — don't use an older tag or a `-cu129` one. For any other image (model-specific, nightly, NGC), check `CUDA_VERSION` ≥ 13 in its config for your platform (amd64 or arm64). Multimodal on sm_103 may also need `--mm-encoder-attn-backend TRITON_ATTN`.
+Check the chosen image has a build for your platform (amd64, or arm64 for GB300). NVFP4 on B300/GB300 needs CUDA 13: every vLLM release from v0.20.0 is by default (not `-cu129`); for any other image (model-specific, nightly, NGC), check `CUDA_VERSION` ≥ 13 in that platform's config. Multimodal on sm_103 may also need `--mm-encoder-attn-backend TRITON_ATTN`.
 
 #### vLLM-backend defaults — always include unless the recipe *contradicts*
 
@@ -391,7 +391,7 @@ Default images:
 
 | Framework | Image | Registry |
 | --- | --- | --- |
-| vLLM | latest release `vX.Y.Z` or nightly by digest, per Step 3 (never `:latest`) | DockerHub |
+| vLLM | per Step 3 (never `:latest`) | DockerHub |
 | SGLang | `lmsysorg/sglang:latest` | DockerHub |
 | TRT-LLM | `nvcr.io/nvidia/tensorrt-llm/release:...` | NGC |
 | Eval tasks | `nvcr.io/nvidia/eval-factory/*:26.03` | NGC |
