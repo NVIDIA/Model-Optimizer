@@ -97,7 +97,6 @@ from modelopt.torch.quantization.ggml.common import (
 )
 from modelopt.torch.quantization.nn import QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
-from modelopt.torch.quantization.plugins import megatron as megatron_quant_plugin
 from modelopt.torch.quantization.plugins.megatron import (
     _checkpoint_tp_group,
     _has_swiglu_rows,
@@ -108,6 +107,7 @@ from modelopt.torch.quantization.plugins.megatron import (
     _output_layer_untied,
     _QuantMegatronMLP,
     _QuantMegatronTEGroupedLinear,
+    _QuantSimplifiedSparseAttentionCore,
     _QuantTEMCoreRowParallelLinear,
     _resolve_output_layer_untied,
     _row_block,
@@ -4139,10 +4139,7 @@ def test_dsa_kv_cache_quant(dist_workers_size_1, tmp_path):
     dist_workers_size_1.run(partial(_test_dsa_kv_cache_quant_helper, tmp_path))
 
 
-@pytest.mark.parametrize("downstream_adapter", [False, True], ids=["default", "downstream"])
-def test_sparse_attention_operand_checkpoint(
-    distributed_setup_size_1, tmp_path, monkeypatch, downstream_adapter
-):
+def test_sparse_attention_operand_checkpoint(distributed_setup_size_1, tmp_path):
     """Keep distinct operand scales and preserve the child's checkpoint key."""
     initialize_for_megatron(seed=SEED)
     config = TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=1)
@@ -4167,16 +4164,6 @@ def test_sparse_attention_operand_checkpoint(
         def forward(self, query, key, value):
             return query + key + value
 
-    monkeypatch.setattr(megatron_quant_plugin, "SimplifiedSparseAttentionCore", SparseAttentionCore)
-    adapter = megatron_quant_plugin._QuantSimplifiedSparseAttentionCore
-    if downstream_adapter:
-
-        class DownstreamAdapter(adapter):
-            pass
-
-        adapter = DownstreamAdapter
-        QuantModuleRegistry.register({SparseAttentionCore: "downstream_sparse_attention"})(adapter)
-
     quantize_config = {
         "quant_cfg": [
             {"quantizer_name": "*", "enable": False},
@@ -4185,11 +4172,14 @@ def test_sparse_attention_operand_checkpoint(
         "algorithm": "max",
     }
     query = torch.zeros(16, device="cuda", dtype=torch.bfloat16)
+    QuantModuleRegistry.register({SparseAttentionCore: "test_sparse_attention"})(
+        _QuantSimplifiedSparseAttentionCore
+    )
     try:
         core = mtq.quantize(
             SparseAttentionCore(), quantize_config, lambda model: model(query, query + 3, query + 6)
         )
-        assert isinstance(core, adapter)
+        assert isinstance(core, _QuantSimplifiedSparseAttentionCore)
         assert core.sharded_state_dict()["indexer.weight"].key == "indexer.native_weight"
         save_distributed_checkpoint(tmp_path, core)
         save_sharded_modelopt_state_with_hooks(core, tmp_path)
@@ -4205,8 +4195,7 @@ def test_sparse_attention_operand_checkpoint(
         assert loaded.indexer.weight.dtype is torch.float32
         torch.testing.assert_close(loaded.indexer.weight, core.indexer.weight)
     finally:
-        if SparseAttentionCore in QuantModuleRegistry:
-            QuantModuleRegistry.unregister(SparseAttentionCore)
+        QuantModuleRegistry.unregister(SparseAttentionCore)
 
 
 def _test_kv_cache_amax_sync_helper(config, rank, size, tensor_model_parallel_size=1):

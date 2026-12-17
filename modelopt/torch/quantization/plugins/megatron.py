@@ -608,16 +608,6 @@ def megatron_replace_quant_module_hook(model: torch.nn.Module):
        typing-matching the QuantModuleRegistry.
     3. For Attention modules, we configure them to use core_attention path for KV cache quantization.
     """
-    # Downstream plugins may already have registered this core by the time conversion starts.
-    if (
-        SimplifiedSparseAttentionCore is not None
-        and SimplifiedSparseAttentionCore not in QuantModuleRegistry
-        and any(isinstance(module, SimplifiedSparseAttentionCore) for module in model.modules())
-    ):
-        QuantModuleRegistry.register(
-            {SimplifiedSparseAttentionCore: "megatron_SimplifiedSparseAttentionCore"}
-        )(_QuantSimplifiedSparseAttentionCore)
-
     # sharded_state_dict backs both save and load planning, so applying this for every
     # Megatron model means no caller can forget it and lose a quantized output_layer.
     keep_gpt_output_layer_extra_state()
@@ -2059,6 +2049,12 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
         # The base quantized core flattens leaf state. The native core delegates to its indexer.
         return self.original_cls.sharded_state_dict(self, prefix, sharded_offsets, metadata)
+
+
+if SimplifiedSparseAttentionCore is not None:
+    QuantModuleRegistry.register(
+        {SimplifiedSparseAttentionCore: "megatron_SimplifiedSparseAttentionCore"}
+    )(_QuantSimplifiedSparseAttentionCore)
 
 
 if HAS_DSA:
