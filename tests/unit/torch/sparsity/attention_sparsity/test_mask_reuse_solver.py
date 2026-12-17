@@ -15,16 +15,22 @@
 
 """Proof status, bounded exact ordering, and budget contracts for mask-reuse solves."""
 
+import json
+import math
 import multiprocessing
 import time
+from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 
 import pulp
 import pytest
+from _test_utils.torch.mask_reuse import brute, captures, checkpoint, solve
 
 from modelopt.torch.sparsity.attention_sparsity.calibration import (
     mask_reuse_solver as solver_module,
 )
+from modelopt.torch.sparsity.attention_sparsity.calibration import mask_reuse_topology
 from modelopt.torch.sparsity.attention_sparsity.calibration.mask_reuse_solver import (
     MaskReuseSolverConfig,
     MaskReuseSolverError,
@@ -55,6 +61,84 @@ def test_stale_mip_start_is_retried_without_fixing_the_wrong_risk():
     assert session.minimize(problem, risk, "risk")
     assert session.records[0]["cold_retry"]
     assert risk.value() == 0
+
+
+@pytest.mark.parametrize("seed", [14, 37])
+def test_native_cbc_proof_reports_infeasible_per_range_target(tmp_path, seed):
+    cp = checkpoint(tmp_path)
+    ranges = ((129, 512, 256), (513, 1024, 768), (1025, 4096, 2048), (4097, 8192, 8192))
+    result = solve(tmp_path, cp, captures(cp, seed=seed, buckets=ranges), 0.1, "cbc")
+    assert result["bmm1_skip_objective"]["target_met"] is False
+    assert result["calibration_report"]["joint_frontier"][0]["risk"]["native_infeasibility_proven"]
+
+
+@pytest.mark.parametrize("seed", [1, 4, 9])
+def test_reduced_program_preserves_the_full_optimum(tmp_path, monkeypatch, seed):
+    pytest.importorskip("highspy")
+    cp = checkpoint(tmp_path, layers=5, heads=3)
+    ranges = ((129, 512, 256), (513, 1024, 768))
+    rows = captures(cp, seed=seed, layers=5, heads=3, span=2, buckets=ranges)
+    reduced = solve(tmp_path, cp, rows, 0.3, "highs")
+    monkeypatch.setattr(mask_reuse_topology, "_PRICE_REDUCTION", False)
+    full = solve(tmp_path, cp, rows, 0.3, "highs")
+    key = "worst_development_prompt_model_wide_total_dropped_mass"
+    risks = []
+    for result in (reduced, full):
+        assert result["provenance"]["selection_result"]["status"] == "within_tolerance"
+        risks.append(result["calibration_report"]["risk_selection_objective"][key])
+    # Both answers are the cheapest policy within the same risk tolerance.
+    assert risks[0] == pytest.approx(risks[1], abs=1e-7)
+    assert (
+        reduced["calibration_report"]["combined_tile_cost"]
+        == full["calibration_report"]["combined_tile_cost"]
+    )
+
+
+def test_lazy_prompt_rows_preserve_the_eager_optimum(tmp_path, monkeypatch):
+    pytest.importorskip("highspy")
+    cp = checkpoint(tmp_path)
+    rows = captures(cp, seed=1, buckets=((129, 512, 256), (129, 512, 384), (129, 512, 512)))
+    eager = solve(tmp_path, cp, rows, 0.1, "highs")
+    monkeypatch.setattr(mask_reuse_topology, "_GENERATED_RISK_TERM_THRESHOLD", -1)
+    lazy = solve(tmp_path, cp, rows, 0.1, "highs")
+    for key in ("anchors", "nearest", "discovery_context_policies", "risk_selection_objective"):
+        assert lazy[key] == eager[key]
+
+
+@pytest.mark.parametrize(
+    ("seed", "tied"), [(0, False), (5, False), (7, False), (11, False), (0, True), (5, True)]
+)
+@pytest.mark.parametrize("backend", ["highs", "cbc"])
+def test_cpu_selector_matches_all_brute_force_objectives(tmp_path, seed, tied, backend):
+    pytest.importorskip("highspy")
+    cp = checkpoint(tmp_path)
+    rows = captures(cp, seed=seed, buckets=((129, 512, 256), (129, 512, 384)))
+    if tied:
+        # Binary-fraction ties exercise the cost stage. Random
+        # continuous risks usually have a unique optimum and cannot test them.
+        for row in rows:
+            for stats in row["anchor_stats_by_layer"].values():
+                stats["dropped_mass"] = [round(x * 1000) % 4 / 8 for x in stats["dropped_mass"]]
+            for candidates in row["consumer_candidates_by_layer"].values():
+                for stats in candidates.values():
+                    stats["dropped_mass"] = [
+                        [round(x * 1000) % 4 / 8 for x in values]
+                        for values in stats["dropped_mass"]
+                    ]
+    calibration = [r for r in rows if r["invocation"]["split"] == "calibration"]
+    expected = brute(calibration, 0.1)
+    result = solve(tmp_path, cp, rows, 0.1, backend)
+    assert expected is not None
+    key, _, _ = expected
+    assert result["calibration_report"]["combined_tile_cost"] == key[1]
+    assert result["anchors"] == list(key[4])
+    assert result["risk_selection_objective"][
+        "worst_development_prompt_model_wide_total_dropped_mass"
+    ] == pytest.approx(key[0], abs=1e-13)
+    replayed = brute(
+        calibration, 0.1, policy=(result["anchors"], result["discovery_context_policies"][0])
+    )
+    assert replayed is not None and replayed[0][:2] == key[:2]
 
 
 def test_discrete_work_target_uses_exact_integers():
@@ -191,3 +275,54 @@ def test_late_optimum_is_not_fixed_after_shared_budget_expiry(monkeypatch, delay
     with pytest.raises(MaskReuseSolverError, match="budget exhausted"):
         session.minimize(problem, x, "risk")
     assert "risk" not in problem.constraints
+
+
+@pytest.mark.parametrize(("seed", "cost"), [(800616, 993), (801018, 1563), (800021, 253)])
+def test_single_risk_ceiling_across_target_tuples(tmp_path, seed, cost):
+    # Calibration records from the three independently enumerated decimal-tie cases.
+    fixture = Path(__file__).parents[4] / "_test_utils/torch/data/mask_reuse_band_cases.jsonl"
+    cases = [
+        r for line in fixture.read_text().splitlines() if (r := json.loads(line))["seed"] == seed
+    ]
+    layers, heads = len(cases[0]["anchor_mass"]), len(cases[0]["anchor_mass"][0])
+    cp = checkpoint(tmp_path, layers=layers, heads=heads)
+    rows = []
+    fit = {
+        "formula": "a * exp(b * target_sparsity)",
+        "prefill": {"a": 1, "b": 1, "min_observed_sparsity": 0.05, "max_observed_sparsity": 0.95},
+    }
+    for prompt_index, r in enumerate(cases):
+        for i, target in enumerate(r["targets"]):
+            records = captures(
+                cp, layers=layers, heads=heads, span=r["span"], buckets=[(*r["range"], r["length"])]
+            )
+            shift = i * r["shift"]
+            for row in records:
+                inv = row["invocation"]
+                ident = f"{inv['split']}-{prompt_index}"
+                digest = sha256(ident.encode()).hexdigest()
+                log2 = target * math.log2(math.e) - math.log2(r["length"])
+                inv.update(
+                    prompt_id=ident,
+                    source_group_sha256=digest,
+                    source_capture_sha256=digest,
+                    target_sparsity_hex=target.hex(),
+                    threshold_log2_hex=log2.hex(),
+                    threshold_lambda_hex=(2**log2).hex(),
+                )
+                for a, stats in row["anchor_stats_by_layer"].items():
+                    stats.update(
+                        retained_tiles=r["retained"][i][int(a)],
+                        dropped_mass=[v + shift for v in r["anchor_mass"][int(a)]],
+                    )
+                for c, candidates in row["consumer_candidates_by_layer"].items():
+                    for a, stats in candidates.items():
+                        stats["dropped_mass"] = [
+                            [v + shift for v in values] for values in r["consumer_mass"][f"{a},{c}"]
+                        ]
+                rows.append(row)
+    result = solve(tmp_path, cp, rows, cases[0]["rho"], "highs", fit=fit)
+    assert result["bmm1_skip_objective"]["target_met"]
+    assert result["calibration_report"]["combined_tile_cost"] == cost
+    if seed == 800021:
+        assert [p["target_sparsity"] for p in result["discovery_context_policies"]] == [0.7, 0.7]
