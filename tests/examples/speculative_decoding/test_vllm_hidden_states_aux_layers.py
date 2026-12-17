@@ -108,3 +108,30 @@ def test_unknown_spec_explains_what_is_accepted(spec):
 def test_out_of_range_ids_are_rejected():
     with pytest.raises(ValueError, match="out of range"):
         resolve("2,99", 32)
+
+
+@pytest.mark.parametrize("num_layers", [8, 24, 32, 48, 94])
+def test_dflash_ids_are_shifted_to_the_layer_output_vllm_serves(num_layers):
+    """DFlash reads layer ``lid``'s OUTPUT; vLLM's extract id ``k`` is layer ``k``'s INPUT.
+
+    vLLM's DFlash serving taps ``[i + 1 for i in target_layer_ids]``, and online training
+    reads ``hidden_states[lid + 1]``. A dump that passed the preset ids straight through
+    tapped one layer early: on a 48-layer target, ``[1, 12, 23, 34, 45]`` instead of
+    ``[2, 13, 24, 35, 46]``, so the served draft saw inputs it was never trained on.
+    """
+    ids = resolve("dflash", num_layers, num_draft=5)
+    extract = chs_vllm._vllm_extract_layer_ids("dflash", ids, num_layers)
+    assert extract == [*(i + 1 for i in build_target_layer_ids(num_layers, 5)), num_layers]
+    assert extract[-1] == num_layers and len(set(extract)) == len(extract)
+
+
+def test_dflash_shift_on_a_48_layer_target():
+    ids = resolve("dflash", 48, num_draft=5)
+    assert chs_vllm._vllm_extract_layer_ids("dflash", ids, 48) == [2, 13, 24, 35, 46, 48]
+
+
+@pytest.mark.parametrize(("spec", "num_layers"), [("eagle", 32), ("2,5,8", 32)])
+def test_eagle_and_explicit_ids_pass_through(spec, num_layers):
+    """vLLM serves EAGLE-3 aux ids as given; explicit lists are already vLLM ids."""
+    ids = resolve(spec, num_layers)
+    assert chs_vllm._vllm_extract_layer_ids(spec, ids, num_layers) == [*ids, num_layers]
