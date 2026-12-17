@@ -181,12 +181,6 @@ def snapshot(model: ir.Model):
             continue
         if shape is None:
             raise NotImplementedError(f"TODO: static DLA data dimensions for {value.name!r}")
-        if not shape and (
-            producer is None
-            or producer.op_type
-            not in {"ArgMax", "ReduceSum", "ReduceMean", "ReduceMax", "ReduceMin"}
-        ):
-            continue
         planned[value.name] = canonical_shape(shape)
         if producer is not None:
             for port in ports:

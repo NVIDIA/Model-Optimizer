@@ -235,3 +235,37 @@ def test_zero_sized_data_is_rejected(graph):
     model = ir.serde.deserialize_model(onnx.shape_inference.infer_shapes(source, strict_mode=True))
     with pytest.raises(NotImplementedError, match="zero-sized"):
         DlaGraph(model).begin_layout()
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        [helper.make_node("Cast", ["a"], ["y"], to=TensorProto.FLOAT)],
+        [helper.make_node("Relu", ["a"], ["y"])],
+        [helper.make_node("Sub", ["a", "b"], ["y"])],
+    ],
+)
+def test_scalar_data_is_planned_through_its_producers(tail):
+    """A rank-0 data tail still plans its reductions and their inputs as 4D."""
+    source = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("ReduceMax", ["x"], ["a"], keepdims=0),
+                helper.make_node("ReduceMin", ["x"], ["b"], keepdims=0),
+                *tail,
+            ],
+            "scalar_tail",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, None)],
+        ),
+        opset_imports=[helper.make_opsetid("", 21)],
+        ir_version=10,
+    )
+    context = DlaGraph(
+        ir.serde.deserialize_model(onnx.shape_inference.infer_shapes(source, strict_mode=True))
+    )
+    context.begin_layout()
+    expected = {"x": (1, 1, 2, 3), "a": (1, 1, 1, 1), "y": (1, 1, 1, 1)}
+    if tail[0].op_type == "Sub":
+        expected["b"] = (1, 1, 1, 1)
+    assert context.planned_shapes == expected
