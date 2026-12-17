@@ -26,6 +26,7 @@ __all__ = [
     "capture_source_provenance",
     "validate_capture_manifest",
     "validate_capture_source",
+    "validate_discovery_cells",
 ]
 
 _SOURCE_SUFFIXES = (
@@ -205,6 +206,18 @@ def validate_capture_manifest(
     for field, value in expected.items():
         if raw[field] != value:
             raise ValueError(f"capture manifest {field} does not match its verified input")
+    if not isinstance(raw["engine_kwargs"], Mapping):
+        raise ValueError("capture manifest engine_kwargs must be an object")
+    if not isinstance(raw["dense_shadow_validation_requested"], bool):
+        raise ValueError("capture manifest dense_shadow_validation_requested must be boolean")
     validate_capture_source(raw, reference=reference)
     validate_manifest_counts(raw)
     return version
+
+
+def validate_discovery_cells(manifest, layers: int, heads: int) -> None:
+    """Check the unprojected donor matrices against every manifest row."""
+    span = manifest["max_reuse_span"]
+    cells = heads**2 * sum(min(span, i) for i in range(layers))
+    if any(row["candidate_cell_count"] != cells for row in manifest["captures"]):
+        raise ValueError("discovery candidate-cell count does not match capture geometry")
