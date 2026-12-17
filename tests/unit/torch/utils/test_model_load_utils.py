@@ -6519,6 +6519,14 @@ def test_get_model_uses_expected_dtype_kwarg(
             "auto",
             {"quant_method": "bitsandbytes", "load_in_8bit": True},
         ),
+        (
+            "llama",
+            "LlamaForCausalLM",
+            1,
+            False,
+            "auto",
+            {"quant_method": "fp8", "weight_block_size": [128, 128]},
+        ),
     ],
 )
 def test_get_model_device_map(
@@ -6569,11 +6577,12 @@ def test_get_model_device_map(
     )
     monkeypatch.setattr("accelerate.init_empty_weights", lambda include_buffers: nullcontext())
     monkeypatch.setattr("accelerate.utils.get_max_memory", lambda: {0: 1024})
-    monkeypatch.setattr(
-        modeling_utils,
-        "_get_device_map",
-        lambda model, device_map, max_memory, hf_quantizer: {"": 0},
-    )
+
+    def resolve_map(model, device_map, max_memory, hf_quantizer):
+        calls["policy"] = device_map
+        return {"": 0}
+
+    monkeypatch.setattr(modeling_utils, "_get_device_map", resolve_map)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: device_count)
 
     model_load_utils.get_model(
@@ -6583,12 +6592,12 @@ def test_get_model_device_map(
         use_seq_device_map=use_seq_device_map,
     )
 
-    expected_placement = (
-        expected_device_map
-        if quantization_config is not None or expected_device_map is None
-        else {"": 0}
-    )
-    assert calls["from_pretrained"]["device_map"] == expected_placement
+    if quantization_config is not None or expected_device_map is None:
+        assert "policy" not in calls
+        assert calls["from_pretrained"]["device_map"] == expected_device_map
+    else:
+        assert calls["policy"] == expected_device_map
+        assert calls["from_pretrained"]["device_map"] == {"": 0}
     # Sequential keeps its explicit budget; automatic placement uses the loader's reserve.
     if expected_device_map == "sequential":
         assert calls["from_pretrained"]["max_memory"] == {0: 1024 * 0.8}

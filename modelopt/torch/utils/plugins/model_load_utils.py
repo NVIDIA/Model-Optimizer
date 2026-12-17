@@ -1715,14 +1715,18 @@ def get_model(
         # Retained placement must use the dtype from_pretrained will actually load.
         # With no config dtype, Transformers derives it from checkpoint metadata on meta.
         with dist.fail_together("model placement dtype"):
-            if (
+            # Native quantizers can change weight sizes, so let the loader place them.
+            infer_placement = (
                 not _disk_offload
                 and not pinned
                 and device_map not in (None, "cpu")
+                and _ckpt_quant_method(hf_config, ckpt_path) is None
+            )
+            if (
+                infer_placement
                 and ptq.dtype_kwarg == "dtype"
                 and getattr(config_for_init, "dtype", None) is None
                 and getattr(config_for_init, "torch_dtype", None) is None
-                and _ckpt_quant_method(hf_config, ckpt_path) is None
             ):
                 checkpoint_files, metadata = hf_modeling_utils._get_resolved_checkpoint_files(
                     ckpt_path,
@@ -1786,14 +1790,7 @@ def get_model(
                     f"Offload folder: {offload_folder}\n"
                     "Weights exceeding GPU+CPU budgets will be streamed from disk."
                 )
-            elif (
-                not pinned
-                and device_map not in (None, "cpu")
-                and _ckpt_quant_method(hf_config, ckpt_path) != "bitsandbytes"
-            ):
-                # Native bitsandbytes loading sizes converted weights; a dense meta map is not valid.
-                # A pinned copy goes onto its rank's GPU whole, by a map that ignores max_memory: sizing
-                # it over the node's GPUs would print a limit the load does not apply.
+            elif infer_placement:
                 # Use the loader's reserve and no-split policy, then keep its decision: a second
                 # automatic placement can change as memory availability changes between the calls.
                 inferred_device_map = hf_modeling_utils._get_device_map(
@@ -1819,7 +1816,8 @@ def get_model(
                     raise ValueError(
                         "Automatic model placement requires disk offload, but offload_folder was "
                         "not provided. Free device memory or configure offload_folder and explicit "
-                        "memory budgets before loading. "
+                        "memory budgets. In HF PTQ, remove --use_seq_device_map before enabling "
+                        "--offload_folder. "
                         f"Available memory before placement: {_fmt_max_memory(max_memory)}."
                     )
                 device_map = inferred_device_map
