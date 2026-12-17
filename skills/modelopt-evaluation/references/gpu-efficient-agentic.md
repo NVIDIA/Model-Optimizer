@@ -13,7 +13,7 @@ trials can hit timeouts and change scores.
 
    ```bash
    F="$SKILL_DIR/scripts/nel_next_task_order/sitecustomize.py"; H=$(sha256sum "$F" | cut -c1-12)
-   D=<your Lustre user dir, writable only by you>/nel_next_task_order/$H; echo "$D"
+   D=<lustre>/<user>/nel_next_task_order/$H; echo "$D"   # a parent only you can write
    ssh <login> mkdir -p "$D" && rsync --ignore-existing --chmod=F444 "$F" "<login>:$D/" && ssh <login> chmod 555 "$D"
    ```
 
@@ -55,6 +55,6 @@ trials can hit timeouts and change scores.
    is unknown (pass `--expected-shards`).
 6. Comparisons: use the same shards, per-shard concurrency, MTP and task-order settings for
    the baseline and every candidate, and record them with the scores; trial speed changes
-   timeout rates. A full run used hardest-first only if every shard's eval log, in every attempt,
-   shows `[modelopt task order] hardest first: …` (canaries never do); compare only runs that
-   used the same order.
+   timeout rates. A full run used hardest-first only if, in every shard, each attempt that ran
+   trials logged `[modelopt task order] hardest first: …` (canaries never do); compare only runs
+   that used the same order.
