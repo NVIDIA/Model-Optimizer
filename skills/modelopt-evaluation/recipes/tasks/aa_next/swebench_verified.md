@@ -144,7 +144,9 @@ openhands-sdk default prompt instead of the canonical one.
 `max_concurrent`/`sandbox.concurrency` are **per shard**, and each shard redeploys the model
 on its own node — `shards: N` multiplies serving capacity *and* live Fargate sandboxes
 (`N × concurrency`). 500 tasks × `repeats: 5` = 2500 trials; `shards: 10` at `concurrency: 15`
-suits it. Score is unaffected — purely a wall-clock lever. Check `N × concurrency` against the
+suits it. Trials are partitioned and merged, preserving the intended trial set, but sharding or
+concurrency changes can still affect scores when serving speed or queueing changes timeout
+rates: keep both fixed across baseline and candidate. Check `N × concurrency` against the
 Fargate quota and `N × gpus_per_node` against your allocation.
 
 ## Score Extraction
