@@ -855,8 +855,10 @@ python hf_ptq.py --pyt_ckpt_path <huggingface_model_card> --qformat fp8 --export
 
 ### Save the calibrated model before export
 
-Use `--save_pretrained_path DIR` to retry deployment export without repeating calibration.
-For supported causal LMs, you can also use the saved checkpoint for [QAT](../llm_qat/README.md#qat).
+Use `--save_pretrained_path DIR` to keep a copy of the calibrated model for training or
+evaluation. HF PTQ saves the checkpoint before deployment export packs the weights in place.
+If you used AutoQuantize, the checkpoint preserves the selected formats so you can reuse
+them without repeating the search.
 
 Reserve a new or empty directory for this run, separate from the source and export directories.
 Keep the source checkpoint unchanged until the command finishes because HF PTQ copies tokenizer
@@ -866,12 +868,20 @@ cache. For a local folder, replace links to external tokenizer files with local 
 ```bash
 python hf_ptq.py --pyt_ckpt_path Qwen/Qwen3-0.6B \
     --recipe general/ptq/nvfp4_default-kv_fp8_cast \
-    --save_pretrained_path ./calibrated --export_path ./deployed
+    --save_pretrained_path ./calibrated --skip_export
 ```
 
-To save only the calibrated model, replace `--export_path ./deployed` with `--skip_export`.
-Use `--skip_generate` separately to skip the generation previews. To export later without access
-to the calibration dataset, skip previews on the retry as well.
+Use the absolute path to `./calibrated` for `DIR` if you switch example directories.
+
+- For [QAT](../llm_qat/README.md#qat) with a supported causal LM, skip the quantization step and pass `--model_name_or_path DIR` to `train.py`.
+- For [evaluation](../llm_qat/README.md#native-fake-quantized-evaluation), set `--model_args pretrained=DIR` in the `lm_eval_hf.py` command.
+- [QAD](../llm_qat/README.md#qad) uses `--model_name_or_path DIR` for the student and `--teacher_model` for the teacher. Only the QAT training path has been validated end to end with a checkpoint from `hf_ptq.py`.
+
+To also export for deployment in the same run, replace `--skip_export` with
+`--export_path ./deployed`. Use `--skip_generate` separately to skip generation previews.
+
+To export later without access to the calibration dataset, pass the saved directory to
+`hf_ptq.py` with `--skip_generate`. For a checkpoint produced by AutoQuantize, use a PTQ recipe.
 
 Repeat the flags that selected the original export format. For example, keep
 `--qformat int8_smoothquant` for TensorRT-LLM SmoothQuant or `--vllm_fakequant_export` for
@@ -885,7 +895,7 @@ python hf_ptq.py --pyt_ckpt_path ./calibrated \
 The folder holds the calibrated floating-point weights and quantizer buffers in safetensors,
 ModelOpt settings in `modelopt_state.pth`, the model configuration and tokenizer files.
 Allow space for a full copy of the model. Algorithms such as GPTQ can change the weights
-during calibration. For a checkpoint produced by AutoQuantize, use a PTQ recipe to re-export.
+during calibration.
 
 The intermediate save omits unrelated source files. If you retry export and need extra
 files such as a custom reasoning parser, provide them from the original checkpoint.
