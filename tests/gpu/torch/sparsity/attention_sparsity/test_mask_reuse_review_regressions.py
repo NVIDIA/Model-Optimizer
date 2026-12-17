@@ -25,6 +25,9 @@ from hashlib import sha256
 import pytest
 from _test_utils.torch.mask_reuse import FIT, captures, checkpoint, solve
 
+from modelopt.torch.sparsity.attention_sparsity.calibration.mask_reuse_benchmark import (
+    assess_mask_reuse_benchmark_gates,
+)
 from modelopt.torch.sparsity.attention_sparsity.calibration.mask_reuse_compact import (
     calibrate_compact_mask_reuse_policy,
     load_compact_mask_reuse_captures,
@@ -113,7 +116,15 @@ def test_94_layers_64_heads_bounded_ties(tmp_path):
 def test_discovery_captures_can_be_refit_without_recapture(tmp_path, all_anchor):
     cp = checkpoint(tmp_path)
     topology = solve(tmp_path, cp, captures(cp), 0.1, "highs")
-
+    proposal = json.dumps(topology).encode()
+    with pytest.raises(ValueError, match="refit"):
+        assess_mask_reuse_benchmark_gates(
+            proposal,
+            expected_policy_sha256=sha256(proposal).hexdigest(),
+            search_scope="joint_topology_and_donors",
+            required_benchmarks=["task"],
+            matched_scores={},
+        )
     topology = {key: topology[key] for key in ("anchors", "nearest")}
     if all_anchor:
         topology = {"anchors": [0, 1, 2], "nearest": {"0": 0, "1": 1, "2": 2}}

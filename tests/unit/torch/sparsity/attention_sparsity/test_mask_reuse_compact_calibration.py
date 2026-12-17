@@ -15,6 +15,7 @@
 
 """Tests for streaming compact-capture policy selection."""
 
+import json
 import math
 from hashlib import sha256
 
@@ -23,6 +24,7 @@ import pytest
 from _test_utils.torch.mask_reuse import FIT, checkpoint, compact_record, records, write_records
 
 from modelopt.torch.sparsity.attention_sparsity.calibration import (
+    assess_mask_reuse_benchmark_gates,
     mask_reuse_compact,
     mask_reuse_solver,
 )
@@ -199,7 +201,7 @@ def test_cost_pass_spends_one_shared_risk_band_across_targets(case):
     assert row["fallback_head_count"] == 1
 
 
-def test_refit_replays_sub_ulp_winner_and_checks_provenance(case):
+def test_benchmark_replays_sub_ulp_winner_and_gates_quality(case):
     cp, path, captures = case
     # Both targets qualify under the same risk ceiling. The cheaper target wins.
     for row in captures:
@@ -221,7 +223,20 @@ def test_refit_replays_sub_ulp_winner_and_checks_provenance(case):
     proof = candidate["calibration_report"]["by_bucket"][0]["selection_result"]
     assert proof["status"] == "within_tolerance"
     assert proof["worst_prompt_risk_exact"] == f"{2**58 + 1}/{2**60}"
-
+    candidate_bytes = json.dumps(candidate).encode()
+    digest = sha256(candidate_bytes).hexdigest()
+    common = {"evaluation_sha256": "a" * 64, "checkpoint_manifest_sha256": cp.sha256}
+    pair = {
+        "candidate": dict(common, accuracy_percent=79.1, policy_sha256=digest),
+        "dense": dict(common, accuracy_percent=80.1, attention_mode="dense"),
+    }
+    gate = {
+        "expected_policy_sha256": digest,
+        "search_scope": proof["scope"],
+        "required_benchmarks": ["AA-LCR"],
+        "matched_scores": {"AA-LCR": pair},
+    }
+    assert assess_mask_reuse_benchmark_gates(candidate_bytes, **gate)["selection_and_accuracy_pass"]
     for field in ("whole_prefill_plan_sha256", "capture_manifest_sha256", "coverage_ranges"):
         source = dict(candidate["provenance"]["source"])
         del source[field]
@@ -231,7 +246,33 @@ def test_refit_replays_sub_ulp_winner_and_checks_provenance(case):
     source = dict(candidate["provenance"]["source"], coverage_ranges=[[129, 512], [513, 1024]])
     with pytest.raises(ValueError, match="planned context ranges"):
         calibrate_compact_mask_reuse_policy(path, **(kwargs | {"source_provenance": source}))
-
+    incomplete = json.dumps({**candidate, "provenance": {"source": source}}).encode()
+    digest_incomplete = sha256(incomplete).hexdigest()
+    incomplete_gate = gate | {
+        "expected_policy_sha256": digest_incomplete,
+        "matched_scores": {
+            "AA-LCR": {
+                "candidate": dict(pair["candidate"], policy_sha256=digest_incomplete),
+                "dense": pair["dense"],
+            }
+        },
+    }
+    assert not assess_mask_reuse_benchmark_gates(incomplete, **incomplete_gate)[
+        "selection_and_accuracy_pass"
+    ]
+    assert not assess_mask_reuse_benchmark_gates(
+        candidate_bytes, **(gate | {"search_scope": "joint_topology_and_donors"})
+    )["selection_and_accuracy_pass"]
+    assert not assess_mask_reuse_benchmark_gates(
+        candidate_bytes, **(gate | {"required_benchmarks": ["AA-LCR", "HLE"]})
+    )["selection_and_accuracy_pass"]
+    pair["candidate"]["accuracy_percent"] = 79.099
+    assert not assess_mask_reuse_benchmark_gates(candidate_bytes, **gate)[
+        "selection_and_accuracy_pass"
+    ]
+    pair["candidate"]["policy_sha256"] = "b" * 64
+    with pytest.raises(ValueError, match="unmatched"):
+        assess_mask_reuse_benchmark_gates(candidate_bytes, **gate)
     bad_prior = {**candidate, "checkpoint_manifest_sha256": "c" * 64}
     with pytest.raises(MaskReuseCalibrationError, match="prior candidate"):
         calibrate_compact_mask_reuse_policy(path, previous_candidate=bad_prior, **kwargs)
