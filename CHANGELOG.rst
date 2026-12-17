@@ -74,6 +74,7 @@ Changelog
 
 *Sparsity*
 
+- Added offline cross-layer mask-reuse calibration with whole-prefill capture, anchor discovery and fixed-layout refitting. Candidate policies report work targets and replayed risk for each context range.
 - Add the training-free Sol-Attn sparse attention method (``method: "sol_attn"``, ``mtsa.SOL_ATTN_DEFAULT``) for image and video diffusion models. It replaces eligible BF16, head-dim-128 self-attention SDPA calls on SM80+ GPUs and requires the external ``sol_attn`` kernel package; see ``examples/diffusers/sparsity/wan22_sol_attn.py``.
 
 *Misc*
