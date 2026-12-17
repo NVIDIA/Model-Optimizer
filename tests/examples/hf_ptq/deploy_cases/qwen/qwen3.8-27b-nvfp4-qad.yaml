@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Source: https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4-QAD
+# Mixed-precision checkpoint with FP8 KV cache; use modelopt (not modelopt_fp4) on vLLM and auto-detect on SGLang.
+test_qwen:
+  - model_id: nvidia/Qwen3.8-27B-NVFP4-QAD
+    tensor_parallel_size: 1
+    mini_sm: 100
+    backends:
+      vllm:
+        template: modelopt
+      sglang:
+        engine_kwargs:
+          trust_remote_code: true
+          context_length: 4096

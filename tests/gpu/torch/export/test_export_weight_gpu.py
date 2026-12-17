@@ -24,6 +24,7 @@ from torch.nn import functional as F
 from torch.nn import init
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.export.convert_hf_config import convert_hf_quant_config_format
 from modelopt.torch.export.quant_format import (
     QUANTIZATION_MXFP8,
     QUANTIZATION_NVFP4,
@@ -31,6 +32,7 @@ from modelopt.torch.export.quant_format import (
 )
 from modelopt.torch.export.quant_utils import (
     get_activation_scaling_factor,
+    get_quant_config,
     get_quantization_format,
     get_weight_block_size,
     get_weight_scaling_factor,
@@ -39,6 +41,7 @@ from modelopt.torch.export.quant_utils import (
     to_quantized_weight,
 )
 from modelopt.torch.export.quantized_weight_export import (
+    build_hf_quantization_config,
     capture_kv_cache_export_state,
     capture_quantized_weight_export_state,
     export_quantized_weight_tensors,
@@ -165,6 +168,7 @@ _W4A16_MXFP4_CFG["quant_cfg"].append({"quantizer_name": "*input_quantizer", "ena
         _W4A16_MXFP4_CFG,
         mtq.W4A8_MXFP4_FP8_CFG,
         mtq.W4A8_NVFP4_FP8_CFG,
+        mtq.INT8_WEIGHT_ONLY_CFG,
     ],
 )
 def test_functional_export_matches_existing_helpers_without_mutation(quant_cfg):
@@ -178,6 +182,10 @@ def test_functional_export_matches_existing_helpers_without_mutation(quant_cfg):
 
     state = capture_quantized_weight_export_state(module)
     actual = export_quantized_weight_tensors(module.weight, state, torch.float16)
+    # The config HF PTQ export writes for the same layer.
+    assert build_hf_quantization_config({"0.weight": state}) == convert_hf_quant_config_format(
+        get_quant_config(nn.Sequential(module))
+    )
 
     quantization_format = get_quantization_format(module)
     weight_scale = get_weight_scaling_factor(module)

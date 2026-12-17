@@ -28,6 +28,7 @@ from modelopt.torch.opt.config import ModeloptBaseConfig
 from modelopt.torch.utils import dataset_utils
 from modelopt.torch.utils.dataset_utils import (
     DATASET_COMBOS,
+    DeviceDataLoader,
     _disable_use_cache,
     _forward_loop,
     _iter_use_cache_configs,
@@ -37,8 +38,13 @@ from modelopt.torch.utils.dataset_utils import (
     get_dataset_samples,
     get_max_batch_size,
     prepare_messages_for_chat_template,
+    shard_calib_dataloader,
 )
-from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
+from modelopt.torch.utils.distributed import (
+    DistributionPlan,
+    set_distribution_plan,
+    shard_dataloader,
+)
 
 
 def test_prepare_messages_for_chat_template():
@@ -1280,3 +1286,22 @@ def test_vlm_collate_inserts_image_token_a_text_only_template_drops(monkeypatch)
     )
     next(iter(loader))
     assert seen["text"] == ["<image>\nWhat?"]
+
+
+def test_the_offline_specdec_loader_is_split_across_ranks_too():
+    """It wraps its DataLoader to move each batch onto the device; each rank still calibrates on
+    its own share, as it would from the bare loader."""
+
+    def loader():
+        return DataLoader(list(range(8)), batch_size=1, collate_fn=lambda b: {"x": torch.tensor(b)})
+
+    wrapped = DeviceDataLoader(loader(), torch.device("cpu"))
+
+    shard = shard_calib_dataloader(wrapped, 1, 2)
+
+    assert isinstance(shard, DeviceDataLoader)
+    assert [b["x"].tolist() for b in shard] == [
+        b["x"].tolist() for b in shard_dataloader(loader(), 1, 2)
+    ]
+    with pytest.raises(NotImplementedError, match="cannot be split"):
+        shard_calib_dataloader(iter(loader()), 1, 2)

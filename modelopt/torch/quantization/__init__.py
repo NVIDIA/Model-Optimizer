@@ -41,4 +41,5 @@ del _import_plugin
 # A dynamic import prevents isort from hoisting it into the import block above.
 ggml = _import_module(".ggml", __name__)
 globals().update({name: getattr(ggml, name) for name in ggml.__all__})
+prq = _import_module(".prq", __name__)
 del _import_module

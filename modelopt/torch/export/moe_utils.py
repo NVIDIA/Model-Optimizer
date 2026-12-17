@@ -25,6 +25,7 @@ from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from modelopt.torch.export.quant_format import GGML_FORMATS
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
+from modelopt.torch.quantization.prq import is_prq_quantizer
 
 
 def _delete_fused_moe_source_attrs(module: nn.Module) -> None:
@@ -458,8 +459,10 @@ def _export_fused_experts(
 
     for idx in range(n):
         expert = nn.Module()
-        first_weight = module.get_expert_weight(first_proj_attr, idx, dtype)
-        down_weight = module.get_expert_weight("down_proj", idx, dtype)
+        # PRQ encodes the weight its fake quantizer saw: rounding to dtype could change its seeds.
+        prq = is_prq_quantizer(first_proj_weight_quantizers[idx])
+        first_weight = module.get_expert_weight(first_proj_attr, idx, None if prq else dtype)
+        down_weight = module.get_expert_weight("down_proj", idx, None if prq else dtype)
 
         # If the gate_up source quantizer was never calibrated (rare expert
         # that received no calibration tokens), derive its amax once from the

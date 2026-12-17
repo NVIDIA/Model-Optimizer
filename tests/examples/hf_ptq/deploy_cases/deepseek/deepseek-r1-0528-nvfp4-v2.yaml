@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+test_deepseek:
+  - model_id: nvidia/DeepSeek-R1-0528-NVFP4-v2
+    tensor_parallel_size: 8
+    mini_sm: 100
+    backends:
+      vllm:
+        template: modelopt_fp4
+      trtllm:
+        template: pytorch
+      sglang:
+        template: modelopt_fp4

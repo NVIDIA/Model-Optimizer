@@ -163,6 +163,12 @@ class _QuantAttention(QuantModule):
         :func:`validate_triton_attention_envelope
         <modelopt.torch.kernels.common.attention.hf_triton_attention.validate_triton_attention_envelope>`.
         """
+        if (
+            self.p_bmm_quantizer.is_nvfp4_fp8_upcast
+        ):  # a KV-cache format; the kernel's is plain NVFP4
+            raise NotImplementedError(
+                "p_bmm_quantizer with fp8_upcast is not supported in the kernel"
+            )
         if not TRITON_FA_AVAILABLE:
             raise RuntimeError(
                 f"p_bmm_quantizer ({p_qdq}) requires the Triton attention kernel. "
@@ -619,7 +625,11 @@ class _TransposedQuantization(torch.autograd.Function):
         return grad_output, None
 
 
-_transposed_quantize = _TransposedQuantization.apply
+def _transposed_quantize(inputs, quantizer):
+    # The custom Function cannot track repair masters carried inside the quantizer object.
+    if any(getattr(module, "_local_repair_active", False) for module in quantizer.modules()):
+        return quantizer(inputs.transpose(-1, -2).contiguous()).transpose(-1, -2)
+    return _TransposedQuantization.apply(inputs, quantizer)
 
 
 class _TransposedExpertsCalibMixin:
@@ -844,7 +854,11 @@ class _QuantFusedExperts(_QuantFunctionalMixin):
 
     @property
     def _first_proj_weight_quantizers_attr(self) -> str:
-        return f"{self._first_proj_attr}_weight_quantizers"
+        name = f"{self._first_proj_attr}_weight_quantizers"
+        # Older non-gated checkpoints retained the gated container name.
+        if not hasattr(self, name) and hasattr(self, "gate_up_proj_weight_quantizers"):
+            return "gate_up_proj_weight_quantizers"
+        return name
 
     def _modelopt_unconverted_submodules(self) -> tuple[str, ...]:
         """The quantizers: ModelOpt's ``save_pretrained`` keeps their state out of weight conversion.
@@ -1207,6 +1221,16 @@ class _QuantFusedExperts(_QuantFunctionalMixin):
                 self._fold_weight_quantizer(q, (weight_slice,), keep_attrs)
 
 
+def _floating_config_dtype(config) -> torch.dtype | None:
+    """``config.dtype`` if it is a floating dtype wider than 8 bits, else ``None``."""
+    dtype = getattr(config, "dtype", None)
+    if isinstance(dtype, str):  # save_pretrained rewrites config.dtype in place as a string
+        dtype = getattr(torch, dtype.removeprefix("torch."), None)
+    if isinstance(dtype, torch.dtype) and dtype.is_floating_point and dtype.itemsize > 1:
+        return dtype
+    return None
+
+
 class _QuantFP8Experts(_QuantFusedExperts):
     """Scale-aware PTQ for native Transformers FP8 experts, dequantized per expert."""
 
@@ -1235,10 +1259,7 @@ class _QuantFP8Experts(_QuantFusedExperts):
         Experts unpacked, or dequantized with no dtype asked for, take it, so calibration encodes
         the weights the fake-quantized forward runs on. The default dtype without a config dtype.
         """
-        dtype = getattr(self.config, "dtype", None)
-        if isinstance(dtype, torch.dtype) and dtype.is_floating_point and dtype.itemsize > 1:
-            return dtype
-        return torch.get_default_dtype()
+        return _floating_config_dtype(self.config) or torch.get_default_dtype()
 
     def get_expert_weight(self, name, idx, dtype=None):
         weight = self._local_experts(getattr(self, name))[idx]
@@ -1291,7 +1312,9 @@ def _get_fused_experts_quantizer_attr_names(module):
     first_proj_attr = getattr(module, "_first_proj_attr", "gate_up_proj")
     return (
         f"{first_proj_attr}_input_quantizer",
-        f"{first_proj_attr}_weight_quantizers",
+        getattr(
+            module, "_first_proj_weight_quantizers_attr", f"{first_proj_attr}_weight_quantizers"
+        ),
         "down_proj_input_quantizer",
         "down_proj_weight_quantizers",
     )
@@ -1499,17 +1522,37 @@ class _QuantFP8Linear(QuantModule):
             scale_inv = self.weight_scale_inv.contiguous()
         return weight, scale_inv
 
-    def _dequantize_weight(self, dtype: torch.dtype) -> Tensor:
+    def _dequantize_weight(self, dtype: torch.dtype, forward: bool = False) -> Tensor:
+        """Dequantize into ``dtype``, scaling in float32 and rounding once, as the Triton kernel does.
+
+        ``forward`` scales a per-tensor weight in ``dtype`` instead, as transformers' FP8Linear does,
+        to keep a float32 copy of the weight off the forward; a weight unpacked, calibrated or
+        exported scales in float32, as a narrow dtype can flush a small scale to zero (fp16).
+        """
         weight, scale_inv = self._get_weight_and_scale_inv()
         if self.block_size is None:
-            return weight.to(dtype) * scale_inv.to(dtype)
-        assert weight_dequant is not None, "Triton is not available"
-        return weight_dequant(weight, scale_inv, self.block_size, dtype=dtype)
+            if forward:
+                return weight.to(dtype) * scale_inv.to(dtype)
+            return weight.float().mul_(scale_inv.float()).to(dtype)
+        if weight.is_cuda and weight_dequant is not None:
+            with torch.cuda.device(weight.device):
+                return weight_dequant(weight, scale_inv, self.block_size, dtype=dtype)
+        # Off the GPU, or without Triton: the kernel's math, each block scaled in float32.
+        rows, cols = weight.shape
+        scales = scale_inv.float().repeat_interleave(self.block_size, 0)[:rows]
+        scales = scales.repeat_interleave(self.block_size, 1)[:, :cols]
+        return (weight.float() * scales).to(dtype)
+
+    def _materialized_dtype(self) -> torch.dtype:
+        """The model's dtype, which the forward runs in (see record_fp8_linear_dtype_on_the_fly).
+
+        The default dtype for a linear outside a model with a config dtype.
+        """
+        return getattr(self, "_model_dtype", None) or torch.get_default_dtype()
 
     def forward(self, input: Tensor) -> Tensor:
         if self.weight.element_size() == 1:
-            with torch.cuda.device(self.weight.device):
-                weight = self._dequantize_weight(input.dtype)
+            weight = self._dequantize_weight(input.dtype, forward=True)
         else:
             weight = self.weight
         return linear(
@@ -1518,12 +1561,43 @@ class _QuantFP8Linear(QuantModule):
             self.bias,
         )
 
-    def unpack_weight(self):
-        with torch.cuda.device(self.weight.device):
-            self.weight = nn.Parameter(
-                self._dequantize_weight(torch.get_default_dtype()),
-                requires_grad=False,
+    def iter_weights_for_calibration(self):
+        """Yield the weight dequantized as ``unpack_weight()`` would, for export encodes those values.
+
+        The stored FP8 values lack their scales, so calibrating on them would put the weight amax
+        in the FP8 range. A weight quantizer with every stage disabled, which reads no values, and
+        a meta weight (offloaded) get the weight as stored.
+        """
+        weight = self.weight
+        stages = self._initialization_members(self.weight_quantizer)
+        if weight.element_size() == 1 and not weight.is_meta and any(q.is_enabled for q in stages):
+            weight = self._dequantize_weight(self._materialized_dtype())
+        yield weight, self.weight_quantizer
+
+    def iter_weight_quantizers_for_calibration(self):
+        """Yield the weight quantizer without dequantizing the weight."""
+        yield self.weight_quantizer
+
+    def _validate_fold_weight(self):
+        # Calibration sees a dequantized copy, but folding writes the stored FP8 values.
+        if self.weight.element_size() == 1:
+            raise ValueError("Call unpack_weight() before folding native FP8 linear weights.")
+        super()._validate_fold_weight()
+
+    def unpack_weight(self, dtype: torch.dtype | None = None):
+        """Dequantize the weight into ``dtype``, the model's by default, so the forward can run it.
+
+        An offloaded (meta) weight is refused before anything changes: unpacking its placeholder
+        would drop the scales without dequantizing the values held in the offload store.
+        """
+        if self.weight.is_meta or self.weight_scale_inv.is_meta:
+            raise ValueError(
+                f"{type(self).__name__} cannot unpack an offloaded (meta) FP8 weight. Load the "
+                "checkpoint dequantized instead, e.g. with FineGrainedFP8Config(dequantize=True)."
             )
+        self.weight = nn.Parameter(
+            self._dequantize_weight(dtype or self._materialized_dtype()), requires_grad=False
+        )
         if hasattr(self, "weight_scale_inv"):
             del self.weight_scale_inv
 
@@ -1543,6 +1617,21 @@ if FP8Experts not in QuantModuleRegistry:
 
 if FP8Linear not in QuantModuleRegistry:
     QuantModuleRegistry.register({FP8Linear: "hf.FP8Linear"})(_QuantFP8Linear)
+
+
+def record_fp8_linear_dtype_on_the_fly(model):
+    """Record on each native FP8 linear its model's dtype, to unpack and calibrate its weight in.
+
+    An FP8 linear holds no config, and unpacked into torch's default dtype (fp32) its weight would
+    not run in a bf16 model's forward. The innermost module config with a floating dtype applies,
+    such as a VLM language model's.
+    """
+    for module in model.modules():
+        dtype = _floating_config_dtype(getattr(module, "config", None))
+        if dtype is not None:
+            for linear in module.modules():
+                if isinstance(linear, FP8Linear):
+                    linear._model_dtype = dtype
 
 
 def _has_num_experts(obj):
@@ -1833,7 +1922,11 @@ def _bypassed_both_hooks(module) -> bool:
     quantizers = [getattr(module, f"{first}_input_quantizer", None)]
     quantizers.append(getattr(module, "down_proj_input_quantizer", None))
     if getattr(module, "_weight_input_capture", False):
-        for attr in (f"{first}_weight_quantizers", "down_proj_weight_quantizers"):
+        # Legacy non-gated wrappers keep their first-projection quantizers under another name.
+        first_weight = getattr(
+            module, "_first_proj_weight_quantizers_attr", f"{first}_weight_quantizers"
+        )
+        for attr in (first_weight, "down_proj_weight_quantizers"):
             quantizers.extend(getattr(module, attr, None) or [])
     return any(getattr(q, "is_enabled", False) for q in quantizers)
 
@@ -2037,5 +2130,6 @@ CUSTOM_MODEL_PLUGINS.update(
         register_sparse_moe_on_the_fly,
         register_hf_attentions_on_the_fly,
         convert_hf_parallel_linears_on_the_fly,
+        record_fp8_linear_dtype_on_the_fly,
     ]
 )
