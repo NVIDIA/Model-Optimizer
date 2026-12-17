@@ -435,3 +435,94 @@ def test_nemotron_dory_engine_version_gate(monkeypatch, installed_version, shoul
     else:
         deploy.test_nemotron_dory(command)
         assert ran == ["vllm"]
+
+
+@pytest.mark.parametrize(
+    ("test_fn", "model_id", "backend", "installed_version", "should_skip"),
+    [
+        (deploy.test_deepseek, "nvidia/DeepSeek-V4-Flash-0731-NVFP4", "vllm", "0.27.1", True),
+        (deploy.test_deepseek, "nvidia/DeepSeek-V4-Flash-0731-NVFP4", "vllm", "0.28.0", False),
+        (deploy.test_deepseek, "nvidia/DeepSeek-V4-Flash-0731-NVFP4", "sglang", "0.5.19", False),
+        (deploy.test_deepseek, "nvidia/DeepSeek-R1-0528-FP4", "vllm", "0.27.1", False),
+        (
+            deploy.test_deepseek_v41_flash,
+            "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "vllm",
+            "0.34.0",
+            True,
+        ),
+        (
+            deploy.test_deepseek_v41_flash,
+            "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "vllm",
+            "0.35.0",
+            False,
+        ),
+        (
+            deploy.test_deepseek_v41_flash,
+            "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "vllm",
+            "0.35.0rc1.dev4+g1234",
+            False,
+        ),
+        (
+            deploy.test_deepseek_v41_flash,
+            "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "sglang",
+            "0.5.23",
+            True,
+        ),
+        (
+            deploy.test_deepseek_v41_flash,
+            "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "sglang",
+            "1.0.0",
+            False,
+        ),
+        (
+            deploy.test_deepseek_v41_flash,
+            "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "trtllm",
+            "1.4.0rc0",
+            True,
+        ),
+        (
+            deploy.test_deepseek_v41_flash,
+            "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "trtllm",
+            "1.4.0rc1",
+            False,
+        ),
+        (deploy.test_deepseek_v41_flash, "nvidia/DeepSeek-V4.1-Flash-NVFP4", "vllm", None, False),
+        (
+            deploy.test_deepseek_v41_flash,
+            "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "vllm",
+            "custom-nightly",
+            False,
+        ),
+    ],
+)
+def test_deepseek_v4_engine_version_gates(
+    monkeypatch, test_fn, model_id, backend, installed_version, should_skip
+):
+    def _fake_version(package):
+        if installed_version is None:
+            raise importlib.metadata.PackageNotFoundError(package)
+        return installed_version
+
+    monkeypatch.setattr(importlib.metadata, "version", _fake_version)
+    ran = []
+    command = SimpleNamespace(
+        model_id=model_id,
+        backend=backend,
+        run=lambda: ran.append((model_id, backend)),
+    )
+
+    if should_skip:
+        with pytest.raises(pytest.skip.Exception):
+            test_fn(command)
+        assert not ran
+    else:
+        test_fn(command)
+        assert ran == [(model_id, backend)]

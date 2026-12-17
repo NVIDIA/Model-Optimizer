@@ -264,6 +264,8 @@ def command(request, _deployment_cache, monkeypatch):
 
 
 def test_deepseek(command):
+    if command.model_id == "nvidia/DeepSeek-V4-Flash-0731-NVFP4":
+        _skip_if_engine_older(command, {"vllm": "0.28.0"})
     command.run()
 
 
@@ -384,4 +386,9 @@ def test_mistral(command):
 
 def test_nemotron_dory(command):
     _skip_if_engine_older(command, {"vllm": "0.33.0"})
+    command.run()
+
+
+def test_deepseek_v41_flash(command):
+    _skip_if_engine_older(command, {"vllm": "0.35.0", "sglang": "1.0.0", "trtllm": "1.4.0rc1"})
     command.run()
