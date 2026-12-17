@@ -22,9 +22,13 @@ import torch.nn as nn
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
+from modelopt.recipe import load_recipe
+from modelopt.torch.quantization.config import QuantizerCfgEntry
 from modelopt.torch.quantization.nn import QuantModuleRegistry
 from modelopt.torch.quantization.plugins import gated_delta_net
 from modelopt.torch.quantization.plugins.gated_delta_net import GatedDeltaNetStateQuantMixin
+from modelopt.torch.quantization.plugins.kda import KimiDeltaAttentionStateQuantMixin
+from modelopt.torch.quantization.plugins.linear_attention import validate_state_recipe
 
 GDN_STATE_FP8_DYNAMIC = {"num_bits": (4, 3), "axis": (0, 1), "type": "dynamic"}
 
@@ -256,7 +260,9 @@ def test_restore_legacy_gdn_without_new_quantizer_handles():
     model = mtq.quantize(TinyGatedDeltaNet(), config)
     state = mto.modelopt_state(model)
     for _, mode_state in state["modelopt_state_dict"]:
+        assert "linear_attention" not in mode_state["config"]
         metadata = mode_state["metadata"]
+        assert "linear_attention" not in metadata
         for name in ("gdn_state_quantizer", "gdn_w_quantizer"):
             metadata["quantizer_state"].pop(name, None)
     restored = TinyGatedDeltaNet()
@@ -274,3 +280,135 @@ def test_standard_projection_recipe_leaves_gdn_emulation_disabled():
     )
     assert not model.gdn_state_quantizer.is_enabled
     assert not model.gdn_w_quantizer.is_enabled
+
+
+class TinyKimiDeltaAttention(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Linear(4, 4)
+
+
+@QuantModuleRegistry.register({TinyKimiDeltaAttention: "TinyKimiDeltaAttention"})
+class _QuantTinyKimiDeltaAttention(KimiDeltaAttentionStateQuantMixin):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("family", "owner"), [("gdn", TinyGatedDeltaNet), ("kda", TinyKimiDeltaAttention)]
+)
+@pytest.mark.parametrize("rounding", ["rne_norm", "zbsr"])
+def test_fp4_state_round_trip(tmp_path, family, owner, rounding):
+    config = load_recipe(f"general/ptq/{family}_state_e2m1_k128_{rounding}").quantize
+    model = mtq.quantize(nn.Sequential(owner(), owner()), config)
+    path = tmp_path / "state.pth"
+    mto.save(model, path)
+    restored = nn.Sequential(owner(), owner())
+    mto.restore(restored, path)
+    assert len(validate_state_recipe(restored, config)) == 2
+    for layer in restored:
+        handle = getattr(layer, f"{family}_state_quantizer")
+        assert handle.maxbound == 6 and handle.block_sizes == {-1: 128}
+        assert layer.linear_attention_config.rounding == rounding
+        assert not layer.proj.weight_quantizer.is_enabled
+    handle.disable()
+    with pytest.raises(ValueError, match="state quantizer"):
+        validate_state_recipe(restored, config)
+
+
+def test_fp4_state_recipe_matches_full_paths():
+    config = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").quantize
+    config.quant_cfg[-1].quantizer_name = "*.gdn_state_quantizer"
+    model = mtq.quantize(nn.Sequential(TinyGatedDeltaNet(), TinyGatedDeltaNet()), config)
+    assert len(validate_state_recipe(model, config)) == 2
+    config.quant_cfg[-1].quantizer_name = "0.gdn_state_quantizer"
+    with pytest.raises(ValueError, match="state quantizer on 1"):
+        validate_state_recipe(model, config)
+
+
+def test_fp4_state_recipe_matches_parent_class():
+    config = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").quantize
+    config.quant_cfg.append(
+        QuantizerCfgEntry(
+            quantizer_name="*state_quantizer", parent_class="TinyKimiDeltaAttention", enable=False
+        )
+    )
+    model = mtq.quantize(nn.Sequential(TinyGatedDeltaNet()), config)
+    assert validate_state_recipe(model, config) == {model[0].gdn_state_quantizer}
+    config.quant_cfg[-1].parent_class = "TinyGatedDeltaNet"
+    with pytest.raises(ValueError, match="state quantizer on 0"):
+        validate_state_recipe(model, config)
+
+
+@pytest.mark.parametrize("by_parent", [True, False])
+def test_fp4_state_recipe_selects_one_family(by_parent):
+    config = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").quantize
+    rule = config.quant_cfg[-1]
+    rule.quantizer_name = "*state_quantizer" if by_parent else "0.*state_quantizer"
+    if by_parent:
+        rule.parent_class = "TinyGatedDeltaNet"
+    config.linear_attention[0].module_name = "0"
+    model = mtq.quantize(nn.Sequential(TinyGatedDeltaNet(), TinyKimiDeltaAttention()), config)
+    assert model[0].gdn_state_quantizer.is_enabled
+    assert not model[1].kda_state_quantizer.is_enabled
+
+
+@pytest.mark.parametrize(
+    "pattern", ["*.gdn_state_quantizer", "0.gdn_state_quantizer", "*gdn*quantizer"]
+)
+def test_fp4_state_requires_matching_family(pattern):
+    config = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").quantize
+    config.quant_cfg[-1].quantizer_name = pattern
+    with pytest.raises(RuntimeError, match="gdn_state_quantizer"):
+        mtq.quantize(TinyKimiDeltaAttention(), config)
+
+
+def test_fp4_state_rejects_selector_without_matching_layer():
+    config = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").quantize
+    config.quant_cfg[-1].quantizer_name = "9.*state_quantizer"
+    with pytest.raises(RuntimeError, match="state_quantizer"):
+        mtq.quantize(nn.Sequential(TinyKimiDeltaAttention()), config)
+
+
+def test_explicit_default_policy_round_trip():
+    config = {
+        "quant_cfg": [{"quantizer_name": "*", "enable": False}],
+        "linear_attention": [{"module_name": "*", "cfg": {}}],
+        "algorithm": None,
+    }
+    model = mtq.quantize(TinyGatedDeltaNet(), config)
+    state = mto.modelopt_state(model)
+    restored = TinyGatedDeltaNet()
+    mto.restore_from_modelopt_state(restored, state)
+    assert restored.linear_attention_config == model.linear_attention_config
+    assert not restored.gdn_state_quantizer.is_enabled
+
+
+@pytest.mark.parametrize(
+    ("family", "base"), [("gdn", "GatedDeltaNet2Attention"), ("kda", "KimiGatedDeltaNetAttention")]
+)
+def test_fp4_rejects_partial_coverage(family, base):
+    owner = TinyGatedDeltaNet if family == "gdn" else TinyKimiDeltaAttention
+    unsupported = type("UnknownHybrid", (type(base, (nn.Module,), {}),), {})()
+    config = load_recipe(f"general/ptq/{family}_state_e2m1_k128_zbsr").quantize
+    with pytest.raises(RuntimeError, match=f"{family}_state_quantizer"):
+        mtq.quantize(nn.Sequential(owner(), unsupported), config)
+    wrong = TinyKimiDeltaAttention if family == "gdn" else TinyGatedDeltaNet
+    with pytest.raises(RuntimeError, match=f"{family}_state_quantizer"):
+        mtq.quantize(wrong(), config)
+
+
+def test_legacy_normalized_state_checkpoint():
+    config = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").quantize
+    original = mtq.quantize(nn.Sequential(TinyGatedDeltaNet()), config)
+    saved = mto.modelopt_state(original)
+    # Calibration modes save a second copy of the per-layer metadata,
+    # but only the quantize mode stores the recipe.
+    modes = dict(saved["modelopt_state_dict"])
+    policies = [modes["quantize"]["config"]["linear_attention"][0]["cfg"]]
+    policies.extend(mode["metadata"]["linear_attention"]["0"] for mode in modes.values())
+    for policy in policies:
+        policy["experimental_state_format"] = policy.pop("state_format")
+        policy.update(state_block_v=64, replay_window=1, solve={"method": "exact"})
+    restored = nn.Sequential(TinyGatedDeltaNet())
+    mto.restore_from_modelopt_state(restored, saved)
+    assert len(validate_state_recipe(restored, config)) == 1
