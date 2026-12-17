@@ -339,6 +339,14 @@ def get_quant_config(args: argparse.Namespace) -> dict:
 
 
 def main(args: argparse.Namespace):
+    mtq_config = get_quant_config(args)
+    if mtq_config.get("linear_attention") and mtq.need_calibration(mtq_config):
+        raise ValueError(
+            "This example supports linear_attention recipes only without calibration. "
+            "For calibrated projection quantization combined with state quantization, "
+            "use mtq.quantize with a calibration loop inside linear_attention_training_phase."
+        )
+
     # --hf_model_name_or_path stays as given. Later steps read the local copy of the whole
     # checkpoint in local_checkpoint_path; hub_model_id is the Hub ID, or None for a local path.
     args.hub_model_id, args.local_checkpoint_path = ensure_local_checkpoint(
@@ -404,8 +412,6 @@ def main(args: argparse.Namespace):
             "model's calibration statistics will not see vision tokens."
         )
     print_rank_0(f"Using calibration dataset: {args.calib_dataset_name}")
-
-    mtq_config = get_quant_config(args)
 
     # Quantize only the language model: disable quantizers on every top-level submodule that is not
     # the language model (vision tower + projector). Skip aliases of language-model submodules (e.g.
@@ -531,7 +537,14 @@ def main(args: argparse.Namespace):
         warn_rank_0(
             "Skipping the post-quantization generation sanity check because --compress is set."
         )
-    if not args.skip_generate and not args.compress:
+    # All ranks load the same policy, including stages without a local GDN/KDA layer.
+    state_quantized = bool(mtq_config.get("linear_attention"))
+    if state_quantized and not args.skip_generate:
+        warn_rank_0(
+            "Skipping generation sanity check for state quantization; "
+            "use an explicit prefix/suffix evaluation to measure state QDQ."
+        )
+    if not args.skip_generate and not args.compress and not state_quantized:
         print_rank_0("\nTesting quantized model with custom prompts...")
         # Sanity-check text generation on the quantized language model.
         language_model.eval()

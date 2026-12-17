@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# modelopt-schema: modelopt.torch.quantization.config.QuantizerCfgListConfig
+# The FP4 kernel groups key channels in value-first [H, V, K] layout.
+  - quantizer_name: '*gdn_state_quantizer'
+    cfg:
+      num_bits: [2, 1]
+      type: dynamic
+      block_sizes: {-1: 128}
+      pass_through_bwd: true
