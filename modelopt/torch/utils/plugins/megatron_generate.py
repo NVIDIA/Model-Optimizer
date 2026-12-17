@@ -142,6 +142,8 @@ def megatron_prefill(
     image_sizes: torch.LongTensor | None = None,
     position_ids: torch.LongTensor | None = None,
     skip_return_logits: bool = False,
+    *,
+    text_only: bool = False,
 ) -> torch.Tensor:
     """A simple prefill function for Megatron Core V(LM) models.
 
@@ -153,9 +155,18 @@ def megatron_prefill(
     CP-aware attention handles causal masking internally (requires ``AttnMaskType.causal``). RoPE is
     applied by the model per CP rank, so ``position_ids`` are only needed for absolute/learned
     position embeddings.
+
+    Set ``text_only=True`` to explicitly mark tokens as non-media for models accepting
+    a media-token validity mask. Vision inputs are rejected in this mode.
     """
     if not isinstance(model, MegatronModule):
         raise ValueError("megatron_prefill only supports Megatron Core models.")
+
+    has_vision_inputs = (
+        pixel_values is not None or image_grid_thw is not None or image_sizes is not None
+    )
+    if text_only and has_vision_inputs:
+        raise ValueError("Text-only calibration cannot be combined with vision inputs.")
 
     model.eval()
 
@@ -239,9 +250,6 @@ def megatron_prefill(
         recv_from_prev_pipeline_rank_(recv_buffer)
         get_attr_wrapped_model(model, "set_input_tensor")(recv_buffer)
 
-    has_vision_inputs = (
-        pixel_values is not None or image_grid_thw is not None or image_sizes is not None
-    )
     if has_vision_inputs:
         forward_kwargs: dict = {
             "input_ids": tokens,
@@ -259,7 +267,11 @@ def megatron_prefill(
             forward_kwargs["image_sizes"] = image_sizes
         output = model(**forward_kwargs)
     else:
-        output = model(tokens, position_ids, attention_mask, runtime_gather_output=True)
+        forward_kwargs = {"runtime_gather_output": True}
+        # Media markers can be ordinary vocabulary IDs; preserve them in text-only inputs.
+        if text_only and "media_token_validity_mask" in inspect.signature(model.forward).parameters:
+            forward_kwargs["media_token_validity_mask"] = torch.zeros_like(tokens, dtype=torch.bool)
+        output = model(tokens, position_ids, attention_mask, **forward_kwargs)
 
     # Some VLM wrappers (e.g. Gemma3VLModel) return ``(logits, loss_mask)`` rather than a bare tensor.
     if isinstance(output, (tuple, list)):

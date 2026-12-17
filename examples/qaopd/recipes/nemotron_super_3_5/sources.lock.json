@@ -1,0 +1,58 @@
+{
+  "model": {
+    "id": "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
+    "revision": "fb0ee0bc6b3f70342afd8d84cb80dbadbaa8a1fe",
+    "license": "OpenMDW-1.1",
+    "license_url": "https://openmdw.ai/license/1-1/"
+  },
+  "dataset": {
+    "description": "Small text-only public prompt blend for QAOPD: math, science, code, chat and structured outputs.",
+    "sources": [
+      {
+        "key": "math",
+        "id": "nvidia/Nemotron-Math-v2",
+        "revision": "8e793210e175b6406c752a870f585f62de98c0d3",
+        "file": "data/medium.jsonl",
+        "weight": 30,
+        "license": "CC-BY-4.0",
+        "license_url": "https://creativecommons.org/licenses/by/4.0/"
+      },
+      {
+        "key": "science",
+        "id": "nvidia/Nemotron-Science-v1",
+        "revision": "82e1af468197076b4f0f392c239274eac032adc7",
+        "file": "data/MCQ.jsonl",
+        "weight": 30,
+        "license": "CC-BY-4.0",
+        "license_url": "https://creativecommons.org/licenses/by/4.0/"
+      },
+      {
+        "key": "code",
+        "id": "nvidia/Nemotron-Competitive-Programming-v1",
+        "revision": "d6e7c6b404ed5db6e1104b41d0f80a0c7dad7bf8",
+        "file": "data/competitive_coding_cpp.part_00.jsonl",
+        "weight": 20,
+        "license": "CC-BY-4.0",
+        "license_url": "https://creativecommons.org/licenses/by/4.0/"
+      },
+      {
+        "key": "chat",
+        "id": "nvidia/Nemotron-Instruction-Following-Chat-v1",
+        "revision": "83dcd3aded0d289b0bbc018d3f9af4c5dd4005df",
+        "file": "data/chat_if.jsonl",
+        "weight": 16,
+        "license": "ODC-BY-1.0",
+        "license_url": "https://opendatacommons.org/licenses/by/1-0/"
+      },
+      {
+        "key": "structured",
+        "id": "nvidia/Nemotron-Instruction-Following-Chat-v1",
+        "revision": "83dcd3aded0d289b0bbc018d3f9af4c5dd4005df",
+        "file": "data/structured_outputs.jsonl",
+        "weight": 4,
+        "license": "CC-BY-4.0",
+        "license_url": "https://creativecommons.org/licenses/by/4.0/"
+      }
+    ]
+  }
+}
