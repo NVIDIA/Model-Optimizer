@@ -17,12 +17,52 @@
 import re
 
 import torch
+import yaml
 
 from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
 from modelopt.torch.utils import get_unwrapped_name
 from modelopt.torch.utils.distributed import DistributedProcessGroup
 
-__all__ = ["check_mcore_vllm_fakequant_quantizers"]
+__all__ = [
+    "check_mcore_vllm_fakequant_quantizers",
+    "get_state_export_recipe",
+]
+
+
+def get_state_export_recipe(model: torch.nn.Module, *, kimi_linear: bool) -> str | None:
+    """Serialize the complete dynamic state policy alongside HF weights."""
+    from modelopt.recipe import load_recipe
+    from modelopt.torch.quantization.plugins.linear_attention import (
+        _linear_attention_modules,
+        validate_state_recipe,
+    )
+
+    layers = _linear_attention_modules(model)
+    rounding = next(
+        (
+            layer.linear_attention_config.rounding
+            for layer in layers.values()
+            if layer.linear_attention_config.rounding
+        ),
+        None,
+    )
+    if rounding is None:
+        return None
+    family = "kda" if kimi_linear else "gdn"
+    recipe = load_recipe(f"general/ptq/{family}_state_e2m1_k128_{rounding}")
+    states = validate_state_recipe(model, recipe.quantize)
+    for name, q in model.named_modules():
+        if isinstance(q, TensorQuantizer) and (
+            (q.is_enabled and q not in states)
+            or q.rotate_is_enabled
+            or q.pre_quant_scale is not None
+        ):
+            raise ValueError(f"K128 state-only export cannot preserve {name}")
+
+    # Keep integer block axes in YAML. JSON serialization would stringify them.
+    data = recipe.model_dump(exclude_unset=True)
+    data["metadata"]["recipe_type"] = recipe.recipe_type.value
+    return yaml.safe_dump(data, sort_keys=False)
 
 
 def _quantizer_configs(module: torch.nn.Module) -> tuple[dict[str, dict], str]:

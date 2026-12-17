@@ -27,6 +27,7 @@ Changelog
 
 *Quantization - QAT / QAD*
 
+- Export the GDN or KDA FP4 state policy with Bridge weights and simulate decode writes in vLLM.
 - Add GDN and KDA FP4 state recipes for PTQ and distillation. Preserve existing FP8 GDN checkpoints and recipes.
 - Add differentiable per-token FP4 decode windows for scalar GDN and per-key KDA gates.
 - Simulate FP4 recurrent-state writes with one FP32 scale per 128 keys and either state normalization or zero-biased stochastic rounding.

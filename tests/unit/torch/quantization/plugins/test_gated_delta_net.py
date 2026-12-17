@@ -23,6 +23,7 @@ import torch.nn as nn
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 from modelopt.recipe import load_recipe
+from modelopt.torch.export.plugins.vllm_fakequant_megatron_checks import get_state_export_recipe
 from modelopt.torch.quantization.nn import QuantModuleRegistry
 from modelopt.torch.quantization.plugins import gated_delta_net
 from modelopt.torch.quantization.plugins.gated_delta_net import GatedDeltaNetStateQuantMixin
@@ -343,3 +344,24 @@ def test_legacy_normalized_state_checkpoint():
     restored = nn.Sequential(TinyGatedDeltaNet())
     mto.restore_from_modelopt_state(restored, saved)
     assert len(validate_state_recipe(restored, config)) == 1
+
+
+@pytest.mark.parametrize("family", ["gdn", "kda"])
+@pytest.mark.parametrize("rounding", ["rne_norm", "zbsr"])
+def test_fp4_export_preserves_policy(tmp_path, family, rounding):
+    owner = TinyKimiDeltaAttention if family == "kda" else TinyGatedDeltaNet
+    config = load_recipe(f"general/ptq/{family}_state_e2m1_k128_{rounding}").quantize
+    model = mtq.quantize(nn.Sequential(owner(), owner()), config)
+    path = tmp_path / "linear_attention_recipe.yaml"
+    path.write_text(get_state_export_recipe(model, kimi_linear=family == "kda"))
+    restored = mtq.quantize(owner(), load_recipe(str(path)).quantize)
+    assert restored.linear_attention_config == config.linear_attention[0].cfg
+    assert restored._linear_attn_state.is_enabled
+    assert restored._linear_attn_state.block_sizes == {-1: 128}
+    model[0].proj.weight_quantizer.enable()
+    with pytest.raises(ValueError, match="weight_quantizer"):
+        get_state_export_recipe(model, kimi_linear=family == "kda")
+    model[0].proj.weight_quantizer.disable()
+    model[1]._linear_attn_state.disable()
+    with pytest.raises(ValueError, match="state quantizer"):
+        get_state_export_recipe(model, kimi_linear=family == "kda")

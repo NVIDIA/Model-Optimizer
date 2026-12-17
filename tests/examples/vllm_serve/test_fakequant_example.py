@@ -194,6 +194,27 @@ def test_manual_quantization_setting_prevents_sidecar_autodetection(
     assert vars(args) == original_args
 
 
+def test_dynamic_gdn_recipe_autodetect(monkeypatch, clean_launcher_env, tmp_path):
+    launcher = _load_fakequant_launcher(monkeypatch)
+    recipe = tmp_path / "linear_attention_recipe.yaml"
+    recipe.touch()
+    args = SimpleNamespace(
+        model=str(tmp_path),
+        modelopt_quant_cfg=None,
+        modelopt_kv_quant_cfg=None,
+        modelopt_quant_file_path=None,
+        modelopt_recipe_path=None,
+        modelopt_state_path=None,
+    )
+    launcher._autodetect_fakequant_paths(args)
+    assert args.modelopt_recipe_path == str(recipe)
+    assert args.modelopt_quant_file_path is None
+    args.modelopt_recipe_path = None
+    (tmp_path / "quantizer_state.pth").touch()
+    with pytest.raises(ValueError, match="Conflicting"):
+        launcher._autodetect_fakequant_paths(args)
+
+
 def test_full_state_sidecar_takes_priority(monkeypatch, clean_launcher_env, tmp_path):
     launcher = _load_fakequant_launcher(monkeypatch)
     (tmp_path / "vllm_fq_modelopt_state.pth").touch()
@@ -1011,6 +1032,16 @@ def test_exported_recipe_rejects_active_skipped_quantizers(name):
         reload_utils.quantizer_recipe_to_quant_cfg({name: {"_disabled": False}}, torch.nn.Module())
     cfg = reload_utils.quantizer_recipe_to_quant_cfg({name: {"_disabled": True}}, torch.nn.Module())
     assert cfg["quant_cfg"] == [{"quantizer_name": "*", "enable": False}]
+
+
+def test_norm_state_recipe_requires_gdn_model():
+    from modelopt.recipe import load_recipe
+
+    reload_utils = _load_example_module("vllm_reload_utils")
+    cfg = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").quantize
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2))
+    with pytest.raises(ValueError, match="GDN"):
+        reload_utils.validate_quantizer_recipe_for_model(model, cfg)
 
 
 def _check_distributed_recipe_names(rank, size):

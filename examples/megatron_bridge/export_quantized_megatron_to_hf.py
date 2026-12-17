@@ -83,6 +83,7 @@ from modelopt.torch.export import copy_non_model_files, ensure_local_checkpoint
 from modelopt.torch.export.convert_hf_config import exclude_mtp_from_hf_config
 from modelopt.torch.export.plugins.vllm_fakequant_megatron_checks import (
     check_mcore_vllm_fakequant_quantizers,
+    get_state_export_recipe,
 )
 from modelopt.torch.export.quant_utils import uses_iq_quantization
 from modelopt.torch.export.quantized_weight_export import get_quantized_weight_export_spec
@@ -100,6 +101,7 @@ def _bridge_module_name(name: str) -> str:
     return _mbridge_call("bridge_module_name", name)
 
 
+get_checkpoint_vocab_size = partial(_mbridge_call, "get_checkpoint_vocab_size")
 get_language_model = partial(_mbridge_call, "get_language_model")
 is_vlm_config = partial(_mbridge_call, "is_vlm_config")
 load_mbridge_model_from_hf = partial(_mbridge_call, "load_mbridge_model_from_hf")
@@ -409,6 +411,48 @@ def _bridge_preserves_parameter_dtype(bridge=None) -> bool:
     )
 
 
+def _save_kimi_linear_weights(bridge, model, export_dir: Path) -> None:
+    """Match the HF router bias dtype without downcasting the KDA gate parameters."""
+    source = bridge.hf_pretrained.state.source
+
+    def weights():
+        for name, tensor in bridge.export_hf_weights([model], cpu=True):
+            # Megatron keeps router biases in FP32 even for BF16 checkpoints.
+            # A global weight_dtype would also cast A_log and dt_bias to BF16.
+            if name.endswith(".gate.e_score_correction_bias"):
+                tensor = tensor.to(dtype=source[name].dtype)
+            yield name, tensor
+
+    source.save_generator(weights(), export_dir, strict=True)
+
+
+def export_linear_attention_state(
+    bridge, model, export_dir: Path, recipe: str, *, kimi_linear: bool
+) -> None:
+    """Keep dynamic state QDQ in a standalone recipe with no calibrated tensors."""
+    conflicts = (
+        "vllm_fq_modelopt_state.pth",
+        "quantizer_state.pth",
+        "quant_recipe.yaml",
+        "hf_quant_config.json",
+        "linear_attention_recipe.yaml",
+    )
+    if any((export_dir / name).exists() for name in conflicts):
+        raise ValueError("Use a fresh export directory without other quantization sidecars")
+    export_dir.mkdir(parents=True, exist_ok=True)
+    bridge.hf_pretrained.save_artifacts(export_dir)
+    # State has no HF weight mapping. The validated policy is saved separately,
+    # so exclude just its quantizers from Bridge's activation-sidecar discovery.
+    name = "*kda_state_quantizer" if kimi_linear else "*gdn_state_quantizer"
+    with mtq.set_quantizer_by_cfg_context(model, [{"quantizer_name": name, "enable": False}]):
+        if kimi_linear:
+            _save_kimi_linear_weights(bridge, model, export_dir)
+        else:
+            # Apply the zero-centered GDN norm conversion in FP32.
+            bridge.save_hf_weights([model.float()], export_dir)
+    (export_dir / "linear_attention_recipe.yaml").write_text(recipe)
+
+
 def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
     """Fold weight quantizers and save floating-point values through stock Bridge.
 
@@ -711,6 +755,7 @@ def main(args: argparse.Namespace):
         trust_remote_code=args.trust_remote_code, hf_path=args.local_checkpoint_path
     )
     provider_overrides = {
+        "gradient_accumulation_fusion": False,
         "tensor_model_parallel_size": args.tp_size,
         "pipeline_model_parallel_size": args.pp_size,
         "expert_model_parallel_size": args.ep_size,
@@ -722,12 +767,26 @@ def main(args: argparse.Namespace):
     if args.exclude_mtp:
         provider_overrides["mtp_num_layers"] = 0
 
-    # Build the model structure from HF
+    # Pin the iteration before reading any dimensions from a live checkpoint root.
     checkpoint_path, checkpoint_layout = resolve_megatron_moe_layout(args.megatron_path)
+    # Kimi-Linear has a custom hybrid layer factory and grouped expert mappings
+    # in Bridge. ModelOpt's legacy HF mapping table does not describe them.
+    kimi_linear = args.vllm_fakequant_export and (
+        json.loads((Path(args.local_checkpoint_path) / "config.json").read_text()).get("model_type")
+        == "kimi_linear"
+    )
+    if kimi_linear:
+        if args.no_moe_grouped_gemm or checkpoint_layout is False:
+            raise ValueError("Kimi-Linear requires its native grouped expert layout")
+        # Training can pad the HF vocabulary to accommodate the extended tokenizer.
+        provider_overrides["vocab_size"] = get_checkpoint_vocab_size(checkpoint_path)
+
+    # Build the model structure from HF
     bridge, _provider, model, _unwrapped_model, _tokenizer = load_mbridge_model_from_hf(
         hf_model_name_or_path=args.local_checkpoint_path,
         trust_remote_code=trust_remote_code,
-        moe_grouped_gemm=use_moe_grouped_gemm(
+        moe_grouped_gemm=kimi_linear
+        or use_moe_grouped_gemm(
             args.local_checkpoint_path,
             trust_remote_code=trust_remote_code,
             force_sequential=args.no_moe_grouped_gemm,
@@ -750,7 +809,18 @@ def main(args: argparse.Namespace):
     unwrapped_model = unwrap_model(model[0])
     mtq.merge_quant_lora(unwrapped_model)
 
-    if args.vllm_fakequant_export:
+    state_recipe = get_state_export_recipe(unwrapped_model, kimi_linear=kimi_linear)
+    if state_recipe is not None:
+        if not args.vllm_fakequant_export or dist.size() != 1 or len(model) != 1:
+            raise ValueError("K128 state export requires --vllm_fakequant_export on one rank")
+        export_linear_attention_state(
+            bridge,
+            unwrapped_model,
+            Path(args.export_unified_hf_path),
+            state_recipe,
+            kimi_linear=kimi_linear,
+        )
+    elif args.vllm_fakequant_export:
         print_rank_0(f"Exporting vLLM fake-quant checkpoint to {args.export_unified_hf_path}...")
         export_vllm_fakequant(bridge, model, args.export_unified_hf_path)
     elif args.export_extra_modules:
