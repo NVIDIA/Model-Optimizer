@@ -186,3 +186,108 @@ Outputs retain `promotion_status="candidate_only"` and
 `deployment_geometry_validated=false`. Serving must reject these candidates
 until the independent quality and runtime-validation gates pass. Production-size
 discovery completion remains unqualified.
+
+## Diagnose accuracy loss with a fixed layout
+
+For a schema-v3 refit produced from whole-prefill **discovery** captures, try a
+separate head map when the original work target costs too much accuracy. The full
+discovery file contains the consumer's own dropped mass. A compact capture omits
+that measurement. Use the exact file hashed in the original candidate.
+
+```python
+import json
+from pathlib import Path
+
+from modelopt.torch.sparsity.attention_sparsity.calibration import refit_mask_reuse_for_accuracy
+
+replacement = refit_mask_reuse_for_accuracy(
+    Path("candidate.json").read_bytes(), "discovery.jsonl",
+    through=32768, max_loss=0.10, max_excess=0.01,
+)
+with Path("replacement.json").open("x") as stream:
+    json.dump(replacement, stream, allow_nan=False)
+```
+
+Each donor must satisfy both limits on **every calibration chunk** in its
+original range. It may drop at most 10% of the head's mass and at most one
+percentage point more than that head's own mask with these settings. Among
+eligible donors, maximize skipped QK tiles, then prefer the lower mean loss
+and the smaller donor index. A head with no eligible saving keeps every tile.
+Held-out chunks never select a map or a limit.
+
+For an accuracy experiment, verify the parent SHA-256 and replace only the
+listed context intervals. Keep exact attention where the threshold is at
+least one. Use the original layout, thresholds, other intervals and dense
+decode. In each 8,192-token KV band, `skip_limits` records the maximum
+calibration skip fraction for each selected head, rounded up to parts per
+million. An unobserved band permits zero skips.
+
+This output is a diagnostic for a reference implementation. It has no serving
+approval or inherited work target. Replay the new decisions and compare
+accuracy per task before drawing conclusions about an accuracy or work budget.
+
+### Protect trailing queries during replay
+
+Use `protect_mask_reuse` with a reference backend that accepts a per-head
+keep mask. It returns a private copy. Keep the anchor's original decisions
+available for head remapping, even when the anchor protects its own output.
+Select the context and skip band by the ending KV length of each prefill
+chunk. Build the limit tensors once per layer and band on the mask device.
+
+```python
+import torch
+
+from modelopt.torch.sparsity.attention_sparsity.calibration import protect_mask_reuse
+
+# raw is the original anchor mask. mapped includes the consumer's static fallbacks.
+limits = torch.tensor(band["ppm"][str(layer)], dtype=torch.int64, device=raw.device)
+anchor_keep = protect_mask_reuse(raw, q_tokens=q, kv_tokens=kv)
+consumer_keep = protect_mask_reuse(mapped, q_tokens=q, kv_tokens=kv, skip_limit_ppm=limits)
+```
+
+A consumer head switches to all causal tiles if its raw skip fraction exceeds
+the fitted limit. Both calls then keep the tiles intersecting the last 256
+queries of the chunk. Pass `protect_query_tokens=0` for a guard-only control.
+Apply the masks to each layer's own attention scores. Preserve the kernel's
+token-level causal mask inside diagonal tiles. The helper covers single-sequence
+prefill with 128-token tiles and all heads on one device. Leave decode unchanged.
+
+### Compare scored generations
+
+Keep the checkpoint revision, prompt tokens, generation settings, scoring
+function and output budget fixed. Use one JSONL file per arm. Include the
+following fields in every scored result.
+
+| Fields | Meaning |
+| --- | --- |
+| `model`, `arm`, `dataset`, `record_id` | Pinned model revision, configuration name, task and globally unique item ID |
+| `prompt_hash`, `prompt_tokens`, `budget` | SHA-256 of the serialized input token IDs, input length and generation limit |
+| `score`, `finish_reason` | Task score on a 0–100 scale and either `stop` or `length` |
+
+```python
+import json
+from pathlib import Path
+
+from modelopt.torch.sparsity.attention_sparsity.calibration import summarize_mask_reuse_accuracy
+
+
+def read_rows(filename):
+    with Path(filename).open() as stream:
+        yield from map(json.loads, stream)
+
+
+report = summarize_mask_reuse_accuracy(
+    read_rows("dense.jsonl"),
+    read_rows("guarded.jsonl"),
+    expected_ids=(row["record_id"] for row in read_rows("evaluation.jsonl")),
+)
+print(json.dumps(report, indent=2))
+```
+
+Supply the IDs from the evaluation plan. Both arms must cover them exactly
+once. Include blank and capped answers in the scores. The summary reports
+improvements and regressions by task and a 95% interval for the equally
+weighted mean change. It uses 5,000 paired bootstrap samples stratified by task.
+This interval describes one fixed pair of runs. Repeat runs separately to
+measure variation in generation. Check every task against the accuracy gate
+even when the average change is small.
