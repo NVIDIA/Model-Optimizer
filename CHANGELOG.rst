@@ -101,6 +101,7 @@ Changelog
 - The ``modelopt-evaluation`` agent skill no longer sets ``NEMO_EVALUATOR_TRUST_PRE_CMD=1`` in its ``.env`` template. It now enables hooks per launch: its own recipes' hooks run without asking, and you approve any others (or model-card-derived code) first; remove the setting from an older ``.env`` if you copied it.
 - Removed ``modelopt.torch.export.import_mcore_gpt_from_hf``, deprecated in 0.49.0. Load Hugging Face checkpoints into Megatron with Megatron-Bridge instead: ``modelopt.torch.utils.plugins.mbridge.load_mbridge_model_from_hf`` builds a model with the checkpoint's weights, and ``AutoBridge.from_hf_pretrained(path).load_hf_weights(model_chunks)`` loads them into a model Megatron-Bridge already built.
 - The launcher's data synthesis (``tools/launcher/common/query.py``) no longer saves rows whose response stopped at ``--max-tokens`` or that got no response; pass ``--keep-length-limited`` to keep the former. ``common/vllm/query.sh`` now passes the server's ``--max-model-len`` to ``query.py`` as ``--max-total-length`` (default 8192) unless one is given after ``--``.
+- ModelOpt's Megatron-Bridge examples and Megatron-Core integrations now need the ``nvcr.io/nvidia/nemo:26.12`` container (Megatron-Bridge 0.8, Megatron-Core 0.21) or newer; support for older containers such as ``nemo:26.10`` was removed.
 
 **Deprecations**
 

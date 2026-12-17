@@ -22,7 +22,7 @@ This README is the getting-started guide, with each workflow shown on small mode
 
 ## Pre-Requisites
 
-Running these examples requires many additional dependencies to be installed (e.g., Megatron-Bridge, Megatron-core, etc.), hence we strongly recommend directly using the NeMo container (e.g., `nvcr.io/nvidia/nemo:26.10`) which has all the dependencies installed.
+Running these examples requires many additional dependencies to be installed (e.g., Megatron-Bridge, Megatron-core, etc.), hence we strongly recommend directly using the NeMo container (e.g., `nvcr.io/nvidia/nemo:26.12`) which has all the dependencies installed.
 
 To get the ModelOpt examples scripts, mount your Model-Optimizer repo to the container as follows:
 
@@ -33,7 +33,7 @@ if [ ! -d "${MODELOPT_DIR}" ]; then
   git clone https://github.com/NVIDIA/Model-Optimizer.git ${MODELOPT_DIR}
 fi
 
-export DOCKER_IMAGE=nvcr.io/nvidia/nemo:26.10
+export DOCKER_IMAGE=nvcr.io/nvidia/nemo:26.12
 docker run \
   --gpus all \
   --shm-size=16GB \
@@ -46,24 +46,6 @@ docker run \
   -w /opt/Model-Optimizer/examples/megatron_bridge \
   ${DOCKER_IMAGE} bash
 ```
-
-Some features (e.g. [`--vllm_fakequant_export`](#evaluating-a-qad-checkpoint-in-vllm-with-fake-quantization), `--fake_quant_weight_cache` and GLM-5.3-Flash support) need a newer Megatron-Bridge than the one in `nvcr.io/nvidia/nemo:26.10`. Until `nemo:26.12` ships it, check out Megatron-Bridge at the commit ModelOpt's CI tests against, together with its Megatron-LM submodule:
-
-```bash
-export MBRIDGE_DIR=${PWD}/Megatron-Bridge
-git clone https://github.com/NVIDIA-NeMo/Megatron-Bridge.git ${MBRIDGE_DIR}
-git -C ${MBRIDGE_DIR} checkout c9451327102e19cffb8f7702425160e37e78c9d5
-git -C ${MBRIDGE_DIR} submodule update --init 3rdparty/Megatron-LM
-```
-
-Add these mounts to the `docker run` command above:
-
-```bash
-  -v ${MBRIDGE_DIR}/src/megatron/bridge:/opt/Megatron-Bridge/src/megatron/bridge \
-  -v ${MBRIDGE_DIR}/3rdparty/Megatron-LM/megatron:/opt/Megatron-Bridge/3rdparty/Megatron-LM/megatron \
-```
-
-This Megatron-Bridge needs a newer Transformers than the container's, so also run `python -m pip install "transformers>=5.21.1,<5.24"` in the container.
 
 > [!WARNING]
 > Use `python -m pip` instead of `pip` to avoid conflicts with the system-wide installed packages in the NeMo containers. You may also refer to this [doc](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/main/docker/common/README.md#installing-packages-inside-the-container) on how to correctly install packages in the NeMo containers without breaking existing torch installation.
@@ -154,7 +136,7 @@ torchrun --nproc_per_node 2 export_quantized_megatron_to_hf.py \
 ```
 
 > [!NOTE]
-> Megatron-Bridge writes the export at any `--tp_size` / `--ep_size` / `--pp_size`, with the quantization config inline in `config.json`, when it provides `AutoBridge.save_hf_pretrained_modelopt` (newer than the one in `nemo:26.10`) and can export every enabled quantizer: KV-cache quantizers (e.g. `--kv_cache_quant fp8` or a `*-kv_fp8*` recipe) need a Megatron-Bridge with #7057. A VLM's language-model-only QAD checkpoint is loaded over the HF weights, so the export carries the HF vision tower. GGML / IQ formats export through Megatron-Bridge too, at any `--tp_size` that leaves each tensor-parallel shard whole 256-value (IQ) or 32-value (`q8_0`) blocks along its input dimension. Otherwise, and for a model whose bridge post-processes exported weights (e.g. Nemotron 3.5 Super VL), ModelOpt's Megatron exporter writes it and `--tp_size` above 1 raises: use `--pp_size` (or `--ep_size`) to shard a large model across GPUs instead, except for GGML / IQ formats, which it exports at `--tp_size 1 --pp_size 1` only. ModelOpt's Megatron exporter refuses Megatron-Bridge 0.8's hybrid Qwen3.5 models, so these fallbacks don't apply to them.
+> Megatron-Bridge writes the export at any `--tp_size` / `--ep_size` / `--pp_size`, with the quantization config inline in `config.json`, when it can export every enabled quantizer, KV-cache ones (e.g. `--kv_cache_quant fp8` or a `*-kv_fp8*` recipe) included. A VLM's language-model-only QAD checkpoint is loaded over the HF weights, so the export carries the HF vision tower. GGML / IQ formats export through Megatron-Bridge too, at any `--tp_size` that leaves each tensor-parallel shard whole 256-value (IQ) or 32-value (`q8_0`) blocks along its input dimension. Otherwise, and for a model whose bridge post-processes exported weights (e.g. Nemotron 3.5 Super VL), ModelOpt's Megatron exporter writes it and `--tp_size` above 1 raises: use `--pp_size` (or `--ep_size`) to shard a large model across GPUs instead, except for GGML / IQ formats, which it exports at `--tp_size 1 --pp_size 1` only. ModelOpt's Megatron exporter refuses Megatron-Bridge 0.8's hybrid Qwen3.5 models, so these fallbacks don't apply to them.
 
 For a model with an EAGLE-3 draft (trained after `mtsp.convert`), `--export_extra_modules` writes only the draft, at any `--tp_size` / `--pp_size`, to `--export_unified_hf_path` with `modelopt.torch.export.export_megatron_speculative_draft`, in the Hugging Face format of drafts trained with Hugging Face; export the base model in a separate run without the flag.
 
@@ -455,7 +437,7 @@ Each micro-batch forward, and each activation recomputation, fake-quantizes all 
 only change at the optimizer step. `--fake_quant_weight_cache` fake-quantizes each weight once per step and reuses it.
 This keeps an extra BF16 copy of the student's quantized weights on every GPU. The step is bit-identical to an
 uncached one. It needs a straight-through weight gradient (`pass_through_bwd`, the default). The more micro-batches
-per step, and the more expensive the weight format, the more it saves. It needs a [newer Megatron-Bridge](#pre-requisites) than `nemo:26.10`.
+per step, and the more expensive the weight format, the more it saves.
 
 A frozen MTP head (`--freeze_mtp`, or by default with `--kd_loss_alpha 1.0` and the MTP head left out of quantization)
 still runs at every training micro-batch, in the student and in the teacher: its layers and an extra pass through the

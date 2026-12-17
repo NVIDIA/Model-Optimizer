@@ -249,7 +249,6 @@ def _export_glm5_next_ggml(source, export_dir, use_bridge, rank, size):
 
 def test_glm5_next_ggml_export_matches_and_converts_to_int8(dist_workers_size_1, tmp_path):
     """GLM-5.3-Flash's IQ2_S / NVFP4 / Q8_0 GPTQ recipe packs alike, and both exports convert to INT8."""
-    pytest.importorskip("transformers.models.glm5_next", reason="needs transformers>=5.16.1")
     # Every quantized linear's input is a multiple of the 256-weight IQ2_S block.
     source = create_tiny_glm5_next_dir(
         tmp_path, with_tokenizer=True, hidden_size=256, moe_intermediate_size=256

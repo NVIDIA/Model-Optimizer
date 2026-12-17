@@ -47,6 +47,7 @@ import sys
 import torch
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.hybrid.hybrid_provider import HybridModelProvider
+from megatron.bridge.models.qwen.modeling_qwen35.hybrid import qwen35_hf_layer_config
 from mlflow_utils import NON_PARAMS, add_mlflow_args, mlflow_run, resolve_mlflow_args
 from transformers import (
     AutoConfig,
@@ -80,19 +81,6 @@ from modelopt.torch.utils.vlm_dataset_utils import get_supported_vlm_datasets
 # Register Megatron-Bridge model-specific NAS/pruning plugins here to avoid a circular import
 import modelopt.torch.nas.plugins.mbridge  # noqa: F401
 # isort: on
-
-try:  # Megatron-Bridge 0.8+ builds Qwen3.5 as a hybrid model
-    from megatron.bridge.models.qwen.modeling_qwen35.hybrid import qwen35_hf_layer_config
-except ImportError:
-
-    def qwen35_hf_layer_config(pattern: str) -> dict:
-        """HF layer fields of a Qwen3.5 hybrid pattern: one HF layer per (mixer, MLP) pair."""
-        mixers = pattern.split("/")[0].replace("|", "")[::2]
-        return {
-            "num_hidden_layers": len(mixers),
-            "layer_types": ["linear_attention" if c == "G" else "full_attention" for c in mixers],
-        }
-
 
 # Default calibration datasets when --calib_dataset_name is not set
 DEFAULT_TEXT_CALIB_DATASET = "nemotron-post-training-dataset-v2"
