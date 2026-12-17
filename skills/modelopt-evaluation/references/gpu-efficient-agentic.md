@@ -8,19 +8,18 @@ trials can hit timeouts and change scores.
    `--speculative-config.num_speculative_tokens=3` to the service `extra_args`. It speeds
    decoding without changing the sampling distribution. If the canary cannot load the MTP
    weights (some quantized exports drop them), remove both flags.
-2. Start each shard's hardest tasks first. Stage the patch at a path you own, one per version,
-   so the baseline, candidates and auto-resumes share a copy:
+2. Start each shard's hardest tasks first. Stage the hook once in a directory you own, named by
+   its hash and never overwritten, so the baseline, candidates and auto-resumes run one copy:
 
    ```bash
-   D=<lustre>/nel_next_task_order/$(sha256sum "$SKILL_DIR/scripts/nel_next_task_order/sitecustomize.py" | cut -c1-12)
-   ssh <login> mkdir -p "$D" && rsync -a "$SKILL_DIR/scripts/nel_next_task_order/" "<login>:$D/"
+   F="$SKILL_DIR/scripts/nel_next_task_order/sitecustomize.py"
+   D=<lustre>/nel_next_task_order/$(sha256sum "$F" | cut -c1-12)
+   ssh <login> mkdir -p "$D" && rsync --ignore-existing "$F" "<login>:$D/"
    ```
 
    Add `$D:/opt/modelopt/nel_next_task_order:ro` to `cluster.container_mounts` and
    `PYTHONPATH: /opt/modelopt/nel_next_task_order`, `MODELOPT_NEL_TASK_ORDER: hardest_first` to
-   `cluster.container_env`. Each full run's eval log must show `[modelopt task order] hardest
-   first: …`; without it (canaries, or an evaluator the patch doesn't recognize) the run used
-   nel-next's order. Record which order each compared run used.
+   `cluster.container_env`.
 3. Estimate where the checkpoint is readable (stdlib only), with values from the resolved
    service and node pool; add `--kv-dtype` if the service sets `--kv-cache-dtype`:
 
@@ -54,4 +53,5 @@ trials can hit timeouts and change scores.
    is unknown (pass `--expected-shards`).
 6. Comparisons: use the same shards, per-shard concurrency, MTP and task-order settings for
    the baseline and every candidate, and record them with the scores; trial speed changes
-   timeout rates.
+   timeout rates. A full run used hardest-first only if its eval log shows `[modelopt task
+   order] hardest first: …` (canaries never do); compare only runs that used the same order.

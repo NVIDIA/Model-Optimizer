@@ -66,6 +66,9 @@ def _task_keys(env):
 
 
 # What the hook relies on in run_evaluation: its keyword names, one seeded shuffle, then the split.
+# The two source lines are verbatim from NVIDIA-NeMo/Evaluator (Apache-2.0, NVIDIA)
+# src/nemo_evaluator/engine/eval_loop.py at 4d081325170aababd0c8f27c58bed31a81ce82ac (lines 139 and
+# 161), the revision scripts/nel-next.sh pins; the 0.5.0.1 eval image has the same lines.
 REQUIRED_PARAMS = {"shard_info", "shuffle_seed", "max_problems", "problem_range"}
 REQUIRED_SOURCE = (
     "random.Random(shuffle_seed).shuffle(perm)",
@@ -112,7 +115,11 @@ def _patch(eval_loop):
     async def ordered_run_evaluation(env, *args, **kwargs):
         # A truncated, ranged or unshuffled run has no seeded permutation to reorder.
         plain = any(kwargs.get(k) is not None for k in ("max_problems", "problem_range"))
-        keys = None if plain or kwargs.get("shuffle_seed") is None else _task_keys(env)
+        try:
+            keys = None if plain or kwargs.get("shuffle_seed") is None else _task_keys(env)
+        except Exception as e:  # unreadable task metadata: keep the default order
+            _say(f"task metadata not read ({type(e).__name__}: {e}); nel-next order kept")
+            keys = None
         shard_info = kwargs.get("shard_info")
         token = plan.set([keys, shard_info[1] if shard_info else 1] if keys else None)
         try:
