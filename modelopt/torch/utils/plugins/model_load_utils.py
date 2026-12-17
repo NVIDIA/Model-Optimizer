@@ -1601,7 +1601,10 @@ def get_model(
         device_map = "sequential"
         # If we use sequential, set max_memory limit to ensure that the model does not occupy the full GPU
         max_memory = get_max_memory()
-        max_memory = {key: value * gpu_mem_percentage for key, value in max_memory.items()}
+        max_memory = {
+            key: value * gpu_mem_percentage if isinstance(key, int) else value
+            for key, value in max_memory.items()
+        }
         model_kwargs["max_memory"] = max_memory
 
     if ptq.no_device_map is not None:
@@ -1708,6 +1711,32 @@ def get_model(
         config_for_init = _resolve_init_config(
             hf_config, auto_model_module, ckpt_path, config_kwargs
         )
+
+        # Retained placement must use the dtype from_pretrained will actually load.
+        # With no config dtype, Transformers derives it from checkpoint metadata on meta.
+        with dist.fail_together("model placement dtype"):
+            if (
+                not _disk_offload
+                and not pinned
+                and device_map not in (None, "cpu")
+                and ptq.dtype_kwarg == "dtype"
+                and getattr(config_for_init, "dtype", None) is None
+                and getattr(config_for_init, "torch_dtype", None) is None
+                and _ckpt_quant_method(hf_config, ckpt_path) is None
+            ):
+                checkpoint_files, metadata = hf_modeling_utils._get_resolved_checkpoint_files(
+                    ckpt_path,
+                    variant=None,
+                    gguf_file=None,
+                    use_safetensors=None,
+                    user_agent=None,
+                    is_remote_code=type(config_for_init).__module__.startswith(
+                        "transformers_modules"
+                    ),
+                )
+                config_for_init, _ = hf_modeling_utils._get_dtype(
+                    "auto", checkpoint_files, config_for_init, metadata, None, weights_only=True
+                )
 
         with (
             prepare_model_for_loading(

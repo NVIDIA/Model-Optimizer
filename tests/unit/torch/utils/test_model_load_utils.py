@@ -6191,7 +6191,18 @@ def test_get_model_loads_with_the_requested_experts_implementation(tmp_path):
     assert model.config._experts_implementation == "eager"
 
 
-@pytest.mark.parametrize("placement", ["cpu", "tied_cpu", "cpu_spill", "integrated_gpu_spill"])
+@pytest.mark.parametrize(
+    "placement",
+    [
+        "cpu",
+        "tied_cpu",
+        "sequential_cpu",
+        "missing_dtype_spill",
+        "missing_dtype_cpu",
+        "cpu_spill",
+        "integrated_gpu_spill",
+    ],
+)
 def test_get_model_checks_final_placement_before_loading(monkeypatch, tmp_path, placement):
     """Exercise real placement and local weight loading with controlled memory budgets."""
     source = LlamaForCausalLM(LlamaConfig(**_TINY, tie_word_embeddings=placement == "tied_cpu"))
@@ -6205,6 +6216,17 @@ def test_get_model_checks_final_placement_before_loading(monkeypatch, tmp_path, 
             memory["cpu"]
             < size + source.lm_head.weight.numel() * source.lm_head.weight.element_size()
         )
+    if placement == "sequential_cpu":
+        # CPU fits the model, but would not fit after applying the GPU memory fraction.
+        memory = {"cpu": int(size * 1.05)}
+    if placement in ("missing_dtype_spill", "missing_dtype_cpu"):
+        # BF16 sizing would fit, but the checkpoint remains FP32 when loaded with auto dtype.
+        config_file = tmp_path / "config.json"
+        data = json.loads(config_file.read_text())
+        data.pop("dtype", None)
+        data.pop("torch_dtype", None)
+        config_file.write_text(json.dumps(data))
+        memory = {"cpu": int(size * (0.75 if placement == "missing_dtype_spill" else 1.05))}
     if placement == "integrated_gpu_spill":
         # Preflight's full budget fits; the loader's 10% reserve makes it spill to disk.
         memory = {0: int(size * 1.05)}
@@ -6222,12 +6244,14 @@ def test_get_model_checks_final_placement_before_loading(monkeypatch, tmp_path, 
         return original(*args, **kwargs)
 
     monkeypatch.setattr(model_load_utils, "load_pretrained", load)
-    if placement not in ("cpu", "tied_cpu"):
+    if placement not in ("cpu", "tied_cpu", "sequential_cpu", "missing_dtype_cpu"):
         with pytest.raises(ValueError):
             model_load_utils.get_model(str(tmp_path), device="cuda")
         assert not loads, "Disk placement must be refused before the checkpoint loader runs"
     else:
-        model = model_load_utils.get_model(str(tmp_path), device="cuda")
+        model = model_load_utils.get_model(
+            str(tmp_path), device="cuda", use_seq_device_map=placement == "sequential_cpu"
+        )
         assert loads == [{"": "cpu"}]
         if placement == "tied_cpu":
             assert model.lm_head.weight is model.model.embed_tokens.weight
@@ -6708,7 +6732,9 @@ def test_a_rank_device_pins_the_whole_model_to_it(
     GPU it names, and keeps it on a CPU it names, as the torch.device hf_ptq's run hands in. Only a
     single process's load is held to a memory limit sized over the node's GPUs: the pinned map would
     ignore one."""
-    LlamaConfig(architectures=["LlamaForCausalLM"], **_TINY).save_pretrained(tmp_path)
+    LlamaConfig(architectures=["LlamaForCausalLM"], dtype=torch.bfloat16, **_TINY).save_pretrained(
+        tmp_path
+    )
     # No GPU on the node holds the model, so sizing it over the node limits its memory.
     monkeypatch.setattr("accelerate.utils.get_max_memory", lambda: {0: 0, "cpu": 1 << 40})
     placement_module = importlib.import_module(modeling_utils._get_device_map.__module__)
@@ -6881,7 +6907,9 @@ def test_without_a_plan_the_load_decides_and_refuses_sharding_knobs_it_cannot_ho
     """get_model hands load_pretrained only a plan its caller gave. Without one the load decides
     as before, so a MODELOPT_* knob asking to shard over a launch whose process group is not set up
     is refused, rather than ignored for a one-rank plan."""
-    LlamaConfig(architectures=["LlamaForCausalLM"], **_TINY).save_pretrained(tmp_path)
+    LlamaConfig(architectures=["LlamaForCausalLM"], dtype=torch.bfloat16, **_TINY).save_pretrained(
+        tmp_path
+    )
     monkeypatch.setenv("WORLD_SIZE", "2")
     monkeypatch.setenv("MODELOPT_FSDP_SIZE", "world")
 
