@@ -465,6 +465,58 @@ It supports GPTModel-based models such as Qwen3.5 / Qwen3.6 with `--pp_size 1`.
 
 The distilled checkpoint retains the ModelOpt quantization state, so it can be converted to a deployable HuggingFace checkpoint with [export_quantized_megatron_to_hf.py](export_quantized_megatron_to_hf.py) (point `--megatron_path` at `${OUTPUT_ROOT:-/output}/qwen3_8b_nvfp4_qad/checkpoints`), exactly like the PTQ checkpoint in [step 2 above](#post-training-quantization).
 
+#### FP4 recurrent-state QAD
+
+Use `distill.py` for a Qwen Gated DeltaNet (GDN) or Kimi-Linear (KDA) text model.
+Select one of these recipes for the student. The teacher keeps its original state precision.
+
+| Layer | State normalization (SN) | Zero-biased stochastic rounding (ZBSR) |
+| --- | --- | --- |
+| GDN | `general/ptq/gdn_state_e2m1_k128_rne_norm` | `general/ptq/gdn_state_e2m1_k128_zbsr` |
+| KDA | `general/ptq/kda_state_e2m1_k128_rne_norm` | `general/ptq/kda_state_e2m1_k128_zbsr` |
+
+Each recipe simulates E2M1 with one FP32 scale across 128 keys per head and value row.
+The prompt stays in full precision. Each recurrent step produces its output before rounding
+the updated state for the next token. Backward uses a straight-through estimator and reuses
+the forward random draws. The decode window uses `torch.compile` with CUDA graphs.
+This simulates accuracy in floating-point buffers. It does not pack the state into four-bit storage.
+
+Install `vllm==0.30.0` for the native prefill kernels, `fla-core>=0.5.2` for backward and
+a Megatron-Core build with the selected layer. Use `--sft_dataset_root` with prompt-completion
+JSONL data. This example uses a Qwen text checkpoint, four GPUs and a maximum of 8,192
+recurrent steps per response.
+
+```bash
+torchrun --nproc_per_node=4 distill.py \
+    --student_hf_path "$MODEL" --teacher_hf_path "$MODEL" \
+    --linear_attention_recipe general/ptq/gdn_state_e2m1_k128_rne_norm \
+    --sft --sft_dataset_root "$DATA" --seq_length 16384 \
+    --decode_tokens 8192 --decode_window_position random \
+    --tp_size 4 --pp_size 1 --cp_size 1 --mbs 1 --gbs 32 \
+    --kd_loss_alpha 1.0 --logit_kl_top_k 256 --recompute_gdn \
+    --lr 1e-5 --min_lr 1e-6 --lr_warmup_iters 0 --train_iters 200 \
+    --eval_iters 0 --save_interval 20 --output_dir "$RUN"
+```
+
+The random window is deterministic for each tokenized row and seed, including across
+tensor-parallel ranks and resumes. The prefix extends up to the selected window. Loss
+includes the shifted label at its start and excludes later tokens. The default `end` selects
+the response suffix. Omit `--decode_tokens` for the full response, or use `--prefill_tokens`
+for a fixed split with token-only data. SFT requires PP=1. All state runs require CP=1.
+
+Pass `--teacher_serving_arithmetic` to use the student's recurrence arithmetic with disabled
+quantizers on the teacher. To resume, keep the same recipe and output directory. To start
+from a PTQ Megatron checkpoint, add `--student_megatron_path`.
+
+Export on **one rank** into a fresh directory. The state recipe in `linear_attention_recipe.yaml`
+is required for [vLLM evaluation](../vllm_serve/README.md#fp4-gdn-and-kda-state-simulation).
+
+```bash
+torchrun --nproc_per_node=1 export_quantized_megatron_to_hf.py \
+    --hf_model_name_or_path "$MODEL" --megatron_path "$RUN/checkpoints/iter_0000200" \
+    --vllm_fakequant_export --export_unified_hf_path "$EXPORT"
+```
+
 #### Evaluating a QAD checkpoint in vLLM with fake quantization
 
 For **fake-quantized evaluation** of a format vLLM has no kernels for (e.g. NVFP4 on Hopper, GGML IQ2, or a custom research format), export with `--vllm_fakequant_export`. ModelOpt folds weight quantizers into floating-point weights, then saves them with Megatron-Bridge. Use a matching HF reference for `--hf_model_name_or_path`; encoded references need the dtype-preserving Bridge API described below. Trained weights and ModelOpt state come from `--megatron_path`; the reference is not a GPTQ parent checkpoint. This supports TP / EP / PP and VLMs. Enabled activation and KV-cache quantizers go to `quantizer_state.pth` (ranges) and `quant_recipe.yaml` (settings), both under HF names:

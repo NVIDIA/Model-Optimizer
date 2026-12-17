@@ -27,6 +27,7 @@ Changelog
 
 *Quantization - QAT / QAD*
 
+- Added FP4 state QAD in the Megatron Bridge distillation example with fixed or response-derived decode windows.
 - Export the GDN or KDA FP4 state policy with Bridge weights and simulate decode writes in vLLM.
 - Add GDN and KDA FP4 state recipes for PTQ and distillation. Preserve existing FP8 GDN checkpoints and recipes.
 - Add differentiable per-token FP4 decode windows for scalar GDN and per-key KDA gates.
