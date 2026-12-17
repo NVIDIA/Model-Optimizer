@@ -195,7 +195,7 @@ For how to choose `--tensor-parallel-size` / `--data-parallel-size` / `--pipelin
 
 Pin a model-specific or nightly image by digest: `vllm/vllm-openai:<tag>@sha256:<digest>`, digest from `https://hub.docker.com/v2/repositories/vllm/vllm-openai/tags/<tag>`. Never `:latest` or bare `:nightly`: they move between runs and don't record which vLLM ran. Reuse the resolved image for baseline, candidate, every shard and retry. Running below minimum is a trap — the server starts, then a worker dies mid-inference with `CUDA error: an illegal memory access`, easy to misread as a kernel bug. Surface version bumps to the user.
 
-NVFP4 on B300/GB300 needs a CUDA-13 image, which every vLLM release from v0.20.0 is by default — don't use an older tag or a `-cu129` one. Multimodal on sm_103 may also need `--mm-encoder-attn-backend TRITON_ATTN`.
+NVFP4 on B300/GB300 needs a CUDA-13 image, which every vLLM release from v0.20.0 is by default — don't use an older tag or a `-cu129` one. For any other image (model-specific, nightly, NGC), check `CUDA_VERSION` ≥ 13 in its config for your platform (amd64 or arm64). Multimodal on sm_103 may also need `--mm-encoder-attn-backend TRITON_ATTN`.
 
 #### vLLM-backend defaults — always include unless the recipe *contradicts*
 
