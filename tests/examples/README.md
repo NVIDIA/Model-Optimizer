@@ -150,8 +150,11 @@ An insufficient GPU allocation or unsupported SM is reported as a skip. A job
 qualifying a specific image checkpoint must require a passing result for its
 selected case; a skip does not qualify the checkpoint.
 
-Text deployment cases inherit the examples timeout (`MODELOPT_QA_TEST_TIMEOUT`,
-300 seconds by default). Qwen-Image has its own 7200-second pytest timeout.
+Deployment cases default to a 14400-second (4-hour) pytest timeout because
+checkpoint download, engine initialization, and JIT/CUDA-graph compilation
+frequently exceed the 300-second default for other `tests/examples/` suites.
+Set `MODELOPT_QA_TEST_TIMEOUT` (in seconds) to override the timeout for all
+deployment cases, including Qwen-Image.
 
 The newly added release cases have the following upstream recipe recommendations and B300 QA-validated images:
 

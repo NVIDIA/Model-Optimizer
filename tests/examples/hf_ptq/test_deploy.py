@@ -25,7 +25,13 @@ from _test_utils.deploy_config import load_deploy_cases, load_deploy_config, res
 from _test_utils.deploy_utils import ModelDeployer, get_available_backends
 from _test_utils.image_deploy_utils import ImageModelDeployer
 
-pytestmark = pytest.mark.release
+# Deployment cases include checkpoint download, engine startup, and JIT/CUDA-graph setup;
+# give them a 4-hour default while still letting MODELOPT_QA_TEST_TIMEOUT override it.
+_DEPLOY_DEFAULT_TIMEOUT = 14400
+pytestmark = [
+    pytest.mark.release,
+    pytest.mark.timeout(int(os.environ.get("MODELOPT_QA_TEST_TIMEOUT", _DEPLOY_DEFAULT_TIMEOUT))),
+]
 
 
 @cache
@@ -254,7 +260,6 @@ def test_qwen3_8_flash_next(command):
     command.run()
 
 
-@pytest.mark.timeout(7200)
 def test_qwen_image_nvfp4(command, tmp_path):
     command.run(tmp_path)
 

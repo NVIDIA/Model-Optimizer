@@ -338,3 +338,26 @@ def test_draft_revision_resolves_pinned_snapshot_across_backends(
     )
     assert extract(local_deployer._engine_arguments()) == str(staged)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("env_timeout", "expected_timeout"),
+    [(None, 14400), ("7200", 7200), ("21600", 21600)],
+    ids=["default", "override-shorter", "override-longer"],
+)
+def test_deploy_module_timeout(monkeypatch, env_timeout, expected_timeout):
+    if env_timeout is None:
+        monkeypatch.delenv("MODELOPT_QA_TEST_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("MODELOPT_QA_TEST_TIMEOUT", env_timeout)
+    module = importlib.util.module_from_spec(_SPEC)
+    _SPEC.loader.exec_module(module)
+    raw_marks = (
+        module.pytestmark if isinstance(module.pytestmark, (list, tuple)) else [module.pytestmark]
+    )
+    marks = {mark.name: mark for mark in raw_marks}
+    assert "release" in marks
+    assert "timeout" in marks
+    assert marks["timeout"].args == (expected_timeout,)
+    qwen_marks = getattr(module.test_qwen_image_nvfp4, "pytestmark", [])
+    assert all(mark.name != "timeout" for mark in qwen_marks)
