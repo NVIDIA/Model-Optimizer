@@ -35,6 +35,8 @@ from _test_utils.torch.transformers_models import (
 )
 from megatron.core import dist_checkpointing
 
+from modelopt.recipe import load_recipe
+
 # Per-architecture export *mappings* are covered in-process by
 # tests/gpu_megatron/torch/export/test_unified_export_megatron.py; these cases cover the script
 # wiring (CLI, recipe, checkpoint hand-off) that only running quantize.py + the exporter exercises.
@@ -58,6 +60,27 @@ def _command(script, num_gpus, options, *, snippet=None):
             overrides={"nproc_per_node": num_gpus, **options},
         )
     return extend_cmd_parts(["torchrun", f"--nproc_per_node={num_gpus}", script], **options)
+
+
+def test_calibrated_state_recipe_rejected_before_model_load(tmp_path):
+    recipe = {
+        "metadata": {"recipe_type": "ptq"},
+        "quantize": load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").quantize.model_dump(),
+    }
+    recipe["quantize"]["algorithm"] = "max"
+    recipe["quantize"]["quant_cfg"].append(
+        {"quantizer_name": "*input_quantizer", "cfg": {"num_bits": [4, 3], "axis": None}}
+    )
+    recipe_path = tmp_path / "calibrated_state.yaml"
+    recipe_path.write_text(yaml.safe_dump(recipe))
+    cmd = extend_cmd_parts(
+        ["torchrun", "--nproc_per_node=1", "quantize.py"],
+        hf_model_name_or_path=tmp_path / "no_model",
+        export_megatron_path=tmp_path / "output",
+        recipe=recipe_path,
+    )
+    with pytest.raises(ValueError, match="calibration loop inside linear_attention_training_phase"):
+        run_example_command(cmd, example_path="megatron_bridge")
 
 
 @pytest.mark.parametrize(

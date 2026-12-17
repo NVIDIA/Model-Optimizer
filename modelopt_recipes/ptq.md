@@ -25,13 +25,26 @@ supported combinations.
 
 ---
 
+### Recurrent FP4 states
+
+The GDN and KDA state recipes simulate per-token E2M1 storage. Each request, head and value row uses an independent FP32 scale over 128 keys. The prefix stays in FP32. Each decode step reads its output before rounding the state for the next token. The cache retains FP32 storage.
+
+- `rne_norm` rounds to nearest and restores each row's L2 norm.
+- `zbsr` rounds the lower half of each interval toward zero. From the midpoint onward, it samples the adjacent levels in proportion to distance and keeps the original scale.
+
+The recipes leave weights, activations and the softmax KV cache unchanged. Supply per-sequence prefill lengths with `linear_attention_training_phase` for Megatron training. A state recipe must match the model's layer family.
+
 ### The shipped recipes
 
 <details>
-<summary>All 40 <code>general/ptq/</code> recipes (click to expand)</summary>
+<summary>All 44 <code>general/ptq/</code> recipes (click to expand)</summary>
 
 | Recipe | Model body | KV cache | Calibration |
 |--------|-----------|----------|-------------|
+| `gdn_state_e2m1_k128_rne_norm` | GDN FP4 state, state normalization | unchanged | none |
+| `gdn_state_e2m1_k128_zbsr` | GDN FP4 state, zero-biased stochastic rounding | unchanged | none |
+| `kda_state_e2m1_k128_rne_norm` | KDA FP4 state, state normalization | unchanged | none |
+| `kda_state_e2m1_k128_zbsr` | KDA FP4 state, zero-biased stochastic rounding | unchanged | none |
 | `fp8_default-kv_fp8` | FP8 W8A8, all linears | FP8 (calibrated) | max |
 | `fp8_default-kv_fp8_cast` | FP8 W8A8, all linears | FP8 (constant amax) | max |
 | `nvfp4_default-kv_fp8` | NVFP4 W4A4, all linears | FP8 (calibrated) | max |
