@@ -37,6 +37,7 @@ import os
 import platform
 import shutil
 import tempfile
+import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,7 +57,11 @@ from modelopt.onnx.quantization.calib_utils import (
     RandomDataProvider,
 )
 from modelopt.onnx.quantization.fp8 import quantize as quantize_fp8
-from modelopt.onnx.quantization.graph_rewrites import cast_custom_ops, remove_redundant_cast_nodes
+from modelopt.onnx.quantization.graph_rewrites import (
+    cast_custom_ops,
+    remove_redundant_cast_nodes,
+    rewrite_strided_convs,
+)
 from modelopt.onnx.quantization.graph_selection import (
     find_nodes_from_mha_to_exclude,
     find_nodes_to_exclude,
@@ -146,10 +151,15 @@ def _realign_input_shapes_profile(
     return [profiles_by_ep.get(ep, {}) for ep in calibration_eps]
 
 
+TRT_RUNTIMES = ("general", "safety", "dla")
+# Largest Conv stride in the TensorRT Safety scope (TensorRT 10.16).
+SAFETY_MAX_CONV_STRIDE = 8
+
+
 def _preprocess_onnx(
     onnx_path: str,
     use_external_data_format: bool,
-    output_path: str,
+    intermediate_dir: str,
     enable_shared_constants_duplication: bool,
     trt_plugins: list[str] | None,
     trt_plugins_precision: list[str] | None,
@@ -161,7 +171,6 @@ def _preprocess_onnx(
 ) -> tuple[str, onnx.ModelProto, list[str], bool, bool, bool, dict, dict, bool]:
     logger.info(f"Preprocessing the model {onnx_path}")
     intermediate_generated_files = []
-    output_dir = os.path.dirname(output_path)
     model_name = os.path.splitext(os.path.basename(onnx_path))[0]
 
     # Load the model and weights
@@ -178,12 +187,12 @@ def _preprocess_onnx(
 
     # Clear stale type metadata to prevent type check failures in ORT
     if clear_stale_value_info(onnx_model):
-        onnx_path = os.path.join(output_dir, f"{model_name}_reconciled.onnx")
+        onnx_path = os.path.join(intermediate_dir, f"{model_name}_reconciled.onnx")
         save_onnx(onnx_model, onnx_path, use_external_data_format)
         intermediate_generated_files.append(onnx_path)
 
     if has_custom_op:
-        onnx_path = os.path.join(output_dir, f"{model_name}_ort_support.onnx")
+        onnx_path = os.path.join(intermediate_dir, f"{model_name}_ort_support.onnx")
         save_onnx(onnx_model, onnx_path, use_external_data_format)
         logger.info(
             f"Model with custom ops is saved to {onnx_path}. Model contains custom ops: {custom_ops}"
@@ -248,7 +257,7 @@ def _preprocess_onnx(
                     new_opset_imports.append(onnx.helper.make_opsetid(domain, version))
             onnx_model.ClearField("opset_import")
             onnx_model.opset_import.extend(new_opset_imports)
-        onnx_path = os.path.join(output_dir, f"{model_name}_opset{target_opset}.onnx")
+        onnx_path = os.path.join(intermediate_dir, f"{model_name}_opset{target_opset}.onnx")
         save_onnx(onnx_model, onnx_path, use_external_data_format)
         logger.info(f"Model is cloned to {onnx_path} with opset_version {target_opset}")
         intermediate_generated_files.append(onnx_path)
@@ -260,7 +269,7 @@ def _preprocess_onnx(
             model_simp = onnxslim.slim(onnx_model, skip_fusion_patterns=["FusionGemm"])
             if model_simp:
                 onnx_model = model_simp
-                onnx_path = os.path.join(output_dir, f"{model_name}_simp.onnx")
+                onnx_path = os.path.join(intermediate_dir, f"{model_name}_simp.onnx")
                 save_onnx(onnx_model, onnx_path, use_external_data_format)
                 intermediate_generated_files.append(onnx_path)
                 logger.info(f"Simplified model was validated and saved in {onnx_path}")
@@ -291,7 +300,7 @@ def _preprocess_onnx(
         )  # FasterViT-0, eef
 
     if is_named or is_duplicated_constant:
-        onnx_path = os.path.join(output_dir, f"{model_name}_named.onnx")
+        onnx_path = os.path.join(intermediate_dir, f"{model_name}_named.onnx")
         save_onnx(onnx_model, onnx_path, use_external_data_format)
         logger.info(f"Model is cloned to {onnx_path} after naming the nodes")
         intermediate_generated_files.append(onnx_path)
@@ -305,7 +314,7 @@ def _preprocess_onnx(
         )
         if custom_ops_to_cast.get("fp16", {}):
             onnx_model = cast_custom_ops(onnx_model, custom_ops_to_cast["fp16"])
-            onnx_path = os.path.join(output_dir, f"{model_name}_castFP16.onnx")
+            onnx_path = os.path.join(intermediate_dir, f"{model_name}_castFP16.onnx")
             save_onnx(onnx_model, onnx_path, use_external_data_format)
             logger.info(f"Model is cloned to {onnx_path} after casting tensors to FP16")
             intermediate_generated_files.append(onnx_path)
@@ -535,6 +544,7 @@ def quantize(
     autotune_trtexec_args: str | None = None,
     autotune_remote_model_path: str | None = None,
     trt_rtx_backend: str = "legacy",
+    trt_runtime: str = "general",
     **kwargs: Any,
 ) -> None:
     """Quantizes the provided ONNX model.
@@ -671,13 +681,22 @@ def quantize(
             Target ONNX opset version for the quantized model. If None, uses required minimum opset
             (19 for int8/fp8, 21 for int4, 23 for nvfp4). If the specified opset is lower than the required minimum,
             a warning will be issued and the opset will be upgraded to the required minimum.
+        trt_runtime:
+            The TensorRT runtime the quantized model is deployed with: ``"general"`` (default),
+            ``"safety"`` or ``"dla"``.
+
+            - ``"safety"``: INT8 only. Rewrites Convs with a stride above the Safety scope limit
+              of 8 and kernel equal to stride (e.g. ViT patch embeddings) into an exact MatMul, and
+              keeps the residual stream of transformer blocks in high precision. Build the engine with
+              ``trtexec --safe --stronglyTyped``.
+            - ``"dla"``: expand INT8 Q/DQ coverage for DLA and preserve scalar operator constants.
+              TensorRT 10.7 and earlier require the separate Q/DQ Translator workflow.
+              DLA deployment is unsupported after 10.7 through 11.3. TensorRT 11.4+ supports
+              direct Q/DQ deployment with strongly typed DLA support enabled.
+              Requires a compatible DLA platform and package. Only affects INT8 quantization and
+              may reduce accuracy.
         target_dla:
-            Expand INT8 Q/DQ coverage for DLA and preserve scalar operator constants.
-            TensorRT 10.7 and earlier require the separate Q/DQ Translator workflow.
-            DLA deployment is unsupported after 10.7 through 11.3. TensorRT 11.4+ supports
-            direct Q/DQ deployment with strongly typed DLA support enabled.
-            Requires a compatible DLA platform and package. False disables DLA targeting.
-            This option only affects INT8 quantization and may reduce accuracy.
+            Deprecated alias for ``trt_runtime="dla"``.
         autotune:
             If True, detect optimal Q/DQ node placements according to the TensorRT version and platform available.
             If False, use the default pattern-based quantization approach.
@@ -727,7 +746,25 @@ def quantize(
         or writes to the same directory with filename like "<model_name>.quant.onnx".
     """
     if not isinstance(target_dla, bool):
-        raise ValueError("target_dla must be a boolean; use True to enable DLA targeting")
+        raise ValueError("target_dla must be a boolean; use trt_runtime='dla' to target DLA")
+    if trt_runtime not in TRT_RUNTIMES:
+        raise ValueError(f"trt_runtime must be one of {TRT_RUNTIMES}, got {trt_runtime!r}")
+    if target_dla:
+        if trt_runtime == "safety":
+            raise ValueError("target_dla=True conflicts with trt_runtime='safety'")
+        warnings.warn(
+            "target_dla is deprecated; use trt_runtime='dla' (CLI: --trt_runtime dla) instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        trt_runtime = "dla"
+    target_dla = trt_runtime == "dla"
+    if trt_runtime == "safety" and quantize_mode != "int8":
+        raise ValueError(
+            f"trt_runtime='safety' supports only int8 quantization, got {quantize_mode!r}"
+        )
+    if trt_runtime == "safety" and autotune:
+        raise ValueError("Autotune does not support trt_runtime='safety'")
 
     if trt_rtx_backend not in ("legacy", "abi"):
         raise ValueError(f"trt_rtx_backend must be 'legacy' or 'abi', got {trt_rtx_backend!r}")
@@ -777,6 +814,11 @@ def quantize(
             output_dir = os.path.dirname(os.path.join(os.getcwd(), output_path))
         assert os.path.exists(output_dir), f'output directory "{output_dir}" does not exist'
 
+    # A per-run directory keeps concurrent runs on models with the same stem from overwriting or
+    # deleting each other's intermediates. It sits in output_dir so that large external-data
+    # intermediates stay on the output's filesystem and are easy to find when kept.
+    intermediate_dir = tempfile.mkdtemp(prefix=f"{model_name}_intermediates_", dir=output_dir)
+
     # We need to preprocess the model with naming, weight duplication etc.
     enable_shared_constants_duplication = kwargs.get("enable_shared_constants_duplication", True)
     allow_cpu_fallback = (
@@ -798,7 +840,7 @@ def quantize(
     ) = _preprocess_onnx(
         onnx_path,
         use_external_data_format,
-        output_path,
+        intermediate_dir,
         enable_shared_constants_duplication,
         trt_plugins,
         trt_plugins_precision,
@@ -810,6 +852,13 @@ def quantize(
     )
     if autotune and _has_qdq_site(onnx_model):
         raise ValueError("Autotune requires an unquantized source model without Q/DQ nodes")
+
+    if trt_runtime == "safety":
+        onnx_model, num_rewritten = rewrite_strided_convs(onnx_model, SAFETY_MAX_CONV_STRIDE)
+        if num_rewritten:
+            onnx_path = os.path.join(intermediate_dir, f"{model_name}_safety.onnx")
+            save_onnx(onnx_model, onnx_path, use_external_data_format)
+            intermediate_generated_files.append(onnx_path)
 
     original_calibration_eps = list(calibration_eps)
     if trt_unavailable:
@@ -909,6 +958,7 @@ def quantize(
             kwargs["op_types_needing_output_quant"] = op_types_needing_output_quant
 
         kwargs["target_dla"] = target_dla
+        kwargs["trt_runtime"] = trt_runtime
         quantize_func = quantize_int8 if quantize_mode == "int8" else quantize_fp8
         onnx_model = _run_with_autotune_cleanup(
             autotune_context,
@@ -1002,11 +1052,17 @@ def quantize(
     # Check if intermediate files should be deleted
     if not keep_intermediate_files:
         logger.info("Cleaning up intermediate files")
+        shutil.rmtree(intermediate_dir, ignore_errors=True)
+        # Some intermediates are written next to the input model or in the system temp directory.
         for file in intermediate_generated_files:
+            if os.path.abspath(file) == os.path.abspath(output_path):
+                continue
             if os.path.exists(file):
                 os.remove(file)
             if use_external_data_format and os.path.exists(file + "_data"):
                 os.remove(file + "_data")
+    else:
+        logger.info(f"Intermediate files are kept in {intermediate_dir}")
 
     # Check if the quantized model is valid
     try:

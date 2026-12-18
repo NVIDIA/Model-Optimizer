@@ -83,7 +83,7 @@ def test_autotune_quantization_integration(tmp_path):
     onnx_path, onnx_model, *_ = _preprocess_onnx(
         onnx_path,
         use_external_data_format=False,
-        output_path=output_path,
+        intermediate_dir=str(tmp_path),
         enable_shared_constants_duplication=True,
         trt_plugins=None,
         trt_plugins_precision=None,
