@@ -30,7 +30,7 @@ import math
 import operator
 import types
 import warnings
-from collections import defaultdict
+from collections import Counter, defaultdict
 from difflib import SequenceMatcher
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -418,9 +418,10 @@ def _match_nodes(
 
     The calls of one op of one module are aligned by source location, so ops that only one export
     traces, e.g. stochastic depth or an auxiliary head, leave the others matched, while a call on its
-    own line in each branch of ``if self.training:`` still matches. Returns the counterpart of each
-    eval node, ``None`` for one that runs in eval mode only, and the train-only nodes. Nodes that
-    cannot be told apart, e.g. two calls on new lines for one, are in neither.
+    own line in each branch of ``if self.training:`` still matches, as does a call that runs in
+    another order in train mode. Returns the counterpart of each eval node, ``None`` for one that
+    runs in eval mode only, and the train-only nodes. Nodes that cannot be told apart, e.g. two
+    calls on new lines for one, are in neither.
     """
     calls: list[defaultdict[tuple, list[fx.Node]]] = [defaultdict(list), defaultdict(list)]
     for scopes, export in zip(calls, (graph, train_graph)):
@@ -435,12 +436,25 @@ def _match_nodes(
             b=[node.meta.get("stack_trace") for node in train_nodes],
             autojunk=False,
         )
+        deleted: list[fx.Node] = []
+        inserted: list[fx.Node] = []
         for tag, i, i_end, j, j_end in aligner.get_opcodes():
             if tag == "equal" or (tag == "replace" and i_end - i == j_end - j):
                 matches.update(zip(nodes[i:i_end], train_nodes[j:j_end]))
-            elif tag != "replace":  # ops that one export traces only
-                matches.update(dict.fromkeys(nodes[i:i_end]))
-                train_only.update(train_nodes[j:j_end])
+            elif tag != "replace":  # ops that one export traces only, or that moved
+                deleted += nodes[i:i_end]
+                inserted += train_nodes[j:j_end]
+        # A call that runs in another order in train mode aligns as deleted and inserted; it is
+        # matched by its trace if that is unique on both sides, and left unmatched if ambiguous.
+        eval_traces = Counter(node.meta.get("stack_trace") for node in deleted)
+        train_traces = Counter(node.meta.get("stack_trace") for node in inserted)
+        for node in deleted:
+            trace = node.meta.get("stack_trace")
+            if not train_traces[trace]:
+                matches[node] = None
+            elif trace is not None and eval_traces[trace] == train_traces[trace] == 1:
+                matches[node] = next(n for n in inserted if n.meta.get("stack_trace") == trace)
+        train_only.update(n for n in inserted if not eval_traces[n.meta.get("stack_trace")])
     return matches, train_only
 
 
