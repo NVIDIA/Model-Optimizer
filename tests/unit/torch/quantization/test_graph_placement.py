@@ -159,18 +159,37 @@ def test_quantize_graph_shared_weight(transposed):
         model, mtq.INT8_DEFAULT_CFG, (example,), lambda m: m(example), log_level="WARNING"
     )
 
-    # A tied weight has one quantizer; one read along another axis has its own.
+    # A tied weight has one quantizer; one read transposed has its own, on its output channels.
     (weight,) = (
         node
         for node in graph_module.graph.nodes
         if node.op == "get_attr" and node.target.endswith("weight") and node.users
     )
-    quantizers = {user.target for user in weight.users}
+    quantizers = {user.target: graph_module.get_submodule(user.target) for user in weight.users}
     assert all(target.endswith("weight_quantizer") for target in quantizers)
-    assert len(quantizers) == (2 if transposed else 1)
+    assert sorted(q.axis for q in quantizers.values()) == ([0, 1] if transposed else [0])
     readers = {reader for quantizer in weight.users for reader in quantizer.users}
     assert len(readers) == 2
-    torch.testing.assert_close(graph_module(example), model(example), rtol=0.1, atol=0.1)
+    expected = graph_module(example)
+    torch.testing.assert_close(expected, model(example), rtol=0.1, atol=0.1)
+
+    buffer = io.BytesIO()
+    mto.save(graph_module, buffer)
+    buffer.seek(0)
+    restored = mto.restore(_SharedFactor(transposed), buffer)
+    torch.testing.assert_close(restored(example), expected, rtol=0, atol=0)
+
+
+def test_quantize_graph_warns_of_another_weight_axis():
+    config = copy.deepcopy(mtq.INT8_DEFAULT_CFG)
+    config["quant_cfg"].append({"quantizer_name": "*weight_quantizer", "cfg": {"axis": 1}})
+    example = torch.randn(4, 16)
+    with pytest.warns(UserWarning, match="b.weight_quantizer"):
+        graph_module = mtq.quantize_graph(
+            _SharedFactor(True), config, (example,), lambda m: m(example), log_level="WARNING"
+        )
+    # The config's axis is kept.
+    assert graph_module.get_submodule("b.weight_quantizer").axis == 1
 
 
 class _TrainOnlyCodeBlock(torch.nn.Module):
