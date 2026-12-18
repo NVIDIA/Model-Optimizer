@@ -16,6 +16,7 @@
 """Tests for local Hessian-weighted MSE calibration (CPU)."""
 
 import warnings
+from datetime import timedelta
 
 import pytest
 import torch
@@ -23,10 +24,11 @@ import torch.nn as nn
 from _test_utils.torch.quantization.models import SimpleConv, SimpleLinear
 
 import modelopt.torch.quantization as mtq
-from modelopt.torch.quantization import calib
+from modelopt.torch.quantization import calib, model_calib
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.model_calib import (
     _FP8_SWEEP_CALIBRATOR_REGISTRY,
+    _all_reduce_through,
     _LocalHessianAccumulator,
     _make_weight_mse_calibrator,
     _register_fp8_sweep_calibrator,
@@ -40,6 +42,7 @@ from modelopt.torch.quantization.nn.modules.tensor_quantizer import (
     register_quant_backend,
 )
 from modelopt.torch.quantization.utils import calib_utils
+from modelopt.torch.utils.distributed import ParallelState
 
 # Weight-only INT8 per-channel; calibration is re-run explicitly per test.
 INT8_WEIGHT_CFG = {
@@ -259,3 +262,311 @@ class TestMakeWeightMseCalibratorErrorFunc:
                 q, 0.1, 0.25, 4.0, fp8_scale_sweep=True, error_func=lambda x, xq: x
             )
         assert cal is None
+
+
+class _RoutedLinears(nn.Module):
+    """A shared linear and an "expert" linear that only routed batches reach, both reading ``x``."""
+
+    def __init__(self):
+        super().__init__()
+        self.shared = nn.Linear(16, 8)
+        self.expert = nn.Linear(16, 8)
+        self.route = True
+
+    def forward(self, x):
+        y = self.shared(x)
+        return y + self.expert(x) if self.route else y
+
+
+def _rank_batches(rank):
+    torch.manual_seed(1 + rank)
+    batches = [torch.randn(8, 16) for _ in range(3)]
+    for x in batches:
+        x[:, 0] *= 40.0  # skew so the Hessian is non-trivial vs plain weight MSE
+    return batches
+
+
+def _pooled_hessian(ranks):
+    """The Hessian of the tokens of ``ranks`` pooled in one process: what the ranks must agree on."""
+    ref = _LocalHessianAccumulator(8, 16, 16)
+    for rank in ranks:
+        for x in _rank_batches(rank):
+            ref.accumulate(x)
+    return ref
+
+
+def _calibrate_routed(rank, expert_ranks, expert_group=None, shared_group=None):
+    torch.manual_seed(0)
+    model = _RoutedLinears()
+    mtq.quantize(model, INT8_WEIGHT_CFG, forward_loop=lambda m: m(torch.randn(8, 16)))
+    for module, group in ((model.expert, expert_group), (model.shared, shared_group)):
+        if group is not None:
+            module.parallel_state = ParallelState(data_parallel_group=group)
+
+    def forward_loop(m):
+        m.route = rank in expert_ranks
+        for x in _rank_batches(rank):
+            m(x)
+        m.route = True
+
+    local_hessian_calibrate(model, forward_loop, fp8_scale_sweep=False, debug=True)
+    return model, model._local_hessian_accumulators
+
+
+def _data_parallel_local_hessian_job(rank, size):
+    # Each rank calibrates on its own data, as under FSDP2 / data parallelism; only rank 0 routes
+    # tokens to the expert, so the other ranks join its sum with a Hessian they never accumulated.
+    model, accs = _calibrate_routed(rank, expert_ranks={0})
+    for module, ranks in ((model.shared, range(size)), (model.expert, [0])):
+        acc, ref = accs[id(module.weight_quantizer)], _pooled_hessian(ranks)
+        assert acc.num_samples == ref.num_samples
+        assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+        # Kept, or for a rank that fed no tokens created, where the weight search runs.
+        assert acc.hessian_per_block.device == module.weight_quantizer.amax.device
+    for name, amax in sorted(_weight_amaxes(model).items()):
+        gathered = [torch.empty_like(amax) for _ in range(size)]
+        torch.distributed.all_gather(gathered, amax.contiguous())
+        assert all(torch.equal(gathered[0], other) for other in gathered[1:]), name
+
+    # A quantized linear passed as the model itself, whose weight quantizer has no owner prefix.
+    torch.manual_seed(0)
+    linear = nn.Linear(16, 8)
+    mtq.quantize(linear, INT8_WEIGHT_CFG, forward_loop=lambda m: m(torch.randn(8, 16)))
+    local_hessian_calibrate(
+        linear, lambda m: [m(x) for x in _rank_batches(rank)], fp8_scale_sweep=False, debug=True
+    )
+    acc = linear._local_hessian_accumulators[id(linear.weight_quantizer)]
+    ref = _pooled_hessian(range(size))
+    assert acc.num_samples == ref.num_samples
+    assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+
+    # A staging buffer smaller than one tensor: tensors span flushes and are summed in place.
+    parts = [(rank + 1.0) * torch.arange(float(n)) for n in (5, 3, 9)]
+    _all_reduce_through(parts, None, torch.device("cpu"), buffer_numel=4)
+    for part in parts:
+        assert torch.equal(part, sum(r + 1.0 for r in range(size)) * torch.arange(float(len(part))))
+
+
+def test_data_parallel_local_hessian_sums_hessians_over_ranks(cpu_dist_workers):
+    """Every rank ends with the Hessian and count of the pooled tokens, and the same scales."""
+    cpu_dist_workers.run(_data_parallel_local_hessian_job)
+
+
+def _float64_default_local_hessian_job(rank, size):
+    # Only rank 0 routes tokens to the expert. The other ranks create its Hessian, which must be
+    # float32 like the one rank 0 captured, whatever the default dtype, or the ranks would stage
+    # different dtypes in the same collective.
+    torch.set_default_dtype(torch.float64)
+    try:
+        model, accs = _calibrate_routed(rank, expert_ranks={0})
+        for module, ranks in ((model.shared, range(size)), (model.expert, [0])):
+            acc, ref = accs[id(module.weight_quantizer)], _pooled_hessian(ranks)
+            assert acc.hessian_per_block.dtype == torch.float32
+            assert acc.num_samples == ref.num_samples
+            assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+    finally:
+        torch.set_default_dtype(torch.float32)
+
+
+def test_local_hessian_creates_a_missing_hessian_in_float32(cpu_dist_workers):
+    """A rank that never fed a weight joins the sum with a float32 Hessian under any default dtype."""
+    cpu_dist_workers.run(_float64_default_local_hessian_job)
+
+
+def _hessians_that_do_not_fit_job(rank, size):
+    # Only rank 0 feeds the expert, so the other ranks must create its Hessian. Each of the two
+    # Hessians is one 16 x 16 block of float32, 1024 bytes, and their sum is staged through a
+    # buffer of both: rank 0 needs 2048 bytes, the others 3072. The memory probe is None on the
+    # CPU, so stand in for a device's.
+    probe = model_calib._free_bytes
+    try:
+        # Every rank refuses, those with room included, instead of waiting in the sum: when a
+        # rank is short for the Hessian it creates, and when one that creates none is short for
+        # the buffer.
+        for first, others in ((2048, 3071), (2047, 3072)):
+            free = first if rank == 0 else others
+            model_calib._free_bytes = lambda device, free=free: free
+            with pytest.raises(RuntimeError, match="1 MiB short"):
+                _calibrate_routed(rank, expert_ranks={0})
+        model_calib._free_bytes = lambda device: 2048 if rank == 0 else 3072
+        model, accs = _calibrate_routed(rank, expert_ranks={0})
+        acc, ref = accs[id(model.expert.weight_quantizer)], _pooled_hessian([0])
+        assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+    finally:
+        model_calib._free_bytes = probe
+
+
+def test_local_hessian_refuses_together_hessians_that_do_not_fit(cpu_dist_workers):
+    """If a rank has no room for its peers' Hessians or the staging buffer, every rank refuses."""
+    cpu_dist_workers.run(_hessians_that_do_not_fit_job)
+
+
+def _one_replica_group_short_job(rank, size):
+    # Experts as an expert-parallel load seeds them: ranks 0 and 2 hold one shard of the experts and
+    # ranks 1 and 3 the other, so each pair sums its own Hessians. new_group is collective over
+    # every rank, members or not.
+    pairs = [torch.distributed.new_group([0, 2]), torch.distributed.new_group([1, 3])]
+    probe = model_calib._free_bytes
+    try:
+        # Ranks 0 and 1 feed their pair's expert, so ranks 2 and 3 create its Hessian, 1024 bytes,
+        # and every rank stages a sum through a 1024-byte buffer. Only rank 2 is short, by a byte.
+        model_calib._free_bytes = lambda device: (1024, 1024, 2047, 2048)[rank]
+        # Rank 2 says so in the first group it sums over, the shared weight's, which every rank is
+        # in: ranks 1 and 3 refuse too, before any Hessian is created or summed.
+        with pytest.raises(RuntimeError, match="1 MiB short"):
+            _calibrate_routed(rank, expert_ranks={0, 1}, expert_group=pairs[rank % 2])
+        model_calib._free_bytes = lambda device: (1024, 1024, 2048, 2048)[rank]
+        model, accs = _calibrate_routed(rank, expert_ranks={0, 1}, expert_group=pairs[rank % 2])
+        for module, ranks in ((model.shared, range(size)), (model.expert, [rank % 2])):
+            acc, ref = accs[id(module.weight_quantizer)], _pooled_hessian(ranks)
+            assert acc.num_samples == ref.num_samples
+            assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+    finally:
+        model_calib._free_bytes = probe
+        for group in pairs:
+            if isinstance(group, torch.distributed.ProcessGroup):
+                torch.distributed.destroy_process_group(group)
+
+
+def test_local_hessian_refuses_on_every_rank_when_one_replica_group_is_short(cpu_dist_workers_x4):
+    """A rank short for its replicas' Hessians refuses every rank of a group they all sum over."""
+    cpu_dist_workers_x4.run(_one_replica_group_short_job)
+
+
+def _overlapping_groups_short_job(rank, size):
+    # The shared weight is pooled over ranks 0 and 1, the expert over ranks 0 and 2; elsewhere each
+    # is the rank's own. Rank 0 sums over both groups, the first before the second, and rank 3
+    # over none. new_group is collective over every rank, members or not.
+    own = [torch.distributed.new_group([r]) for r in range(size)]
+    first, second = torch.distributed.new_group([0, 1]), torch.distributed.new_group([0, 2])
+    groups = {
+        "shared_group": first if rank in (0, 1) else own[rank],
+        "expert_group": second if rank in (0, 2) else own[rank],
+    }
+    probe = model_calib._free_bytes
+    try:
+        # Every rank feeds both weights, so no Hessian is created: a rank needs the 1024-byte
+        # staging buffer, and rank 3, which sums over no group, nothing.
+        for short, refusing in ((1, {0, 1, 2}), (2, {0, 2})):
+            # Rank 1 short: rank 0 refuses with it in the first group and says so in the second,
+            # so rank 2 refuses too instead of waiting for rank 0 in the expert's sum. Rank 2
+            # short: ranks 0 and 2 refuse in the second group, after the first summed, and rank 1
+            # calibrates on. Rank 3 joins no verdict.
+            model_calib._free_bytes = lambda device, short=short: 1023 if rank == short else 1024
+            if rank in refusing:
+                with pytest.raises(RuntimeError, match="1 MiB short"):
+                    _calibrate_routed(rank, set(range(size)), **groups)
+                continue
+            model, accs = _calibrate_routed(rank, set(range(size)), **groups)
+            pooled = [0, 1] if rank == 1 else [rank]
+            for module, ranks in ((model.shared, pooled), (model.expert, [rank])):
+                acc, ref = accs[id(module.weight_quantizer)], _pooled_hessian(ranks)
+                assert acc.num_samples == ref.num_samples
+                assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+    finally:
+        model_calib._free_bytes = probe
+        for group in [*own, first, second]:
+            if isinstance(group, torch.distributed.ProcessGroup):
+                torch.distributed.destroy_process_group(group)
+
+
+def test_local_hessian_refuses_only_the_ranks_sharing_a_group_left_to_sum(cpu_dist_workers_x4):
+    """A refusal reaches the ranks of every group the refusing ranks have left to sum, no others."""
+    cpu_dist_workers_x4.run(_overlapping_groups_short_job)
+
+
+def _one_rank_calibrates_job(rank, size):
+    own = [torch.distributed.new_group([r]) for r in range(size)]
+    try:
+        torch.manual_seed(0)
+        model = _RoutedLinears()
+        # Set up in step on every rank; each rank's weights are then its own, as a pipeline stage's.
+        mtq.quantize(model, INT8_WEIGHT_CFG, forward_loop=lambda m: m(torch.randn(8, 16)))
+        for module in (model.shared, model.expert):
+            module.parallel_state = ParallelState(data_parallel_group=own[rank])
+        if rank != 0:
+            return  # runs no calibration, so joins no collective rank 0 might wait in
+        local_hessian_calibrate(
+            model, lambda m: [m(x) for x in _rank_batches(rank)], fp8_scale_sweep=False, debug=True
+        )
+        acc = model._local_hessian_accumulators[id(model.shared.weight_quantizer)]
+        ref = _pooled_hessian([rank])
+        assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+    finally:
+        for group in own:
+            if isinstance(group, torch.distributed.ProcessGroup):
+                torch.distributed.destroy_process_group(group)
+
+
+def test_local_hessian_calibration_on_one_rank_waits_for_no_other(cpu_dist_workers, monkeypatch):
+    """A calibration only one rank runs, over weights of its own, joins no collective of the job."""
+    monkeypatch.setattr(cpu_dist_workers, "job_timeout", 60)  # fails here instead of hanging
+    cpu_dist_workers.run(_one_rank_calibrates_job)
+
+
+def test_free_bytes_leaves_out_what_a_new_tensor_cannot_take(monkeypatch):
+    """A CUDA device's room leaves out the free pieces of partly used blocks; the CPU's is unknown."""
+    stats = {
+        "reserved_bytes.all.current": 500,
+        "allocated_bytes.all.current": 200,
+        "inactive_split_bytes.all.current": 120,
+    }
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1000, 8000))
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda device: stats)
+    assert model_calib._free_bytes(torch.device("cuda", 0)) == 1180
+    assert model_calib._free_bytes(torch.device("cpu")) is None
+
+
+def _replica_group_local_hessian_job(rank, size):
+    # new_group is collective over every rank, members or not.
+    own = [torch.distributed.new_group([r]) for r in range(size)]
+    try:
+        # The expert's module names a data-parallel group of this rank alone, as an expert-parallel
+        # shard, a tensor-parallel shard or a pipeline stage does: the same-named weight on another
+        # rank is a different weight, so its Hessian stays local while the shared one is pooled.
+        model, accs = _calibrate_routed(rank, set(range(size)), expert_group=own[rank])
+        for module, ranks in ((model.shared, range(size)), (model.expert, [rank])):
+            acc, ref = accs[id(module.weight_quantizer)], _pooled_hessian(ranks)
+            assert acc.num_samples == ref.num_samples
+            assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+    finally:
+        for group in own:
+            if isinstance(group, torch.distributed.ProcessGroup):
+                torch.distributed.destroy_process_group(group)
+
+
+def test_local_hessian_sums_only_over_the_weights_data_parallel_group(cpu_dist_workers):
+    """A weight is pooled over its module's data-parallel group, not over every rank."""
+    cpu_dist_workers.run(_replica_group_local_hessian_job)
+
+
+def _stage_local_job(rank, size):
+    own = [torch.distributed.new_group([r]) for r in range(size)]
+    # Times out in seconds instead of hanging if one rank waits in it for the others.
+    spanning = torch.distributed.new_group(list(range(size)), timeout=timedelta(seconds=5))
+    try:
+        # Pipeline stages: each rank's weights are its own, but only rank 0 holds a module whose
+        # quantizers are all disabled (as a recipe skips a conv) naming a group across the stages.
+        torch.manual_seed(0)
+        model = _RoutedLinears()
+        mtq.quantize(model, INT8_WEIGHT_CFG, forward_loop=lambda m: m(torch.randn(8, 16)))
+        model.shared.parallel_state = ParallelState(data_parallel_group=own[rank])
+        model.expert.parallel_state = ParallelState(
+            data_parallel_group=spanning if rank == 0 else own[rank]
+        )
+        model.expert.weight_quantizer.disable()
+        local_hessian_calibrate(
+            model, lambda m: [m(x) for x in _rank_batches(rank)], fp8_scale_sweep=False, debug=True
+        )
+        acc = model._local_hessian_accumulators[id(model.shared.weight_quantizer)]
+        ref = _pooled_hessian([rank])
+        assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+    finally:
+        for group in [*own, spanning]:
+            if isinstance(group, torch.distributed.ProcessGroup):
+                torch.distributed.destroy_process_group(group)
+
+
+def test_local_hessian_skips_groups_of_disabled_modules(cpu_dist_workers):
+    """A module with every quantizer disabled joins no Hessian collective, so stages do not hang."""
+    cpu_dist_workers.run(_stage_local_job)
