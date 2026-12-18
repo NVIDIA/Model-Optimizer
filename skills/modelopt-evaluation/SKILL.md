@@ -42,6 +42,9 @@ Every NEL launch follows Step 8's **Hook trust** in [launcher-workflow.md](refer
 
 ## nel-next path (Terminal-Bench 2.x, SWE-bench, …) — branch here FIRST
 
+SWE-bench Pro has no recipe here: it runs on NeMo Gym (`modelopt-eval-guidance`). Say so rather
+than adapting the SWE-bench Verified recipe: its OpenHands agent's scores cannot be compared with Gym's.
+
 A few **agentic** AA benchmarks do **not** run on the currently validated
 `nemo-evaluator-launcher` 0.2.6 path (Steps 1–9 don't apply). They run on **nel-next**
 (`nemo-evaluator[harbor]` 0.4.x) — a separate package, CLI (`nel eval run`), `-O`

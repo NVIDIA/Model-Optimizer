@@ -30,6 +30,7 @@ the full suite.
 | Tau2-Bench Telecom | Agentic tool use (user simulator and judge) | Medium to high, but simulator and judge variance often dominates the signal. |
 | AA-Omniscience | Knowledge reliability: correct, hallucinate or abstain on obscure facts, judge-scored | Medium. |
 | MRCR | Long-context co-reference retrieval up to 1M tokens, deterministic grading | Not an AA task; never add it to an "AA" request. Use it when long context matters. |
+| SWE-bench Pro | Agentic software engineering: an agent fixes a repository issue in a sandbox, graded by the task's tests | Medium to high: errors compound over a long agent loop, but run-to-run variance often dominates small deltas. Not in the default set; add it on request or for an agentic coding model. |
 
 ## Recommended sets by use case
 
@@ -40,6 +41,7 @@ the full suite.
 | AA suite (text model) | GPQA, HLE, AA-LCR, SciCode, IFBench, Tau2-Bench Telecom, AA-Omniscience |
 | AA suite (multimodal) | the AA text suite plus MMMU-Pro |
 | Code-focused model | LiveCodeBench, SciCode |
+| Agentic coding model | SWE-bench Pro, LiveCodeBench |
 | Reasoning model | AIME 2025, GPQA, HLE |
 
 ## Notes for quantized-checkpoint runs
@@ -56,6 +58,10 @@ the full suite.
   because forcing it onto an uncalibrated checkpoint applies a quantization it was never calibrated for; and
   report the 2, 4 and 8 needle strata, since precision loss hits the 8-needle stratum while the aggregate still
   looks flat.
+- **SWE-bench Pro:** the agent, its prompt, its turn and time budgets and the repeat count are part of the
+  protocol. Keep them identical on both sides, and treat a published score from another agent as a different
+  measurement. The agent's sandbox needs a provider and credentials of its own: get them from the user before the
+  first run.
 
 ## How to use
 

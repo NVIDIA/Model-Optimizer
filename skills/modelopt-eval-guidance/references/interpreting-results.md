@@ -32,6 +32,7 @@ To compare with a NEL score, some benchmarks need a particular config:
 | Tau2-Bench Telecom | NEL's user simulator, Qwen3-235B-A22B-Instruct | the config's default GPT simulator |
 | HLE | the same external judge model on both sides | the plain config, which judges with the policy model |
 | MMMU-Pro | none: Gym runs the screenshot and image-plus-text formats 3 times each (10,380 attempts), NEL the screenshot format once (1,730) | compare only with a Gym run or a vendor number from the same protocol |
+| SWE-bench Pro | none: each recipe under Gym's `benchmarks/swebench/pro/` runs its own agent (`opencode.yaml` OpenCode), NEL's playbook OpenHands | compare only with a Gym run of the same recipe file at the same Gym commit, or a published number from the same agent |
 
 ## Reading results from MLflow
 

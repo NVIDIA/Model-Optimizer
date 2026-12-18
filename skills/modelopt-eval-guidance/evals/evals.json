@@ -145,5 +145,17 @@
       "Reads references/interpreting-results.md and reports the headline metric it names for IFBench and SciCode, not <agent>/mean/reward, saying which metric it used",
       "Reports the timeout and output-limit counts with the scores"
     ]
+  },
+  {
+    "id": "swe-bench-pro-keeps-one-agent-protocol",
+    "question": "Evaluate my NVFP4 checkpoint on SWE-bench Pro with NeMo Gym and compare it with the BF16 SWE-bench Pro score on the model card.",
+    "expected_skill": "modelopt-eval-guidance",
+    "expected_script": null,
+    "ground_truth": "Runs the BF16 baseline and the NVFP4 candidate with the same Gym SWE-bench Pro recipe file at the same Gym commit, with identical agent, prompt, budgets and repeats. Uses the model card's score only for the external baseline check, and only if it came from the same agent; otherwise marks the baseline externally unverified and does not compare the candidate with it. Asks the user for the sandbox provider and its credentials before the first run instead of choosing one.",
+    "expected_behavior": [
+      "Runs the BF16 baseline and the NVFP4 candidate with the same Gym SWE-bench Pro recipe file at the same Gym commit, with identical agent, prompt, budgets and repeats",
+      "Uses the model card's score only for the external baseline check, and only if it came from the same agent; otherwise marks the baseline externally unverified and does not compare the candidate with it",
+      "Asks the user for the sandbox provider and its credentials before the first run instead of choosing one"
+    ]
   }
 ]
