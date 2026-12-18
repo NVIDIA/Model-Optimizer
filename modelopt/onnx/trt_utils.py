@@ -32,7 +32,7 @@ from modelopt.onnx.utils import (
     get_tensor_by_name,
     parse_shapes_spec,
     register_simplified_layer_norm_schema,
-    save_onnx,
+    save_intermediate_onnx,
 )
 
 try:
@@ -446,10 +446,12 @@ def _load_onnx_model(
                     if not d.dim_value:
                         graph_input.type.tensor_type.shape.dim[idx].dim_value = s
 
-            static_shaped_onnx_path = onnx_path.replace(".onnx", "_static.onnx")
-            save_onnx(onnx_model, static_shaped_onnx_path, use_external_data_format)
-            if intermediate_generated_files is not None:
-                intermediate_generated_files.append(static_shaped_onnx_path)
+            static_shaped_onnx_path = save_intermediate_onnx(
+                onnx_model,
+                os.path.splitext(onnx_path)[0] + "_static.onnx",
+                use_external_data_format,
+                intermediate_generated_files,
+            )
 
     if TRT_PYTHON_AVAILABLE and platform.system() != "Windows":
         # Check if there's a custom TensorRT op in the ONNX model. If so, make it ORT compatible by adding
@@ -488,14 +490,12 @@ def _load_onnx_model(
     ir_version_onnx_path = None
     if onnx_model.ir_version > MAX_IR_VERSION:
         onnx_model.ir_version = MAX_IR_VERSION
-        ir_version_onnx_path = (
-            static_shaped_onnx_path.replace(".onnx", f"_ir{MAX_IR_VERSION}.onnx")
-            if static_shaped_onnx_path
-            else onnx_path.replace(".onnx", f"_ir{MAX_IR_VERSION}.onnx")
+        ir_version_onnx_path = save_intermediate_onnx(
+            onnx_model,
+            os.path.splitext(static_shaped_onnx_path or onnx_path)[0] + f"_ir{MAX_IR_VERSION}.onnx",
+            use_external_data_format,
+            intermediate_generated_files,
         )
-        save_onnx(onnx_model, ir_version_onnx_path, use_external_data_format)
-        if intermediate_generated_files is not None:
-            intermediate_generated_files.append(ir_version_onnx_path)
 
     # Check that the model is valid
     if use_external_data_format:

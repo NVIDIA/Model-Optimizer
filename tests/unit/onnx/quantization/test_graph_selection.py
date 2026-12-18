@@ -22,6 +22,7 @@ import pytest
 from onnx import TensorProto, helper
 from onnxruntime.quantization.calibrate import CalibrationDataReader
 
+from modelopt.onnx.quantization.calib_utils import RandomDataProvider
 from modelopt.onnx.quantization.graph_selection import (
     _exclude_matmuls_by_inference,
     _exclude_matmuls_by_shape_inference,
@@ -580,3 +581,32 @@ def test_find_nodes_from_matmul_to_exclude_symbolic(tmp_path):
         find_nodes_from_matmul_to_exclude(str(model_path))
 
     assert find_nodes_from_mha_to_exclude(str(model_path), nodes_to_exclude=["keep"]) == ["keep"]
+
+
+def test_find_nodes_from_matmul_to_exclude_registers_the_extended_copy(tmp_path):
+    """The extended copy saved for the inference must reach the caller's empty cleanup list."""
+    inp_a = helper.make_tensor_value_info("A", TensorProto.FLOAT, [4, 8])
+    out = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [4, 32])
+    b_init = helper.make_tensor("B", TensorProto.FLOAT, [8, 32], np.ones(8 * 32).tolist())
+    model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("MatMul", ["A", "B"], ["Y"], name="MatMul_0")],
+            "ext_mm",
+            [inp_a],
+            [out],
+            initializer=[b_init],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    model_path = str(tmp_path / "ext_mm.onnx")
+    onnx.save(model, model_path)
+
+    files = []
+    find_nodes_from_matmul_to_exclude(
+        model_path,
+        use_external_data_format=True,
+        intermediate_generated_files=files,
+        calibration_data_reader=RandomDataProvider(model_path),
+        calibration_eps=["cpu"],
+    )
+    assert files == [str(tmp_path / "ext_mm_extended.onnx")]
