@@ -283,7 +283,7 @@ Throughput was measured with [AIPerf](https://github.com/ai-dynamo/aiperf) again
 
 The same `vllm serve` command works for BF16 and NVFP4; the quantized checkpoint carries its own format and FP8 KV-cache settings in `quantization_config`.
 
-Run both commands in the vLLM container from the [Megatron-Bridge README](../../README.md#pre-requisites), with the checkpoint under its shared `/output` mount so one `<checkpoint_path>` works for `vllm serve` and `--tokenizer`. Start `vllm serve` in one shell, then run the AIPerf loop in a second shell in the same container (`docker exec -it modelopt-vllm bash`, then `python3 -m pip install aiperf`).
+Run both commands in the vLLM container from the [Megatron-Bridge README](../../README.md#pre-requisites), with the checkpoint under its shared `/output` mount so one `<checkpoint_path>` works for `vllm serve` and `--tokenizer`; AIPerf writes its results there too. Start `vllm serve` in one shell, then run the AIPerf loop in a second shell in the same container (`docker exec -it modelopt-vllm bash`, then `python3 -m pip install aiperf`).
 
 ```bash
 vllm serve <checkpoint_path> --served-model-name bench \
@@ -302,7 +302,7 @@ for shape in "128 2048 decode" "8000 1000 chat" "32000 400 prefill"; do
             --concurrency $C --request-count $(( C * 5 )) \
             --tokenizer <checkpoint_path> \
             --extra-inputs ignore_eos:true --random-seed 42 \
-            --artifact-dir bench/${NAME}_isl${ISL}_osl${OSL}/c${C}
+            --artifact-dir /output/bench/${NAME}_isl${ISL}_osl${OSL}/c${C}
     done
 done
 ```
