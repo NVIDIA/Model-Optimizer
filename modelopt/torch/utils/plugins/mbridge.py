@@ -103,6 +103,7 @@ register_allowed_target_prefix("modelopt.")
 __all__ = [
     "bridge_module_name",
     "forget_megatron_checkpoint_layout",
+    "get_checkpoint_vocab_size",
     "get_language_model",
     "is_vlm_config",
     "load_mbridge_model_from_hf",
@@ -355,6 +356,43 @@ def load_mbridge_model_from_hf(
     return bridge, provider, model, unwrapped_model, tokenizer
 
 
+def _same_checkpoint(megatron_path: str, found: list) -> Any:
+    if len(set(found)) > 1:
+        raise ValueError(f"Ranks see {megatron_path} as different checkpoints {set(found)}.")
+    return found[0]
+
+
+def _checkpoint_iteration(megatron_path: str) -> str:
+    if _BUILDER_BRIDGE:
+        return str(resolve_checkpoint_path(megatron_path).resolve())
+    return _get_modelopt_checkpoint_path(megatron_path)
+
+
+def get_checkpoint_vocab_size(megatron_path: str) -> int:
+    """Agree on the padded vocabulary without loading checkpoint weights."""
+
+    def read():
+        path = _checkpoint_iteration(megatron_path)
+        metadata = FileSystemReader(path).read_metadata().state_dict_metadata
+        sizes = {
+            value.size[0]
+            for key, value in metadata.items()
+            if key.endswith(("embedding.word_embeddings.weight", "output_layer.weight"))
+            and hasattr(value, "size")
+            and len(value.size) == 2
+        }
+        if len(sizes) != 1:
+            raise ValueError(
+                f"Missing or inconsistent vocabulary dimensions in {path}: {sorted(sizes)}"
+            )
+        return path, sizes.pop()
+
+    _, size = dist.all_reduce(
+        "Checkpoint vocabulary", read, combine=partial(_same_checkpoint, megatron_path)
+    )
+    return size
+
+
 def _checkpoint_keys(checkpoint_path: str) -> list[str]:
     """Tensor names in a Megatron distributed checkpoint."""
     return list(FileSystemReader(checkpoint_path).read_metadata().state_dict_metadata)
@@ -371,20 +409,11 @@ def _checkpoint_holds(model, megatron_path: str) -> tuple[str, tuple[bool, bool,
     (e.g. another node's local copy), or fails, makes every rank raise, so none takes another branch
     or waits in a later collective.
     """
-
-    def alike(found: list) -> Any:
-        if len(set(found)) > 1:
-            raise ValueError(f"Ranks see {megatron_path} as different checkpoints {set(found)}.")
-        return found[0]
-
     # E.g. one rank resolving a newer iteration as it's published.
+    alike = partial(_same_checkpoint, megatron_path)
     checkpoint_path = dist.all_reduce(
         f"Which checkpoint {megatron_path} is",
-        lambda: (
-            str(resolve_checkpoint_path(megatron_path).resolve())
-            if _BUILDER_BRIDGE
-            else _get_modelopt_checkpoint_path(megatron_path)
-        ),
+        lambda: _checkpoint_iteration(megatron_path),
         combine=alike,
     )
 

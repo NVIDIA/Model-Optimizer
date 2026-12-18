@@ -454,6 +454,32 @@ def test_native_mapping_rejects_invalid_request_before_model_load(tmp_path, inva
     load.assert_not_called()
 
 
+def test_state_export_removes_packed_weight_metadata(tmp_path):
+    export = _export_script()
+    bridge = _Bridge()
+    config = {"hidden_size": 16, "text_config": {"num_hidden_layers": 2}}
+    packed = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+
+    def save_artifacts(path):
+        stale = {
+            "quantization_config": packed,
+            **config,
+            "text_config": {**config["text_config"], "quantization_config": packed},
+        }
+        (path / "config.json").write_text(json.dumps(stale))
+        (path / "hf_quant_config.json").write_text(json.dumps(packed))
+
+    bridge.hf_pretrained.save_artifacts = save_artifacts
+    bridge.save_hf_weights = lambda chunks, path: None
+    model = torch.nn.Linear(16, 16)
+    export.export_linear_attention_state(bridge, model, tmp_path, "state-only", kimi_linear=False)
+    assert json.loads((tmp_path / "config.json").read_text()) == config
+    assert not (tmp_path / "hf_quant_config.json").exists()
+    assert (tmp_path / "linear_attention_recipe.yaml").read_text() == "state-only"
+    with pytest.raises(ValueError, match="fresh export directory"):
+        export.export_linear_attention_state(bridge, model, tmp_path, "other", kimi_linear=False)
+
+
 def test_fake_export_requires_quantizer_sidecar_support_before_folding(tmp_path):
     export = _export_script()
     model, linear, _ = _iq2_routed_model()
@@ -706,6 +732,9 @@ def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_polic
         ) as build,
         patch.object(export, "unwrap_model", side_effect=lambda chunk: chunk),
         patch.object(export, "load_quantized_checkpoint"),
+        patch.object(
+            export, "get_state_export_recipe", wraps=export.get_state_export_recipe
+        ) as state_recipe,
         patch.object(export, "use_bridge_export", return_value=bridge_route) as choose,
         patch.object(bridge, "save_hf_pretrained_modelopt", side_effect=packed_save) as packed,
         patch.object(export, "export_unified_hf") as native,
@@ -730,6 +759,7 @@ def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_polic
     # The draft alone, at any parallelism.
     assert choose.call_count == int(route != "draft-only")
     if route == "draft-only":
+        state_recipe.assert_not_called()
         assert exported == [((model, args.export_unified_hf_path), {})]
     assert json.loads((tmp_path / "source" / "config.json").read_text()) == source_config
 
