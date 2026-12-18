@@ -36,7 +36,7 @@ The exported W4A4 checkpoint is **70 GB**.
 
 ## Steps to Reproduce
 
-**Environment:** a NeMo 26.08 container (`nvcr.io/nvidia/nemo:26.08`) on GB300 (4 GPUs per node, aarch64), with this repository mounted at `/opt/Model-Optimizer` and Megatron-Bridge `main` (and its pinned Megatron-LM) mounted at `/opt/Megatron-Bridge`. See the [Megatron-Bridge README](../../README.md) for the container setup. Serving NVFP4 checkpoints requires a Blackwell GPU.
+**Environment:** Results were produced with a NeMo 26.08 container (`nvcr.io/nvidia/nemo:26.08`) on GB300 (4 GPUs per node, aarch64), with Megatron-Bridge `main` (and its pinned Megatron-LM) mounted at `/opt/Megatron-Bridge`. Current ModelOpt requires `nvcr.io/nvidia/nemo:26.12` or newer, which needs no Megatron-Bridge source mount; mount this repository at `/opt/Model-Optimizer` as in the [Megatron-Bridge README](../../README.md#pre-requisites). `nemo:26.12` has no vLLM, so serve in a vLLM environment (see the same README). Serving NVFP4 checkpoints requires a Blackwell GPU.
 
 PTQ and export launch with `torchrun`; QAD runs on 8 nodes with the `sbatch` script in [Section 3](#3-quantization-aware-distillation-qad).
 

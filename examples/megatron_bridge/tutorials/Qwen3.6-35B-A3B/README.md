@@ -128,7 +128,7 @@ The W4A16 column is why this tutorial targets W4A4 at all: **weight-only NVFP4 i
 
 ## Steps to Reproduce
 
-**Environment:** Results were produced with container `nvcr.io/nvidia/nemo:26.08`, ModelOpt 0.47.0 and `nemo-evaluator-launcher` 0.2.6 (with `nemo-evaluator` 0.2.8) on GB200 (aarch64). See the [Megatron-Bridge README](../../README.md) for environment setup (including ModelOpt mount path) and container usage. Deployment and evaluation of NVFP4 checkpoints require a Blackwell GPU.
+**Environment:** Results were produced with container `nvcr.io/nvidia/nemo:26.08`, ModelOpt 0.47.0 and `nemo-evaluator-launcher` 0.2.6 (with `nemo-evaluator` 0.2.8) on GB200 (aarch64). Current ModelOpt requires `nvcr.io/nvidia/nemo:26.12` or newer. See the [Megatron-Bridge README](../../README.md) for environment setup (including ModelOpt mount path) and container usage. Deployment and evaluation of NVFP4 checkpoints require a Blackwell GPU.
 
 ### 1. Data Preparation
 
