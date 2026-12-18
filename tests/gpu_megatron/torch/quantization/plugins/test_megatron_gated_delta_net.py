@@ -23,6 +23,8 @@ from _test_utils.torch.megatron.utils import (
 )
 
 import modelopt.torch.quantization as mtq
+from modelopt.recipe import load_recipe
+from modelopt.torch.quantization.linear_attention import linear_attention_training_phase
 
 pytest.importorskip("fla")  # Megatron-Core GatedDeltaNet and the state QDQ kernel need fla
 GatedDeltaNet = pytest.importorskip("megatron.core.ssm.gated_delta_net").GatedDeltaNet
@@ -39,7 +41,7 @@ except RuntimeError as e:
 SEED = 1234
 
 
-def _make_model(tp_size, num_heads=1):
+def _make_model(tp_size, num_heads=1, key_dim=32):
     model = (
         get_mcore_gpt_model(
             tensor_model_parallel_size=tp_size,
@@ -51,7 +53,7 @@ def _make_model(tp_size, num_heads=1):
             experimental_attention_variant="gated_delta_net",
             linear_num_key_heads=num_heads,
             linear_num_value_heads=num_heads,
-            linear_key_head_dim=32,
+            linear_key_head_dim=key_dim,
             linear_value_head_dim=32,
         )
         .cuda()
@@ -174,6 +176,42 @@ def test_gdn_qat_and_sharded_restore(compiled_gdn_workers, tmp_path):
     """Train through QDQ after a Megatron distributed-checkpoint round trip."""
     workers, sites = compiled_gdn_workers
     workers.run(_test_gdn_qat_helper, tmp_path, sites)
+
+
+def _test_fp4_state_policy(rank, size):
+    initialize_for_megatron(
+        tensor_model_parallel_size=size, pipeline_model_parallel_size=1, seed=SEED
+    )
+    config = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").quantize
+    model = mtq.quantize(_make_model(size, key_dim=128), config).train()
+    layer = next(m for m in model.modules() if isinstance(m, _QuantGatedDeltaNet))
+    layer.linear_attention_config = (
+        load_recipe("general/ptq/gdn_state_e2m1_k128_zbsr").quantize.linear_attention[0].cfg
+    )
+    other = layer.get_extra_state()
+    layer.linear_attention_config = config.linear_attention[0].cfg
+    saved = layer.get_extra_state()
+    layer.set_extra_state(saved)
+    layer.set_extra_state(saved)
+    with pytest.raises(ValueError, match="rounding policy"):
+        layer.set_extra_state(other)
+    assert layer.linear_attention_config.rounding == "rne_norm"
+
+    # An empty prefix exercises real checkpoint replay without needing vLLM.
+    layer.recompute_gdn = True
+    forward = get_forward(model, batch_size=1)
+    for flag in ("disable", "disable_quant"):
+        with linear_attention_training_phase(model, [0]):
+            loss = forward(model).mean()
+        getattr(layer.gdn_state_quantizer, flag)()
+        with pytest.raises(RuntimeError, match="state write mode"):
+            loss.backward()
+        layer.gdn_state_quantizer.enable()
+        layer.gdn_state_quantizer.enable_quant()
+
+
+def test_fp4_state_policy_during_restore_and_recompute(dist_workers_size_1):
+    dist_workers_size_1.run(_test_fp4_state_policy)
 
 
 def _gate_forward_backward(in_proj, x, gates, grad):

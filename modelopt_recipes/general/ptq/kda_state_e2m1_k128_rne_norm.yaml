@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# modelopt-schema: modelopt.recipe.config.ModelOptPTQRecipe
+imports:
+  base_disable_all: configs/ptq/units/base_disable_all
+  state: configs/ptq/units/kda_state_e2m1_k128
+
+metadata:
+  description: >-
+    Simulate per-token KDA state quantization with E2M1 codes, one FP32 scale
+    per 128 keys and state normalization. Read the working state before rounding.
+    Prefill and handoff remain unquantized. The cache stays in FP32.
+quantize:
+  algorithm:
+  quant_cfg:
+    - $import: base_disable_all
+    - $import: state
+  linear_attention:
+    - module_name: '*'
+      cfg:
+        backend: serving
+        precision: vllm
+        state_format: e2m1_k128_fp32_rne_norm
