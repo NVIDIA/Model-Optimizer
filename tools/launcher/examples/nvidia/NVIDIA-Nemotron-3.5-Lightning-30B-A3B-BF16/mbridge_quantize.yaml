@@ -45,9 +45,12 @@ pipeline:
       gpus_per_node: 4
 
   # 2) MMLU (10% sample) on the exported NVFP4 checkpoint via vLLM, gated on a lower bound.
-  #    nemo:26.12 has no vLLM: run in vLLM's multi-arch image (python3 only), with nvidia-modelopt
-  #    installed for lm_eval_hf.py's imports (the checkout's modelopt is mounted over it).
+  #    nemo:26.12 has no vLLM: run in vLLM's multi-arch image (python3 only). The nvidia-modelopt
+  #    wheel (for its package metadata and deps) installs into site-packages, apart from the
+  #    checkout's modelopt mount, which PYTHONPATH puts first for imports.
   task_1:
+    environment:
+      - PYTHONPATH: /opt/modelopt-src
     inline: >-
       python3 -m pip install -r modules/Model-Optimizer/examples/llm_eval/requirements.txt nvidia-modelopt
       &&
@@ -63,5 +66,5 @@ pipeline:
     slurm_config:
       <<: *sc
       container: vllm/vllm-openai:v0.31.0@sha256:c1c9f6fd5c109ba7f0546a59f5b2f15fb87f64c77782e90a27b648b42a8e67c3
-      modelopt_install_path: /usr/local/lib/python3.12/dist-packages/modelopt
+      modelopt_install_path: /opt/modelopt-src/modelopt
       ntasks_per_node: 1

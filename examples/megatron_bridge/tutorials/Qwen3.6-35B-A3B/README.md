@@ -264,7 +264,7 @@ torchrun --nproc_per_node 4 /opt/Model-Optimizer/examples/megatron_bridge/export
 
 </details>
 
-The exported checkpoint is directly deployable with [vLLM](https://github.com/vllm-project/vllm), [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) and [SGLang](https://github.com/sgl-project/sglang). Sanity-check it with `generate_vllm.py --model <path>`.
+The exported checkpoint is directly deployable with [vLLM](https://github.com/vllm-project/vllm), [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) and [SGLang](https://github.com/sgl-project/sglang). Sanity-check it with `generate_vllm.py --model <path>` in a vLLM environment (`nemo:26.12` has no vLLM; see the [Megatron-Bridge README](../../README.md#pre-requisites)).
 
 ---
 
@@ -276,7 +276,7 @@ The exported checkpoint is directly deployable with [vLLM](https://github.com/vl
 
 ### 6. vLLM Inference Benchmarking
 
-Throughput was measured with [AIPerf](https://github.com/ai-dynamo/aiperf) against a served vLLM endpoint on 4× GB200 — three ISL/OSL shapes × four concurrencies = the 12 shapes in the [results table](#vllm-throughput-4-gb200-vllm-0280-tp4--ep).
+Throughput was measured with [AIPerf](https://github.com/ai-dynamo/aiperf) against a served vLLM endpoint on 4× GB200 (run `vllm serve` in a vLLM environment, as above) — three ISL/OSL shapes × four concurrencies = the 12 shapes in the [results table](#vllm-throughput-4-gb200-vllm-0280-tp4--ep).
 
 <details>
 <summary>Serve + benchmark commands (click to expand)</summary>

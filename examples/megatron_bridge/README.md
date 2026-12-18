@@ -47,6 +47,19 @@ docker run \
   ${DOCKER_IMAGE} bash
 ```
 
+> [!NOTE]
+> `nemo:26.12` doesn't ship vLLM. Run the vLLM steps ([sanity-check generation](#sanity-check-generation), [fake-quant serving](#evaluating-a-qad-checkpoint-in-vllm-with-fake-quantization), and the tutorials' vLLM checks and benchmarks) in a separate vLLM environment, such as the [vLLM fake-quant serving image](../vllm_serve/README.md#prepare-environment). To share checkpoints between the two containers, mount one host directory in both and point `OUTPUT_ROOT` at it (the commands below otherwise write to the container's `/tmp`):
+>
+> ```bash
+> mkdir -p ${PWD}/outputs
+> # Also add `-v ${PWD}/outputs:/output -e OUTPUT_ROOT=/output` to the NeMo `docker run` above.
+> docker run --gpus all --shm-size=16GB --rm -it \
+>   -v ${MODELOPT_DIR}:/opt/Model-Optimizer \
+>   -v ${PWD}/outputs:/output -e OUTPUT_ROOT=/output \
+>   -w /opt/Model-Optimizer/examples/megatron_bridge \
+>   vllm-modelopt:v0.30.0 bash
+> ```
+
 > [!WARNING]
 > Use `python -m pip` instead of `pip` to avoid conflicts with the system-wide installed packages in the NeMo containers. You may also refer to this [doc](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/main/docker/common/README.md#installing-packages-inside-the-container) on how to correctly install packages in the NeMo containers without breaking existing torch installation.
 
@@ -459,13 +472,13 @@ torchrun --nproc_per_node 8 export_quantized_megatron_to_hf.py \
     --megatron_path /output/qwen3_8b_nvfp4_qad/checkpoints \
     --tp_size 8 \
     --vllm_fakequant_export \
-    --export_unified_hf_path /tmp/Qwen3-8B-NVFP4-QAD-vllm-fq
+    --export_unified_hf_path "${OUTPUT_ROOT:-/tmp}/Qwen3-8B-NVFP4-QAD-vllm-fq"
 ```
 
 Serve the export with [vllm_serve_fakequant.py](../vllm_serve/vllm_serve_fakequant.py), which loads both sidecars automatically, then run your evaluations against the server:
 
 ```bash
-python ../vllm_serve/vllm_serve_fakequant.py /tmp/Qwen3-8B-NVFP4-QAD-vllm-fq -tp 8 --port 8000
+python3 ../vllm_serve/vllm_serve_fakequant.py "${OUTPUT_ROOT:-/tmp}/Qwen3-8B-NVFP4-QAD-vllm-fq" -tp 8 --port 8000
 ```
 
 Weight-only formats leave no quantizer enabled after folding, so no sidecars are
@@ -691,15 +704,15 @@ torchrun --nproc_per_node 2 prune_minitron.py \
 
 ## Sanity-Check Generation
 
-[generate_vllm.py](generate_vllm.py) runs a quick generation check on an exported HuggingFace checkpoint using vLLM — a useful smoke test for a **quantized**, **pruned**, or **distilled** model to confirm it still produces coherent text. For quantized checkpoints, vLLM auto-detects the ModelOpt quantization from the `quantization_config` in the exported `config.json` (ModelOpt's Megatron exporter also writes `hf_quant_config.json`), so no extra flags are needed:
+[generate_vllm.py](generate_vllm.py) runs a quick generation check on an exported HuggingFace checkpoint using vLLM — a useful smoke test for a **quantized**, **pruned**, or **distilled** model to confirm it still produces coherent text. For quantized checkpoints, vLLM auto-detects the ModelOpt quantization from the `quantization_config` in the exported `config.json` (ModelOpt's Megatron exporter also writes `hf_quant_config.json`), so no extra flags are needed. Run it in a vLLM environment (see [Pre-Requisites](#pre-requisites)):
 
 <!-- modelopt-snippet: bridge-generation -->
 ```bash
 # Quantized model
-python generate_vllm.py --model nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4 --trust_remote_code
+python3 generate_vllm.py --model nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4 --trust_remote_code
 
 # Pruned model
-python generate_vllm.py --model "${PRUNED_CHECKPOINT:?set the pruned Hugging Face checkpoint path}"
+python3 generate_vllm.py --model "${PRUNED_CHECKPOINT:?set the pruned Hugging Face checkpoint path}"
 ```
 
 > [!NOTE]
