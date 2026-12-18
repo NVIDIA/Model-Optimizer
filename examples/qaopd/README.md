@@ -16,86 +16,80 @@ Use Linux and a compatible CUDA development container. Model conversion,
 quantization and rollout must all support the selected model and precision.
 Teacher and student tokenizers and vocabularies must be compatible.
 
-The installer uses NeMo RL's current `main` and its dependency definitions,
-including its Megatron and vLLM versions. It resolves dependencies once and updates
-NeMo RL's lockfile; subsequent commands use that result. The Dockerfile instead
-keeps the complete runtime supplied by a compatible prebuilt NeMo RL image.
+Both setup options reuse a compatible prebuilt NeMo RL runtime, including its
+Megatron and vLLM environments. They preserve the image's compiled dependencies;
+no NeMo RL clone, dependency resync or CUDA package source build is performed.
 Model guides record the versions tested for each recipe.
 
 Both setup options build ModelOpt from the checkout containing this example and
 install the same wheel in the driver, teacher, student and rollout environments.
-There is no separate ModelOpt version pin. Build for the target GPU architecture;
-cold dependency builds can take hours. Recipe-specific requirements are listed
-in the model recipe guides.
+There is no separate ModelOpt version pin. Select a base image built for the
+target GPU architecture. Recipe-specific requirements are listed in the model
+recipe guides.
 
 ## Setup
 
-### Install inside an existing container
+Set `BASE_IMAGE` to a compatible prebuilt NeMo RL image. It must include NeMo RL
+source at `/opt/nemo-rl`, the driver environment at `/opt/nemo_rl_venv`, and the
+native Megatron, MegatronQuant and VllmQuant worker environments under
+`/opt/ray_venvs`. Its runtime must support the selected recipe, including native
+real-quant export and pretrained Megatron Bridge checkpoints.
 
-Start from the released NVIDIA PyTorch image
-`nvcr.io/nvidia/pytorch:26.05-py3`; `install.sh` adds the QAOPD dependencies
-inside that container. You can select another compatible CUDA development image.
+The public `nvcr.io/nvidia/nemo-rl:v0.8.0` release lacks the API used by the
+current Super recipe. If a compatible prebuilt image is unavailable, build the
+base once with the [upstream Docker instructions](https://github.com/NVIDIA-NeMo/RL/blob/main/docs/docker.md).
+That initial base build can take hours; both setup options below reuse it.
+
+### Install inside an existing container
 
 From the ModelOpt repository root:
 
 ```bash
+: "${BASE_IMAGE:?Set BASE_IMAGE to a compatible prebuilt NeMo RL image}"
+MODELOPT_BUILD_VERSION=$(uvx --from setuptools-scm python -m setuptools_scm)
 mkdir -p examples/qaopd/workspace
-BASE_IMAGE=nvcr.io/nvidia/pytorch:26.05-py3
-docker run --rm -it --runtime=runc --shm-size=16g \
+docker run --rm -it --user 0:0 --runtime=runc --shm-size=16g \
   -e NVIDIA_VISIBLE_DEVICES=void -e CUDA_VISIBLE_DEVICES= \
   -e QAOPD_UID="$(id -u)" -e QAOPD_GID="$(id -g)" \
   -e QAOPD_MODELOPT_SOURCE=/opt/modelopt-source \
+  -e SETUPTOOLS_SCM_PRETEND_VERSION_FOR_NVIDIA_MODELOPT="$MODELOPT_BUILD_VERSION" \
   --mount type=bind,src="$PWD",dst=/opt/modelopt-source,readonly \
   --mount type=bind,src="$PWD/examples/qaopd",dst=/opt/qaopd,readonly \
   --mount type=bind,src="$PWD/examples/qaopd/workspace",dst=/workspace \
   "$BASE_IMAGE" bash
 ```
 
-Inside the container, install dependencies and enter the workspace user's shell:
+Inside the container, install this checkout into the packaged environments and
+enter the workspace user's shell:
 
 ```bash
 export QAOPD_WORKSPACE=/workspace
-export NEMO_RL_HOME="$QAOPD_WORKSPACE/nemo-rl"
+export NEMO_RL_HOME=/opt/nemo-rl
+export UV_PROJECT_ENVIRONMENT=/opt/nemo_rl_venv
+export NEMO_RL_VENV_DIR=/opt/ray_venvs
 bash /opt/qaopd/install.sh
 su --login --group "$(getent group "$QAOPD_GID" | cut -d: -f1)" \
-  --whitelist-environment=QAOPD_WORKSPACE,NEMO_RL_HOME,CUDA_VISIBLE_DEVICES,NVIDIA_VISIBLE_DEVICES \
+  --whitelist-environment=QAOPD_WORKSPACE,NEMO_RL_HOME,UV_PROJECT_ENVIRONMENT,NEMO_RL_VENV_DIR,CUDA_VISIBLE_DEVICES,NVIDIA_VISIBLE_DEVICES \
   "$(getent passwd "$QAOPD_UID" | cut -d: -f1)"
 ```
 
-The installer prepares native environments without downloading models or data.
-An existing NeMo RL checkout is used as-is; initialize its submodules first and
-set `NEMO_RL_HOME` to its mounted path. For a new clone, optionally
-set `QAOPD_NEMO_RL_REF` to a branch, tag or commit; the default is `main`.
-
-The ModelOpt mount must include readable Git metadata. If a worktree's metadata
-is outside the mount, derive its version on the host with
-`uvx --from setuptools-scm python -m setuptools_scm` and pass it through
-`SETUPTOOLS_SCM_PRETEND_VERSION_FOR_NVIDIA_MODELOPT` using `docker run -e`.
+The installer updates the running container; it does not download models or data.
+The setup shell exposes no GPUs; use it for data preparation and CPU validation.
+For training, save the prepared container as an image/SQSH before removing it and
+launch it with your site's GPU runtime, or use the Dockerfile below to produce
+that image directly.
 
 ### Build a container
 
-The [Dockerfile](Dockerfile) starts from a compatible prebuilt NeMo RL image
-and reuses its compiled CUDA dependencies. Set
-`NEMO_RL_IMAGE` to that image before building. It must include the NeMo RL source
-at `/opt/nemo-rl`, driver environment at `/opt/nemo_rl_venv`, and the native
-Megatron, MegatronQuant and VllmQuant worker environments under `/opt/ray_venvs`.
-Its runtime must support the selected model recipe, including native real-quant
-export and pretrained Megatron Bridge checkpoints.
-
-The public `nvcr.io/nvidia/nemo-rl:v0.8.0` release lacks the API used by the
-current Super recipe. If a compatible prebuilt image is unavailable, use the
-installer above or build the base once with the [upstream Docker instructions](https://github.com/NVIDIA-NeMo/RL/blob/main/docs/docker.md).
-Building that base from source can take hours; this Dockerfile does not silently
-fall back to a source build.
-
-From the repository root:
+The [Dockerfile](Dockerfile) installs the same ModelOpt checkout in a new image,
+reusing the base's compiled CUDA dependencies. From the repository root:
 
 ```bash
+: "${BASE_IMAGE:?Set BASE_IMAGE to a compatible prebuilt NeMo RL image}"
 MODELOPT_BUILD_VERSION=$(uvx --from setuptools-scm python -m setuptools_scm)
-: "${NEMO_RL_IMAGE:?Set NEMO_RL_IMAGE to a compatible prebuilt NeMo RL image}"
 mkdir -p examples/qaopd/workspace
 docker build -f examples/qaopd/Dockerfile \
-  --build-arg BASE_IMAGE="$NEMO_RL_IMAGE" \
+  --build-arg BASE_IMAGE="$BASE_IMAGE" \
   --build-arg MODELOPT_BUILD_VERSION="$MODELOPT_BUILD_VERSION" \
   --build-arg QAOPD_UID="$(id -u)" \
   --build-arg QAOPD_GID="$(id -g)" \
@@ -225,17 +219,22 @@ quantization map. Keep CUDA graphs enabled; eager overrides are rejected.
 Use NeMo RL's native `ray.sub` bootstrap. Set `QAOPD_NODES` and
 `GPUS_PER_NODE` from the model guide, and use identical absolute
 source/interpreter and storage paths inside every container. The example below
-uses a shared existing-container installation; set the site image, mounts,
-account and partition before submitting.
+uses a prepared image/SQSH and a shared copy of this example. Set
+`NEMO_RL_BOOTSTRAP` to an unmodified copy of `/opt/nemo-rl/ray.sub` from that
+image, available on the submission host. Set the site mounts, account and
+partition before submitting.
 
 ```bash
 export QAOPD_WORKSPACE=/path/to/qaopd-runtime
-export NEMO_RL_HOME="$QAOPD_WORKSPACE/nemo-rl"
+export NEMO_RL_HOME=/opt/nemo-rl
+export UV_PROJECT_ENVIRONMENT=/opt/nemo_rl_venv
+export NEMO_RL_VENV_DIR=/opt/ray_venvs
+export NEMO_RL_BOOTSTRAP=/path/to/ray.sub
 source /path/to/Model-Optimizer/examples/qaopd/env.sh
 export BASH_ENV="$QAOPD_EXAMPLE_DIR/env.sh"
 export SETUP_COMMAND='python -c "import nemo_rl"'
 export CONTAINER=/path/to/runtime.sqsh
-export MOUNTS="$QAOPD_WORKSPACE:$QAOPD_WORKSPACE,$NEMO_RL_HOME:$NEMO_RL_HOME,$QAOPD_EXAMPLE_DIR:$QAOPD_EXAMPLE_DIR:ro"
+export MOUNTS="$QAOPD_WORKSPACE:$QAOPD_WORKSPACE,$QAOPD_EXAMPLE_DIR:$QAOPD_EXAMPLE_DIR:ro"
 ```
 
 Run PTQ and QAOPD sequentially in one allocation. The blocking PTQ `srun` must
@@ -256,7 +255,7 @@ export MASTER_PORT=29500
 env -u SLURM_GPUS_PER_NODE -u SLURM_GPUS -u SLURM_GPUS_PER_TASK -u SLURM_TRES_PER_TASK \
   srun --cpu-bind=none --gres="gpu:$GPUS_PER_NODE" \
   --container-image="$CONTAINER" --container-mounts="$MOUNTS" \
-  --container-env=BASH_ENV,MASTER_ADDR,MASTER_PORT bash -c '
+  --container-env=BASH_ENV,QAOPD_WORKSPACE,NEMO_RL_HOME,UV_PROJECT_ENVIRONMENT,NEMO_RL_VENV_DIR,MASTER_ADDR,MASTER_PORT bash -c '
     source "$BASH_ENV"
     exec "$NEMO_RL_VENV_DIR/nemo_rl.modelopt.models.policy.workers.megatron_quant_policy_worker.MegatronQuantPolicyWorker/bin/python" \
       -m torch.distributed.run --nnodes="$SLURM_NNODES" \
@@ -268,10 +267,10 @@ unset MASTER_ADDR MASTER_PORT
 export COMMAND='source "$BASH_ENV"; cd "$NEMO_RL_HOME"; uv run --locked --no-sync python "$QAOPD_EXAMPLE_DIR/run_qaopd.py" --config "$QAOPD_CONFIG"'
 export CPUS_PER_WORKER="$SLURM_CPUS_ON_NODE"
 srun() {
-  command srun --cpu-bind=none --container-env=BASH_ENV,PATH,LD_LIBRARY_PATH,PIP_CONSTRAINT,TORCH_CUDA_ARCH_LIST,CUDA_HOME "$@"
+  command srun --cpu-bind=none --container-env=BASH_ENV,QAOPD_WORKSPACE,NEMO_RL_HOME,UV_PROJECT_ENVIRONMENT,NEMO_RL_VENV_DIR,PATH,LD_LIBRARY_PATH,PIP_CONSTRAINT,TORCH_CUDA_ARCH_LIST,CUDA_HOME "$@"
 }
 export -f srun
-exec bash "$NEMO_RL_HOME/ray.sub"
+exec bash "$NEMO_RL_BOOTSTRAP"
 SLURM
 ```
 
