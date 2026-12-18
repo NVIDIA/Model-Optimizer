@@ -30,7 +30,7 @@ from ..utils.calib_utils import MaxEncoder, register_max_encoder
 from .backend import is_prq_quantizer, scale_anchor
 from .packing import check_packable, encode_weight
 
-__all__ = ["pin_weight", "pinned_encoding"]
+__all__ = ["pin_encoding", "pin_weight", "pinned_encoding"]
 
 PIN_HEADROOM = 0.1  # fraction of a device's memory that pinning leaves free
 # Peak device memory of encode_weight per weight, measured at 5.6-6.7 bytes for PRQ1-3 on bf16.
@@ -107,11 +107,16 @@ def pin_weight(weight: torch.Tensor, quantizer, keys: torch.Tensor | None = None
     amax = _anchor(quantizer, weight)
     fmt, block = quantizer.num_bits, quantizer.block_sizes[-1]
     packed = encode_weight(weight, fmt, block, sign_scale=_sign_scale(quantizer), global_amax=amax)
+    pin_encoding(quantizer, weight, packed, amax, keys)
+    return packed
+
+
+def pin_encoding(quantizer, weight: torch.Tensor, packed: dict, amax: float, keys=None) -> None:
+    """Cache an existing encoding, including codes selected by GPTQ, without a new search."""
     keys = _weight_keys(weight) if keys is None else keys
     if not isinstance(quantizer._quantizer_cache, _PRQCache):
         quantizer._quantizer_cache = _PRQCache(enabled=False)
     quantizer._quantizer_cache.entry = {**packed, **_seen(quantizer, weight, keys, amax)}
-    return packed
 
 
 def _seen(quantizer, weight, keys, amax) -> dict:
