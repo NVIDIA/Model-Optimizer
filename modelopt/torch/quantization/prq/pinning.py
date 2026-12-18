@@ -16,12 +16,13 @@
 """Pinned PRQ encodings: a cache of a weight's searched seeds and scales on its weight quantizer.
 
 A pin holds the :func:`~.packing.encode_weight` tensors of one weight, the amax they are anchored
-at, the ``sign_scale`` they were searched with, and a hash of each row of the weight's values. The
-anchor is the fake quantizer's (:func:`~.backend.scale_anchor`), which max calibration shares
-across fused weights as export does, so while the quantizer is handed that same weight, in any
-float dtype holding its values exactly, its forwards decode the pin instead of searching and
-export packs it. Max calibration pins every PRQ weight on a CUDA device. A pin is exactly what a
-fresh search would give, so dropping one, as Megatron checkpoints do, changes no output.
+at, the format, block size and ``sign_scale`` they were searched with, and a hash of each row of
+the weight's values. The anchor is the fake quantizer's (:func:`~.backend.scale_anchor`), which max
+calibration shares across fused weights as export does, so while the quantizer is handed that same
+weight, in any float dtype holding its values exactly, its forwards decode the pin instead of
+searching and export packs it. Max calibration pins every PRQ weight on a CUDA device. A pin is
+exactly what a fresh search would give, so dropping one, as Megatron checkpoints do, changes no
+output.
 
 The pin is a set of integer buffers, so it moves with offloading, is saved by
 ``mto.save``/``restore``, and survives casts of the model such as ``model.bfloat16()``.
@@ -32,17 +33,23 @@ import torch
 from ..ggml.common import _row_keys
 from ..utils.calib_utils import MaxEncoder, register_max_encoder
 from .backend import is_prq_quantizer, scale_anchor
-from .codebook import get_format
 from .packing import check_packable, encode_weight
 
 __all__ = ["pinned_encoding"]
 
 PINNED_PREFIX = "_prq_pinned_"
-_TENSORS = ("weight", "weight_scale", "weight_scale_2", "amax", "sign_scale", "row_keys")
+_TENSORS = ("weight", "weight_scale", "weight_scale_2", "amax", "layout", "sign_scale", "row_keys")
 
 
 def _sign_scale(quantizer) -> bool:
     return (quantizer.backend_extra_args or {}).get("sign_scale", True)
+
+
+def _layout(quantizer, device) -> torch.Tensor:
+    # Element counts cannot tell layouts apart: [2, 128] packs to 64 bytes as prq1 in blocks of 256
+    # and as prq2 in blocks of 128.
+    name = quantizer.num_bits.encode()
+    return torch.tensor([*name, quantizer.block_sizes[-1]], dtype=torch.int32, device=device)
 
 
 def _weight_keys(weight: torch.Tensor) -> torch.Tensor:
@@ -79,6 +86,7 @@ def pin_weight(weight: torch.Tensor, quantizer) -> None:
         "weight_scale": packed["weight_scale"].view(torch.uint8),
         "weight_scale_2": _float_bits(float(packed["weight_scale_2"]), device),
         "amax": _float_bits(gmax, device),
+        "layout": _layout(quantizer, device),
         "sign_scale": torch.tensor([sign_scale], dtype=torch.uint8, device=device),
         "row_keys": _weight_keys(weight),
     }
@@ -105,13 +113,7 @@ def pinned_encoding(
     rows = weight.shape[:-1].numel()
     if keys.numel() != rows or keys.device != weight.device:
         return None
-    # A pin encoded under another format or block size (the quantizer was reconfigured).
-    fmt, block = get_format(quantizer.num_bits), quantizer.block_sizes[-1]
-    blocks = -(-weight.shape[-1] // block)
-    if (
-        pin["weight"].numel() != rows * blocks * block // fmt.vector_size * fmt.seed_bits // 8
-        or pin["weight_scale"].numel() != rows * blocks
-    ):
+    if not torch.equal(pin["layout"], _layout(quantizer, weight.device)):
         return None
     if global_amax is None:
         global_amax = _anchor(quantizer, weight)

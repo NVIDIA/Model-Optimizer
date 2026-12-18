@@ -22,8 +22,11 @@ from modelopt.torch.quantization.prq import (
     codebook,
     decode_weight,
     encode_weight,
+    pack_weight,
+    pinned_encoding,
     prq_fake_quant,
 )
+from modelopt.torch.quantization.prq.pinning import pin_weight
 
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _LCG = {
@@ -147,3 +150,33 @@ def test_packed_weight_decodes_to_fake_quant(fmt, packed_cols, magnitude):
 def test_encode_weight_refuses_weights_it_cannot_store(weight, global_amax, match):
     with pytest.raises(ValueError, match=match):
         encode_weight(weight, "prq3", 16, global_amax=global_amax)
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"num_bits": "prq2", "block_sizes": {-1: 128, "type": "dynamic"}},
+        {"backend_extra_args": {"sign_scale": False}},
+    ],
+    ids=["same-size-layout", "sign-scale"],
+)
+def test_reconfigured_quantizer_searches_instead_of_reusing_its_pin(update):
+    # prq1 in blocks of 256 and prq2 in blocks of 128 both pack [2, 128] into 64 bytes and 2 scales.
+    weight = torch.randn(2, 128, generator=torch.Generator().manual_seed(0))
+    quantizer = _quantizer("prq1", 256, {}, "dynamic")
+    quantizer.amax = weight.abs().amax()
+    pin_weight(weight, quantizer)
+    assert pinned_encoding(quantizer, weight) is not None
+
+    quantizer.set_from_attribute_config(update)
+    assert pinned_encoding(quantizer, weight) is None
+    fmt, block = quantizer.num_bits, quantizer.block_sizes[-1]
+    sign_scale = quantizer.backend_extra_args.get("sign_scale", True)
+    fresh = encode_weight(
+        weight, fmt, block, sign_scale=sign_scale, global_amax=float(weight.abs().amax())
+    )
+    packed = pack_weight(weight, quantizer)
+    for name, tensor in fresh.items():
+        assert torch.equal(packed[name], tensor)
+    expected = decode_weight(**fresh, fmt=fmt, in_features=128)
+    assert torch.equal(quantizer(weight), expected)
