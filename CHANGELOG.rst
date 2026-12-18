@@ -27,6 +27,7 @@ Changelog
 
 *Quantization - QAT / QAD*
 
+- Connect native GDN and KDA prefill to differentiable FP4 state updates with per-sequence decode boundaries.
 - Add differentiable per-token FP4 decode windows for scalar GDN and per-key KDA gates.
 - Simulate FP4 recurrent-state writes with one FP32 scale per 128 keys and either state normalization or zero-biased stochastic rounding.
 - Add a `QAKTO tutorial <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge/tutorials/Qwen3.6-35B-A3B/kto/>`_
