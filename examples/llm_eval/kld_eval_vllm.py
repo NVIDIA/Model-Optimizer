@@ -15,8 +15,9 @@
 
 """Conditional top-k KL between a base checkpoint and its quantized checkpoint, both run in vLLM.
 
-It scores a unified checkpoint that ``hf_ptq.py`` exported against the checkpoint it was
-quantized from, with the prompts, ``--kld_*`` options and score of ``kld_eval.py``::
+It scores a unified checkpoint that ``examples/hf_ptq/hf_ptq.py`` exported against the checkpoint
+it was quantized from, with the prompts, ``--kld_*`` options and score of
+``modelopt.eval.kld``::
 
     python kld_eval_vllm.py --base_ckpt_path <base> --quantized_ckpt_path <export>
     # ... Conditional top-k KL: <score> nats
@@ -36,12 +37,13 @@ import os
 import traceback
 import warnings
 
-import kld_eval
 import numpy as np
 import torch
 from packaging.version import Version
 from transformers import AutoConfig, AutoTokenizer, GenerationConfig
 from transformers.utils import cached_file
+
+from modelopt.eval import kld
 
 # 0.32 is the first release that scores caller-chosen token ids per prompt row.
 MIN_VLLM_VERSION = Version("0.32")
@@ -67,7 +69,7 @@ def parse_args(argv=None):
         required=True,
         help="Unified checkpoint that hf_ptq.py exported from the base checkpoint.",
     )
-    kld_eval.add_options(parser.add_argument_group("KLD evaluation"))
+    kld.add_options(parser.add_argument_group("KLD evaluation"))
     vllm = parser.add_argument_group("vLLM")
     vllm.add_argument(
         "--tensor_parallel_size", type=int, default=1, help="GPUs each checkpoint runs on."
@@ -78,7 +80,7 @@ def parse_args(argv=None):
         help="Run the checkpoints' own model and tokenizer code.",
     )
     args = parser.parse_args(argv)
-    kld_eval.check_options(args, parser)
+    kld.check_options(args, parser)
     if args.tensor_parallel_size < 1:
         parser.error("--tensor_parallel_size must be positive.")
     return args
@@ -102,12 +104,12 @@ def main(args):
     ]
     # Each prompt's scores become its KL as they arrive, so they are never all held at once.
     total = sum(
-        kld_eval.conditional_kl(torch.from_numpy(log_p), torch.from_numpy(log_q)).item()
+        kld.conditional_kl(torch.from_numpy(log_p), torch.from_numpy(log_q)).item()
         for (_, _, _, log_p), log_q in zip(
             reference, _in_process(_score, args, requests, max_model_len), strict=True
         )
     )
-    print(f"Conditional top-k KL: {kld_eval.check_finite(total / len(prompts)):.6f} nats")
+    print(f"Conditional top-k KL: {kld.check_finite(total / len(prompts)):.6f} nats")
 
 
 def load_prompts(args):
@@ -117,9 +119,7 @@ def load_prompts(args):
     """
     paths = [args.base_ckpt_path, args.quantized_ckpt_path]
     limits = [
-        kld_eval.max_context(
-            AutoConfig.from_pretrained(p, trust_remote_code=args.trust_remote_code)
-        )
+        kld.max_context(AutoConfig.from_pretrained(p, trust_remote_code=args.trust_remote_code))
         for p in paths
     ]
     limit = min((n for n in limits if n), default=None)
@@ -128,7 +128,7 @@ def load_prompts(args):
     tokenized = []
     for path in paths:
         tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=args.trust_remote_code)
-        prompts = kld_eval.load_prompts(
+        prompts = kld.load_prompts(
             tokenizer, args.kld_dataset, args.kld_num_examples, args.kld_max_new_tokens, room
         )
         tokenized.append((tokenizer.get_vocab(), prompts))
@@ -229,7 +229,7 @@ def _reference(args, prompts, eos, max_model_len):
     sequences = [p + c for p, c in zip(prompts, continuations)]
     outputs = _generate(llm, sequences, lambda i: top_k, _has_prompt_logprobs)
     for prompt, continuation, out in zip(prompts, continuations, outputs):
-        positions = kld_eval.spaced_positions(len(continuation), args.kld_score_tokens)
+        positions = kld.spaced_positions(len(continuation), args.kld_score_tokens)
         # Prompt row j predicts token j, so continuation token p is row len(prompt) + p.
         ids, values = top_k_rows(out.prompt_logprobs, [len(prompt) + p for p in positions], k)
         log_p = torch.log_softmax(torch.from_numpy(values), dim=-1).numpy()

@@ -349,6 +349,13 @@ class DFlashAttention(nn.Module):
         )
 
 
+def _width_adapter(in_features, out_features):
+    """A bias-free ``Linear`` between two widths, or ``Identity`` when they are equal."""
+    if in_features == out_features:
+        return nn.Identity()
+    return nn.Linear(in_features, out_features, bias=False)
+
+
 class _IdentitySublayerWrapper(nn.Module):
     """No-op sublayer wrapper: the default around each attention/MLP sublayer.
 
@@ -422,7 +429,9 @@ class DFlashModule(nn.Module):
 
         # Feature fusion
         num_fused_layers = len(config.target_layer_ids)
-        self.fc = nn.Linear(num_fused_layers * config.hidden_size, config.hidden_size, bias=False)
+        # fc reads the target's hidden states, at the target's width (see the adapters below).
+        target_width = getattr(config, "target_hidden_size", None) or config.hidden_size
+        self.fc = nn.Linear(num_fused_layers * target_width, config.hidden_size, bias=False)
         self.hidden_norm = _NORM_CLS(config.hidden_size, eps=config.rms_norm_eps)
 
         # Decoder layers
@@ -430,6 +439,10 @@ class DFlashModule(nn.Module):
             [DFlashDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
         self.norm = _NORM_CLS(config.hidden_size, eps=config.rms_norm_eps)
+        # The base embedding and lm_head stay at the target's width. A draft of another width
+        # maps into and out of it; both adapters are Identity, with no state, at equal widths.
+        self.input_adapter = _width_adapter(target_width, config.hidden_size)
+        self.output_adapter = _width_adapter(config.hidden_size, target_width)
         self._rotary_config = config  # Used by _maybe_init_rotary_emb
         self._compiled_body = None  # set by compile_body()
 
@@ -487,10 +500,11 @@ class DFlashModule(nn.Module):
     def _forward_body(self, noise_embedding, target_hidden, position_ids, attention_mask):
         """Feature fusion, rotary selection, the decoder stack, and the final norm."""
         hidden_states = noise_embedding
+        hidden_states = self.input_adapter(hidden_states)
         target_hidden = self.hidden_norm(self.fc(target_hidden))
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         for layer in self.layers:
             hidden_states = layer(hidden_states, target_hidden, position_embeddings, attention_mask)
 
-        return self.norm(hidden_states)
+        return self.output_adapter(self.norm(hidden_states))

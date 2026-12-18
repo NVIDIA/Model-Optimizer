@@ -242,8 +242,20 @@ def test_hf_vllm_export_resized_vocab(tmp_path):
     _test_hf_vllm_export(tmp_path, mtq.FP8_DEFAULT_CFG, tiny_model_dir, resize_vocab=True)
 
 
+_PRQ_EXPERTS_CFG = {
+    "quant_cfg": [
+        {"quantizer_name": "*", "enable": False},
+        {
+            "quantizer_name": "*mlp.experts*weight_quantizer",
+            "cfg": {"num_bits": "prq2", "block_sizes": {-1: 16}, "backend": "prq"},
+        },
+    ],
+    "algorithm": None,
+}
+
+
 @pytest.mark.parametrize(
-    "quant_cfg", [mtq.FP8_DEFAULT_CFG]
+    "quant_cfg", [mtq.FP8_DEFAULT_CFG, _PRQ_EXPERTS_CFG]
 )  # INT4_AWQ_CFG is unsupported on fused MoE
 def test_hf_vllm_export_tiny_qwen3_moe(tmp_path, quant_cfg):
     tiny_model_dir = create_tiny_qwen3_moe_dir(tmp_path, num_hidden_layers=2)

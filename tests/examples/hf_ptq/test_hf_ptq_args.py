@@ -836,7 +836,7 @@ def _stubbed_kld_quantize_main(monkeypatch, capsys, qformat="int8"):
     )
     monkeypatch.setattr(hf_ptq, "make_calib_dataloader", lambda *a, **k: (None, None))
     monkeypatch.setattr(hf_ptq, "pre_quantize", lambda *a: (None, None, None))
-    monkeypatch.setattr(hf_ptq.kld_eval, "load_prompts", lambda *a: [[2, 3, 4, 5]])
+    monkeypatch.setattr(hf_ptq.kld, "load_prompts", lambda *a: [[2, 3, 4, 5]])
     monkeypatch.setattr(
         hf_ptq,
         "mono_quantize",

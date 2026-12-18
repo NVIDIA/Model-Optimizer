@@ -110,6 +110,7 @@ repos:
           (?x)^(
               modelopt/torch/quantization/utils/calib_utils.py|
               modelopt/torch/quantization/ggml/codebooks.py|
+              modelopt/torch/quantization/ggml/gsq.py|
               modelopt/onnx/quantization/operators.py|
               modelopt/onnx/quantization/ort_calibration.py|
               modelopt/onnx/quantization/ort_calibration_per_node.py|
@@ -168,6 +169,18 @@ repos:
           - "/*| *| */"
           - --allow-past-years
         types_or: [c++, cuda, c]
+
+      # Default hook for Apache 2.0 in deployment test YAML files
+      - id: insert-license
+        alias: insert-license-yaml
+        args:
+          - --license-filepath
+          - ./LICENSE_HEADER
+          - --comment-style
+          - "#"
+          - --allow-past-years
+        types_or: [yaml]
+        files: ^tests/examples/hf_ptq/deploy_cases/
 
   - repo: https://github.com/PyCQA/bandit
     rev: 1.9.4

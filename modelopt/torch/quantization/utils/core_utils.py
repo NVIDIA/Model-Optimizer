@@ -570,15 +570,15 @@ def _get_enclosing_fsdp_module(
         return root_model
 
 
+def _parameter_owner(module: nn.Module, name: str) -> tuple[nn.Module, str]:
+    """The submodule of ``module`` that registers the parameter ``name``, and its name there."""
+    prefix, _, attr = name.rpartition(".")
+    return module.get_submodule(prefix), attr
+
+
 def _set_parameter(module: nn.Module, name: str, value: nn.Parameter):
     """Set a parameter on a module by dotted name (e.g. ``self_attn.q_proj.weight``)."""
-    parts = name.rsplit(".", 1)
-    if len(parts) == 2:
-        parent = module.get_submodule(parts[0])
-        attr = parts[1]
-    else:
-        parent = module
-        attr = name
+    parent, attr = _parameter_owner(module, name)
     parent._parameters[attr] = value
 
 
@@ -881,7 +881,9 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
 
     owned_params = []
     gather_params = []
-    parameter_names = {}
+    # Each owned parameter's registrations: the module that holds it and its name there, resolved
+    # once, so that it is restored to that module even if the body replaces the module.
+    parameter_owners = {}
     preflight_error = None
     try:
         if _FSDP2_ACTIVE_PARAMS and any(
@@ -916,12 +918,12 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
         parameter_groups = {}
         for name, parameter in module.named_parameters(remove_duplicate=False):
             if _fsdp2_owns(owned, parameter):
-                if id(parameter) not in parameter_names:
+                if id(parameter) not in parameter_owners:
                     group = cached_groups[id(parameter)]
                     owned_params.append((name, parameter))
                     parameter_groups[id(parameter)] = group
-                    parameter_names[id(parameter)] = []
-                parameter_names[id(parameter)].append(name)
+                    parameter_owners[id(parameter)] = []
+                parameter_owners[id(parameter)].append(_parameter_owner(module, name))
         gather_params = [
             (name, parameter)
             for name, parameter in owned_params
@@ -997,8 +999,8 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
                 )
                 staged_param = nn.Parameter(gpu_tensor, requires_grad=param.requires_grad)
                 active[id(staged_param)] = weakref.ref(staged_param)
-                for alias in parameter_names[id(param)]:
-                    _set_parameter(module, alias, staged_param)
+                for owner, attr in parameter_owners[id(param)]:
+                    _set_parameter(owner, attr, staged_param)
             except BaseException as exc:
                 staging_error = exc
             synchronize_staging_error(staging_error)
@@ -1042,11 +1044,12 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
                 if error is not None:
                     break
         # Entry failures never publish partial temporaries. Every registration is restored
-        # independently of entry, body, and repartitioning failures.
+        # independently of entry, body, and repartitioning failures, to the module that held it
+        # on entry, which FSDP2 tracks, even if the body replaced that module with another.
         for original in originals.values():
-            for name in parameter_names[id(original[0])]:
+            for owner, attr in parameter_owners[id(original[0])]:
                 try:
-                    _set_parameter(module, name, original[0])
+                    _set_parameter(owner, attr, original[0])
                 except BaseException as exc:
                     record_error(exc)
         try:

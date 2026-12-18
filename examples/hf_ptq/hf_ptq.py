@@ -41,6 +41,7 @@ from example_utils import (
     build_quant_cfg,
     exports_tensorrt_llm_checkpoint,
     mlflow_run,
+    refuse_offloaded_export_converters,
     resolve_distribution,
     save_source_config,
 )
@@ -57,6 +58,7 @@ from transformers import (
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 import modelopt.torch.sparsity as mts
+from modelopt.eval import kld
 from modelopt.recipe import ModelOptAutoQuantizeRecipe, ModelOptPTQRecipe, load_recipe
 from modelopt.recipe.presets import (
     KV_CACHE_NONE,
@@ -91,6 +93,7 @@ from modelopt.torch.quantization.utils import is_quantized
 from modelopt.torch.quantization.utils.cast_mxfp4_to_nvfp4 import (
     apply_to_model as apply_cast_mxfp4_to_nvfp4,
 )
+from modelopt.torch.quantization.utils.core_utils import has_accelerate_offload
 from modelopt.torch.quantization.utils.layerwise_calib import (
     get_max_layerwise_batch_size,
     layerwise_blocks,
@@ -566,8 +569,17 @@ def mono_quantize(
             LayerwiseExporter(full_model, args.export_path)
 
         if calibration_only:
+            refuse_offloaded_export_converters(args, model_type, full_model, language_model)
             language_model = mtq.calibrate(
                 language_model, quant_cfg["algorithm"], forward_loop=calibrate_loop
+            )
+        elif has_accelerate_offload(full_model):
+            # Configure the quantizers first, so that a backend the export would refuse after the
+            # calibration is refused before it.
+            language_model = mtq.quantize(language_model, {**quant_cfg, "algorithm": None})
+            refuse_offloaded_export_converters(args, model_type, full_model, language_model)
+            language_model = mtq.calibrate(
+                language_model, quant_cfg.get("algorithm"), forward_loop=calibrate_loop
             )
         else:
             language_model = mtq.quantize(language_model, quant_cfg, forward_loop=calibrate_loop)
@@ -1150,12 +1162,12 @@ def quantize_main(
     kld_reference = None
     if args.kld_eval:
         assert tokenizer is not None  # refused above; narrows the type
-        prompts = kld_eval.load_prompts(
+        prompts = kld.load_prompts(
             tokenizer,
             args.kld_dataset,
             args.kld_num_examples,
             args.kld_max_new_tokens,
-            kld_eval.max_context(full_model.config),
+            kld.max_context(full_model.config),
         )
         kld_reference = kld_eval.collect_reference(
             full_model,
@@ -1420,8 +1432,13 @@ def parse_args() -> argparse.Namespace:
             "Run calibration under PyTorch FSDP2 (requires torchrun); takes precedence over "
             "--use_seq_device_map. Includes experimental weight and KV-cache AutoQuantize. "
             "Supports causal LMs and VLMs, calibrated on text or, with --calib_with_images, on "
-            "image-text samples (required for a VLM whose forward needs images). Not supported: "
-            "VILA / encoder-decoder / pack-quantized / speculative / sparsity / MTP."
+            "image-text samples (required for a VLM whose forward needs images). An MTP head that "
+            "the model class builds itself can be calibrated with the model when the quantization "
+            "config enables its quantizers (the default exclusions disable '*mtp.*'); a head that "
+            "the model's forward skips also needs a decoder exposing get_mtp_hidden_states. "
+            "Not supported: "
+            "VILA / encoder-decoder / pack-quantized / speculative / sparsity / an MTP head that "
+            "a model-specific loading hook has to construct."
         ),
     )
     parser.add_argument(
@@ -1580,7 +1597,7 @@ def parse_args() -> argparse.Namespace:
         ),
     )
 
-    kld = parser.add_argument_group(
+    kld_group = parser.add_argument_group(
         "KLD evaluation",
         "Before export, score the quantized model against the original one: conditional top-k "
         "KL(original || quantized) in nats, with both distributions renormalized over the "
@@ -1588,8 +1605,8 @@ def parse_args() -> argparse.Namespace:
         "outside the top-k set does not count. Prints one number and writes no evaluation "
         "artifact, though Hugging Face may cache the dataset.",
     )
-    kld.add_argument("--kld_eval", action="store_true", help="Run the KLD evaluation.")
-    kld_eval.add_options(kld)
+    kld_group.add_argument("--kld_eval", action="store_true", help="Run the KLD evaluation.")
+    kld.add_options(kld_group)
 
     add_mlflow_args(parser, HF_PTQ)
 
@@ -1671,7 +1688,7 @@ def _check_kld_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         if changed:
             parser.error(f"{', '.join(changed)} only apply with --kld_eval.")
         return
-    kld_eval.check_options(args, parser)
+    kld.check_options(args, parser)
     # The reference stays in this process's memory and is scored by the same process.
     refusals = {
         # As distributed_run decides: Slurm sets RANK=0 and WORLD_SIZE=1 for one process too.

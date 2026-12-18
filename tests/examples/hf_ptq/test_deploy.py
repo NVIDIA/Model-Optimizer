@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib.metadata
 import os
 import shutil
 import tempfile
@@ -24,8 +25,32 @@ import yaml
 from _test_utils.deploy_config import load_deploy_cases, load_deploy_config, resolve_deploy_config
 from _test_utils.deploy_utils import ModelDeployer, get_available_backends
 from _test_utils.image_deploy_utils import ImageModelDeployer
+from packaging.version import InvalidVersion, Version
 
 pytestmark = pytest.mark.release
+
+_BACKEND_PACKAGES = {"vllm": "vllm", "sglang": "sglang", "trtllm": "tensorrt_llm"}
+
+
+def _skip_if_engine_older(command, min_versions: dict[str, str]) -> None:
+    """Skip only known-incompatible installed releases; let supported and unrecognized builds run."""
+    required = min_versions.get(command.backend)
+    if not required:
+        return
+    try:
+        raw = importlib.metadata.version(_BACKEND_PACKAGES[command.backend])
+        installed = Version(raw)
+    except (importlib.metadata.PackageNotFoundError, InvalidVersion, TypeError):
+        return
+    minimum = Version(required)
+    same_or_newer_dev = (
+        installed.is_devrelease
+        and installed.epoch == minimum.epoch
+        and installed.release == minimum.release
+        and (minimum.pre is None or (installed.pre is not None and installed.pre >= minimum.pre))
+    )
+    if installed < minimum and not same_or_newer_dev:
+        pytest.skip(f"{command.model_id} requires {command.backend}>={required}, found {raw}")
 
 
 @cache
@@ -239,6 +264,8 @@ def command(request, _deployment_cache, monkeypatch):
 
 
 def test_deepseek(command):
+    if command.model_id == "nvidia/DeepSeek-V4-Flash-0731-NVFP4":
+        _skip_if_engine_older(command, {"vllm": "0.28.0"})
     command.run()
 
 
@@ -250,7 +277,10 @@ def test_qwen(command):
     command.run()
 
 
-@pytest.mark.timeout(7200)
+def test_qwen3_8_flash_next(command):
+    command.run()
+
+
 def test_qwen_image_nvfp4(command, tmp_path):
     command.run(tmp_path)
 
@@ -339,4 +369,26 @@ def test_step5_preview(command):
 
 
 def test_nvidia_nemotron_3_ultra_550b_a55b_bf16(command):
+    command.run()
+
+
+def test_deepseek_v41_flash_1017(command):
+    command.run()
+
+
+def test_muse_glimmer(command):
+    command.run()
+
+
+def test_mistral(command):
+    command.run()
+
+
+def test_nemotron_dory(command):
+    _skip_if_engine_older(command, {"vllm": "0.33.0"})
+    command.run()
+
+
+def test_deepseek_v41_flash(command):
+    _skip_if_engine_older(command, {"vllm": "0.35.0", "sglang": "1.0.0", "trtllm": "1.4.0rc1"})
     command.run()

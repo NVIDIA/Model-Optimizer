@@ -5,14 +5,7 @@ gate.
 
 ## Step 0 — Identify the experiment
 
-Find the most recent experiment directory (or ask the user for the path):
-
-```bash
-ls -td experiments/cicd/cicd_* | head -5
-```
-
-Each experiment directory has one subdirectory per task, each containing a log file
-whose name varies by launch mode (Slurm: `sbatch_*.out`, local Docker: `*.log`).
+Find the experiment and its logs as in `review-logs.md` Step 0.
 
 ## Step 1 — Check task outcomes
 
@@ -31,9 +24,13 @@ A clean exit is not always a pass, and a failed task's own result says why:
   `SERVE_BLOCK_SIZE`; the script takes the same `SERVE_*` variables) and, with
   `DRAFT_MODEL` set, a missing export.
 - `common/vllm/query.sh` exits 0 even when `query.py` fails: its data is complete only
-  when every shard has a non-empty `.jsonl` and its `.done` marker, and the shard count and
-  rows match what the task was set to produce. `query.py` lowers the shard count for small
-  datasets, so count from the output, not the arguments.
+  when every shard has its `.jsonl` and `.done` marker, and the shard count and the markers'
+  `rows` total match what the task was set to produce. `query.py` lowers the shard count for
+  small datasets, so count from the output, not the arguments. Report the markers' `saved`,
+  `no_response` and `length_limited` totals; over 10% `length_limited` fails (raise
+  `--max-tokens` and rerun into a new `--save` directory). With
+  `--thinking-switch template`, check that every saved row's `chat_template_kwargs` holds
+  the intended `enable_thinking`.
 
 Check each task's expected output (*Success markers* in `../algorithms/<algorithm>.md`)
 on the filesystem, not in the log: a missing or empty artifact fails validation whatever
@@ -76,6 +73,12 @@ quantization task may differ), with `<<global_vars.*>>` and CLI overrides resolv
 the target model often comes from `global_vars`. Quote the `diff` in the report; any other
 setting difference voids the comparison, so fix it and re-run.
 
+Report each drafter's training thinking mode (`on`, `off`, `mixed` or `unknown`) and its
+source: the card, or its training rows' `chat_template_kwargs`. Never infer it from the
+benchmark's default. A mismatch does not void the comparison but may lower that drafter's
+acceptance length, and any target set from it. Also report each drafter's total output
+tokens; greedy outputs can differ between drafters.
+
 ## Step 4 — Produce validation report
 
 ```markdown
@@ -100,6 +103,8 @@ setting difference voids the comparison, so fix it and re-run.
 ### Acceptance Length
 - <benchmark>: X.XX (threshold: <threshold>) — PASS/FAIL
 - Matched settings: <diff> (when comparing two drafters)
+- Per drafter (when comparing): output tokens; training thinking mode and its source vs
+  the benchmark's
 
 ### Overall: PASS / FAIL
 <one-line summary>
