@@ -137,6 +137,121 @@ def test_convert_contrib_op_without_tensorrt(tmp_path, monkeypatch):
     )
 
 
+def test_convert_contrib_rotary_embedding(tmp_path, monkeypatch):
+    """AutoCast keeps ONNX Runtime's RotaryEmbedding in its contrib domain."""
+    monkeypatch.setattr(graphsanitizer, "TRT_PYTHON_AVAILABLE", False)
+    seq, hidden, num_heads, max_positions = 4, 16, 2, 8
+    half_head = hidden // num_heads // 2
+    rng = np.random.default_rng(0)
+    angles = rng.uniform(0, np.pi, (max_positions, half_head)).astype(np.float32)
+    graph = onnx.helper.make_graph(
+        [
+            onnx.helper.make_node("MatMul", ["X", "W"], ["proj"], name="proj"),
+            onnx.helper.make_node(
+                "RotaryEmbedding",
+                ["proj", "position_ids", "cos", "sin"],
+                ["Y"],
+                name="rope",
+                domain="com.microsoft",
+                num_heads=num_heads,
+            ),
+        ],
+        "rotary",
+        [
+            onnx.helper.make_tensor_value_info("X", onnx.TensorProto.FLOAT, [1, seq, hidden]),
+            onnx.helper.make_tensor_value_info("position_ids", onnx.TensorProto.INT64, [1, seq]),
+        ],
+        [onnx.helper.make_tensor_value_info("Y", onnx.TensorProto.FLOAT, [1, seq, hidden])],
+        [
+            onnx.numpy_helper.from_array(
+                rng.standard_normal((hidden, hidden), dtype=np.float32), name="W"
+            ),
+            onnx.numpy_helper.from_array(np.cos(angles), name="cos"),
+            onnx.numpy_helper.from_array(np.sin(angles), name="sin"),
+        ],
+    )
+    # Opset 14 predates ONNX's own RotaryEmbedding (opset 23), as in ONNX Runtime LLM exports.
+    model = onnx.helper.make_model(
+        graph,
+        opset_imports=[
+            onnx.helper.make_opsetid("", 14),
+            onnx.helper.make_opsetid("com.microsoft", 1),
+        ],
+        ir_version=8,
+    )
+    model_path = tmp_path / "rotary.onnx"
+    onnx.save(model, model_path)
+    inputs = {
+        "X": rng.standard_normal((1, seq, hidden), dtype=np.float32),
+        "position_ids": np.arange(seq, dtype=np.int64)[None],
+    }
+    calibration_path = tmp_path / "calibration.npz"
+    np.savez(calibration_path, **inputs)
+
+    converted = convert_to_mixed_precision(
+        str(model_path), calibration_data=str(calibration_path), keep_io_types=True
+    )
+
+    assert next(n for n in converted.graph.node if n.name == "rope").domain == "com.microsoft"
+    original_session = ort.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    converted_session = ort.InferenceSession(
+        converted.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    np.testing.assert_allclose(
+        converted_session.run(None, inputs)[0],
+        original_session.run(None, inputs)[0],
+        rtol=1e-2,
+        atol=1e-2,
+    )
+
+
+def test_convert_contrib_unique(tmp_path, monkeypatch):
+    """AutoCast keeps ONNX Runtime's Unique, whose outputs differ from ONNX Unique, in its domain."""
+    monkeypatch.setattr(graphsanitizer, "TRT_PYTHON_AVAILABLE", False)
+    graph = onnx.helper.make_graph(
+        [
+            onnx.helper.make_node("Relu", ["X"], ["relu"], name="relu"),
+            onnx.helper.make_node(
+                "Unique", ["relu"], ["Y", "idx", "counts"], name="unique", domain="com.microsoft"
+            ),
+        ],
+        "unique",
+        [onnx.helper.make_tensor_value_info("X", onnx.TensorProto.FLOAT, [6])],
+        [
+            onnx.helper.make_tensor_value_info("Y", onnx.TensorProto.FLOAT, ["unique"]),
+            onnx.helper.make_tensor_value_info("idx", onnx.TensorProto.INT64, [6]),
+            onnx.helper.make_tensor_value_info("counts", onnx.TensorProto.INT64, ["unique"]),
+        ],
+    )
+    model = onnx.helper.make_model(
+        graph,
+        opset_imports=[
+            onnx.helper.make_opsetid("", 21),
+            onnx.helper.make_opsetid("com.microsoft", 1),
+        ],
+        ir_version=10,
+    )
+    model_path = tmp_path / "unique.onnx"
+    onnx.save(model, model_path)
+
+    converted = convert_to_mixed_precision(str(model_path), keep_io_types=True)
+
+    assert next(n for n in converted.graph.node if n.name == "unique").domain == "com.microsoft"
+    inputs = {"X": np.array([3, 1, 3, 2, 1, 3], dtype=np.float32)}
+    original_session = ort.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    converted_session = ort.InferenceSession(
+        converted.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    for converted_output, original_output in zip(
+        converted_session.run(None, inputs), original_session.run(None, inputs), strict=True
+    ):
+        np.testing.assert_array_equal(converted_output, original_output)
+
+
 @pytest.mark.parametrize("entry_point", ["convert_to_mixed_precision", "convert_to_f16"])
 def test_convert_simplified_layer_norm(tmp_path, monkeypatch, entry_point):
     """AutoCast accepts ONNX Runtime's default-domain SimplifiedLayerNormalization."""
