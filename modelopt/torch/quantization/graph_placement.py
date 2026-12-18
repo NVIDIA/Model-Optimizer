@@ -50,7 +50,7 @@ from modelopt.torch.opt.mode import ModeDescriptor
 from modelopt.torch.utils.distributed import ParallelState
 
 from .mode import QuantizeModeRegistry
-from .model_quant import quantize
+from .model_quant import calibrate, quantize
 from .nn import TensorQuantizer
 from .utils import replace_function
 
@@ -103,7 +103,9 @@ def quantize_graph(
     once in train mode, and the quantizers are placed on the eval graph.
     Quantizers are named so that ``config`` patterns apply as for module-based quantization:
     ``<module>.weight_quantizer`` for weights, ``<module>.input_quantizer`` or
-    ``<module>.<tensor>_input_quantizer`` for activations.
+    ``<module>.<tensor>_input_quantizer`` for activations. A weight quantizer whose config
+    sets axis 0, the output channels of a module's weight, quantizes along the output channels of
+    the op that reads the weight, e.g. axis 1 of a weight read by a matmul as ``x @ weight``.
 
     The returned graph module shares the parameters of ``model``. Its ``train()`` and ``eval()``
     switch between the two graphs, so train-only code such as stochastic depth or auxiliary heads
@@ -173,7 +175,30 @@ def quantize_graph(
         registry=QuantizeModeRegistry,
         mode_kwargs={"args": args},
     )
-    return quantize(graph_module, config, forward_loop)
+    insertions = ModeloptStateManager(graph_module).state_dict()[-1][1]["metadata"]["insertions"]
+    graph_module = quantize(graph_module, {**config, "algorithm": None})
+    # The config's axis 0 is the output channels of a module's weight, which is the placement's
+    # axis of the op reading the weight. Another axis is kept, but TensorRT cannot fold its scales
+    # into the op's output.
+    params = {node.name: node.target for node in graph_module.graph.nodes if node.op == "get_attr"}
+    for insertion in insertions:
+        quantizer = graph_module.get_submodule(insertion["name"])
+        if (
+            insertion.get("axis") is None
+            or not isinstance(quantizer, TensorQuantizer)
+            or not quantizer.is_enabled
+            or not isinstance(quantizer.axis, int)
+        ):
+            continue
+        ndim = _get_attr(graph_module, params[insertion["source"]]).dim()
+        if quantizer.axis % ndim == 0:
+            quantizer.axis = insertion["axis"]
+        elif quantizer.axis % ndim != insertion["axis"]:
+            warnings.warn(
+                f"The config quantizes '{insertion['name']}' along axis {quantizer.axis}, not its "
+                f"output channels (axis {insertion['axis']}) where the ONNX path places the scales."
+            )
+    return calibrate(graph_module, algorithm, forward_loop)
 
 
 def convert_graph_sync_batchnorm(
@@ -598,9 +623,7 @@ def _map_placement(
     inputs = dict(zip((value.name for value in onnx_model.graph.input), placeholders, strict=True))
     onnx_nodes = {node.name: node for node in onnx_model.graph.node}
     producers = {output: node for node in onnx_model.graph.node for output in node.output}
-    initializer_numel = {
-        init.name: int(torch.Size(init.dims).numel()) for init in onnx_model.graph.initializer
-    }
+    initializers = {init.name: init for init in onnx_model.graph.initializer}
 
     insertions = []
     for tensor in placement.tensors.values():
@@ -628,7 +651,8 @@ def _map_placement(
         elif (getitem := _split_output(tensor.name, producers, decomposed_nodes)) is not None:
             source = traced(getitem)
         elif tensor.is_constant:
-            source = _find_folded_param(tensor.name, consumers, initializer_numel[tensor.name])
+            numel = math.prod(initializers[tensor.name].dims)
+            source = _find_folded_param(tensor.name, consumers, numel)
         else:
             raise ValueError(
                 f"Quantized tensor '{tensor.name}' is internal to the ONNX translation of "
@@ -644,8 +668,17 @@ def _map_placement(
         consumers = [reader for reader, _ in edges]
         source = next(iter(edges))[1]
         name = _quantizer_name(source, consumers[0], tensor.axis is not None, insertions)
+        axis = None
+        if source.op == "get_attr" and tensor.axis is not None:
+            param = _get_attr(graph_module, source.target)
+            axis = _param_axis(initializers[tensor.name], tensor.axis, param, source.target)
         insertions.append(
-            {"name": name, "source": source.name, "consumers": [c.name for c in consumers]}
+            {
+                "name": name,
+                "source": source.name,
+                "consumers": [c.name for c in consumers],
+                "axis": axis,
+            }
         )
 
     # Tensors that must share a scale (e.g. around a Concat, so TensorRT can drop the Q/DQ pairs it
@@ -752,6 +785,27 @@ def _find_folded_param(tensor_name: str, consumers: list[fx.Node], numel: int) -
             f"{[c.name for c in consumers]}: candidates {[c.target for c in candidates]}."
         )
     return candidates.pop()
+
+
+def _param_axis(initializer: onnx.TensorProto, axis: int, param: Tensor, target: str) -> int:
+    """Map the quantization axis of ``initializer`` to ``param``, which it holds as is or transposed."""
+    axis %= len(initializer.dims)
+    if initializer.name == target:
+        return axis
+    # A transform the exporter folded into a new initializer, e.g. the transposed weight of a
+    # batched linear; a square weight is told apart by its values.
+    from onnx.numpy_helper import to_array
+
+    values = torch.from_numpy(to_array(initializer).astype("float32"))
+    param = param.detach().float().cpu()
+    if values.shape == param.shape and torch.equal(values, param):
+        return axis
+    if param.dim() == 2 and values.shape == param.T.shape and torch.equal(values, param.T):
+        return 1 - axis
+    raise ValueError(
+        f"Cannot map quantization axis {axis} of ONNX constant '{initializer.name}' to parameter "
+        f"'{target}', which it holds neither as is nor transposed."
+    )
 
 
 def _quantizer_name(
