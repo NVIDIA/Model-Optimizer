@@ -136,6 +136,43 @@ def test_quantize_graph_attention(build):
     torch.testing.assert_close(graph_module(example), model(example))
 
 
+class _SharedFactor(torch.nn.Module):
+    """Reads the weight of ``a`` in a second layer, tied or transposed."""
+
+    def __init__(self, transposed):
+        super().__init__()
+        self.a = torch.nn.Linear(16, 16)
+        self.b = torch.nn.Linear(16, 16)
+        self.b.weight = self.a.weight
+        self.transposed = transposed
+
+    def forward(self, x):
+        y = torch.relu(self.a(x))
+        return y @ self.a.weight if self.transposed else self.b(y)
+
+
+@pytest.mark.parametrize("transposed", [False, True], ids=["tied", "transposed"])
+def test_quantize_graph_shared_weight(transposed):
+    model = _SharedFactor(transposed)
+    example = torch.randn(4, 16)
+    graph_module = mtq.quantize_graph(
+        model, mtq.INT8_DEFAULT_CFG, (example,), lambda m: m(example), log_level="WARNING"
+    )
+
+    # A tied weight has one quantizer; one read along another axis has its own.
+    (weight,) = (
+        node
+        for node in graph_module.graph.nodes
+        if node.op == "get_attr" and node.target.endswith("weight") and node.users
+    )
+    quantizers = {user.target for user in weight.users}
+    assert all(target.endswith("weight_quantizer") for target in quantizers)
+    assert len(quantizers) == (2 if transposed else 1)
+    readers = {reader for quantizer in weight.users for reader in quantizer.users}
+    assert len(readers) == 2
+    torch.testing.assert_close(graph_module(example), model(example), rtol=0.1, atol=0.1)
+
+
 class _TrainOnlyCodeBlock(torch.nn.Module):
     """A residual block with train-only code: noise, an auxiliary head and in-place dropout."""
 

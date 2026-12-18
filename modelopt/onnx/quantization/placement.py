@@ -20,6 +20,7 @@ placement as the ONNX path without re-implementing its TensorRT-oriented rules.
 """
 
 import copy
+import dataclasses
 import os
 import tempfile
 from collections import defaultdict
@@ -54,6 +55,8 @@ class QdqPlacement:
     """Which tensors of a graph are quantized, for which consumers, and with which precision.
 
     Args:
+        tensors: The quantized tensors by name. A constant that nodes quantize along different axes
+            has an entry per axis; all but the first are keyed by the name of a copy of it.
         scale_groups: Sets of tensor names that must share one scale (e.g. around a Concat).
     """
 
@@ -134,12 +137,40 @@ def find_qdq_placement(
         )
         placement = read_qdq_placement(onnx.load(output_path), quantize_mode)
 
+    _merge_shared_constants(placement, onnx_model)
     _check_names_match(placement, onnx_model)
     if "concat_elimination" in quantize_kwargs.get("passes", ["concat_elimination"]):
         consumer_nodes = {node for t in placement.tensors.values() for node, _ in t.consumers}
         groups = get_concat_eliminated_tensors(onnx_model, list(consumer_nodes))
         placement.scale_groups = list({frozenset(group) for group in groups.values()})
     return placement
+
+
+def _merge_shared_constants(placement: QdqPlacement, onnx_model: onnx.ModelProto) -> None:
+    # The ONNX path gives each reader of a shared initializer its own copy. The copies hold the same
+    # values, so those quantized alike share one entry of the initializer; one quantized along
+    # another axis, e.g. a weight also read transposed, stays an entry of its own under its copy's
+    # name.
+    initializers = {initializer.name for initializer in onnx_model.graph.initializer}
+    node_inputs = {node.name: list(node.input) for node in onnx_model.graph.node}
+    merged: dict[str, QuantizedTensor] = {}
+    keys: dict[tuple[str, int | None], str] = {}
+    for key, tensor in placement.tensors.items():
+        if tensor.is_constant and tensor.name not in initializers:
+            originals = {
+                node_inputs[node][index]
+                for node, index in tensor.consumers
+                if index < len(node_inputs.get(node, ()))
+            }
+            if len(originals) == 1 and (original := originals.pop()) in initializers:
+                tensor = dataclasses.replace(tensor, name=original)
+                key = original if original not in merged else key
+        key = keys.setdefault((tensor.name, tensor.axis), key)
+        if key in merged:
+            consumers = merged[key].consumers + tensor.consumers
+            tensor = dataclasses.replace(tensor, consumers=consumers)
+        merged[key] = tensor
+    placement.tensors = merged
 
 
 def _check_names_match(placement: QdqPlacement, onnx_model: onnx.ModelProto) -> None:
