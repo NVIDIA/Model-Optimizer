@@ -42,6 +42,7 @@ Changelog
 - ``examples/hf_ptq/hf_ptq.py`` now quantizes Kimi-K3 expert-parallel: each rank decompresses only its own share of the packed MXFP4 routed experts to bf16 as they load, and the model is calibrated with the chosen recipe. It needs ``--trust_remote_code``, transformers 5.13 or newer and compressed-tensors 0.16 or newer; the calibration-free streaming converter in ``examples/kimi`` remains the way to reproduce ``nvidia/Kimi-K3-NVFP4``.
 - ``examples/hf_ptq/hf_ptq.py`` (``modelopt.torch.models.hf.prepare_model_for_calibration``) now calibrates a multi-token-prediction (MTP) head that the model's forward skips, so it can be exported quantized, for models whose decoder exposes ``get_mtp_hidden_states(input_ids, hidden_states, attention_mask)`` and whose model type has no calibration hook of its own. A recipe that quantizes the head re-enables its ``*mtp.*`` quantizers.
 - Use ``--save_pretrained_path DIR`` in ``examples/hf_ptq/hf_ptq.py`` to save a calibrated text model for QAT or later export without recalibration. Add ``--skip_export`` to write only that checkpoint.
+- ``copy_non_model_files`` now copies recognized checkpoint files by default and skips unrelated files such as calibration data and logs. To copy additional assets after export, pass their relative paths with ``include_files``.
 
 *Quantization - Recipes*
 
@@ -139,6 +140,7 @@ Changelog
 - Fix ``examples/vllm_serve/vllm_serve_fakequant.py`` calibration failing with a CUDA illegal memory access on vLLM 0.34.0 and later by committing extensible KV-cache blocks before executing calibration steps.
 - Quantized Hugging Face exports (including Megatron-Bridge's and ``export_mcore_gpt_to_hf``) now warn when a MoE layer's routed experts aren't all quantized in one format, e.g. NVFP4 ``gate_proj`` with FP8 ``down_proj`` or some experts left unquantized: vLLM, TensorRT-LLM and SGLang apply one format to a layer's whole experts module, so such a checkpoint does not load correctly in them. Experts quantized with a GGML format are exempt. An expert-parallel export of fused experts now refuses, on every rank, a projection whose experts differ in format, which it cannot pack.
 - Static NVFP4 weight calibration with the FP8 scale sweep (``mse`` with ``fp8_scale_sweep`` since 0.45.0, ``local_hessian`` since 0.46.0) now finds the right block scales for a weight of more than ``2**31`` elements, such as a large embedding table; the blocks past the first ``2**31`` elements of such a weight were calibrated on the wrong values. Re-quantize affected checkpoints.
+- ``export_hf_checkpoint`` now preserves the model's generation settings. Exporting a model with sampling disabled and ``top_k`` or ``top_p`` set no longer enables sampling.
 
 
 *ONNX*

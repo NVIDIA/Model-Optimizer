@@ -917,10 +917,14 @@ def test_save_pretrained_before_export(monkeypatch, tmp_path, fake_mlflow, skip_
     """The calibrated model retains its unrounded weights even when export packs them in place."""
     monkeypatch.chdir(tmp_path)
     source = create_tiny_qwen3_dir(tmp_path, with_tokenizer=True)
-    (source / "calibration.jsonl").write_text('{"text": "private sample"}\n')
-    (source / "tokenizer.log").write_text("private notes")
-    (source / "chat_templates").mkdir(exist_ok=True)
-    (source / "chat_templates/tool_use.jinja").write_text("{{ messages }}")
+    private_files = {"calibration.jsonl", "tokenizer.log", "private.json", "extras.py"}
+    for name in private_files:
+        (source / name).write_text('{"text": "private sample"}\n')
+    (source / "custom_reasoning_parser.py").write_text("# parser")
+    templates = ("chat_templates/tool_use.jinja", "additional_chat_templates/tools.jinja")
+    for template in templates:
+        (source / template).parent.mkdir(exist_ok=True)
+        (source / template).write_text("{{ messages }}")
     saved = tmp_path / "saved"
     hf_ptq, args = _parse_hf_ptq_args(
         monkeypatch,
@@ -939,8 +943,8 @@ def test_save_pretrained_before_export(monkeypatch, tmp_path, fake_mlflow, skip_
         hf_ptq.quantize_main(args, model, model, "qwen3", False, None, tokenizer, model.device)
 
     assert (saved / "modelopt_state.pth").is_file()
-    assert not (saved / "calibration.jsonl").exists()
-    assert not (saved / "tokenizer.log").exists()
+    assert not any((saved / name).exists() for name in private_files)
+    assert not (saved / "custom_reasoning_parser.py").exists()
     saved_tokenizer = hf_ptq.get_tokenizer(str(saved))
     assert saved_tokenizer.get_vocab() == tokenizer.get_vocab()
     assert saved_tokenizer.chat_template == tokenizer.chat_template
@@ -962,6 +966,7 @@ def test_save_pretrained_before_export(monkeypatch, tmp_path, fake_mlflow, skip_
         torch.testing.assert_close(model(**batch).logits, restored(**batch).logits, rtol=0, atol=0)
     else:
         retry = tmp_path / "retry"
+        (saved / "calibration.jsonl").write_text("private sample")
         _, retry_args = _parse_hf_ptq_args(
             monkeypatch,
             *("--pyt_ckpt_path", str(saved), "--recipe", args.recipe),
@@ -981,7 +986,11 @@ def test_save_pretrained_before_export(monkeypatch, tmp_path, fake_mlflow, skip_
             (export / "config.json").read_text()
         )
         saved_generation = json.loads((saved / "generation_config.json").read_text())
+        assert (export / "custom_reasoning_parser.py").read_text() == "# parser"
         for path in (export, retry):
+            assert not any((path / name).exists() for name in private_files)
+            for name in ("tokenizer.json", "tokenizer_config.json", *templates):
+                assert (path / name).read_bytes() == (source / name).read_bytes()
             assert json.loads((path / "generation_config.json").read_text()) == saved_generation
         expected = load_file(export / "model.safetensors")
         actual = load_file(retry / "model.safetensors")
@@ -1640,14 +1649,19 @@ def test_tensorrt_llm_export_copies_non_model_files_from_the_local_copy(monkeypa
     )
     args.hub_model_id, args.local_checkpoint_path = "org/model", str(tmp_path / "local")
     args.dist_state = SimpleNamespace(is_main=True)
-    copies = []
+    source = tmp_path / "local"
+    source.mkdir()
+    (source / "tokenizer.json").write_text("{}")
+    (source / "preprocessor_config.json").write_text("{}")
+    (source / "calibration.jsonl").write_text("private sample")
     monkeypatch.setattr(hf_ptq, "has_spec_opt", lambda model: False)
     monkeypatch.setattr(hf_ptq, "is_multimodal_model", lambda model: False)
     monkeypatch.setattr(hf_ptq, "remove_hook_from_module", lambda *args, **kwargs: None)
     monkeypatch.setattr(hf_ptq, "export_tensorrt_llm_checkpoint", lambda *args, **kwargs: None)
-    monkeypatch.setattr(hf_ptq, "copy_non_model_files", lambda *args: copies.append(args))
 
     model = torch.nn.Linear(1, 1)
     hf_ptq.export_quantized(args, model, model, "llama")
 
-    assert copies == [(str(tmp_path / "local"), str(tmp_path / "export"))]
+    assert (tmp_path / "export" / "tokenizer.json").read_text() == "{}"
+    assert (tmp_path / "export" / "preprocessor_config.json").read_text() == "{}"
+    assert not (tmp_path / "export" / "calibration.jsonl").exists()
