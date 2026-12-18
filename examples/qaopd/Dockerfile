@@ -15,8 +15,8 @@
 # limitations under the License.
 
 # Supply a compatible prebuilt NeMo RL image; retain its complete runtime.
-ARG MODELOPT_BASE_IMAGE
-FROM ${MODELOPT_BASE_IMAGE}
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
 
 ARG QAOPD_UID=1000
 ARG QAOPD_GID=1000

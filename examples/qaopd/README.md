@@ -74,7 +74,8 @@ is outside the mount, derive its version on the host with
 
 ### Build a container
 
-The [Dockerfile](Dockerfile) reuses a compatible prebuilt NeMo RL image. Set
+The [Dockerfile](Dockerfile) starts from a compatible prebuilt NeMo RL image
+and reuses its compiled CUDA dependencies. Set
 `NEMO_RL_IMAGE` to that image before building. It must include the NeMo RL source
 at `/opt/nemo-rl`, driver environment at `/opt/nemo_rl_venv`, and the native
 Megatron, MegatronQuant and VllmQuant worker environments under `/opt/ray_venvs`.
@@ -94,7 +95,7 @@ MODELOPT_BUILD_VERSION=$(uvx --from setuptools-scm python -m setuptools_scm)
 : "${NEMO_RL_IMAGE:?Set NEMO_RL_IMAGE to a compatible prebuilt NeMo RL image}"
 mkdir -p examples/qaopd/workspace
 docker build -f examples/qaopd/Dockerfile \
-  --build-arg MODELOPT_BASE_IMAGE="$NEMO_RL_IMAGE" \
+  --build-arg BASE_IMAGE="$NEMO_RL_IMAGE" \
   --build-arg MODELOPT_BUILD_VERSION="$MODELOPT_BUILD_VERSION" \
   --build-arg QAOPD_UID="$(id -u)" \
   --build-arg QAOPD_GID="$(id -g)" \
