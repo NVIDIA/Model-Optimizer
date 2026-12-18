@@ -1078,6 +1078,15 @@ def _linear_attn_ba_group_key(_model, name: str) -> str | None:
     return f"{m.group(1)}/ba" if m else None
 
 
+def runtime_fusion_key(model, name: str) -> str | None:
+    """Which runtime fusion group the linear ``name`` joins among those sharing its input.
+
+    ``None`` when they all fuse as one. Qwen's linear attention feeds one input to
+    ``in_proj_qkv``/``in_proj_z`` and ``in_proj_a``/``in_proj_b``, which vLLM fuses as two groups.
+    """
+    return _linear_attn_qkvz_group_key(model, name) or _linear_attn_ba_group_key(model, name)
+
+
 def _module_search_space_signature(module_search_spaces) -> tuple:
     """Return a checkpoint-stable description of module-specific candidate spaces."""
     return tuple(
