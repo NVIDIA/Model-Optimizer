@@ -35,7 +35,7 @@ from .backend import is_prq_quantizer, scale_anchor
 from .codebook import get_format
 from .packing import check_packable, encode_weight
 
-__all__ = ["pinned_encoding"]
+__all__ = ["pin_encoding", "pinned_encoding"]
 
 PINNED_PREFIX = "_prq_pinned_"
 _TENSORS = ("weight", "weight_scale", "weight_scale_2", "amax", "sign_scale", "row_keys")
@@ -73,13 +73,24 @@ def pin_weight(weight: torch.Tensor, quantizer) -> None:
         sign_scale=sign_scale,
         global_amax=gmax,
     )
+    pin_encoding(quantizer, weight, packed, gmax)
+
+
+def pin_encoding(
+    quantizer, weight: torch.Tensor, packed: dict[str, torch.Tensor], global_amax: float
+) -> None:
+    """Pin ``packed``, :func:`~.packing.encode_weight` tensors anchored at ``global_amax``, for ``weight``.
+
+    For encodings chosen by other than the fake quantizer's search, such as GPTQ's, whose
+    ``weight`` is their decoding: forwards and export then use them instead of searching again.
+    """
     device = weight.device
     pin = {
         "weight": packed["weight"],
         "weight_scale": packed["weight_scale"].view(torch.uint8),
         "weight_scale_2": _float_bits(float(packed["weight_scale_2"]), device),
-        "amax": _float_bits(gmax, device),
-        "sign_scale": torch.tensor([sign_scale], dtype=torch.uint8, device=device),
+        "amax": _float_bits(global_amax, device),
+        "sign_scale": torch.tensor([_sign_scale(quantizer)], dtype=torch.uint8, device=device),
         "row_keys": _weight_keys(weight),
     }
     for name, value in pin.items():

@@ -52,6 +52,7 @@ __all__ = [
     "encode_weight",
     "iter_prq_weights",
     "pack_weight",
+    "weight_scale_2",
 ]
 
 
@@ -101,6 +102,20 @@ def unpack_seeds(packed: torch.Tensor, fmt: str | PRQFormat) -> torch.Tensor:
     return torch.stack([a, b], dim=-1).flatten(-2)
 
 
+def weight_scale_2(fmt: str | PRQFormat, global_amax: float) -> float:
+    """The float32 scale that a weight's E4M3 block scale codes are stored against, for ``global_amax > 0``.
+
+    Block scales are E4M3 codes times this scale, so they decode exactly. The kernels pick them on
+    the grid of ``global_amax`` normalized to [1, 2); the scale is that grid's, shifted back.
+    """
+    fmt = get_format(fmt)
+    shift = _pow2_shift(global_amax)
+    scale_2 = math.ldexp(_grid_scale(codebook_dmax(fmt.name), global_amax * 2.0**-shift), shift)
+    if not torch.finfo(torch.float32).tiny <= scale_2 <= torch.finfo(torch.float32).max:
+        raise ValueError(f"{fmt.name}: weight_scale_2 {scale_2} is out of float32 range")
+    return scale_2
+
+
 def encode_weight(
     weight: torch.Tensor,
     fmt: str | PRQFormat,
@@ -129,12 +144,7 @@ def encode_weight(
     if not gmax >= own_amax:
         raise ValueError(f"{fmt.name}: global_amax {gmax} is below the weight's amax {own_amax}")
     if gmax > 0:
-        # The kernels pick E4M3 scales on the grid of gmax normalized to [1, 2); store them there.
-        shift = _pow2_shift(gmax)
-        # Block scales are E4M3 codes times this float32 grid scale, so they decode exactly.
-        scale_2 = math.ldexp(_grid_scale(codebook_dmax(fmt.name), gmax * 2.0**-shift), shift)
-        if not torch.finfo(torch.float32).tiny <= scale_2 <= torch.finfo(torch.float32).max:
-            raise ValueError(f"{fmt.name}: weight_scale_2 {scale_2} is out of float32 range")
+        scale_2 = weight_scale_2(fmt, gmax)
     values, seeds, scales = prq_encode(
         padded, fmt, block_size=block_size, sign_scale=sign_scale, global_amax=gmax
     )
