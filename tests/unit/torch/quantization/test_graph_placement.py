@@ -197,6 +197,53 @@ def test_quantize_graph_trains_train_only_code():
     torch.testing.assert_close(graph_module(example), model.eval()(example), rtol=0.1, atol=0.1)
 
 
+class _MatMul(torch.nn.Module):
+    def forward(self, a, b):
+        return a @ b
+
+
+class _Wrapper(torch.nn.Module):
+    def __init__(self, rectify):
+        super().__init__()
+        self.rectify = rectify
+
+    def forward(self, matmul, x):
+        if self.rectify:
+            return matmul(torch.relu(x), x)
+        return matmul(x, x)
+
+
+class _ReorderedCalls(torch.nn.Module):
+    """Calls one module from two wrappers, in reverse order in train mode."""
+
+    def __init__(self):
+        super().__init__()
+        self.proj = torch.nn.Linear(16, 16)
+        self.matmul = _MatMul()
+        self.wrappers = torch.nn.ModuleList([_Wrapper(False), _Wrapper(True)])
+
+    def forward(self, x):
+        x = self.proj(x)
+        wrappers = self.wrappers[::-1] if self.training else self.wrappers
+        return [wrapper(self.matmul, x) for wrapper in wrappers]
+
+
+def test_quantize_graph_follows_reordered_calls():
+    example = torch.randn(4, 16, 16)
+    graph_module = mtq.quantize_graph(
+        _ReorderedCalls(),
+        mtq.INT8_DEFAULT_CFG,
+        (example,),
+        lambda m: m(example),
+        log_level="WARNING",
+    )
+
+    # Both matmuls keep their quantized inputs in train mode, where they run in the other order.
+    eval_readers = _quantized_readers(graph_module.eval().graph)
+    assert len({r[2] for r in eval_readers if r[1] == aten.matmul.default}) == 2
+    assert _quantized_readers(graph_module.train().graph) == eval_readers
+
+
 def test_quantize_graph_refuses_train_mode_it_cannot_export():
     # A cumulative moving average divides by its counter, which export cannot trace in train mode.
     model = _TrainOnlyCodeBlock(momentum=None)  # in train mode
