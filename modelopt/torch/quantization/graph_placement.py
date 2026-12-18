@@ -761,6 +761,9 @@ def _quantizer_name(
         owner, _, attr = source.target.rpartition(".")
         suffix = "weight_quantizer" if per_channel else "input_quantizer"
         leaf = suffix if attr == "weight" and per_channel else f"{attr}_{suffix}"
+        # A parameter quantized along another axis for another reader, e.g. read transposed.
+        if any(i["name"] == _join(owner, leaf) for i in insertions):
+            leaf = f"{first_consumer.name}_{leaf}"
     else:
         stack = first_consumer.meta.get("nn_module_stack", {})
         owner = next(reversed(stack.values()))[0] if stack else ""
