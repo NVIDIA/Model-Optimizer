@@ -16,13 +16,14 @@
 """PTQ quant-config preset discovery shared by the PTQ example scripts.
 
 The example PTQ entry points (``examples/hf_ptq/hf_ptq.py``,
-``examples/hf_ptq/multinode_ptq.py``, ``examples/megatron_bridge/quantize.py``)
+``examples/hf_ptq/multinode_ptq.py``, ``examples/megatron_bridge/quantize.py``,
+``examples/megatron/quantize.py``)
 expose a ``--qformat`` / ``--kv_cache_qformat`` (``--quant_cfg`` /
-``--kv_cache_quant`` for Megatron-Bridge) CLI vocabulary. Rather than hardcoding a
+``--kv_cache_quant`` for Megatron) CLI vocabulary. Rather than hardcoding a
 name → config table in each script, the vocabulary is discovered by listing the
 YAML presets shipped under ``modelopt_recipes/configs/ptq/presets/{model,kv}/``:
 every ``*.yaml`` basename is a valid format name, and the directory listing is the
-single source of truth. Adding a preset YAML exposes it on all three CLIs with no
+single source of truth. Adding a preset YAML exposes it on all of these CLIs with no
 code change.
 
 :data:`QUANT_CFG_CHOICES` and :data:`KV_QUANT_CFG_CHOICES` are the ready-to-use
@@ -33,9 +34,12 @@ that mutate a returned config must deepcopy it first (this mirrors how the
 """
 
 import argparse
+import copy
 import warnings
 from typing import Any
 
+import modelopt.torch.quantization as mtq
+from modelopt.recipe import ModelOptPTQRecipe, load_recipe
 from modelopt.torch.opt.config_loader import BUILTIN_CONFIG_ROOT, load_config
 from modelopt.torch.quantization.config import QuantizeConfig
 
@@ -47,6 +51,7 @@ __all__ = [
     "QUANT_CFG_CHOICES",
     "RecipeSupersededAction",
     "load_quant_cfg_choices",
+    "resolve_ptq_config",
 ]
 
 # Preset directories (relative to ``modelopt_recipes/``) that back the CLI vocabulary.
@@ -131,3 +136,40 @@ class RecipeSupersededAction(argparse.Action):
             stacklevel=2,
         )
         setattr(namespace, self.dest, self.const if self.nargs == 0 else values)
+
+
+def resolve_ptq_config(
+    recipe: str | None,
+    quant_config: str | None,
+    *,
+    kv_cache_quant: str = KV_CACHE_NONE,
+    weight_only: bool = False,
+) -> dict[str, Any]:
+    """Resolve a fixed PTQ recipe or compose the legacy model and KV-cache presets."""
+    if recipe is not None:
+        ptq_recipe = load_recipe(recipe)
+        if not isinstance(ptq_recipe, ModelOptPTQRecipe):
+            raise TypeError(
+                f"Expected a PTQ recipe but got {type(ptq_recipe).__name__} from {recipe}"
+            )
+        return ptq_recipe.quantize.model_dump()
+
+    if quant_config in QUANT_CFG_CHOICES:
+        config = QUANT_CFG_CHOICES[quant_config]
+    elif quant_config in mtq.config.choices:
+        config = getattr(mtq, quant_config)
+    else:
+        raise ValueError(
+            f"Unsupported --quant_cfg '{quant_config}'. Choose a preset name "
+            f"({', '.join(QUANT_CFG_CHOICES)}) or a full config name from {mtq.config.choices}."
+        )
+
+    config = copy.deepcopy(config)
+    config["quant_cfg"] = mtq.normalize_quant_cfg_list(config["quant_cfg"])
+    if weight_only:
+        config["quant_cfg"].append({"quantizer_name": "*input_quantizer", "enable": False})
+    if kv_cache_quant != KV_CACHE_NONE:
+        config = mtq.utils.update_quant_cfg_with_kv_cache_quant(
+            config, KV_QUANT_CFG_CHOICES[kv_cache_quant]["quant_cfg"]
+        )
+    return config
