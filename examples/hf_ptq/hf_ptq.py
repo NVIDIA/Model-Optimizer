@@ -14,13 +14,11 @@
 # limitations under the License.
 
 import argparse
-import copy
 import os
 import random
-import re
 import time
 import warnings
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -86,7 +84,10 @@ from modelopt.torch.export.model_utils import (
     is_multimodal_model,
 )
 from modelopt.torch.export.trtllm import export_tensorrt_llm_checkpoint
-from modelopt.torch.export.unified_export_hf import unplaced_keys_for
+from modelopt.torch.export.unified_export_hf import (
+    _sanitize_generation_config_for_save,
+    unplaced_keys_for,
+)
 from modelopt.torch.models import get_ptq_spec, hf_model_type
 from modelopt.torch.models.hf import (
     calibration_sample_input,
@@ -133,6 +134,7 @@ from modelopt.torch.utils.memory_monitor import launch_memory_monitor
 from modelopt.torch.utils.mlflow import add_mlflow_args, resolve_mlflow_args
 from modelopt.torch.utils.moe import expert_parallel_mesh
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
+    checkpoint_tokenizer_files,
     copy_non_model_files,
     ensure_local_checkpoint,
     resolve_checkpoint_file,
@@ -705,65 +707,15 @@ def _tokenizer_files(source: Path, tokenizer: PreTrainedTokenizerBase | None) ->
     """Check before calibration that the copier can carry the original tokenizer settings."""
     if tokenizer is None:
         raise ValueError("--save_pretrained_path requires a text tokenizer.")
-    # Transformers also discovers versioned tokenizers, fallback vocabularies and templates
-    # outside the tokenizer class's declared vocabulary files.
-    names = {
-        *tokenizer.vocab_files_names.values(),
-        "tokenizer.json",
-        "tokenizer_config.json",
-        "tokenizer.model",
-        "tekken.json",
-        "tiktoken.model",
-        "special_tokens_map.json",
-        "added_tokens.json",
-        "chat_template.jinja",
-    }
-    # A different Transformers version may select a different declared tokenizer on reload.
-    names.update(
-        name
-        for name in tokenizer.init_kwargs.get("fast_tokenizer_files", [])
-        if re.fullmatch(r"tokenizer\.\d[\w.+-]*\.json", name)
-    )
-    # MistralCommonBackend selects its vocabulary (e.g. tokenizer.model.v3) at load time.
+    names = checkpoint_tokenizer_files(source, tokenizer.init_kwargs)
+    names.update(tokenizer.vocab_files_names.values())
+    # MistralCommonBackend selects its vocabulary at load time.
     if path := getattr(tokenizer, "_tokenizer_path", None):
         names.add(Path(path).name)
-    names.update(p.relative_to(source).as_posix() for p in source.glob("chat_templates/*.jinja"))
     files = {name for name in names if name and (source / name).is_file()}
     for name in files:
         resolve_checkpoint_file(source, name, max_bytes=None)
     return files
-
-
-@contextmanager
-def _generation_config_for_save(model: torch.nn.Module, directory: str):
-    """Keep decoding defaults consistent across the calibrated checkpoint and HF exports."""
-    config = getattr(model, "generation_config", None)
-    if config is None or getattr(config, "do_sample", True):
-        yield
-        return
-
-    # Transformers validates sampling flags strictly on save, and the deployment exporter
-    # would otherwise turn on sampling when it sees top_k or top_p.
-    temporary = copy.copy(config)
-    temporary.update(
-        temperature=None,
-        top_k=None,
-        top_p=None,
-        min_p=None,
-        top_h=None,
-        typical_p=None,
-        epsilon_cutoff=None,
-        eta_cutoff=None,
-    )
-    model.generation_config = temporary
-    try:
-        yield
-    finally:
-        model.generation_config = config
-
-    # QAT can re-enable sampling, and contrastive search uses top_k even with sampling off.
-    # The temporary settings are only for validation while saving the weights.
-    config.to_json_file(Path(directory) / "generation_config.json", keys_to_pop=["compile_config"])
 
 
 def _save_pretrained(
@@ -782,7 +734,7 @@ def _save_pretrained(
     if not converted or not is_quantized(model):
         raise ValueError("--save_pretrained_path requires a quantized model with ModelOpt state.")
 
-    with _generation_config_for_save(model, args.save_pretrained_path):
+    with _sanitize_generation_config_for_save(model, args.save_pretrained_path):
         model.save_pretrained(args.save_pretrained_path)
     # Keep custom tokenizer code without serializing the padding changes made for calibration.
     if tokenizer._auto_class is not None:
@@ -874,24 +826,24 @@ def export_quantized(
                     "They will be set at deployment time."
                 )
 
-            with (
-                _generation_config_for_save(full_model, export_path)
-                if plan.world_size == 1
-                else nullcontext()
-            ):
-                # Both exporters carry over weights the loader could not place as an extra shard.
-                if args.vllm_fakequant_export:
+            # Both exporters carry over weights the loader could not place as an extra shard.
+            if args.vllm_fakequant_export:
+                with (
+                    _sanitize_generation_config_for_save(full_model, export_path)
+                    if plan.world_size == 1
+                    else nullcontext()
+                ):
                     export_hf_vllm_fq_checkpoint(
                         full_model, export_dir=export_path, inplace_mem_efficient=True
                     )
-                else:
-                    export_hf_checkpoint(full_model, export_dir=export_path)
+            else:
+                export_hf_checkpoint(full_model, export_dir=export_path)
 
-                    if args.qformat == "w4a16_nvfp4":
-                        warnings.warn(
-                            "TensorRT-LLM and SGLang do not support this format. "
-                            "vLLM deployment support is in progress."
-                        )
+                if args.qformat == "w4a16_nvfp4":
+                    warnings.warn(
+                        "TensorRT-LLM and SGLang do not support this format. "
+                        "vLLM deployment support is in progress."
+                    )
 
         args.checkpoint_exported = True
         end_time = time.time()

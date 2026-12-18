@@ -907,10 +907,11 @@ ModelOpt settings in `modelopt_state.pth`, the model configuration and tokenizer
 Allow space for a full copy of the model. Algorithms such as GPTQ can change the weights
 during calibration.
 
-The intermediate save omits unrelated source files. If you retry export and need extra
-files such as a custom reasoning parser, provide them from the original checkpoint.
-Direct deployment export still copies other source files, so keep private calibration
-data outside the source directory when exporting.
+Both intermediate saves and deployment exports copy the original tokenizer files and
+chat templates, omitting unrelated files such as calibration data and logs. Deployment
+exports also include standard processor metadata, code declared in `auto_map`, and
+reasoning and tool parser plugins. If you export later from an intermediate checkpoint,
+bring any required parser or other nonstandard assets from the original checkpoint.
 
 Saving supports single-process text models, including models spread over multiple GPUs.
 It excludes offload, low-memory mode, layerwise export, sparsity, speculative decoding,

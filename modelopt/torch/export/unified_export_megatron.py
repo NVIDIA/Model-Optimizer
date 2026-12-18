@@ -514,9 +514,8 @@ class GPTModelExporter:
         if is_last_stage_main_rank:
             if is_writer_rank:
                 self._hf_config.save_pretrained(save_directory)
-                # Everything else the source ships -- tokenizer, processor, generation config,
-                # remote code -- is carried over verbatim rather than regenerated, from local disk
-                # only: a Hub ID's cache holds just what loading needed.
+                # Copy recognized checkpoint files verbatim from local disk. A Hub ID's cache
+                # might hold only the files needed for loading.
                 if self._hf_pretrained_model_name is not None:
                     if os.path.isdir(self._hf_pretrained_model_name):
                         copy_non_model_files(self._hf_pretrained_model_name, save_directory)

@@ -674,6 +674,9 @@ def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_polic
         no_moe_grouped_gemm=route != "bridge",
         export_extra_modules=route == "draft-only",
     )
+    source = Path(args.local_checkpoint_path)
+    (source / "chat_template.jinja").write_text("{{ messages }}")
+    (source / "calibration.jsonl").write_text('{"text": "private sample"}\n')
     bridge = _Bridge()
     bridge.hf_pretrained.config = SimpleNamespace(**source_config)
     model = torch.nn.Sequential(_int8_weight_only_linear())
@@ -709,7 +712,6 @@ def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_polic
         patch.object(export, "use_bridge_export", return_value=bridge_route) as choose,
         patch.object(bridge, "save_hf_pretrained_modelopt", side_effect=packed_save) as packed,
         patch.object(export, "export_unified_hf") as native,
-        patch.object(export, "copy_non_model_files"),
         patch.object(
             export,
             "export_megatron_speculative_draft",
@@ -724,6 +726,10 @@ def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_polic
     assert build.call_args.kwargs["provider_overrides"]["mtp_num_layers"] == 0
     assert not args.modelopt_megatron_exporter
     assert packed.call_count == int(bridge_route)
+    if bridge_route:
+        output = Path(args.export_unified_hf_path)
+        assert (output / "chat_template.jinja").read_text() == "{{ messages }}"
+        assert not (output / "calibration.jsonl").exists()
     assert native.call_count == int(route == "native-fallback")
     assert args.checkpoint_exported == (route != "invalid-native-fallback")
     assert model.eagle_module is draft
