@@ -276,12 +276,14 @@ The exported checkpoint is directly deployable with [vLLM](https://github.com/vl
 
 ### 6. vLLM Inference Benchmarking
 
-Throughput was measured with [AIPerf](https://github.com/ai-dynamo/aiperf) against a served vLLM endpoint on 4× GB200 (run `vllm serve` in a vLLM environment, as above) — three ISL/OSL shapes × four concurrencies = the 12 shapes in the [results table](#vllm-throughput-4-gb200-vllm-0280-tp4--ep).
+Throughput was measured with [AIPerf](https://github.com/ai-dynamo/aiperf) against a served vLLM endpoint on 4× GB200 — three ISL/OSL shapes × four concurrencies = the 12 shapes in the [results table](#vllm-throughput-4-gb200-vllm-0280-tp4--ep).
 
 <details>
 <summary>Serve + benchmark commands (click to expand)</summary>
 
 The same `vllm serve` command works for BF16 and NVFP4; the quantized checkpoint carries its own format and FP8 KV-cache settings in `quantization_config`.
+
+Run both commands in the vLLM container from the [Megatron-Bridge README](../../README.md#pre-requisites), with the checkpoint under its shared `/output` mount so one `<checkpoint_path>` works for `vllm serve` and `--tokenizer`. Start `vllm serve` in one shell, then run the AIPerf loop in a second shell in the same container (`docker exec -it modelopt-vllm bash`, then `python3 -m pip install aiperf`).
 
 ```bash
 vllm serve <checkpoint_path> --served-model-name bench \

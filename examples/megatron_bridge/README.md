@@ -53,7 +53,7 @@ docker run \
 > ```bash
 > mkdir -p ${PWD}/outputs
 > # Also add `-v ${PWD}/outputs:/output -e OUTPUT_ROOT=/output` to the NeMo `docker run` above.
-> docker run --gpus all --shm-size=16GB --rm -it \
+> docker run --gpus all --shm-size=16GB --net=host --rm -it --name modelopt-vllm \
 >   -v ${MODELOPT_DIR}:/opt/Model-Optimizer \
 >   -v ${PWD}/outputs:/output -e OUTPUT_ROOT=/output \
 >   -w /opt/Model-Optimizer/examples/megatron_bridge \
