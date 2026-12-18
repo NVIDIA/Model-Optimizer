@@ -54,11 +54,13 @@ teacher:
 ptq:
   model_overrides:
     mtp_num_layers: ${policy.megatron_cfg.mtp_num_layers}
+    # PTQ loads the Bridge provider directly; clear its inherited MTP template.
+    mtp_hybrid_override_pattern:
+    mtp_use_repeated_layer: false
     freeze_vision_model: ${policy.megatron_cfg.freeze_vision_model}
     freeze_vision_projection: ${policy.megatron_cfg.freeze_vision_projection}
     freeze_sound_encoder: ${policy.megatron_cfg.freeze_sound_encoder}
     freeze_sound_projection: ${policy.megatron_cfg.freeze_sound_projection}
-    freeze_moe_router: ${policy.megatron_cfg.freeze_moe_router}
     moe_router_dtype: ${policy.megatron_cfg.moe_router_dtype}
     moe_router_load_balancing_type: ${policy.megatron_cfg.moe_router_load_balancing_type}
     moe_router_bias_update_rate: ${policy.megatron_cfg.moe_router_bias_update_rate}

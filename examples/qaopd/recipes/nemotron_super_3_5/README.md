@@ -76,7 +76,7 @@ save a checkpoint after two consecutive updates:
 ```bash
 uv run --locked --no-sync python "$QAOPD_EXAMPLE_DIR/run_qaopd.py" \
   --config "$QAOPD_CONFIG" \
-  distillation.max_num_steps=2 distillation.max_num_epochs=2 checkpointing.save_period=2
+  distillation.max_num_steps=2 distillation.max_num_epochs=2
 ```
 
 For a longer run, raise
@@ -95,32 +95,31 @@ offload. This layout is not a measured hardware minimum.
 
 ## Smoke-test result
 
-A functional smoke completed two consecutive updates with the settings above:
-
-These measurements used the earlier in-process calibration path. The separate
-PTQ generation and checkpoint handoff described here have not yet been GPU-validated.
+Fresh PTQ checkpoint generation followed by QAOPD completed two consecutive
+updates in the prebuilt container, with no runtime package installation.
+The two-update command above exercises rollout after the first optimizer update.
 
 | Setting or result | Value |
 | --- | --- |
 | Hardware | 16 GB300 GPUs across 4 nodes |
 | Total context / maximum generated tokens | 2,048 / 128 |
 | Prompts per update | 8 |
-| Distillation loss, updates 1 / 2 | 0.0223 / 0.0178 |
-| Update time, updates 1 / 2 | 326 s / 442 s, including checkpoint saving in update 2 |
-| Total allocation time, including startup | 39 min 10 s |
-| Checkpoint | Native step 2; optimizer, ModelOpt and dataloader state present |
+| Distillation loss, updates 1 / 2 | 0.0190 / 0.0141 |
+| Update time, updates 1 / 2 | 500 s / 391 s, including native checkpoint saving |
+| Total allocation time, including PTQ and startup | 40 min 47 s |
+| Checkpoints | Native steps 1 and 2; optimizer, ModelOpt, RNG and dataloader state present |
 
-The recipe keeps student optimizer state on GPU during refit and teacher scoring.
-This increases GPU residency and avoids those optimizer transfers to host RAM.
-Host-memory use remained high: approximately 797 GiB was observed in the visible
-cgroup, against an approximately 808 GiB limit. This smoke is not a hardware
-minimum, an accuracy benchmark, or evidence of long-run memory stability.
-Checkpoint resume was not exercised. CUDA graphs remained enabled; Nsight was
-disabled, so this result does not independently verify kernel selection or graph replay.
+The baked image also completed the default one-update recipe, including fresh
+PTQ, in 34 min 58 s with distillation loss 0.0203.
+
+Runtime logs selected real NVFP4 W4A4 expert kernels and recorded CUDA graph
+capture. Nsight profiling was disabled, so graph replay was not independently
+verified. Checkpoint resume was not exercised. These are functional smoke
+results, not an accuracy benchmark, a hardware minimum or a long-run memory test.
 
 The tested setup used the containing ModelOpt checkout, NeMo RL
-`200dc86e48e6688fec3456ed964e4d2bc46c4915` with the earlier in-process initialization,
-Megatron Bridge `c9451327102e19cffb8f7702425160e37e78c9d5`, and Megatron Core
-`d6679f488a4091ed5fd2622cc3aadf08bb402569`. Installed packages were vLLM `0.33.0`,
-PyTorch `2.14.0+cu130`, Ray `2.58.0`, and Python `3.13.14`. These record the tested
-setup; the installer does not enforce these source revisions.
+`e8558b9b6fac78c2479b8b423be991eabc18f1f9`, Megatron Bridge
+`0.9.0+c9451327`, Megatron Core `0.22.0+d6679f488`, vLLM `0.35.0`, Ray `2.58.0`
+and Python `3.13.14`. PyTorch was `2.13.0+cu130` for the teacher/student workers
+and `2.14.0+cu130` for the driver/rollout workers. These record the tested setup;
+the installer does not enforce these source revisions.

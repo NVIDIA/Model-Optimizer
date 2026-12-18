@@ -16,10 +16,11 @@ Use Linux and a compatible CUDA development container. Model conversion,
 quantization and rollout must all support the selected model and precision.
 Teacher and student tokenizers and vocabularies must be compatible.
 
-Setup defaults to NeMo RL's current `main` and its own dependency definitions,
-including its Megatron and vLLM versions. Initial setup resolves those dependencies
-and updates NeMo RL's lockfile; subsequent commands use that result. This example
-does not require particular source commits. Model guides record the versions tested for each recipe.
+The installer uses NeMo RL's current `main` and its dependency definitions,
+including its Megatron and vLLM versions. It resolves dependencies once and updates
+NeMo RL's lockfile; subsequent commands use that result. The Dockerfile instead
+keeps the complete runtime supplied by a compatible prebuilt NeMo RL image.
+Model guides record the versions tested for each recipe.
 
 Both setup options build ModelOpt from the checkout containing this example and
 install the same wheel in the driver, teacher, student and rollout environments.
@@ -65,7 +66,6 @@ The installer prepares native environments without downloading models or data.
 An existing NeMo RL checkout is used as-is; initialize its submodules first and
 set `NEMO_RL_HOME` to its mounted path. For a new clone, optionally
 set `QAOPD_NEMO_RL_REF` to a branch, tag or commit; the default is `main`.
-The Dockerfile accepts the same optional ref as a build argument.
 
 The ModelOpt mount must include readable Git metadata. If a worktree's metadata
 is outside the mount, derive its version on the host with
@@ -74,12 +74,27 @@ is outside the mount, derive its version on the host with
 
 ### Build a container
 
-The [Dockerfile](Dockerfile) is an independent setup option. From the repository root:
+The [Dockerfile](Dockerfile) reuses a compatible prebuilt NeMo RL image. Set
+`NEMO_RL_IMAGE` to that image before building. It must include the NeMo RL source
+at `/opt/nemo-rl`, driver environment at `/opt/nemo_rl_venv`, and the native
+Megatron, MegatronQuant and VllmQuant worker environments under `/opt/ray_venvs`.
+Its runtime must support the selected model recipe, including native real-quant
+export and pretrained Megatron Bridge checkpoints.
+
+The public `nvcr.io/nvidia/nemo-rl:v0.8.0` release lacks the API used by the
+current Super recipe. If a compatible prebuilt image is unavailable, use the
+installer above or build the base once with the [upstream Docker instructions](https://github.com/NVIDIA-NeMo/RL/blob/main/docs/docker.md).
+Building that base from source can take hours; this Dockerfile does not silently
+fall back to a source build.
+
+From the repository root:
 
 ```bash
 MODELOPT_BUILD_VERSION=$(uvx --from setuptools-scm python -m setuptools_scm)
+: "${NEMO_RL_IMAGE:?Set NEMO_RL_IMAGE to a compatible prebuilt NeMo RL image}"
 mkdir -p examples/qaopd/workspace
 docker build -f examples/qaopd/Dockerfile \
+  --build-arg MODELOPT_BASE_IMAGE="$NEMO_RL_IMAGE" \
   --build-arg MODELOPT_BUILD_VERSION="$MODELOPT_BUILD_VERSION" \
   --build-arg QAOPD_UID="$(id -u)" \
   --build-arg QAOPD_GID="$(id -g)" \
@@ -90,10 +105,11 @@ docker run --rm -it --runtime=runc \
   modelopt-qaopd bash
 ```
 
-The image keeps its installed runtime under `/opt/qaopd-runtime` and uses
-`/workspace` for model/data/checkpoint storage. Its default command opens Bash;
-validation and training are explicit steps. A full Dockerfile build remains
-unverified.
+The image keeps the base's source and worker environments and uses `/workspace`
+for model/data/checkpoint storage. It installs this checkout's ModelOpt wheel and
+missing ModelOpt dependencies as binary wheels. It does not clone NeMo RL,
+resync its backend dependencies or recreate worker environments. Its default
+command opens Bash; validation and training are explicit steps.
 
 The checked-in [env.sh](env.sh) uses `QAOPD_WORKSPACE` and `NEMO_RL_HOME`;
 it does not generate or remember machine-specific paths. Keep those variables
@@ -155,11 +171,11 @@ replacement for this native training checkpoint.
 
 Set `QAOPD_NODES` and `GPUS_PER_NODE` from the model guide. Launch the following
 once on each allocated node, setting `NODE_RANK` to its zero-based rank and
-`MASTER_ADDR` to the first node's reachable hostname. For a one-node recipe,
+`MASTER_ADDR` to the rank-zero node's reachable hostname. For a one-node recipe,
 use `NODE_RANK=0` and `MASTER_ADDR=localhost`.
 
 ```bash
-PTQ_PYTHON="$NEMO_RL_HOME/venvs/nemo_rl.modelopt.models.policy.workers.megatron_quant_policy_worker.MegatronQuantPolicyWorker/bin/python"
+PTQ_PYTHON="$NEMO_RL_VENV_DIR/nemo_rl.modelopt.models.policy.workers.megatron_quant_policy_worker.MegatronQuantPolicyWorker/bin/python"
 # CPU schema check, including the ModelOpt quantization recipe:
 "$PTQ_PYTHON" "$QAOPD_EXAMPLE_DIR/run_qaopd.py" \
   --config "$QAOPD_CONFIG" --prepare-ptq --validate-only
@@ -231,13 +247,17 @@ sbatch --exclusive --nodes="$QAOPD_NODES" --ntasks-per-node=1 \
 #!/usr/bin/env bash
 set -euo pipefail
 source "$BASH_ENV"
-export MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1)
+# Use the actual Slurm rank zero; hostname-list ordering can differ.
+export MASTER_ADDR=$(srun --cpu-bind=none --nodes="$SLURM_NNODES" \
+  --ntasks="$SLURM_NNODES" --ntasks-per-node=1 \
+  bash -c 'if [[ "$SLURM_NODEID" == 0 ]]; then hostname; fi')
 export MASTER_PORT=29500
-srun --cpu-bind=none --gpus-per-node="$GPUS_PER_NODE" \
+env -u SLURM_GPUS_PER_NODE -u SLURM_GPUS -u SLURM_GPUS_PER_TASK -u SLURM_TRES_PER_TASK \
+  srun --cpu-bind=none --gres="gpu:$GPUS_PER_NODE" \
   --container-image="$CONTAINER" --container-mounts="$MOUNTS" \
   --container-env=BASH_ENV,MASTER_ADDR,MASTER_PORT bash -c '
     source "$BASH_ENV"
-    exec "$NEMO_RL_HOME/venvs/nemo_rl.modelopt.models.policy.workers.megatron_quant_policy_worker.MegatronQuantPolicyWorker/bin/python" \
+    exec "$NEMO_RL_VENV_DIR/nemo_rl.modelopt.models.policy.workers.megatron_quant_policy_worker.MegatronQuantPolicyWorker/bin/python" \
       -m torch.distributed.run --nnodes="$SLURM_NNODES" \
       --nproc_per_node="$GPUS_PER_NODE" --node_rank="$SLURM_NODEID" \
       --master_addr="$MASTER_ADDR" --master_port="$MASTER_PORT" \

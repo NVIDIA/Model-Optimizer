@@ -101,6 +101,7 @@ fi
 build_archs=${QAOPD_BUILD_ARCHS:-"9.0 10.0"}
 nvte_archs=${QAOPD_NVTE_BUILD_ARCHS:-"90;100"}
 # Runtime extensions detect visible GPUs; dependency builds use explicit targets.
+export UV_PROJECT_ENVIRONMENT="$nemo_rl_home/.venv" NEMO_RL_VENV_DIR="$nemo_rl_home/venvs"
 source "$script_dir/env.sh"
 export CUDA_VISIBLE_DEVICES="" TORCH_CUDA_ARCH_LIST="$build_archs" NVTE_CUDA_ARCHS="$nvte_archs"
 # DeepEP links the CUDA driver API even when building without exposed GPUs.
