@@ -2031,13 +2031,19 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
     def _setup(self):
         super()._setup()
         self._register_load_state_dict_pre_hook(self._load_legacy_extra_state)
+        self.register_state_dict_pre_hook(self._validate_operand_state_dict)
 
     def _operand_quantizers(self):
         return tuple(getattr(self, name) for name in self._operand_quantizer_names)
 
-    def _disable_operand_quantizers(self):
-        for quantizer in self._operand_quantizers():
-            quantizer.disable()
+    def _reset_legacy_operand_quantizers(self):
+        # A disabled quantizer still applies input transforms from the replayed recipe.
+        for operand in self._operand_quantizers():
+            for quantizer in operand.modules():
+                if isinstance(quantizer, TensorQuantizer):
+                    neutral = TensorQuantizer()
+                    neutral.disable()
+                    quantizer.set_from_modelopt_state(neutral.get_modelopt_state())
 
     def modelopt_validate_calibration(self):
         """Reject static affine bias with unreduced axes before collecting statistics."""
@@ -2061,8 +2067,7 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
         if key in state_dict:
             return
         if getattr(self, "_modelopt_sharded_extra_state_restore", False):
-            # Replaying a legacy wildcard recipe can enable operands the checkpoint never had.
-            self._disable_operand_quantizers()
+            self._reset_legacy_operand_quantizers()
         if self.modelopt_extra_state_is_optional():
             state_dict[key] = None
 
@@ -2086,7 +2091,7 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
         }
         if operands.keys() & saved.keys():
             return  # The usual exact-name check still rejects a partial set of entries.
-        self._disable_operand_quantizers()
+        self._reset_legacy_operand_quantizers()
         saved.update({key: quantizer.get_modelopt_state() for key, quantizer in operands.items()})
 
     def modelopt_check_saved_tensors(self, saved, layout=None):
@@ -2105,7 +2110,11 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
     def set_extra_state(self, state):
         quant_module_set_extra_state(self, state)
 
-    def _validate_scalar_operand_state(self):
+    def _validate_operand_state_dict(self, _module, _prefix, _keep_vars):
+        self.modelopt_validate_checkpoint()
+
+    def modelopt_validate_checkpoint(self):
+        """Reject non-scalar operand state before serializing checkpoint metadata or tensors."""
         if any(
             value.numel() != 1
             for quantizer in self._operand_quantizers()
@@ -2116,12 +2125,12 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
             )
 
     def modelopt_post_restore(self, name=""):
-        self._validate_scalar_operand_state()
+        self.modelopt_validate_checkpoint()
         for quantizer in self._operand_quantizers():
             quantizer.to(device=self.device, dtype=self.dtype)
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        self._validate_scalar_operand_state()
+        self.modelopt_validate_checkpoint()
         # The base quantized core flattens leaf state. The native core delegates to its indexer.
         return self.original_cls.sharded_state_dict(self, prefix, sharded_offsets, metadata)
 

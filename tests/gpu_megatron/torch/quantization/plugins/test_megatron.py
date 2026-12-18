@@ -69,8 +69,10 @@ from megatron.core.parallel_state import (
     get_tensor_model_parallel_group,
     get_tensor_model_parallel_rank,
 )
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
 from megatron.core.transformer import MegatronModule, TransformerConfig
+from megatron.core.transformer.attention import SelfAttentionSubmodules
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
@@ -131,7 +133,10 @@ from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCol
 from modelopt.torch.utils.plugins.megatron_generate import megatron_prefill
 
 try:
-    from megatron.core.extensions.transformer_engine import TERowParallelLinear
+    from megatron.core.extensions.transformer_engine import (
+        TELayerNormColumnParallelLinear,
+        TERowParallelLinear,
+    )
 
     HAS_TE = True
 except ImportError:
@@ -4153,10 +4158,6 @@ def test_native_sparse_attention_operand_checkpoint(request, tmp_path, monkeypat
     # Set up NCCL only after checking the optional backend.
     request.getfixturevalue("distributed_setup_size_1")
 
-    from megatron.core.extensions.transformer_engine import TELayerNormColumnParallelLinear
-    from megatron.core.process_groups_config import ProcessGroupCollection
-    from megatron.core.transformer.attention import SelfAttentionSubmodules
-
     initialize_for_megatron(seed=SEED)
     config = TransformerConfig(
         num_layers=1,
@@ -4258,10 +4259,23 @@ def test_native_sparse_attention_operand_checkpoint(request, tmp_path, monkeypat
 
 @pytest.mark.parametrize(
     "checkpoint",
-    ["sharded", "full", "legacy-full", "partial-full", "affine", "non-scalar-save"],
+    [
+        "sharded",
+        "full",
+        "rotate-full",
+        "legacy-full",
+        "legacy-rotate-full",
+        "legacy-rotate-sharded",
+        "partial-full",
+        "fp8-affine",
+        "nvfp4-affine",
+        "non-scalar-save",
+    ],
 )
 def test_sparse_attention_operand_checkpoint(distributed_setup_size_1, tmp_path, checkpoint):
     """Keep distinct operand scales and preserve the child's checkpoint key."""
+    if checkpoint == "rotate-full":
+        pytest.importorskip("fast_hadamard_transform")
     initialize_for_megatron(seed=SEED)
     config = TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=1)
 
@@ -4292,14 +4306,27 @@ def test_sparse_attention_operand_checkpoint(distributed_setup_size_1, tmp_path,
         ],
         "algorithm": "max",
     }
-    if checkpoint in ("affine", "legacy-full"):
+    legacy = checkpoint.startswith("legacy-")
+    rotated = "rotate" in checkpoint
+    if checkpoint in ("nvfp4-affine", "legacy-full"):
         quantize_config["quant_cfg"][1:] = mtq.NVFP4_AFFINE_KV_CFG["quant_cfg"]
-    query = torch.zeros(16, device="cuda", dtype=torch.bfloat16)
+    elif checkpoint == "fp8-affine":
+        quantize_config["quant_cfg"][1:] = mtq.FP8_AFFINE_KV_CFG["quant_cfg"]
+    elif checkpoint == "non-scalar-save":
+        quantize_config["quant_cfg"][1]["cfg"] = {"num_bits": 8, "axis": -1}
+    elif rotated:
+        quantize_config["quant_cfg"][1:] = mtq.NVFP4_KV_ROTATE_CFG["quant_cfg"]
+
+    query = torch.zeros((2, 16), device="cuda", dtype=torch.bfloat16)
+    if rotated:
+        query = torch.arange(query.numel(), device=query.device, dtype=query.dtype).view_as(query)
+        query = query / 8
+    qkv = (query, query + 3, query + 6)
     register = QuantModuleRegistry.register({SparseAttentionCore: "test_sparse_attention"})
-    if checkpoint != "legacy-full":
+    if not legacy:
         register(_QuantSimplifiedSparseAttentionCore)
     try:
-        if checkpoint == "affine":
+        if checkpoint.endswith("-affine"):
 
             def unexpected_calibration(model):
                 pytest.fail("SSA affine quantization must be rejected before calibration")
@@ -4307,25 +4334,41 @@ def test_sparse_attention_operand_checkpoint(distributed_setup_size_1, tmp_path,
             with pytest.raises(NotImplementedError):
                 mtq.quantize(SparseAttentionCore(), quantize_config, unexpected_calibration)
             return
-        core = mtq.quantize(
-            SparseAttentionCore(), quantize_config, lambda model: model(query, query + 3, query + 6)
-        )
+        core = mtq.quantize(SparseAttentionCore(), quantize_config, lambda model: model(*qkv))
         if checkpoint == "non-scalar-save":
-            core.k_bmm_quantizer.bias_value = torch.ones_like(query)
+            assert core.k_bmm_quantizer.amax.numel() == query.shape[-1]
             with pytest.raises(NotImplementedError):
                 save_distributed_checkpoint(tmp_path, core)
+            with pytest.raises(NotImplementedError):
+                mto.save(core, tmp_path / "model.pt")
+            with pytest.raises(NotImplementedError):
+                torch.save(mto.modelopt_state(core), tmp_path / "metadata.pt")
+            with pytest.raises(NotImplementedError):
+                torch.save(core.state_dict(), tmp_path / "weights.pt")
             assert not list(tmp_path.iterdir())
             return
-        if checkpoint == "sharded":
+        if checkpoint.endswith("sharded"):
             assert core.sharded_state_dict()["indexer.weight"].key == "indexer.native_weight"
             save_distributed_checkpoint(tmp_path, core)
             save_sharded_modelopt_state_with_hooks(core, tmp_path)
+            if legacy:
+                register(_QuantSimplifiedSparseAttentionCore)
             restored = [SparseAttentionCore()]
             megatron_hooks.restore_sharded(restored, tmp_path)
             try:
-                loaded = load_distributed_checkpoint(tmp_path, restored[0])
+                loaded = restored[0]
+                plan = loaded.sharded_state_dict()
+                if legacy:
+                    # Bridge omits missing optional extra-state shards before the strict load.
+                    assert loaded.modelopt_extra_state_is_optional()
+                    del plan["_extra_state"]
+                loaded.load_state_dict(dist_checkpointing.load(plan, tmp_path), strict=True)
             finally:
                 megatron_hooks.forget_checkpoint_layout(restored)
+        elif checkpoint in ("full", "rotate-full"):
+            path = tmp_path / "model.pt"
+            mto.save(core, path)
+            loaded = mto.restore(SparseAttentionCore(), path)
         else:
             modelopt_state = copy.deepcopy(mto.modelopt_state(core))
             if checkpoint == "partial-full":
@@ -4334,19 +4377,21 @@ def test_sparse_attention_operand_checkpoint(distributed_setup_size_1, tmp_path,
                 with pytest.raises(ApplyModeError):
                     mto.restore_from_modelopt_state(SparseAttentionCore(), modelopt_state)
                 return
-            if checkpoint == "legacy-full":
+            if legacy:
                 register(_QuantSimplifiedSparseAttentionCore)
             loaded = mto.restore_from_modelopt_state(SparseAttentionCore(), modelopt_state)
             loaded.load_state_dict(core.state_dict(), strict=True)
 
         assert isinstance(loaded, _QuantSimplifiedSparseAttentionCore)
         assert not loaded.q_bmm_quantizer.is_enabled
-        if checkpoint == "legacy-full":
+        if legacy:
             assert not loaded.k_bmm_quantizer.is_enabled
             assert not loaded.v_bmm_quantizer.is_enabled
-            torch.testing.assert_close(
-                loaded(query, query + 3, query + 6), core(query, query + 3, query + 6)
-            )
+            torch.testing.assert_close(loaded(*qkv), core(*qkv), rtol=0, atol=0)
+        elif rotated:
+            assert loaded.q_bmm_quantizer.rotate_is_enabled
+            assert loaded.k_bmm_quantizer.rotate_is_enabled
+            torch.testing.assert_close(loaded(*qkv), core(*qkv), rtol=0, atol=0)
         else:
             assert loaded.k_bmm_quantizer.is_enabled and loaded.k_bmm_quantizer.amax.item() == 3
             assert loaded.v_bmm_quantizer.is_enabled and loaded.v_bmm_quantizer.amax.item() == 6

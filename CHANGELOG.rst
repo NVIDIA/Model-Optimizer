@@ -74,7 +74,7 @@ Changelog
 - Add ``--exclude_mtp`` and consolidated Bridge model construction/native checkpoint loading to the HF export CLI. Fake-quantized evaluation preserves per-tensor dtypes through Bridge's optional ``weight_dtype="megatron"`` mode; older standalone Bridge versions retain floating-reference export, and the native writer remains a packed-export fallback only.
 - Add ``modelopt.torch.export.export_megatron_speculative_draft``, which exports a Megatron-trained EAGLE-3 draft (BF16 or quantized) at any tensor, pipeline or expert parallelism in the Hugging Face draft format of drafts trained with Hugging Face, replacing ``export_mcore_gpt_to_hf(..., export_extra_modules=True)``. ``examples/megatron_bridge/export_quantized_megatron_to_hf.py --export_extra_modules`` now uses it, so it writes the draft at any ``--tp_size`` / ``--pp_size``.
 
-- Add query, key, and value fake quantization for Megatron's simplified sparse attention when the backend is available. Distributed checkpoints preserve the calibrated operand ranges and native indexer layout.
+- Add query, key, and value fake quantization for Megatron's simplified sparse attention when the backend is available. Distributed checkpoints preserve the calibrated operand ranges and native indexer layout. SSA checkpoints require scalar operand quantizer state. Use a scalar KV preset such as ``nvfp4``. The ``fp8_affine`` and ``nvfp4_affine`` presets require vector biases and are unsupported for SSA.
 
 *Sparsity*
 

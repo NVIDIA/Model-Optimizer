@@ -469,6 +469,11 @@ def modelopt_state(model: nn.Module) -> dict[str, Any]:
     # unwrap model
     model = unwrap_model(model, force_unwrap=True)
 
+    for module in model.modules():
+        validate = getattr(module, "modelopt_validate_checkpoint", None)
+        if callable(validate):
+            validate()
+
     # retrieve state manager
     manager = ModeloptStateManager(
         model=model if ModeloptStateManager.is_converted(model) else None
