@@ -34,6 +34,7 @@ then ask only for missing decisions that change the search.
 - Use `modelopt-monitor` for active job tracking.
 - Use `modelopt-accessing-mlflow` for MLflow artifact lookup.
 - Use `modelopt-compare-results` for validated baseline-vs-candidate deltas and score-field comparability.
+- Use `modelopt-qad` to recover a failing PTQ checkpoint, only when the user authorized QAD.
 
 Do not duplicate those workflows here. This skill should leave the user with a clear recipe portfolio, success metric, experiment sequence, and next decision.
 
@@ -55,8 +56,13 @@ If any of these are missing, ask for them. Do not silently default to FP8/W8A8
 or call a checkpoint "best" before evaluation.
 
 Default success rule: maximize the chosen performance objective while keeping
-each benchmark within 1 percentage point of the matching BF16/FP16 baseline.
-Near-threshold or noisy regressions require reruns before making a decision.
+each benchmark within 1 percentage point of the matching BF16/FP16 baseline. A
+benchmark whose mean output length (`response_stats.avg_completion_tokens` in
+NEL's `eval_factory_metrics.json`) grows more than 10% over the baseline does
+not pass. Shorter output is fine, and missing length evidence is inconclusive,
+not a pass. If the user's benchmark set has no long-context task, recommend one
+rather than adding it. Near-threshold or noisy regressions require reruns
+before making a decision.
 
 ## Search Space
 
@@ -140,11 +146,18 @@ Do not collapse the search to one dimension such as numeric format only. Read
 2. Compare accuracy, verbosity/token usage, and active cost against baselines.
 3. Rerun noisy or near-threshold results before labeling a regression.
 4. Decide the next candidate:
-   - Accuracy drop: protect or ablate sensitive module families, try MSE/GPTQ,
-     use AutoQuant sensitivity to choose overrides, or test first/last-layer
-     BF16 exclusions when evidence points to boundary sensitivity.
-   - Poor performance/cost: quantize the next high-cost active family, adjust
-     active-cost objective, or try a more aggressive format.
+   - Accuracy drop or verbosity growth: protect or ablate sensitive module
+     families, try MSE/GPTQ, use AutoQuant sensitivity to choose overrides, or
+     test first/last-layer BF16 exclusions when evidence points to boundary
+     sensitivity.
+   - PTQ still fails and the user authorized QAD: hand the recipe, its
+     checkpoint, the benchmark suite, and the accuracy-loss threshold to
+     `modelopt-qad`, which chooses its own knobs and returns a pass or a clear
+     miss. A QAD pass counts as a pass; after a clear miss, use the sensitive
+     module or other finding QAD reports to choose the next recipe.
+   - Poor performance/cost: quantize the next high-cost active family or a
+     slice (middle layers or some projections, possibly across families),
+     adjust active-cost objective, or try a more aggressive format.
    - AutoQuant underperforms manual recipes: inspect sensitivity reports,
      achieved bits, excluded modules, and runtime-fusion constraints; keep the
      manual recipe in the portfolio instead of forcing the AutoQuant result.
@@ -155,26 +168,6 @@ Do not collapse the search to one dimension such as numeric format only. Read
 5. Promote only when `modelopt-compare-results` shows no failed external sanity check,
    the candidate is comparable to the validated measured baseline, and the
    user-defined goal is met. An externally unverified baseline is non-blocking.
-
-When the user has authorized QAD, a candidate is a recipe plus the QAD settings
-from the `modelopt-qad` skill's recipe loop, which ends each recipe with a pass or a
-clear miss. A PTQ recipe that already meets the threshold counts as a pass.
-Step the layout from that outcome:
-
-- After a pass, add one module group to the passing recipe, in order of
-  savings on the success metric; the MTP head is its own group. A group can be
-  a slice: its middle layers with the first and last few kept, or some of its
-  projections (such as GDN `in_proj` only, or attention `linear_qkv` only).
-  Find and evaluate the new layout's best PTQ recipe, starting from the
-  passing recipe's calibration, before its QAD. Step one layout at a time;
-  the `modelopt-qad` recipe loop runs its knob variants in parallel.
-- After a clear miss, shrink the added group to a slice; if that misses too,
-  drop the group and try the next one on the last passing recipe. If no recipe
-  has passed yet, report no QAD pass and return to the accuracy-drop steps
-  above.
-- Stop when every group has been added or dropped, or the QAD budget is spent.
-  Return the passing recipe that best meets the success metric, with its QAD
-  checkpoint.
 
 Maintain a recipe portfolio table with recipe name, objective, active-cost
 estimate, calibration notes, checkpoint path, eval/log references, accuracy,
