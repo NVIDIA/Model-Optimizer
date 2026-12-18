@@ -283,7 +283,7 @@ Throughput was measured with [AIPerf](https://github.com/ai-dynamo/aiperf) again
 
 The same `vllm serve` command works for BF16 and NVFP4; the quantized checkpoint carries its own format and FP8 KV-cache settings in `quantization_config`.
 
-Run both commands in the vLLM container from the [Megatron-Bridge README](../../README.md#pre-requisites), with the checkpoint under its shared `/output` mount so one `<checkpoint_path>` works for `vllm serve` and `--tokenizer`; AIPerf writes its results there too. Start `vllm serve` in one shell, then run the AIPerf loop in a second shell in the same container (`docker exec -it modelopt-vllm bash`, then `python3 -m pip install aiperf`).
+Run both commands in the vLLM container from the [Megatron-Bridge README](../../README.md#pre-requisites), with the checkpoint under its shared `/output` mount so one `<checkpoint_path>` works for `vllm serve` and `--tokenizer`; AIPerf writes its results there too. Start `vllm serve` in one shell, then run the AIPerf loop in a second shell in the same container (`docker exec -it modelopt-vllm bash`, then `python3 -m pip install aiperf`). The image runs as its `vllm` user, so first make the results directory writable on the host: `mkdir -p outputs/bench && chmod a+rwx outputs/bench`.
 
 ```bash
 vllm serve <checkpoint_path> --served-model-name bench \
