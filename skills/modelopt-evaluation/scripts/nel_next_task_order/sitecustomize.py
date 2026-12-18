@@ -24,7 +24,8 @@ nel-next's order.
 
 nel-next has no task-order option and its eval image is built outside ModelOpt, so this hooks the
 pinned evaluator at import time. It checks the evaluator's layout first and, on any mismatch or
-error, keeps nel-next's order.
+error, keeps nel-next's order. Remove it once the evaluator ``scripts/nel-next.sh`` pins has a
+task-order option.
 """
 
 import contextvars
@@ -34,7 +35,6 @@ import inspect
 import os
 import random
 import sys
-import tomllib
 import types
 
 TARGET = "nemo_evaluator.engine.eval_loop"
@@ -47,6 +47,8 @@ def _say(msg):
 
 def _task_keys(env):
     """Sort key per dataset index from Harbor task.toml metadata, or None for other envs."""
+    import tomllib  # Python 3.11+; imported here so containers on older Pythons start cleanly
+
     tasks = getattr(env, "_tasks", None)
     if not tasks or not all(hasattr(t, "joinpath") for t in tasks):
         return None

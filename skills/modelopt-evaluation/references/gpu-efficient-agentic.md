@@ -8,20 +8,11 @@ trials can hit timeouts and change scores.
    `--speculative-config.num_speculative_tokens=3` to the service `extra_args`. It speeds
    decoding without changing the sampling distribution. If the canary cannot load the MTP
    weights (some quantized exports drop them), remove both flags.
-2. Start each shard's hardest tasks first. Stage the hook once, read-only, in a directory you own
-   named by its hash, so the baseline, candidates and auto-resumes run one copy:
-
-   ```bash
-   F="$SKILL_DIR/scripts/nel_next_task_order/sitecustomize.py"; H=$(sha256sum "$F" | cut -c1-12)
-   D=<lustre>/<user>/nel_next_task_order/$H; echo "$D"   # a parent only you can write
-   ssh <login> mkdir -p "$D" && rsync --ignore-existing --chmod=F444 "$F" "<login>:$D/" && ssh <login> chmod 555 "$D"
-   ```
-
-   Python imports the staged bytes, not the skill's copy: before each submit or `eval resume`,
-   check that `ssh <login> sha256sum "$D/sitecustomize.py"` starts with `$H`. Add the printed
-   absolute path as `<D>:/opt/modelopt/nel_next_task_order:ro` to `cluster.container_mounts` and
-   `PYTHONPATH: /opt/modelopt/nel_next_task_order`, `MODELOPT_NEL_TASK_ORDER: hardest_first` to
-   `cluster.container_env`.
+2. Start each shard's hardest tasks first. Copy the hook to a directory only you can write,
+   `ssh <login> mkdir -p <lustre>/<user>/nel_next_task_order && rsync "$SKILL_DIR/scripts/nel_next_task_order/sitecustomize.py" <login>:<lustre>/<user>/nel_next_task_order/`,
+   then add `<lustre>/<user>/nel_next_task_order:/opt/modelopt/nel_next_task_order:ro` to
+   `cluster.container_mounts` and `PYTHONPATH: /opt/modelopt/nel_next_task_order`,
+   `MODELOPT_NEL_TASK_ORDER: hardest_first` to `cluster.container_env`.
 3. Estimate where the checkpoint is readable (stdlib only), with values from the resolved
    service and node pool; add `--kv-dtype` if the service sets `--kv-cache-dtype`:
 
