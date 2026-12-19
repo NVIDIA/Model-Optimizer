@@ -1,0 +1,81 @@
+# Train a block-8 LiLiCorr drafter on a Bolt target with streamed teacher hidden states.
+#
+# Set hf_model to an 88-layer, language-model-only BF16 Bolt checkpoint. Put
+# the JSONL conversation shards and a matching chat_template_train.jinja with
+# {% generation %} tags in hf_data. Mount /hf-local on both nodes.
+#
+# This configuration needs ModelOpt support for six target taps in a five-layer
+# draft, the nemotron_h_puzzle final norm, and FlexAttention with attention sinks.
+# It starts a fresh run. Set warmup and decay steps to fit the supplied corpus.
+# For a reviewed checkpoint that requires custom modeling code, opt in via
+# model.trust_remote_code, SERVE_EXTRA_ARGS (--trust-remote-code), and
+# EXPORT_EXTRA_ARGS (--trust_remote_code).
+#
+# From tools/launcher, after configuring the Slurm executor:
+#   uv run launch.py --yaml examples/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/hf_streaming_lilicorr.yaml --yes
+
+job_name: Nemotron-Bolt_LiLiCorr_streaming
+pipeline:
+  global_vars:
+    hf_model: /hf-local/bolt/bf16-lm
+    hf_data: /hf-local/bolt/data
+    output_dir: /scratchspace/lilicorr
+
+  task_0:
+    script: common/eagle3/train_eagle_streaming.sh
+    args:
+      - --config modules/Model-Optimizer/modelopt_recipes/general/speculative_decoding/lilicorr_conv.yaml
+      - model.model_name_or_path=<<global_vars.hf_model>>
+      - model.use_fake_base_for_offline=true
+      - data.mode=streaming
+      - data.data_path=<<global_vars.hf_data>>
+      - data.chat_template=<<global_vars.hf_data>>/chat_template_train.jinja
+      - training.output_dir=<<global_vars.output_dir>>/train
+      - training.training_seq_len=8192
+      - training.num_train_epochs=2
+      - training.gradient_accumulation_steps=16
+      - training.learning_rate=8e-4
+      - training.lr_scheduler_type=warmup_stable_decay
+      - training.warmup_ratio=0
+      - training.warmup_steps=1000
+      - training.lr_scheduler_kwargs.num_decay_steps=10000
+      - training.tf32=false
+      - training.report_to=none
+      - training.save_steps=2500
+      - training.save_total_limit=3
+      - dflash.dflash_block_size=8
+      - dflash.dflash_mask_token_id=990
+      - dflash.dflash_swa_window_size=1024
+      - dflash.dflash_attention_sink=true
+      - dflash.dflash_use_flex_attention=true
+      - dflash.dflash_use_torch_compile=true
+      - dflash.dflash_self_logit_distillation=true
+      - dflash.dflash_loss_decay_factor=4.0
+      - dflash.dflash_lilicorr_w_ce=0.05
+      - dflash.dflash_lilicorr_w_pen=0.0
+      - dflash.dflash_lilicorr_w_cal=0.45
+      - dflash.dflash_architecture_config.num_key_value_heads=2
+      - dflash.dflash_architecture_config.target_layer_ids=[1,18,35,51,68,85]
+    environment:
+      - HF_MODEL_CKPT: <<global_vars.hf_model>>
+      - EXPORT_PATH: <<global_vars.output_dir>>/export
+      # The six target taps, one-based, followed by the final hidden for teacher logits.
+      - EAGLE_CAPTURE_IDS: "[2,19,36,52,69,86,88]"
+      - SERVE_NODES: "1"
+      - SERVE_TP: "1"
+      - SERVE_GPU_MEM_UTIL: "0.90"
+      - SERVE_MAX_MODEL_LEN: "8704"
+      - SERVE_MAX_NUM_SEQS: "32"
+      - SERVE_READY_TIMEOUT: "1800"
+      - HS_MAX_TOKENS: "8704"
+      - HS_POOL_SLOTS: "16"
+      - STREAMING_NUM_WORKERS: "4"
+      - NIXL_BACKENDS: UCX
+    slurm_config:
+      _factory_: "slurm_factory"
+      nodes: 2
+      ntasks_per_node: 1
+      # Four trainer ranks with accumulation 16 give an effective batch of 64.
+      # TP=1 requires a serve GPU with enough memory for the BF16 teacher and KV cache.
+      gpus_per_node: 4
+      container: vllm/vllm-openai:v0.32.0@sha256:befccf0e7e4089aa23926bb6f887a85c0d46c2a99e6de5c5ffdf5cb7957c5b34
