@@ -35,6 +35,7 @@ from modelopt.torch.quantization.utils.numeric_utils import (
     mxfp4_to_nvfp4_global_amax,
     mxfp4_to_nvfp4_per_block_amax,
 )
+from modelopt.torch.utils.blockwise import apply_block_scales
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     _copy_into_export,
     resolve_checkpoint_file,
@@ -87,10 +88,11 @@ def dequantize_fp8_ue8m0_to_bf16(
     if validate_scales and (scale == 255).any():
         raise ValueError("Native checkpoint scales must not contain NaN codes")
     exp = scale.to(torch.int32) - E8M0_BIAS
-    exp = exp.repeat_interleave(block, 0).repeat_interleave(block, 1)[:m, :n]
     # Some PyTorch CUDA ldexp kernels use the current device rather than the tensor's device.
     with torch.cuda.device_of(weight):
-        return torch.ldexp(weight.to(torch.float32), exp).to(torch.bfloat16)
+        return apply_block_scales(
+            weight.to(torch.float32), exp, (block, block), combine=torch.ldexp
+        ).to(torch.bfloat16)
 
 
 @torch.no_grad()
