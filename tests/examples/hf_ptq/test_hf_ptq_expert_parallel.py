@@ -16,7 +16,7 @@
 """Expert-parallel PTQ wiring in ``examples/hf_ptq``.
 
 hf_ptq.py decides a distribution plan once, with ``resolve_distribution_plan``, and loads the model
-by it through ``load_pretrained``: expert-parallel, FSDP2-sharded under ``--use_fsdp2``, or whole
+by it through ``load_pretrained``: expert-parallel, whole-model FSDP2, or whole
 through ``get_model``. Everything after reads the plan back from the model: every rank of a
 distributed plan calibrates on its own shard of the data, an expert-parallel one through the
 distributed forward loop, and a whole model is pinned to the rank's own GPU instead of ``"auto"``.
@@ -30,6 +30,7 @@ replaced by stand-ins that record how they were called.
 import contextlib
 import importlib
 import inspect
+import sys
 import warnings
 from datetime import timedelta
 from pathlib import Path
@@ -188,20 +189,42 @@ def _deepseek_v3(n_routed_experts):
 # -------------------------------------------------------------------------------- the decision
 
 
-def test_use_fsdp2_plans_fsdp2_without_expert_parallelism(hf_ptq, monkeypatch, torchrun):
-    """--use_fsdp2 names its load, so even an explicit EP degree for an EP-capable MoE must not
-    divert the run to the expert-parallel one."""
-    monkeypatch.setenv("MODELOPT_EP_DEGREE", "2")
+@needs_ep_transformers
+@pytest.mark.parametrize("ep_degree", [None, "1", "2"], ids=["auto", "disabled", "explicit"])
+def test_dense_sharding_from_environment_keeps_the_selected_ep_degree(
+    hf_ptq, monkeypatch, torchrun, ep_degree
+):
+    if ep_degree is not None:
+        monkeypatch.setenv("MODELOPT_EP_DEGREE", ep_degree)
+    monkeypatch.setenv("MODELOPT_FSDP_SIZE", "world")
     _serve(monkeypatch, hf_ptq, _deepseek_v3(n_routed_experts=8))
-    args = _args(torchrun(world_size=2), use_fsdp2=True)
+    args = _args(torchrun(world_size=2))
+
+    assert hf_ptq.resolve_distribution(args)[0] == DistributionPlan(
+        2, ep_size=1 if ep_degree == "1" else 2, dense="fsdp"
+    )
+
+
+@pytest.mark.parametrize("flag", ["--use_fsdp2", "--use-fsdp2"])
+@pytest.mark.parametrize("ep_degree", ["2", "invalid"])
+def test_fsdp2_flags_force_whole_model_sharding(hf_ptq, monkeypatch, torchrun, flag, ep_degree):
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("MODELOPT_EP_DEGREE", ep_degree)
+    monkeypatch.setenv("MODELOPT_FSDP_SIZE", "1")
+    monkeypatch.setattr(sys, "argv", ["hf_ptq.py", "--model", _CKPT, flag])
+    _serve(monkeypatch, hf_ptq, _deepseek_v3(n_routed_experts=8))
+    args = hf_ptq.parse_args()
+    args.local_checkpoint_path = _CKPT
+    args.dist_state = torchrun(world_size=2)
 
     assert hf_ptq.resolve_distribution(args)[0] == DistributionPlan(2, dense="fsdp")
 
 
-def test_use_fsdp2_refuses_a_checkpoint_before_building_it_to_decide(hf_ptq, monkeypatch, torchrun):
-    """--use_fsdp2's checks read the config alone. They come before the decision, which builds the
-    model on the meta device: some checkpoints they refuse cannot be built, and that build's error
-    would name neither --use_fsdp2 nor the way out."""
+def test_an_explicit_fsdp2_only_plan_refuses_packed_weights_before_a_build(
+    hf_ptq, monkeypatch, torchrun
+):
+    monkeypatch.setenv("MODELOPT_EP_DEGREE", "1")
+    monkeypatch.setenv("MODELOPT_FSDP_SIZE", "world")
     _serve(
         monkeypatch,
         hf_ptq,
@@ -213,19 +236,17 @@ def test_use_fsdp2_refuses_a_checkpoint_before_building_it_to_decide(hf_ptq, mon
         model_load_utils, "build_meta_causal_lm", lambda *a, **k: pytest.fail("built the model")
     )
 
-    with pytest.raises(NotImplementedError, match="--use_fsdp2 does not support"):
-        hf_ptq.resolve_distribution(_args(torchrun(world_size=2), use_fsdp2=True))
+    with pytest.raises(NotImplementedError, match="pack-quantized"):
+        hf_ptq.resolve_distribution(_args(torchrun(world_size=2)))
 
 
-def test_dense_sharding_without_expert_parallelism_needs_use_fsdp2(hf_ptq, monkeypatch, torchrun):
-    """Without expert parallelism a plan that shards the dense part is an FSDP2 run, which this
-    script runs only under --use_fsdp2, the flag its FSDP2 checks hang off; so it must fail and point
-    there rather than load the model whole on every rank."""
-    monkeypatch.setenv("MODELOPT_FSDP_SIZE", "world")
+def test_a_dense_model_too_large_to_replicate_shards_automatically(hf_ptq, monkeypatch, torchrun):
+    monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: 1)
     _serve(monkeypatch, hf_ptq, LlamaConfig(**_TINY))
 
-    with pytest.raises(RuntimeError, match="--use_fsdp2"):
-        hf_ptq.resolve_distribution(_args(torchrun(world_size=2)))
+    assert hf_ptq.resolve_distribution(_args(torchrun(world_size=2)))[0] == DistributionPlan(
+        2, dense="fsdp"
+    )
 
 
 @needs_ep_transformers
@@ -274,19 +295,18 @@ def test_a_tensorrt_llm_checkpoint_export_needs_a_single_process(
 
 
 @pytest.mark.parametrize(
-    ("world_size", "env", "use_fsdp2"),
+    ("world_size", "env"),
     [
-        pytest.param(2, {"MODELOPT_EP_DEGREE": "2"}, False, marks=needs_ep_transformers),
+        pytest.param(2, {"MODELOPT_EP_DEGREE": "2"}, marks=needs_ep_transformers),
         pytest.param(
             2,
             {"MODELOPT_EP_DEGREE": "1", "MODELOPT_FSDP_SIZE": "1"},
-            False,
             marks=needs_ep_transformers,
         ),
-        (2, {}, True),
-        (1, {}, False),
+        (2, {"MODELOPT_EP_DEGREE": "1", "MODELOPT_FSDP_SIZE": "world"}),
+        (1, {}),
     ],
-    ids=["expert_parallel", "replicated", "use_fsdp2", "single_process"],
+    ids=["expert_parallel", "replicated", "fsdp2", "single_process"],
 )
 @pytest.mark.parametrize(
     "recipe",
@@ -297,14 +317,14 @@ def test_a_tensorrt_llm_checkpoint_export_needs_a_single_process(
     ids=["weights", "then_kv_cache"],
 )
 def test_an_auto_quantize_recipe_is_admitted_on_the_routes_this_script_adds(
-    hf_ptq, monkeypatch, torchrun, world_size, env, use_fsdp2, recipe
+    hf_ptq, monkeypatch, torchrun, world_size, env, recipe
 ):
     """Every rank scores its own calibration shard and AutoQuantize sums the scores over the ranks,
     so every route admits an AutoQuantize recipe, with a KV-cache search or without."""
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     _serve(monkeypatch, hf_ptq, _deepseek_v3(n_routed_experts=8))
-    args = _args(torchrun(world_size=world_size), use_fsdp2=use_fsdp2, recipe=recipe)
+    args = _args(torchrun(world_size=world_size), recipe=recipe)
 
     plan = hf_ptq.resolve_distribution(args)[0]
     assert plan.is_expert_parallel == (env.get("MODELOPT_EP_DEGREE") == "2")
@@ -488,27 +508,32 @@ def test_the_vllm_fakequant_export_is_refused_for_a_sharded_model(
 
 
 @pytest.mark.parametrize(
-    ("make_config", "world_size", "use_fsdp2", "refused"),
+    ("make_config", "world_size", "knobs", "refused"),
     [
         pytest.param(
-            lambda: _deepseek_v3(n_routed_experts=8), 2, False, True, marks=needs_ep_transformers
+            lambda: _deepseek_v3(n_routed_experts=8), 2, {}, True, marks=needs_ep_transformers
         ),
-        (lambda: _deepseek_v3(n_routed_experts=8), 2, True, False),
-        (lambda: LlamaConfig(**_TINY), 2, False, False),
-        (lambda: LlamaConfig(**_TINY), 1, False, False),
+        (
+            lambda: _deepseek_v3(n_routed_experts=8),
+            2,
+            {"MODELOPT_EP_DEGREE": "1", "MODELOPT_FSDP_SIZE": "world"},
+            False,
+        ),
+        (lambda: LlamaConfig(**_TINY), 2, {}, False),
+        (lambda: LlamaConfig(**_TINY), 1, {}, False),
     ],
-    ids=["expert_parallel", "use_fsdp2", "replicated", "single_process"],
+    ids=["expert_parallel", "fsdp2", "replicated", "single_process"],
 )
 def test_an_experts_implementation_is_refused_where_the_load_picks_the_backend(
-    hf_ptq, monkeypatch, torchrun, make_config, world_size, use_fsdp2, refused
+    hf_ptq, monkeypatch, torchrun, make_config, world_size, knobs, refused
 ):
     """The expert-parallel load runs the routed experts through torch_a2a whatever backend is asked
     for, so an expert-parallel run refuses --experts_implementation before the load rather than drop
-    it. --use_fsdp2, a replicated run and a single process load by it."""
+    it."""
+    for name, value in knobs.items():
+        monkeypatch.setenv(name, value)
     _serve(monkeypatch, hf_ptq, make_config())
-    args = _args(
-        torchrun(world_size=world_size), use_fsdp2=use_fsdp2, experts_implementation="eager"
-    )
+    args = _args(torchrun(world_size=world_size), experts_implementation="eager")
 
     if refused:
         with pytest.raises(NotImplementedError, match="--experts_implementation"):
@@ -542,32 +567,29 @@ def _record_load_pretrained(hf_ptq, monkeypatch):
             4,
             {"trust_remote_code": True, "attn_implementation": "eager"},
             DistributionPlan(4, ep_size=4, dense="fsdp"),
-            {"trust_remote_code": True, "attn_implementation": "eager"},
+            {"trust_remote_code": True, "attn_implementation": "eager", "cpu_offload": False},
             id="expert_parallel",
             marks=needs_ep_transformers,
         ),
         pytest.param(
             lambda: LlamaConfig(architectures=["LlamaForCausalLM"], **_TINY),
-            {},
+            {"MODELOPT_FSDP_SIZE": "world"},
             2,
             {
-                "use_fsdp2": True,
                 "cpu_offload": True,
                 "specdec_offline_dataset": None,
                 "low_memory_mode": False,
             },
             DistributionPlan(2, dense="fsdp"),
             {"trust_remote_code": False, "cpu_offload": True, "attn_implementation": None},
-            id="use_fsdp2",
+            id="fsdp2",
         ),
     ],
 )
 def test_load_model_hands_load_pretrained_the_plan_and_the_config_it_was_decided_on(
     hf_ptq, monkeypatch, torchrun, make_config, knobs, world_size, options, plan, passed
 ):
-    """With an EP plan, or under --use_fsdp2, load_model hands load_pretrained the plan -- the
-    decided degree and dense sharding -- the config it was decided on, spec-prepared for EP, and
-    the caller's options, such as --use_fsdp2's CPU-offload choice."""
+    """A sharded load receives the decided plan, its config, and the caller's load options."""
     for name, value in knobs.items():
         monkeypatch.setenv(name, value)
     served = _serve(monkeypatch, hf_ptq, make_config())
@@ -709,7 +731,6 @@ def test_image_calibration_data_is_sharded_once_by_its_loader(hf_ptq, monkeypatc
         calib_with_images=True,
         batch_size=1,
         calib_size=[8],
-        use_fsdp2=plan.is_fsdp_dense and not plan.is_expert_parallel,
         dist_state=_dist_state(2, 1),
     )
     model = torch.nn.Linear(2, 2)
@@ -725,20 +746,18 @@ def test_image_calibration_data_is_sharded_once_by_its_loader(hf_ptq, monkeypatc
 
 @pytest.mark.parametrize("images", [False, True], ids=["text", "images"])
 @pytest.mark.parametrize(
-    ("plan", "loop"),
-    [(DistributionPlan(2, ep_size=2), "distributed"), (DistributionPlan(2, dense="fsdp"), "plain")],
-    ids=["expert_parallel", "fsdp2"],
+    "plan",
+    [
+        DistributionPlan(2, ep_size=2),
+        DistributionPlan(2, ep_size=2, dense="fsdp"),
+        DistributionPlan(2, dense="fsdp"),
+        DistributionPlan(2),
+    ],
+    ids=["expert_parallel", "hybrid", "fsdp2", "replicated"],
 )
-def test_only_an_expert_parallel_run_calibrates_through_the_distributed_forward_loop(
-    hf_ptq, monkeypatch, plan, loop, images
-):
-    """Only distributed_forward_loop re-plants the all-to-all forwards that quantizer insertion
-    clobbers, so an expert-parallel run must calibrate through it, over the mesh load_and_prepare_ep
-    loaded the experts over, image batches included: they run through the whole VLM's own forward
-    there (Nemotron-H Omni calibrates on images by default). The loop re-plants over the model it is
-    handed, the whole model, and text batches run through the language model. Without expert
-    parallelism there is nothing to re-plant, so FSDP2 keeps the plain loop."""
-    ep_mesh, vlm_forward = object(), object()
+def test_sharded_models_share_the_distributed_calibration_loop(hf_ptq, monkeypatch, plan, images):
+    ep_mesh = object() if plan.is_expert_parallel else None
+    vlm_forward = object()
     full_model, language_model = torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)
     set_distribution_plan(full_model, plan)
     chosen, quantized = [], []
@@ -768,7 +787,6 @@ def test_only_an_expert_parallel_run_calibrates_through_the_distributed_forward_
         dist_state=_dist_state(world_size=2),
         layerwise_export=False,
         specdec_offline_dataset=None,
-        use_fsdp2=not plan.is_expert_parallel,  # only --use_fsdp2 shards the whole model
     )
 
     hf_ptq.mono_quantize(
@@ -783,7 +801,7 @@ def test_only_an_expert_parallel_run_calibrates_through_the_distributed_forward_
     )
 
     assert len(quantized) == 1
-    if loop == "plain":
+    if not (plan.is_expert_parallel or plan.is_fsdp_dense):
         assert chosen == ["vlm" if images else "plain"]
     elif images:
         assert chosen == [(full_model, ep_mesh, vlm_forward)]
@@ -832,7 +850,6 @@ def test_an_expert_parallel_run_replants_the_all_to_all_forwards_after_quantizin
         dist_state=_dist_state(world_size=2),
         layerwise_export=False,
         specdec_offline_dataset=None,
-        use_fsdp2=not plan.is_expert_parallel,  # only --use_fsdp2 shards the whole model
     )
 
     hf_ptq.mono_quantize(

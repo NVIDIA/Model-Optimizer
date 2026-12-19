@@ -133,9 +133,8 @@ such code comes with the environment's Hub settings.
 Launches without a process group
 ================================
 
-A launch whose processes set no process group up (a launcher that only exports ``WORLD_SIZE``, as
-``hf_ptq.py`` without ``--use_fsdp2``) has each process load as a single process does: the whole
-model, with no plan to agree on and no ``device_map`` default. A plan for several ranks, a sharded
+A launch whose processes set no process group up has each process load the whole model,
+with no plan to agree on and no ``device_map`` default. A plan for several ranks, a sharded
 load, and a knob asking to shard need the group, so they are refused there: set it up first, with
 ``distributed_run()``.
 

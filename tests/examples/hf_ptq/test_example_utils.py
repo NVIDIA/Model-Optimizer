@@ -24,6 +24,7 @@ from _test_utils.examples.hf_ptq_example_utils import example_utils
 
 import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.nn import register_quant_backend, unregister_quant_backend
+from modelopt.torch.utils.distributed import DistributionPlan
 
 
 @pytest.mark.parametrize(
@@ -57,7 +58,7 @@ def test_fsdp2_vlm_validation(model_type, architectures, calib_with_images, pack
         target.quantization_config = {"quant_method": "compressed-tensors"}
     expected = pytest.raises(NotImplementedError, match=error) if error else nullcontext()
     with expected:
-        example_utils.validate_fsdp2_supported(args, config)
+        example_utils.validate_fsdp2_supported(args, config, DistributionPlan(dense="fsdp"))
 
 
 def test_fsdp2_refuses_a_model_its_spec_lists():
@@ -65,7 +66,7 @@ def test_fsdp2_refuses_a_model_its_spec_lists():
     args = SimpleNamespace(local_checkpoint_path="local-model", calib_with_images=False)
     config = SimpleNamespace(model_type="llava_llama", architectures=["LlavaLlamaModel"])
     with pytest.raises(NotImplementedError, match="VILA"):
-        example_utils.validate_fsdp2_supported(args, config)
+        example_utils.validate_fsdp2_supported(args, config, DistributionPlan(dense="fsdp"))
 
 
 def test_fsdp2_refuses_encoder_decoder():
@@ -73,7 +74,7 @@ def test_fsdp2_refuses_encoder_decoder():
     config = SimpleNamespace(model_type="t5", architectures=["T5ForConditionalGeneration"])
     config.is_encoder_decoder = True
     with pytest.raises(NotImplementedError, match="encoder-decoder"):
-        example_utils.validate_fsdp2_supported(args, config)
+        example_utils.validate_fsdp2_supported(args, config, DistributionPlan(dense="fsdp"))
 
 
 class _ImageOnlyVLM(torch.nn.Module):
@@ -112,7 +113,7 @@ def test_fsdp2_refuses_image_only_forward_before_loading(
         else nullcontext()
     )
     with expected:
-        example_utils.validate_fsdp2_supported(args, config)
+        example_utils.validate_fsdp2_supported(args, config, DistributionPlan(dense="fsdp"))
 
 
 @pytest.mark.parametrize(
@@ -124,18 +125,17 @@ def test_fsdp2_refuses_image_only_forward_before_loading(
         (1, "w4a8_awq_beta", None, False),
     ],
 )
-def test_fsdp2_refuses_awq_on_several_ranks_before_loading(
-    monkeypatch, ranks, qformat, recipe, refused
-):
+def test_fsdp2_refuses_awq_on_several_ranks_before_loading(ranks, qformat, recipe, refused):
     """Each rank would fold its own AWQ scale into its weight shard, which the library refuses
     only once the model is loaded: the example refuses at argument validation."""
-    monkeypatch.setattr(example_utils.dist_utils, "size", lambda: ranks)
     args = SimpleNamespace(local_checkpoint_path="local-model", qformat=qformat, recipe=recipe)
     expected = (
         pytest.raises(NotImplementedError, match="AWQ calibration") if refused else nullcontext()
     )
     with expected:
-        example_utils.validate_fsdp2_supported(args, SimpleNamespace(model_type="llama"))
+        example_utils.validate_fsdp2_supported(
+            args, SimpleNamespace(model_type="llama"), DistributionPlan(ranks, dense="fsdp")
+        )
 
 
 @pytest.mark.parametrize(

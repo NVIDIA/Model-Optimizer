@@ -18,7 +18,7 @@
 # Multi-node expert-parallel post-training quantization of an MoE model, ready to run under Slurm.
 #
 # Slurm allocates the nodes and launches one task per node; each task starts a `torchrun` that
-# spawns one process per GPU. Without `--use_fsdp2`, `hf_ptq.py` shards the MoE's routed experts
+# spawns one process per GPU. With automatic EP, `hf_ptq.py` shards the MoE's routed experts
 # across all ranks (world_size = num_nodes * gpus_per_node), calibrates each rank on its own share
 # of the data, and has every rank write its share of the checkpoint. Expert parallelism needs
 # transformers 5.7 or newer; see the README's expert-parallel section for the supported models.

@@ -111,6 +111,7 @@ from modelopt.torch.utils.dataset_utils import (
     get_dataset_dataloader,
     get_max_batch_size,
     get_supported_datasets,
+    model_type_is_enc_dec,
     shard_calib_dataloader,
 )
 from modelopt.torch.utils.distributed import (
@@ -120,7 +121,7 @@ from modelopt.torch.utils.distributed import (
     local_rank,
     reinstall_a2a_forwards,
 )
-from modelopt.torch.utils.fsdp2_utils import fsdp2_call_context
+from modelopt.torch.utils.fsdp2_utils import fsdp2_call_context, fsdp2_root_unsharded
 from modelopt.torch.utils.memory_monitor import launch_memory_monitor
 from modelopt.torch.utils.mlflow import add_mlflow_args, resolve_mlflow_args
 from modelopt.torch.utils.moe import expert_parallel_mesh
@@ -296,15 +297,7 @@ def load_model(args: argparse.Namespace):
     # If low memory mode is enabled, we compress the model while loading the HF checkpoint.
     calibration_only = False
     plan, hf_config = resolve_distribution(args)
-    if plan.is_expert_parallel:
-        full_model = load_pretrained(
-            args.local_checkpoint_path,
-            distribution=plan,
-            hf_config=hf_config,
-            trust_remote_code=args.trust_remote_code,
-            attn_implementation=args.attn_implementation,
-        )
-    elif plan.is_fsdp_dense:
+    if plan.is_expert_parallel or plan.is_fsdp_dense:
         if args.experts_implementation is not None:
             # Set on the config, as build_meta_causal_lm sets a pre-fetched config's
             # attn_implementation: the meta model is built from it, with no kwarg of its own. The
@@ -315,7 +308,7 @@ def load_model(args: argparse.Namespace):
             distribution=plan,
             hf_config=hf_config,
             trust_remote_code=args.trust_remote_code,
-            cpu_offload=args.cpu_offload,
+            cpu_offload=getattr(args, "cpu_offload", False),
             attn_implementation=args.attn_implementation,
         )
     elif args.specdec_offline_dataset is not None or not args.low_memory_mode:
@@ -383,11 +376,11 @@ def load_model(args: argparse.Namespace):
     # Default to image-text calibration for VLM wrappers. Skip for the AutoQuantize recipe path, whose
     # text-only path does not support image-text calibration yet (auto_quantize() would raise);
     # auto-enabling it here would make a VLM wrapper's AutoQuantize fail unconditionally. Nor for
-    # FSDP2, where image-text calibration is opt-in via --calib_with_images.
+    # whole-model FSDP2, where image-text calibration is opt-in via --calib_with_images.
     if (
         vlm_wrapper
         and not args.calib_with_images
-        and not args.use_fsdp2
+        and (plan.is_expert_parallel or not plan.is_fsdp_dense)
         and not _recipe_is_auto_quantize(args.recipe)
     ):
         print("VLM wrapper detected. Enabling image-text calibration by default.")
@@ -526,6 +519,7 @@ def mono_quantize(
     if not model_is_already_quantized or calibration_only:
         # quantize the model
 
+        plan = distribution_plan(full_model)
         use_calibration = need_calibration(quant_cfg)
 
         if not use_calibration:
@@ -535,20 +529,38 @@ def mono_quantize(
             # Image calibration batches contain multimodal kwargs (for example pixel_values).
             # They must be consumed by the complete VLM even when only a nested component is the
             # quantization target; the full forward still exercises that component's quantizers.
-            if distribution_plan(full_model).is_expert_parallel:
-                # The distributed loop first re-plants the torch_a2a forwards that quantizer
-                # insertion clobbers on transformers >= 5.16. It is handed the full model, whose
-                # expert-parallel plan names the experts; text batches still run through the
-                # language model.
-                calibrate_loop = distributed_forward_loop(
+            if plan.is_expert_parallel or (plan.is_fsdp_dense and plan.world_size > 1):
+                if args.calib_with_images:
+                    forward = create_vlm_calibration_forward(full_model)
+                else:
+                    infer = (
+                        language_model.generate
+                        if not plan.is_expert_parallel and model_type_is_enc_dec(language_model)
+                        else language_model
+                    )
+
+                    def forward(batch):
+                        return infer(**batch)
+
+                sharded_loop = distributed_forward_loop(
                     full_model,
                     calib_dataloader,
                     device=args.dist_state.device,
                     ep_mesh=expert_parallel_mesh(full_model),
-                    forward=create_vlm_calibration_forward(full_model)
-                    if args.calib_with_images
-                    else lambda batch: language_model(**batch),
+                    forward=forward,
+                    release_cuda_cache=plan.is_expert_parallel,
                 )
+
+                def calibrate_loop(model):
+                    # A VLM adapter or a text-only forward can bypass the root's FSDP2 hooks.
+                    context = (
+                        fsdp2_root_unsharded(full_model)
+                        if args.calib_with_images
+                        else fsdp2_call_context(full_model, language_model)
+                    )
+                    with context:
+                        sharded_loop(model)
+
             elif args.calib_with_images:
                 calibrate_loop = create_vlm_calibration_loop(full_model, calib_dataloader)
             else:
@@ -558,7 +570,7 @@ def mono_quantize(
                     if args.specdec_offline_dataset is not None
                     else None,
                 )
-                if args.use_fsdp2:
+                if plan.is_fsdp_dense:
                     text_loop = calibrate_loop
 
                     def calibrate_loop(model):
@@ -583,7 +595,7 @@ def mono_quantize(
             )
         else:
             language_model = mtq.quantize(language_model, quant_cfg, forward_loop=calibrate_loop)
-        if distribution_plan(full_model).is_expert_parallel:
+        if plan.is_expert_parallel:
             # A config that runs no calibration loop never re-planted the a2a forwards, which the
             # preview and the export need.
             reinstall_a2a_forwards(full_model, expert_parallel_mesh(full_model))
@@ -1081,7 +1093,8 @@ def quantize_main(
         # since get_max_batch_size can't handle multimodal inputs
         # Under FSDP2 or on several ranks: a rank running out of memory while probing a batch
         # size would leave the others in the probe's collectives.
-        if aq_config is not None and (args.use_fsdp2 or args.dist_state.world_size > 1):
+        search_plan = distribution_plan(full_model) if aq_config is not None else None
+        if search_plan is not None and (search_plan.world_size > 1 or search_plan.is_fsdp_dense):
             print_rank_0(
                 "Distributed AutoQuant uses batch_size=1 by default; set --batch_size to override."
             )
@@ -1427,24 +1440,19 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--use_fsdp2",
+        "--use-fsdp2",
         action="store_true",
         help=(
-            "Run calibration under PyTorch FSDP2 (requires torchrun); takes precedence over "
-            "--use_seq_device_map. Includes experimental weight and KV-cache AutoQuantize. "
-            "Supports causal LMs and VLMs, calibrated on text or, with --calib_with_images, on "
-            "image-text samples (required for a VLM whose forward needs images). An MTP head that "
-            "the model class builds itself can be calibrated with the model when the quantization "
-            "config enables its quantizers (the default exclusions disable '*mtp.*'); a head that "
-            "the model's forward skips also needs a decoder exposing get_mtp_hidden_states. "
-            "Not supported: "
-            "VILA / encoder-decoder / pack-quantized / speculative / sparsity / an MTP head that "
-            "a model-specific loading hook has to construct."
+            "Shard the whole model with FSDP2 (requires torchrun). Overrides MODELOPT_EP_DEGREE "
+            "and MODELOPT_FSDP_SIZE. To calibrate an MTP head built by the model class, enable "
+            "its quantizers in the recipe. A head skipped by the model's forward needs a "
+            "decoder exposing get_mtp_hidden_states."
         ),
     )
     parser.add_argument(
         "--cpu_offload",
         action="store_true",
-        help="With --use_fsdp2, keep decoder shards on CPU between forwards (frees GPU memory, adds PCIe traffic).",
+        help="With whole-model FSDP2 (EP degree 1), keep decoder shards on CPU between forwards.",
     )
     parser.add_argument(
         "--verbose",
@@ -1638,19 +1646,8 @@ def parse_args() -> argparse.Namespace:
             "--low_memory_mode does not support --recipe; the low-memory loader initializes "
             "quantizers from --qformat/--kv_cache_qformat."
         )
-    if args.use_fsdp2 and args.use_seq_device_map:
-        warnings.warn("--use_seq_device_map is ignored when --use_fsdp2 is set.")
-        args.use_seq_device_map = False
     if args.use_fsdp2 and os.environ.get("RANK") is None:
         parser.error("--use_fsdp2 requires launching with torchrun")
-    if args.cpu_offload and not args.use_fsdp2:
-        parser.error("--cpu_offload requires --use_fsdp2")
-    if args.use_fsdp2 and args.sparsity_fmt != "dense":
-        parser.error(f"--use_fsdp2 does not support --sparsity_fmt {args.sparsity_fmt}.")
-    if args.use_fsdp2 and args.vllm_fakequant_export:
-        parser.error("--use_fsdp2 does not support --vllm_fakequant_export.")
-    if args.use_fsdp2 and args.cast_mxfp4_to_nvfp4:
-        parser.error("--use_fsdp2 does not support --cast_mxfp4_to_nvfp4.")
 
     if args.offload_folder is not None and args.low_memory_mode:
         parser.error("--offload_folder (disk-offload) is not compatible with --low_memory_mode.")
@@ -1692,7 +1689,7 @@ def _check_kld_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -
     # The reference stays in this process's memory and is scored by the same process.
     refusals = {
         # As distributed_run decides: Slurm sets RANK=0 and WORLD_SIZE=1 for one process too.
-        "a multi-process launch": int(os.environ.get("WORLD_SIZE", "1")) > 1 or args.use_fsdp2,
+        "a multi-process launch": int(os.environ.get("WORLD_SIZE", "1")) > 1,
         "--sparsity_fmt": args.sparsity_fmt != "dense",
         "--specdec_offline_dataset": args.specdec_offline_dataset is not None,
         "--low_memory_mode": args.low_memory_mode,

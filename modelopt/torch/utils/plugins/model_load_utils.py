@@ -100,7 +100,6 @@ from modelopt.torch.utils.moe import (
     _choose_ep_degree,
     _ep_config,
     _ep_spec,
-    _fsdp2_way_out,
     _num_experts_from_config,
     _routed_expert_keys,
     _routed_expert_modules,
@@ -1065,7 +1064,7 @@ def load_pretrained(
     # Importing modelopt.torch.models registers every model spec; only callers of this need them.
     from modelopt.torch.models.hf import prepare_model_for_loading
 
-    # A launch whose processes set no group up (hf_ptq without --use_fsdp2): each loads alone.
+    # A launch whose processes set no group up: each loads alone.
     alone = dist.is_distributed_launch() and not dist.is_initialized()
     if alone and isinstance(distribution, DistributionPlan) and distribution.world_size > 1:
         raise RuntimeError(
@@ -1543,8 +1542,8 @@ def get_model(
     # except those that load with no device map (a spec's ``no_auto_device_map`` or
     # ``no_device_map``): each rank builds a whole copy in host memory and only then moves it to
     # its own GPU, so the node needs one host copy per rank.
-    # A dense model too large to replicate per rank wants --use_fsdp2, not "auto" sharding: under
-    # data-parallel calibration each rank must own its own GPU. A single process keeps "auto".
+    # A single process keeps device_map="auto"; under data-parallel calibration each rank must
+    # own its own GPU.
     # hf_ptq hands in its run's torch.device, which never equals a string such as "cpu".
     on_cpu = torch.device(device).type == "cpu"
     if plan.world_size > 1 and not on_cpu and ":" not in str(device):
@@ -1594,7 +1593,7 @@ def get_model(
         raise ValueError(
             f"--use_seq_device_map spreads one model over every GPU, but each rank of this run "
             f"holds its own copy on its own GPU ({device}). Drop it, or shard the model with "
-            "--use_fsdp2."
+            "a distribution plan with dense='fsdp'."
         )
     if use_seq_device_map:
         device_map = "sequential"
@@ -2492,6 +2491,10 @@ def _decide_distribution(
             f"dense={dense!r} ask to shard. To give every rank the whole model, plan ep_size=1 and "
             "dense='replicate' (MODELOPT_EP_DEGREE=1, MODELOPT_FSDP_SIZE=1)."
         )
+    if ep_asked and ep_size == 1 and dense == "fsdp":
+        # Both choices are fixed. The caller can check whether the config supports FSDP2
+        # before any model is built.
+        return DistributionPlan(world_size, dense="fsdp")
     if (
         ep_size in ("auto", 1)
         and dense in ("auto", "replicate")
@@ -2647,7 +2650,7 @@ def _decide_distribution(
         # The ways out besides sharding the experts, then what the FSDP2 load takes: inside the
         # list, that caveat would read as part of the ways after it.
         others = (
-            f"shard the whole model with FSDP2 {_fsdp2_way_out(fsdp)}, load it in a single "
+            f"shard the whole model with FSDP2 ({knob}=1 with {fsdp}), load it in a single "
             f"process, or replicate it on every rank outright: {knob}=1 with {replicate}, or "
             f"load_pretrained(..., distribution=DistributionPlan({world_size}, 1, 'replicate')). "
             f"The FSDP2 load takes {_FSDP2_TAKES}."
@@ -2711,8 +2714,7 @@ def resolve_distribution_plan(
 
     * ``ep_size``: the expert-parallel degree, or ``"auto"``, the largest that divides both the
       world and the routed-expert count of a model whose config carries a ``base_model_ep_plan``,
-      or 1 where the dense part is FSDP2-sharded, which the expert-parallel load does not do, and
-      for a model whose spec refuses expert parallelism on the installed transformers.
+      or 1 for a model whose spec refuses expert parallelism on the installed transformers.
     * ``dense``: ``"replicate"`` or ``"fsdp"`` for the rest of the model, or ``"auto"``, which
       FSDP2-shards it when a whole copy of it and the rank's share of the routed experts would take
       more than 60% of one GPU's memory. That GPU is rank 0's, by its total memory, so ``"auto"``
