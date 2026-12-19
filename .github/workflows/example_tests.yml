@@ -206,8 +206,8 @@ jobs:
     with:
       docker_image: "nvcr.io/nvidia/nemo:26.12"
       example: megatron_bridge
-      # PR runs single-GPU (~11 min); the nightly runs every test multi-GPU (~58 min).
-      timeout_minutes: ${{ startsWith(github.ref, 'refs/heads/pull-request/') && 30 || 75 }}
+      # PR runs single-GPU (~20 min of tests, plus a 5-30 min image pull); the nightly runs every test multi-GPU (~58 min).
+      timeout_minutes: ${{ startsWith(github.ref, 'refs/heads/pull-request/') && 45 || 75 }}
       pip_install_extras: "[hf,puzzletron,dev-test]"
       runner: ${{ startsWith(github.ref, 'refs/heads/pull-request/') && 'linux-amd64-gpu-rtxpro6000-latest-1' || 'linux-amd64-gpu-rtxpro6000-latest-2' }}
       allow_failure_examples: ${{ vars.ALLOW_FAILURE_EXAMPLE_TESTS }}
