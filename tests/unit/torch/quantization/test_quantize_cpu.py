@@ -1084,23 +1084,35 @@ class _TensorParallelGroupOf2:
         return 2
 
 
-def test_static_nvfp4_at_tp2_needs_distributed_sync():
-    """Without the sync each shard would keep its own global amax, so the refusal comes first."""
+_STATIC_NVFP4_WEIGHT_CFG = {
+    "num_bits": (2, 1),
+    "block_sizes": {-1: 16, "type": "static", "scale_bits": (4, 3)},
+}
+
+
+@pytest.mark.parametrize(
+    ("weight_cfg", "distributed_sync"),
+    [
+        # Without the sync each shard would keep its own global amax.
+        (_STATIC_NVFP4_WEIGHT_CFG, False),
+        # Promotion, which gives the global amax the TP sync reads, takes a sequence's stage 0 only.
+        ([{"num_bits": (4, 3), "axis": None}, _STATIC_NVFP4_WEIGHT_CFG], True),
+    ],
+)
+def test_static_nvfp4_at_tp2_refused_before_calibration(weight_cfg, distributed_sync):
     linear = torch.nn.Linear(32, 16)
     linear._is_column_parallel = True
     linear._parallel_state = ParallelState(data_parallel_group=-1)  # kept by quantize
     linear._parallel_state.tensor_parallel_group = _TensorParallelGroupOf2()
-    weight_cfg = {
-        "num_bits": (2, 1),
-        "block_sizes": {-1: 16, "type": "static", "scale_bits": (4, 3)},
-    }
     config = {
         "quant_cfg": [
             {"quantizer_name": "*", "enable": False},
             {"quantizer_name": "*weight_quantizer", "cfg": weight_cfg},
         ],
-        "algorithm": {"method": "max", "distributed_sync": False},
+        "algorithm": {"method": "max", "distributed_sync": distributed_sync},
     }
     with pytest.raises(NotImplementedError):
         mtq.quantize(linear, config, lambda m: m(torch.randn(2, 32)))
-    assert linear.weight_quantizer.amax is None
+    quantizer = linear.weight_quantizer
+    for leaf in quantizer if isinstance(quantizer, SequentialQuantizer) else [quantizer]:
+        assert leaf.amax is None

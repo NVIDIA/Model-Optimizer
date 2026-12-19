@@ -258,7 +258,7 @@ def _sync_fused_projection_global_amax(model: nn.Module) -> None:
 
 
 def _tp_static_nvfp4_weight_quantizers(model: nn.Module):
-    """Yield ``(name, tp_group, leaf)`` for each enabled static NVFP4 weight quantizer split over TP > 1.
+    """Yield ``(name, tp_group, weight_quantizer, leaf)`` per enabled static NVFP4 leaf split over TP > 1.
 
     The structure and config decide what it yields, so every TP rank gets the same sequence.
     """
@@ -277,7 +277,7 @@ def _tp_static_nvfp4_weight_quantizers(model: nn.Module):
             continue
         for leaf in _iter_leaf_quantizers(weight_quantizer):
             if leaf.is_enabled and leaf.is_nvfp4_static:
-                yield name, tp_group, leaf
+                yield name, tp_group, weight_quantizer, leaf
 
 
 def _sync_static_nvfp4_global_amax_across_tp(model: nn.Module) -> None:
@@ -289,7 +289,7 @@ def _sync_static_nvfp4_global_amax_across_tp(model: nn.Module) -> None:
     # One all-reduce per group, not per quantizer: a large MoE has tens of thousands of them. Groups
     # are met in the same structural order on every rank, so every rank issues the same collectives.
     leaves_by_group: dict[dist.ProcessGroup, list[TensorQuantizer]] = {}
-    for _, tp_group, leaf in _tp_static_nvfp4_weight_quantizers(model):
+    for _, tp_group, _, leaf in _tp_static_nvfp4_weight_quantizers(model):
         leaves_by_group.setdefault(tp_group.group, []).append(leaf)
     for group, leaves in leaves_by_group.items():
         device = _collective_device(group)
@@ -594,15 +594,19 @@ def max_calibrate(
     See :class:`MaxCalibConfig <modelopt.torch.quantization.config.MaxCalibConfig>` for
     details on the remaining arguments.
     """
-    if not distributed_sync:
-        # Without the sync, each shard would keep a global amax of its own; no collectives here.
-        tp_static = next(_tp_static_nvfp4_weight_quantizers(model), None)
-        if tp_static is not None:
-            name, tp_group, _ = tp_static
-            raise NotImplementedError(
-                f"{name}: static NVFP4 weights at tensor-parallel size {tp_group.world_size()} "
-                "need max calibration with distributed_sync=True."
-            )
+    # Refuse before calibrating, so a refusal leaves the model unchanged; no collectives here.
+    for name, tp_group, weight_quantizer, leaf in _tp_static_nvfp4_weight_quantizers(model):
+        if not distributed_sync:
+            # Without the sync, each shard would keep a global amax of its own.
+            need = "need max calibration with distributed_sync=True"
+        elif isinstance(weight_quantizer, SequentialQuantizer) and leaf is not weight_quantizer[0]:
+            # Promotion, which gives the leaf the global amax the TP sync reads, takes stage 0 only.
+            need = "must be the first stage of a weight quantizer sequence"
+        else:
+            continue
+        raise NotImplementedError(
+            f"{name}: static NVFP4 weights at tensor-parallel size {tp_group.world_size()} {need}."
+        )
 
     # Discover fusible sibling groups by name regex and attach the (initially empty) shared
     # state up front, so parent-level runtime hooks can be installed by future concrete
