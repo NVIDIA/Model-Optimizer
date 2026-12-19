@@ -246,7 +246,7 @@ def test_packed_prq_export_refuses_unpackable_layers_before_changing_the_model(
     weight = model[0].weight.detach().clone()
 
     with pytest.raises(error, match=match):
-        _prepare_model_for_export(model, None, False)
+        _prepare_model_for_export(model, None, False, None)
     assert torch.equal(model[0].weight, weight)
 
 

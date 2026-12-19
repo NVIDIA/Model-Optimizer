@@ -311,6 +311,8 @@ def _export_transformers_checkpoint_streaming(
     export_dir: Path | str = ".",
     max_shard_size: int | str = "10GB",
     extra_state_dict: dict[str, torch.Tensor] | None = None,
+    *,
+    carried_over_names: list[str] | None = None,
     **kwargs,
 ) -> tuple[None, dict[str, Any]]:
     """Export a disk/CPU-offloaded model by streaming tensors layer-by-layer to shard files.
@@ -372,7 +374,9 @@ def _export_transformers_checkpoint_streaming(
 
     requantize_resmooth_fused_llm_layers(model)
 
-    quant_config = get_quant_config(model, is_modelopt_qlora=is_modelopt_qlora)
+    quant_config = get_quant_config(
+        model, is_modelopt_qlora=is_modelopt_qlora, carried_over_names=carried_over_names
+    )
 
     _warn_on_unsynced_moe_gate_up(model)
 
@@ -623,6 +627,8 @@ def _export_fsdp2_checkpoint_streaming(
     export_dir: Path | str = ".",
     max_shard_size: int | str = "10GB",
     extra_state_dict: dict[str, torch.Tensor] | None = None,
+    *,
+    carried_over_names: list[str] | None = None,
     **kwargs: Any,
 ) -> tuple[None, dict[str, Any]]:
     """Export an FSDP2 model by writing each rank's own layers straight to its own files.
@@ -642,7 +648,9 @@ def _export_fsdp2_checkpoint_streaming(
         raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
     # Setup only -- no global packing pass. Each layer is packed below once it has been gathered,
     # so the packer always sees a whole weight exactly as a single-process export would.
-    dtype, tied_map, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
+    dtype, tied_map, quant_config = _prepare_model_for_export(
+        model, dtype, is_modelopt_qlora, carried_over_names
+    )
 
     kv_cache_max_bound = 448
     kv_cache_format = _get_kv_cache_postprocess_config(quant_config["quantization"])
