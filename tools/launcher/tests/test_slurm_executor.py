@@ -261,6 +261,45 @@ class TestControlMasterSSHTunnel:
         assert any("/data/modelopt/exp_xyz:/scratchspace" in m for m in mounts)
         assert any("/data/modelopt:/modelopt" in m for m in mounts)
 
+    @pytest.mark.parametrize("workspace", [None, "/lustre/ws", "ws"])
+    @patch("core.run.SlurmExecutor")
+    @patch("core.run.SSHTunnel")
+    def test_workspace_mounted_at_host_path(
+        self, mock_tunnel, mock_executor, monkeypatch, workspace
+    ):
+        if workspace is None:
+            monkeypatch.delenv("SLURM_WORKSPACE", raising=False)
+        else:
+            monkeypatch.setenv("SLURM_WORKSPACE", workspace)
+        slurm_config = MagicMock(
+            requeue=False,
+            host="host",
+            port=22,
+            container_mounts=["/hf:/hf-local"],
+            srun_args=[],
+            array=None,
+        )
+        kwargs = {
+            "user": "u",
+            "identity": None,
+            "slurm_config": slurm_config,
+            "experiment_id": "exp",
+            "job_dir": "/data",
+            "task_name": "task_0",
+            "packager": MagicMock(),
+        }
+
+        if workspace == "ws":
+            with pytest.raises(ValueError, match="absolute"):
+                build_slurm_executor(**kwargs)
+            return
+        build_slurm_executor(**kwargs)
+
+        mounts = mock_executor.call_args[1]["container_mounts"]
+        # A YAML's own mounts must not drop the workspace, and an unset variable adds nothing.
+        assert ("/lustre/ws:/lustre/ws" in mounts) == (workspace is not None)
+        assert "/hf:/hf-local" in mounts
+
     @patch("core.run.SlurmExecutor")
     @patch("core.run.SSHTunnel")
     def test_tunnel_created_with_correct_params(self, mock_tunnel, mock_executor):

@@ -40,7 +40,7 @@ The launcher SSHes to `SLURM_HOST` via `nemo_run.SSHTunnel`. If `identity` is om
 | `login_node` | `SLURM_HOST` env var |
 | `user` | `user=` CLI arg |
 | `ssh_key` | `identity=` CLI arg |
-| `workspace` | `SLURM_JOB_DIR` env var (default: `~/experiments`) |
+| `workspace` | `SLURM_WORKSPACE=<workspace>`, mounted in jobs at the same path; `SLURM_JOB_DIR=<workspace>/<session_id>/<model>` (see the common skill's `workspace-management.md`); `HF_HOME=<workspace>/hf-cache`, one HF cache shared by all your sessions |
 | `slurm.default_account` | `SLURM_ACCOUNT` env var |
 | `slurm.default_partition` | `SLURM_PARTITION` env var (default: `batch`), for every task; `pipeline.task_<N>.slurm_config.partition=<name>` overrides one task |
 
