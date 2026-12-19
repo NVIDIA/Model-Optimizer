@@ -422,19 +422,21 @@ class NVFP4QTensor(BaseQuantizedTensor):
         if kwarg["scale"].dtype == torch.uint8 and kwarg["scale"].ndim == 1:
             # If quantization is done by trtllm, convert cutlass fp4 scale to modelopt fp4 scale
             kwarg["scale"] = cutlass_fp4_scale_to_modelopt_fp4_scale(
-                kwarg["scale"], self.metadata["shape"][-2:]
+                kwarg["scale"],
+                (self.metadata["shape"][-2], self._quantized_data.shape[-1] * 2),
             )
 
         if fast:
             from modelopt.torch.kernels.quantization.gemm.fp4_kernel import fp4_dequantize
 
-            return fp4_dequantize(
+            deq_data = fp4_dequantize(
                 self._quantized_data,
                 kwarg["scale"],
                 kwarg["double_scale"],
                 block_size=kwarg["block_sizes"][-1],
                 dtype=dtype,
-            ).reshape(self.metadata["shape"])
+            )
+            return deq_data[..., : self.metadata["shape"][-1]].reshape(self.metadata["shape"])
         else:
             q_per_block_scale = (
                 kwarg["scale"].to(torch.float32)
@@ -453,4 +455,8 @@ class NVFP4QTensor(BaseQuantizedTensor):
             deq_data = deq_data.view(
                 (*tuple(deq_data.shape[:-1]), -1, block_size)
             ) * per_block_scale.unsqueeze(-1)
-            return deq_data.reshape(self.metadata["shape"]).to(dtype)
+            return (
+                deq_data.flatten(-2)[..., : self.metadata["shape"][-1]]
+                .reshape(self.metadata["shape"])
+                .to(dtype)
+            )
