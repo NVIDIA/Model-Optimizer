@@ -36,7 +36,6 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from torch.distributed.fsdp import FSDPModule
 
-from modelopt import env
 from modelopt.torch.models import hf_model_type, is_moe
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     copy_non_model_files,
@@ -2389,11 +2388,6 @@ def _write_base_config(model: nn.Module, export_dir: Path) -> None:
         save_non_weight_artifacts(model, export_dir)
 
 
-def _no_gather_export_asked() -> bool:
-    """Whether ``MODELOPT_FSDP2_EXPORT`` picks the no-gather writer for an FSDP2-sharded export."""
-    return env.fsdp2_export() == "nogather"
-
-
 def export_hf_checkpoint(
     model: Any,
     dtype: torch.dtype | None = None,
@@ -2402,6 +2396,7 @@ def export_hf_checkpoint(
     components: list[str] | None = None,
     extra_state_dict: dict[str, torch.Tensor] | None = None,
     max_shard_size: int | str = "10GB",
+    fsdp2_writer: str = "streaming",
     **kwargs,
 ):
     """Export quantized HuggingFace model checkpoint (transformers or diffusers).
@@ -2428,6 +2423,10 @@ def export_hf_checkpoint(
             to export. If None, all components are exported.
         extra_state_dict: Extra state dictionary to add to the exported model.
         max_shard_size: Maximum size of each safetensors shard file. Defaults to "10GB".
+        fsdp2_writer: The writer of a model sharded by FSDP2 alone, as rank 0 passes it:
+            ``streaming`` all-gathers each FSDP2 unit on every rank; ``nogather`` moves each
+            tensor once, to the one rank that writes it. An expert-parallel model always takes
+            ``nogather``.
         **kwargs: Runtime-specific post-processing options forwarded to
             :func:`_postprocess_safetensors` for diffusion model exports.
             See its docstring for supported keys. Diffusion exports also accept
@@ -2437,6 +2436,8 @@ def export_hf_checkpoint(
             runtime compatibility; other diffusion components omit them.
             Transformers components always retain them for KV-cache scales.
     """
+    if fsdp2_writer not in ("streaming", "nogather"):
+        raise ValueError(f"fsdp2_writer={fsdp2_writer!r}: expected streaming or nogather.")
     # How the model is distributed, read off it once, here: the steps below are handed what they
     # need of it. A diffusers pipeline is not a module, and nothing distributes one.
     plan = distribution_plan(model) if isinstance(model, nn.Module) else DistributionPlan()
@@ -2475,8 +2476,8 @@ def export_hf_checkpoint(
                 f"The export cannot write this plan's dense part: with ep_size={plan.ep_size} of "
                 f"world_size={plan.world_size} and dense='fsdp', it is sharded within each of the "
                 f"{plan.edp} expert-parallel groups and replicated across them. Set "
-                f"MODELOPT_EP_DEGREE={plan.world_size} if that divides the expert count, or "
-                "MODELOPT_FSDP_SIZE=1 to replicate the dense part."
+                f"ep_size={plan.world_size} if that divides the expert count, or "
+                "dense='replicate' to replicate the dense part."
             )
     if _ep_sharded:
         # An offloaded model would take the streaming path below, which is not expert-parallel-aware:
@@ -2559,13 +2560,13 @@ def export_hf_checkpoint(
     # params across the EP group, so save_pretrained sees a tensor-parallel model and refuses it
     # outright. There is no gather fallback for that shape, so EP always takes the no-gather writer,
     # FSDP2-sharded dense included (the hybrid is both at once). A model sharded by FSDP2 alone keeps
-    # the existing path unless MODELOPT_FSDP2_EXPORT=nogather opts it in, as rank 0 reads it: the
-    # two writers issue different collectives, so ranks that read their environments differently
-    # would wait in collectives the others never join. Derived from _ep_sharded above so the
-    # carry-over gate and this cannot disagree about what EP is.
+    # the existing path unless fsdp2_writer="nogather" opts it in, as rank 0 passes it: the two
+    # writers issue different collectives, so ranks passed different writers would wait in
+    # collectives the others never join. Derived from _ep_sharded above so the carry-over gate and
+    # this cannot disagree about what EP is.
     is_ep_sharded = _ep_sharded
     use_no_gather_writer = is_ep_sharded or (
-        is_fsdp2_sharded and broadcast_from("MODELOPT_FSDP2_EXPORT", _no_gather_export_asked)
+        is_fsdp2_sharded and broadcast_from("fsdp2_writer", lambda: fsdp2_writer == "nogather")
     )
 
     # The rank used to gate the single-writer steps below. It must be the real rank whenever the

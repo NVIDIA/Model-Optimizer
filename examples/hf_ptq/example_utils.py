@@ -26,6 +26,7 @@ import torch
 from autoquant_utils import _auto_quantize_hands_scores_between_runs
 from transformers import AutoConfig
 
+from modelopt import env
 from modelopt.recipe import load_recipe
 from modelopt.recipe.presets import QUANT_CFG_CHOICES
 from modelopt.torch.export import has_spec_opt
@@ -154,11 +155,27 @@ def refuse_offloaded_export_converters(
         )
 
 
+def _dense_from_env(world_size: int) -> str:
+    """``MODELOPT_FSDP_SIZE`` as a dense layout, or ``"auto"``."""
+    value = env.fsdp_size().lower()
+    if value == "auto":
+        return "auto"
+    if value == "1":
+        return "replicate"
+    if value in ("world", str(world_size)):
+        return "fsdp"
+    raise ValueError(
+        f"MODELOPT_FSDP_SIZE={value!r}: expected auto, 1 (replicate the dense part) or world "
+        f"(FSDP2-shard it over all {world_size} ranks)."
+    )
+
+
 def resolve_distribution(args) -> tuple[DistributionPlan, Any]:
     """Decide how hf_ptq distributes the model, refusing what that run cannot do: ``(plan, config)``.
 
     :func:`resolve_distribution_plan` decides; ``--use_fsdp2`` asks it for FSDP2 without expert
-    parallelism.
+    parallelism, and otherwise, on more than one rank, ``MODELOPT_EP_DEGREE`` and
+    ``MODELOPT_FSDP_SIZE`` ask it for an EP degree and a layout of the dense part.
     """
     if args.use_fsdp2:
         # Before the decision, which builds the model on the meta device: some checkpoints these
@@ -169,11 +186,15 @@ def resolve_distribution(args) -> tuple[DistributionPlan, Any]:
                 args.local_checkpoint_path, trust_remote_code=args.trust_remote_code
             ),
         )
+        layout: dict[str, Any] = {"ep_size": 1, "dense": "fsdp"}
+    elif (world_size := dist_utils.size()) > 1:
+        layout = {"ep_size": env.ep_degree(), "dense": _dense_from_env(world_size)}
+    else:
+        # A single process reads neither knob: a shell still exporting a multi-GPU run's would
+        # otherwise reshape its load.
+        layout = {}
     plan, hf_config = resolve_distribution_plan(
-        args.local_checkpoint_path,
-        trust_remote_code=args.trust_remote_code,
-        ep_size=1 if args.use_fsdp2 else None,
-        dense="fsdp" if args.use_fsdp2 else None,
+        args.local_checkpoint_path, trust_remote_code=args.trust_remote_code, **layout
     )
     if plan.is_fsdp_dense and not plan.is_expert_parallel and not args.use_fsdp2:
         raise RuntimeError(

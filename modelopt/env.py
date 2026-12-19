@@ -71,7 +71,7 @@ def _choice(name: str, *choices: str) -> str:
     return value
 
 
-# Distributed loading (see ``resolve_distribution_plan``)
+# Distributed loading: examples/hf_ptq reads these and passes them to ``resolve_distribution_plan``
 
 
 def ep_degree() -> str:
@@ -87,7 +87,7 @@ def fsdp_size() -> str:
     return _text("MODELOPT_FSDP_SIZE") or "auto"
 
 
-# Export
+# Export: examples/hf_ptq reads this and passes it to ``export_hf_checkpoint`` as ``fsdp2_writer``
 
 
 def fsdp2_export() -> str:

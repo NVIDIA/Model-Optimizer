@@ -200,9 +200,9 @@ def _ep_floor(model_type: str) -> str:
 _FSDP2_TAKES = "an unquantized causal LM with no MTP head it cannot build (such as Nemotron-H's)"
 
 
-def _fsdp2_way_out(fsdp: str = "MODELOPT_FSDP_SIZE=world") -> str:
-    """How a refusal asks for FSDP2, the way around expert parallelism ``fsdp`` spells."""
-    return f"(--use_fsdp2 in examples/hf_ptq/hf_ptq.py, or {fsdp})"
+def _fsdp2_way_out() -> str:
+    """How a refusal asks for FSDP2, the way around expert parallelism."""
+    return "(--use_fsdp2 in examples/hf_ptq/hf_ptq.py, or dense='fsdp')"
 
 
 def _spec_refusal(model_type: str) -> RuntimeError | None:
