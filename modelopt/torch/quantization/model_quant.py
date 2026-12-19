@@ -780,6 +780,11 @@ def quantize(
     # Fail before calibration rather than after exporting an unquantized checkpoint.
     _check_weight_quantization_took_effect(model, quantize_config)
     _check_plugin_quantization_took_effect(model, quantize_config)
+    with dist.fail_together("Validate module quantizer calibration"):
+        for module in model.modules():
+            validate = getattr(module, "modelopt_validate_calibration", None)
+            if callable(validate):
+                validate()
     return calibrate(model, config.get("algorithm"), forward_loop=forward_loop)
 
 
