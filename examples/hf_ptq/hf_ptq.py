@@ -18,6 +18,7 @@ import os
 import random
 import time
 import warnings
+from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,7 @@ from example_utils import (
     build_quant_cfg,
     exports_tensorrt_llm_checkpoint,
     mlflow_run,
+    output_path,
     refuse_offloaded_export_converters,
     resolve_distribution,
     save_source_config,
@@ -54,6 +56,7 @@ from transformers import (
     PreTrainedTokenizerFast,
     ProcessorMixin,
 )
+from transformers.dynamic_module_utils import custom_object_save
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
@@ -71,6 +74,7 @@ from modelopt.torch.export import (
     export_hf_vllm_fq_checkpoint,
     export_speculative_decoding,
     has_spec_opt,
+    locate_source_keys,
     save_expert_token_count_table,
 )
 from modelopt.torch.export.layerwise_export import LayerwiseExporter
@@ -80,6 +84,10 @@ from modelopt.torch.export.model_utils import (
     is_multimodal_model,
 )
 from modelopt.torch.export.trtllm import export_tensorrt_llm_checkpoint
+from modelopt.torch.export.unified_export_hf import (
+    _sanitize_generation_config_for_save,
+    unplaced_keys_for,
+)
 from modelopt.torch.models import get_ptq_spec, hf_model_type
 from modelopt.torch.models.hf import (
     calibration_sample_input,
@@ -87,6 +95,7 @@ from modelopt.torch.models.hf import (
     make_calibration_dataloader,
     prepare_model_for_calibration,
 )
+from modelopt.torch.opt.conversion import ModeloptStateManager
 from modelopt.torch.quantization.config import need_calibration
 from modelopt.torch.quantization.plugins.accelerate import init_quantized_weights
 from modelopt.torch.quantization.utils import is_quantized
@@ -125,8 +134,10 @@ from modelopt.torch.utils.memory_monitor import launch_memory_monitor
 from modelopt.torch.utils.mlflow import add_mlflow_args, resolve_mlflow_args
 from modelopt.torch.utils.moe import expert_parallel_mesh
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
+    checkpoint_tokenizer_files,
     copy_non_model_files,
     ensure_local_checkpoint,
+    resolve_checkpoint_file,
 )
 from modelopt.torch.utils.plugins.hf_generate import (
     generate_excludes_prompt,
@@ -510,7 +521,7 @@ def mono_quantize(
     language_model: torch.nn.Module,
     model_type: str | None,
     calibration_only: bool,
-    calib_dataloader: DataLoader,
+    calib_dataloader: DataLoader | None,
     vlm_wrapper: bool,
 ):
     """Plain quantization of the selected model target to one quantization configuration."""
@@ -692,12 +703,61 @@ def _run_auto_quantize_recipe(
     return True
 
 
+def _tokenizer_files(source: Path, tokenizer: PreTrainedTokenizerBase | None) -> set[str]:
+    """Check before calibration that the copier can carry the original tokenizer settings."""
+    if tokenizer is None:
+        raise ValueError("--save_pretrained_path requires a text tokenizer.")
+    names = checkpoint_tokenizer_files(source, tokenizer.init_kwargs)
+    names.update(tokenizer.vocab_files_names.values())
+    # MistralCommonBackend selects its vocabulary at load time.
+    if path := getattr(tokenizer, "_tokenizer_path", None):
+        names.add(Path(path).name)
+    files = {name for name in names if name and (source / name).is_file()}
+    for name in files:
+        resolve_checkpoint_file(source, name, max_bytes=None)
+    return files
+
+
+def _save_pretrained(
+    args: argparse.Namespace,
+    model: torch.nn.Module,
+    tokenizer: PreTrainedTokenizerBase,
+    tokenizer_files: set[str],
+) -> None:
+    # The HF hook writes the weights before checking the state. Reject an unusable save up front.
+    try:
+        converted = ModeloptStateManager.is_converted(model, is_root=True)
+    except AssertionError as exc:
+        raise ValueError(
+            "--save_pretrained_path requires one ModelOpt state on the root model."
+        ) from exc
+    if not converted or not is_quantized(model):
+        raise ValueError("--save_pretrained_path requires a quantized model with ModelOpt state.")
+
+    with _sanitize_generation_config_for_save(model, args.save_pretrained_path):
+        model.save_pretrained(args.save_pretrained_path)
+    # Keep custom tokenizer code without serializing the padding changes made for calibration.
+    if tokenizer._auto_class is not None:
+        custom_object_save(tokenizer, args.save_pretrained_path)
+    # The source directory can also contain private calibration data.
+    copied = copy_non_model_files(
+        args.local_checkpoint_path, args.save_pretrained_path, include_files=tokenizer_files
+    )
+    if missing := tokenizer_files.difference(copied):
+        raise OSError(f"Failed to save required tokenizer files: {sorted(missing)}")
+    if args.skip_export:
+        args.checkpoint_exported = True
+    print(f"Calibrated model saved to {args.save_pretrained_path}")
+
+
 def export_quantized(
     args: argparse.Namespace,
     full_model: torch.nn.Module,
     language_model: torch.nn.Module,
     model_type: str | None,
 ):
+    if getattr(args, "skip_export", False):
+        return
     plan = distribution_plan(full_model)
     if not (args.dist_state.is_main or plan.is_fsdp_dense or plan.is_expert_parallel):
         # Replicated over the ranks, the model is whole on each: rank 0 writes it, and the rest
@@ -766,23 +826,18 @@ def export_quantized(
                     "They will be set at deployment time."
                 )
 
-            # Load any missing weights from non-standard safetensors (handled in get_model for non-low-memory mode)
-            # Store the MTP layer prefixes on the model for later exclusion from quantization
+            # Both exporters carry over weights the loader could not place as an extra shard.
             if args.vllm_fakequant_export:
-                # save_pretrained inside the exporter writes model-backed state only; weights
-                # the loader could not place (an MTP head, an auxiliary tower) are carried over
-                # as an extra shard afterward -- see _carry_over_unplaced_weights.
-                export_hf_vllm_fq_checkpoint(
-                    full_model, export_dir=export_path, inplace_mem_efficient=True
-                )
+                with (
+                    _sanitize_generation_config_for_save(full_model, export_path)
+                    if plan.world_size == 1
+                    else nullcontext()
+                ):
+                    export_hf_vllm_fq_checkpoint(
+                        full_model, export_dir=export_path, inplace_mem_efficient=True
+                    )
             else:
-                # Weights the loader could not place (an MTP head, an auxiliary tower) are
-                # carried over by the exporter from the keys recorded at load time; nothing
-                # architecture-specific is needed here.
-                export_hf_checkpoint(
-                    full_model,
-                    export_dir=export_path,
-                )
+                export_hf_checkpoint(full_model, export_dir=export_path)
 
                 if args.qformat == "w4a16_nvfp4":
                     warnings.warn(
@@ -869,7 +924,7 @@ def post_quantize(
     generated_ids_before_ptq: Any,
     vlm_wrapper: bool,
     preview_input_text: str | None,
-    calib_dataloader: DataLoader,
+    calib_dataloader: DataLoader | None,
 ):
     """
     Processing after the quantization, then export.
@@ -884,12 +939,11 @@ def post_quantize(
     if args.specdec_offline_dataset is not None:
         export_quantized(args, full_model, language_model, model_type)
         return
-    assert preview_input_ids is not None, "pre_quantize returns preview inputs for this path"
 
     if args.verbose and args.dist_state.is_main:
         try:
-            mtq.print_quant_summary(full_model, args.export_path)
-            save_expert_token_count_table(full_model, args.export_path)
+            mtq.print_quant_summary(full_model, output_path(args))
+            save_expert_token_count_table(full_model, output_path(args))
         except Exception as e:
             print(f"Error saving quant summary: {e}")
             print("Continuing with generation...")
@@ -965,6 +1019,7 @@ def post_quantize(
             raise ValueError("The processor or tokenizer must be set")
 
     if generated_ids_after_ptq is not None:
+        assert preview_input_ids is not None
         print("--------")
         if vlm_wrapper:
             # For VLM wrappers, generated_ids are text strings from model.chat()
@@ -1014,12 +1069,14 @@ def quantize_main(
     # AutoQuantize is recipe-driven: everything downstream reads the resolved AutoQuantizeConfig.
     if isinstance(recipe, ModelOptAutoQuantizeRecipe):
         aq_config = recipe.auto_quantize
+        finalizing = _auto_quantize_finalizes(recipe, args)
     else:
         aq_config = None
+        finalizing = False
 
     layerwise_cfgs = recipe_layerwise_blocks(recipe)
     is_layerwise = any(cfg.get("enable", False) for cfg in layerwise_cfgs)
-    if aq_config is not None and _auto_quantize_finalizes(recipe, args):
+    if aq_config is not None and finalizing:
         # This run only calibrates the frozen formats with finalize_algorithm, so its batch is
         # sized for that algorithm (one layer at a time, if layerwise) rather than for the search.
         is_layerwise = any(
@@ -1048,6 +1105,41 @@ def quantize_main(
             print("Layerwise export: forcing --skip_generate, the model is left in export form.")
         args.skip_generate = True
 
+    # A KV-only search can follow weight quantization. A weight search needs a fresh model.
+    if (
+        aq_config is not None
+        and aq_config.constraints.cost_model != "kv_cache"
+        and is_quantized(full_model)
+    ):
+        raise ValueError(
+            "Weight AutoQuantize requires an unquantized model. Use a PTQ recipe to re-export a saved checkpoint."
+        )
+
+    if args.kld_eval or args.save_pretrained_path:
+        flag = "--kld_eval" if args.kld_eval else "--save_pretrained_path"
+        if is_multimodal_model(full_model) or get_ptq_spec(model_type).vlm_wrapper:
+            raise ValueError(f"{flag} does not support multimodal models.")
+        if aq_config is not None and aq_config.finalize_algorithm is not None and not finalizing:
+            raise ValueError(
+                f"{flag} does not support an AutoQuantize search that defers calibration."
+            )
+
+    if args.save_pretrained_path:
+        source = args.local_checkpoint_path
+        refusals = {
+            "an already quantized model": is_quantized(full_model),
+            "layerwise export": args.layerwise_export,
+            "CPU or disk offload": has_accelerate_offload(full_model),
+            "speculative decoding": has_spec_opt(full_model),
+            "weights the model did not load": locate_source_keys(
+                source, unplaced_keys_for(full_model, source)
+            ),
+        }
+        for what, refused in refusals.items():
+            if refused:
+                raise ValueError(f"--save_pretrained_path does not support {what}.")
+        tokenizer_files = _tokenizer_files(Path(source), tokenizer)
+
     if args.kld_eval:
         # Refuse before calibrating, so a run that cannot be scored costs nothing.
         spec = get_ptq_spec(model_type)
@@ -1059,24 +1151,27 @@ def quantize_main(
         )
         refusals = {
             "layerwise calibration": is_layerwise or args.layerwise_export or preset_layerwise,
-            "multimodal models": is_multimodal_model(full_model) or spec.vlm_wrapper,
             "models that cannot generate": spec.generation_unsupported
             or not full_model.can_generate(),
             # Scoring feeds prompt and continuation as one decoder-only sequence.
             "encoder-decoder models": getattr(full_model.config, "is_encoder_decoder", False),
             "a tokenizer without a pad or EOS token": tokenizer is None
             or (tokenizer.pad_token_id is None and tokenizer.eos_token_id is None),
-            # These runs save AutoQuantize scores and leave no quantized model to score.
-            "an AutoQuantize format shard": getattr(args, "auto_quantize_format_shard", None),
-            "an AutoQuantize search that defers calibration": aq_config is not None
-            and aq_config.finalize_algorithm is not None
-            and not _auto_quantize_finalizes(recipe, args),
         }
         for what, refused in refusals.items():
             if refused:
                 raise ValueError(f"--kld_eval does not support {what}.")
 
-    if args.batch_size == 0:
+    # A restored PTQ model skips calibration. Only the preview would need a batch.
+    reexport_without_data = (
+        args.skip_generate
+        and aq_config is None
+        and not calibration_only
+        and args.specdec_offline_dataset is None
+        and not args.layerwise_export
+        and is_quantized(language_model)
+    )
+    if not reexport_without_data and args.batch_size == 0:
         # For VL models with image-text calibration, skip automatic batch size detection
         # since get_max_batch_size can't handle multimodal inputs
         # Under FSDP2 or on several ranks: a rank running out of memory while probing a batch
@@ -1139,25 +1234,26 @@ def quantize_main(
                 )
             args.batch_size = min(args.batch_size, sum(args.calib_size))
 
-    print(f"Use calib batch_size {args.batch_size}")
-
-    calib_dataloader, preview_input_text = make_calib_dataloader(
-        args,
-        language_model,
-        processor,
-        tokenizer,
-        device,
-        model_type,
-        autoquant_gradient_recipe=(
-            aq_config is not None and aq_config.auto_quantize_method == "gradient"
-        ),
-    )
-
     vlm_wrapper = get_ptq_spec(model_type).vlm_wrapper
-
-    preview_input_ids, preview_attention_mask, generated_ids_before_ptq = pre_quantize(
-        args, full_model, model_type, tokenizer, calib_dataloader, vlm_wrapper
-    )
+    if reexport_without_data:
+        calib_dataloader = preview_input_text = None
+        preview_input_ids = preview_attention_mask = generated_ids_before_ptq = None
+    else:
+        print(f"Use calib batch_size {args.batch_size}")
+        calib_dataloader, preview_input_text = make_calib_dataloader(
+            args,
+            language_model,
+            processor,
+            tokenizer,
+            device,
+            model_type,
+            autoquant_gradient_recipe=(
+                aq_config is not None and aq_config.auto_quantize_method == "gradient"
+            ),
+        )
+        preview_input_ids, preview_attention_mask, generated_ids_before_ptq = pre_quantize(
+            args, full_model, model_type, tokenizer, calib_dataloader, vlm_wrapper
+        )
 
     kld_reference = None
     if args.kld_eval:
@@ -1254,6 +1350,10 @@ def quantize_main(
         # checkpoint directory main() downloaded.
         apply_cast_mxfp4_to_nvfp4(language_model, args.local_checkpoint_path)
 
+    # Export packs the calibrated weights in place. Save before scoring and the generation preview.
+    if args.save_pretrained_path and args.dist_state.is_main:
+        _save_pretrained(args, full_model, tokenizer, tokenizer_files)
+
     kld_failure = None
     if kld_reference is not None:
         # Like the post-PTQ preview, a failed optional score must not discard the calibration.
@@ -1282,7 +1382,9 @@ def quantize_main(
     )
     if kld_failure is not None:
         # Warned after export, so a warnings-as-errors policy cannot cost the checkpoint.
-        warnings.warn(f"--kld_eval scoring failed, exported without a score: {kld_failure}")
+        warnings.warn(
+            f"--kld_eval scoring failed, checkpoint written without a score: {kld_failure}"
+        )
 
 
 def parse_args() -> argparse.Namespace:
@@ -1342,6 +1444,17 @@ def parse_args() -> argparse.Namespace:
         default=512,
     )
     parser.add_argument("--export_path", default="exported_model")
+    parser.add_argument(
+        "--save_pretrained_path",
+        metavar="DIR",
+        help="Save the calibrated model and ModelOpt state before export in a new or empty "
+        "Hugging Face checkpoint directory (single-process text models only).",
+    )
+    parser.add_argument(
+        "--skip_export",
+        action="store_true",
+        help="Write only --save_pretrained_path and skip deployment export. --export_path is unused.",
+    )
     parser.add_argument(
         "--dataset",
         help=(
@@ -1611,8 +1724,7 @@ def parse_args() -> argparse.Namespace:
     add_mlflow_args(parser, HF_PTQ)
 
     args = parser.parse_args()
-    # Flipped by export_quantized once a checkpoint is actually on disk. The MLflow pointer
-    # is gated on it rather than on --export_path existing, which proves nothing.
+    # Write the MLflow pointer only once the primary checkpoint is on disk.
     args.checkpoint_exported = False
     resolve_mlflow_args(args, parser, HF_PTQ)
 
@@ -1678,6 +1790,7 @@ def parse_args() -> argparse.Namespace:
         )
 
     _check_kld_args(args, parser)
+    _check_save_pretrained_args(args, parser)
     return args
 
 
@@ -1689,7 +1802,34 @@ def _check_kld_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             parser.error(f"{', '.join(changed)} only apply with --kld_eval.")
         return
     kld.check_options(args, parser)
-    # The reference stays in this process's memory and is scored by the same process.
+    _check_single_process_args(args, parser, "--kld_eval")
+
+
+def _check_save_pretrained_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    if args.skip_export:
+        if not args.save_pretrained_path:
+            parser.error("--skip_export requires --save_pretrained_path.")
+        if args.vllm_fakequant_export or args.export_path != parser.get_default("export_path"):
+            parser.error(
+                "--skip_export cannot be combined with --vllm_fakequant_export or --export_path."
+            )
+    if args.save_pretrained_path is None:
+        return
+    _check_single_process_args(args, parser, "--save_pretrained_path")
+    path = Path(args.save_pretrained_path).resolve()
+    if path in (Path(args.export_path).resolve(), Path(args.pyt_ckpt_path).resolve()):
+        parser.error("--save_pretrained_path must differ from --export_path and --pyt_ckpt_path.")
+    for checkpoint in (args.auto_quantize_checkpoint, args.kv_auto_quantize_checkpoint):
+        if checkpoint and Path(checkpoint).resolve().is_relative_to(path):
+            parser.error("Keep AutoQuantize search checkpoints outside --save_pretrained_path.")
+    if path.exists() and (not path.is_dir() or any(path.iterdir())):
+        parser.error("--save_pretrained_path must be a new or empty directory.")
+
+
+def _check_single_process_args(
+    args: argparse.Namespace, parser: argparse.ArgumentParser, flag: str
+) -> None:
+    # Both scoring and saving require a complete calibrated model in this process.
     refusals = {
         # As distributed_run decides: Slurm sets RANK=0 and WORLD_SIZE=1 for one process too.
         "a multi-process launch": int(os.environ.get("WORLD_SIZE", "1")) > 1 or args.use_fsdp2,
@@ -1697,10 +1837,11 @@ def _check_kld_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         "--specdec_offline_dataset": args.specdec_offline_dataset is not None,
         "--low_memory_mode": args.low_memory_mode,
         "--offload_folder": args.offload_folder is not None,
+        "--auto_quantize_format_shard": args.auto_quantize_format_shard is not None,
     }
     for what, refused in refusals.items():
         if refused:
-            parser.error(f"--kld_eval does not support {what}.")
+            parser.error(f"{flag} does not support {what}.")
 
 
 # Derived state and the tracking settings themselves; everything else argparse parsed is a

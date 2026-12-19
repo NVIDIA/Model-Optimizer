@@ -1928,17 +1928,48 @@ def _unpatch_revert_weight_conversion(patches: list[tuple[Any, Any]]) -> None:
         mod.revert_weight_conversion = original
 
 
-def _sanitize_generation_config_for_save(model: torch.nn.Module) -> None:
-    """Force ``do_sample=True`` when generation_config has ``top_k``/``top_p`` set.
+def _write_generation_config(model: nn.Module, export_dir: Path | str) -> None:
+    # Transformers can load inactive sampling or beam settings that save_pretrained rejects.
+    if (config := getattr(model, "generation_config", None)) is not None:
+        config.to_json_file(
+            Path(export_dir) / "generation_config.json", keys_to_pop=["compile_config"]
+        )
 
-    Newer transformers reject ``do_sample=False`` mixed with sampling attrs in
-    ``save_pretrained``'s strict validate.
-    """
-    gc = getattr(model, "generation_config", None)
-    if gc is None:
+
+@contextlib.contextmanager
+def _sanitize_generation_config_for_save(model: nn.Module, export_dir: Path | str):
+    """Preserve the model's decoding defaults across a Transformers checkpoint write."""
+    config = getattr(model, "generation_config", None)
+    if config is None or getattr(config, "do_sample", True):
+        yield
         return
-    if getattr(gc, "top_k", None) is not None or getattr(gc, "top_p", None) is not None:
-        gc.do_sample = True
+
+    # Hide inactive sampling fields on a copy so even a failed save leaves the model intact.
+    sampling_fields = (
+        "temperature",
+        "top_k",
+        "top_p",
+        "min_p",
+        "top_h",
+        "typical_p",
+        "epsilon_cutoff",
+        "eta_cutoff",
+    )
+    overrides = {key: None for key in sampling_fields if getattr(config, key, None) is not None}
+    if not overrides:
+        yield
+        return
+
+    temporary = copy.copy(config)
+    temporary.update(**overrides)
+    model.generation_config = temporary
+    try:
+        yield
+    finally:
+        model.generation_config = config
+
+    # Contrastive search uses top_k even with sampling off. Keep the original settings on disk.
+    _write_generation_config(model, export_dir)
 
 
 def _copy_non_model_files_from_source(model: nn.Module, export_dir: "str | Path") -> None:
@@ -1970,7 +2001,6 @@ def save_non_weight_artifacts(model: nn.Module, export_dir: Path) -> None:
     The non-model files include the ``*.py`` modules ``trust_remote_code`` checkpoints (e.g.
     NemotronH) need.
     """
-    _sanitize_generation_config_for_save(model)
     # transformers' own revert_weight_conversion cannot handle quantized state dicts.
     patches = _patch_revert_weight_conversion()
     try:
@@ -1978,10 +2008,7 @@ def save_non_weight_artifacts(model: nn.Module, export_dir: Path) -> None:
     finally:
         _unpatch_revert_weight_conversion(patches)
 
-    if getattr(model, "generation_config", None) is not None:
-        with contextlib.suppress(Exception):
-            model.generation_config.save_pretrained(str(export_dir))
-
+    _write_generation_config(model, export_dir)
     _copy_non_model_files_from_source(model, export_dir)
 
 
@@ -2704,8 +2731,6 @@ def export_hf_checkpoint(
                     "layout may fail to load or skip these weights."
                 )
 
-            _sanitize_generation_config_for_save(model)
-
             # Keep transformers' own revert_weight_conversion disabled (the quant-aware reverse
             # above replaces it): it can't handle quantized state dicts (RuntimeError on 0-d scalar
             # scale tensors). Patch both the source and importing module since modeling_utils does
@@ -2717,12 +2742,13 @@ def export_hf_checkpoint(
             if rank == 0:
                 _patches = _patch_revert_weight_conversion()
                 try:
-                    model.save_pretrained(
-                        export_dir,
-                        state_dict=export_state_dict,
-                        save_modelopt_state=save_modelopt_state,
-                        max_shard_size=max_shard_size,
-                    )
+                    with _sanitize_generation_config_for_save(model, export_dir):
+                        model.save_pretrained(
+                            export_dir,
+                            state_dict=export_state_dict,
+                            save_modelopt_state=save_modelopt_state,
+                            max_shard_size=max_shard_size,
+                        )
                 finally:
                     _unpatch_revert_weight_conversion(_patches)
 

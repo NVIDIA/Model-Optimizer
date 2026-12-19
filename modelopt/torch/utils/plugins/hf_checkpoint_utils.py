@@ -23,6 +23,7 @@ weight files, non-model files) -- not export-specific, so it lives under
 ``huggingface_hub`` and ``safetensors``.
 """
 
+import ast
 import contextlib
 import fnmatch
 import json
@@ -79,10 +80,10 @@ _MAX_CHECKPOINT_METADATA_BYTES = 128 * 1024 * 1024
 #   Off-index weight files such as GLM-4.7's ``mtp.safetensors`` are model files too; the exporter
 #   carries them over itself with :func:`copy_off_index_safetensors`.
 #
-# * NON-MODEL files are everything else the checkpoint ships: tokenizer and processor files,
-#   remote-code ``*.py`` and parser plugins, chat templates, README, LICENSE, and assets in
-#   subdirectories. The export does not produce them, so :func:`copy_non_model_files` carries them
-#   over verbatim. ``generation_config.json`` falls in between: some exports write their own, which
+# * NON-MODEL files include tokenizer and processor files, remote code and parser plugins, chat
+#   templates, README and LICENSE. Only recognized checkpoint files are copied by default because
+#   local directories can also hold private calibration data and logs.
+#   ``generation_config.json`` falls in between: some exports write their own, which
 #   then wins, and the source's is copied only when they do not.
 
 # Weight files in any format, at any depth in the checkpoint.
@@ -311,7 +312,7 @@ def copy_hf_ckpt_remote_code(
     ``HF_HUB_OFFLINE`` is set, the snapshot must already be available in the local
     Hugging Face cache.
 
-    To carry over every non-model file of the checkpoint rather than only its code, use
+    To carry over the checkpoint's tokenizer, templates and declared code together, use
     :func:`copy_non_model_files`.
 
     Args:
@@ -1060,13 +1061,122 @@ def ensure_local_checkpoint(
     return hub_model_id, local_checkpoint_path
 
 
-def copy_non_model_files(source: str | os.PathLike, export_dir: str | os.PathLike) -> list[str]:
+def checkpoint_tokenizer_files(source: Path, config: Mapping[str, Any]) -> set[str]:
+    """Return candidate tokenizer filenames for intermediate saves and deployment exports."""
+    names = {
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "tokenizer.model",
+        "tekken.json",
+        "tiktoken.model",
+        "qwen.tiktoken",
+        "vocab.json",
+        "vocab.txt",
+        "merges.txt",
+        "spiece.model",
+        "sentencepiece.bpe.model",
+        "sentencepiece.model",
+        "spm.model",
+        "normalizer.json",
+        "special_tokens_map.json",
+        "added_tokens.json",
+        "chat_template.jinja",
+        "chat_template.json",
+    }
+    # Transformers may select a different declared version on reload.
+    versions = config.get("fast_tokenizer_files")
+    if isinstance(versions, (list, tuple)):
+        names.update(
+            name
+            for name in versions
+            if isinstance(name, str) and re.fullmatch(r"tokenizer\.\d[\w.+-]*\.json", name)
+        )
+    for folder in ("chat_templates", "additional_chat_templates"):
+        names.update(p.relative_to(source).as_posix() for p in (source / folder).glob("*.jinja"))
+    return names
+
+
+def _deployment_files(source: Path) -> set[str]:
+    """Select checkpoint assets from local metadata without loading a model or running its code."""
+    processors = {
+        "processor_config.json",
+        "preprocessor_config.json",
+        "video_preprocessor_config.json",
+        "audio_tokenizer_config.json",
+    }
+    names = processors | {"generation_config.json", "README.md", "LICENSE", ".gitattributes"}
+    names.update(
+        p.name
+        for p in source.glob("*_parser.py")
+        if re.fullmatch(r"(?:\w+_)?(?:reasoning|tool|tool_call)_parser\.py", p.name)
+    )
+    # Mistral vocabularies may also encode a multimodal version, e.g. tokenizer.model.v7m1.
+    names.update(
+        p.name
+        for p in source.glob("*.model.v*")
+        if re.fullmatch(
+            r"(?:tokenizer|mistral_instruct_tokenizer_\d+)\.model\.v\d+(?:m\d+)?", p.name
+        )
+    )
+    if not (source / "assets").is_symlink():
+        names.update(p.relative_to(source).as_posix() for p in source.glob("assets/**/config.json"))
+    tokenizer_config = {}
+    for filename in {"config.json", "tokenizer_config.json", *processors}:
+        if not (source / filename).is_file():
+            continue
+        try:
+            config = json.loads(resolve_checkpoint_file(source, filename).read_bytes())
+        except (OSError, ValueError, RecursionError) as error:
+            warnings.warn(f"Cannot identify checkpoint files from {filename}: {error}")
+            continue
+        if not isinstance(config, dict):
+            continue
+        if filename == "tokenizer_config.json":
+            tokenizer_config = config
+        # AutoTokenizer also accepts the legacy [slow, fast] form.
+        auto_map = config.get("auto_map", {})
+        targets = auto_map.values() if isinstance(auto_map, dict) else [auto_map]
+        for target in targets:
+            for ref in target if isinstance(target, list) else [target]:
+                if not isinstance(ref, str):
+                    continue
+                module, _, cls = ref.rpartition("--")[-1].partition(".")
+                if module.isidentifier() and cls.isidentifier():
+                    names.add(f"{module}.py")
+
+    # Check containment before every read, including transitive imports of custom code.
+    pending = [name for name in names if name.endswith(".py")]
+    while pending:
+        filename = pending.pop()
+        if not (source / filename).is_file():
+            continue
+        try:
+            tree = ast.parse(resolve_checkpoint_file(source, filename).read_bytes())
+        except (OSError, ValueError, SyntaxError, RecursionError) as error:
+            warnings.warn(f"Cannot identify relative imports in {filename}: {error}")
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom) or node.level != 1:
+                continue
+            modules = [node.module] if node.module else [alias.name for alias in node.names]
+            for module in modules:
+                if module.isidentifier() and (dependency := f"{module}.py") not in names:
+                    names.add(dependency)
+                    pending.append(dependency)
+    return names | checkpoint_tokenizer_files(source, tokenizer_config)
+
+
+def copy_non_model_files(
+    source: str | os.PathLike,
+    export_dir: str | os.PathLike,
+    *,
+    include_files: set[str] | None = None,
+) -> list[str]:
     """Copy the source checkpoint's non-model files into an export, verbatim.
 
-    See "Model files vs non-model files" at the top of this module: the export writes the model
-    files (weights and the metadata describing them); this carries over everything else --
-    tokenizer and processor files, remote code, chat templates, README, subdirectory assets. It
-    copies every file under ``source`` except:
+    By default this carries over recognized tokenizer and processor files, generation settings,
+    chat templates, code declared in ``auto_map`` and its relative imports, parser plugins,
+    asset configs, README, LICENSE and .gitattributes. It copies every selected file except:
 
     * model files: weight files in any format (``_WEIGHT_FILE_PATTERNS``) and top-level export
       metadata (``_EXPORT_OWNED_FILES``);
@@ -1082,6 +1192,8 @@ def copy_non_model_files(source: str | os.PathLike, export_dir: str | os.PathLik
         source: Local checkpoint directory. Download a Hub model first with
             :func:`ensure_local_checkpoint`.
         export_dir: Export directory; created if missing.
+        include_files: Override the default selection with these exact ``/``-separated paths
+            relative to ``source``, e.g. to copy extra assets after export.
 
     Returns:
         The copied paths, relative to the checkpoint root and ``/``-separated on every platform.
@@ -1092,11 +1204,15 @@ def copy_non_model_files(source: str | os.PathLike, export_dir: str | os.PathLik
             f"{source!s} is not a local checkpoint directory; get one with "
             "ensure_local_checkpoint()."
         )
+    if include_files is None:
+        include_files = _deployment_files(source_dir)
     export_dir = Path(export_dir)
     source_root, export_root = source_dir.resolve(), export_dir.resolve()
     copied = []
     for src in sorted(source_dir.rglob("*")):
         rel = src.relative_to(source_dir)
+        if rel.as_posix() not in include_files:
+            continue
         if (
             src.is_dir()
             or (source_root / rel).is_relative_to(export_root)

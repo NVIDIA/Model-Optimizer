@@ -20,11 +20,13 @@ from pathlib import Path
 
 import pytest
 import torch
+import yaml
 from _test_utils.doc_tests.cli import readme_command
-from _test_utils.examples.run_command import run_example_command
+from _test_utils.examples.run_command import extend_cmd_parts, run_example_command
 from _test_utils.fs_utils import assert_unmodified_tree
+from _test_utils.torch.calib_data import write_calib_jsonl
 from _test_utils.torch.transformers_models import create_tiny_qwen3_dir
-from datasets import load_from_disk
+from datasets import Dataset, load_from_disk
 from safetensors.torch import load_file
 from transformers import AutoTokenizer
 
@@ -215,11 +217,48 @@ def test_dataset_utils_pretokenize(tiny_qwen3_path, tmp_path):
     ],
 )
 def test_qwen3_qat_nvfp4(nvfp4_ptq_dir, dataset_cache_dir, tmp_path, backend):
+    _train_and_export_qat(nvfp4_ptq_dir, dataset_cache_dir, tmp_path, backend)
+
+
+def test_qwen3_qat_from_hf_ptq(tied_qwen3_path, dataset_cache_dir, tmp_path):
+    """Train and export from the calibrated checkpoint written by hf_ptq.py."""
+    ptq_dir = tmp_path / "ptq"
+    blend = yaml.safe_load((README.parent / "configs/dataset/blend_test.yaml").read_text())
+    calib_path = write_calib_jsonl(tmp_path / "calib.jsonl", num_samples=blend["blend_size"])
+    Dataset.from_json(calib_path).save_to_disk(str(tmp_path / "data"))
+    blend["sources"][0]["hf_path"] = str(tmp_path / "data")
+    dataset_config = tmp_path / "blend.yaml"
+    dataset_config.write_text(yaml.safe_dump(blend))
+    run_example_command(
+        extend_cmd_parts(
+            ["python", "hf_ptq.py", "--skip_export", "--skip_generate", "--no-verbose"],
+            pyt_ckpt_path=tied_qwen3_path,
+            recipe="general/ptq/nvfp4_default-kv_fp8",
+            dataset=calib_path,
+            calib_size=8,
+            batch_size=2,
+            calib_seq=32,
+            save_pretrained_path=ptq_dir,
+        ),
+        "hf_ptq",
+    )
+    _train_and_export_qat(
+        str(ptq_dir),
+        dataset_cache_dir,
+        tmp_path,
+        backend="fsdp2",
+        dataset_config=str(dataset_config),
+        attn_implementation="sdpa",
+        use_liger_kernel=False,
+    )
+
+
+def _train_and_export_qat(nvfp4_ptq_dir, dataset_cache_dir, tmp_path, backend, **overrides):
     qat_output_dir = tmp_path / "qat"
 
     _run_train(
         "configs/train/qat_nvfp4.yaml",
-        {"model_name_or_path": nvfp4_ptq_dir, "output_dir": str(qat_output_dir)},
+        {"model_name_or_path": nvfp4_ptq_dir, "output_dir": str(qat_output_dir), **overrides},
         backend=backend,
         cache_dir=dataset_cache_dir,
     )

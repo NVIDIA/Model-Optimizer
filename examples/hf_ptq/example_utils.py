@@ -28,7 +28,7 @@ from transformers import AutoConfig
 
 from modelopt.recipe import load_recipe
 from modelopt.recipe.presets import QUANT_CFG_CHOICES
-from modelopt.torch.export import has_spec_opt
+from modelopt.torch.export import has_spec_opt, off_index_safetensors_files
 from modelopt.torch.export.trtllm.enc_dec import is_trtllm_enc_dec_export
 from modelopt.torch.export.unified_export_hf import _backends_to_convert
 from modelopt.torch.models import get_ptq_spec, hf_model_type
@@ -80,6 +80,21 @@ def _awq_calibrations(args) -> set[str]:
     return _calibration_methods(args) & {"awq_lite", "awq_full"}
 
 
+def _is_pack_quantized(config) -> bool:
+    return any(
+        getattr(cfg, "quantization_config", None) is not None
+        for cfg in (config, getattr(config, "text_config", None))
+    )
+
+
+def _validate_save_pretrained_source(source: str, config) -> None:
+    """Reject sources that a model-only save cannot reproduce before loading their weights."""
+    if _is_pack_quantized(config):
+        raise ValueError("--save_pretrained_path does not support packed quantized checkpoints.")
+    if checkpoint_has_mtp(config.model_type, source) or off_index_safetensors_files(source):
+        raise ValueError("--save_pretrained_path does not support MTP or off-index weight files.")
+
+
 def validate_fsdp2_supported(args, config):
     """Raise ``NotImplementedError`` for model/CLI combos the FSDP2 path doesn't support yet."""
     issues = []
@@ -97,10 +112,7 @@ def validate_fsdp2_supported(args, config):
                 f"{model_class.__name__} without --calib_with_images "
                 "(its forward requires image inputs)"
             )
-    if any(
-        getattr(cfg, "quantization_config", None) is not None
-        for cfg in (config, getattr(config, "text_config", None))
-    ):
+    if _is_pack_quantized(config):
         issues.append("pack-quantized / compressed-tensors checkpoints")
     if getattr(args, "specdec_offline_dataset", None) is not None:
         issues.append("speculative decoding (--specdec_offline_dataset)")
@@ -175,6 +187,8 @@ def resolve_distribution(args) -> tuple[DistributionPlan, Any]:
         ep_size=1 if args.use_fsdp2 else None,
         dense="fsdp" if args.use_fsdp2 else None,
     )
+    if getattr(args, "save_pretrained_path", None):
+        _validate_save_pretrained_source(args.local_checkpoint_path, hf_config)
     if plan.is_fsdp_dense and not plan.is_expert_parallel and not args.use_fsdp2:
         raise RuntimeError(
             f"{plan!r} FSDP2-shards the model, which this script does under --use_fsdp2. Pass it, "
@@ -427,24 +441,29 @@ def assert_layerwise_export_compatible(
             )
 
 
+def output_path(args: argparse.Namespace) -> str:
+    """Directory of the run's primary checkpoint and its summaries."""
+    return args.save_pretrained_path if args.skip_export else args.export_path
+
+
 HF_PTQ = Tool(
     name="hf_ptq",
     tracks=(
         "Track this run on an MLflow server (e.g. https://<your-mlflow-server>/), "
         "uploading the command, the resolved recipe, the run log and the quantization "
-        "summaries, and writing .experiment.json into --export_path so the checkpoint "
+        "summaries, and writing .experiment.json into the output directory so the checkpoint "
         "names the run that produced it."
     ),
     variant_help="recipe name, or --qformat if no --recipe",
     variant=lambda args: Path(args.recipe).stem if args.recipe else args.qformat,
     model=lambda args: args.pyt_ckpt_path,
-    checkpoint=lambda args: args.export_path,
+    checkpoint=output_path,
     texts=lambda args: resolved_recipe_texts(args.recipe),
     # Missing entries are skipped: the MoE table only exists for MoE models, and neither
     # file is written under --no-verbose.
     outputs=lambda args: {
-        "summary/quant_summary.txt": Path(args.export_path) / ".quant_summary.txt",
-        "summary/moe.html": Path(args.export_path) / ".moe.html",
+        "summary/quant_summary.txt": Path(output_path(args)) / ".quant_summary.txt",
+        "summary/moe.html": Path(output_path(args)) / ".moe.html",
     },
     # dist_state is an object rather than a setting, and checkpoint_exported is this
     # script's own bookkeeping.
