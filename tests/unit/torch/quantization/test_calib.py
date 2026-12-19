@@ -333,6 +333,39 @@ def test_awq_clip_picks_the_same_clips_on_every_rank(cpu_dist_workers):
     cpu_dist_workers.run(_awq_clip_on_every_rank_job)
 
 
+class _ParallelStateOwner(nn.Module):
+    def __init__(self, group, child=None):
+        super().__init__()
+        self.parallel_state = ParallelState(group)
+        self.quantizer = TensorQuantizer()
+        self.child = child
+
+    def forward(self, x):
+        self.quantizer(x)
+        return x if self.child is None else self.child(x)
+
+
+def _nested_parallel_state_job(rank, size):
+    # Every rank joins the creation of every group, including those it is not in.
+    own_groups = [dist.new_group([r]) for r in range(size)]
+    world = dist.new_group(timeout=timedelta(seconds=10))
+    model = _ParallelStateOwner(world, child=_ParallelStateOwner(own_groups[rank]))
+    try:
+        max_calibrate(model, lambda m: m(torch.full((4,), rank + 1.0)))
+    finally:
+        for group in [*own_groups, world]:
+            dist.destroy_process_group(group)
+    assert model.quantizer.amax.item() == size
+    # The child's quantizer syncs over its own group only, not first over the root's.
+    assert model.child.quantizer.amax.item() == rank + 1
+
+
+def test_max_calibrate_syncs_unowned_quantizers_over_their_nearest_parallel_state(
+    cpu_dist_workers,
+):
+    cpu_dist_workers.run(_nested_parallel_state_job)
+
+
 @pytest.mark.parametrize("use_weight_scale", [None, False])
 def test_awq_full(use_weight_scale):
     """Test awq."""
