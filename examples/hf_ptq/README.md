@@ -736,7 +736,7 @@ sbatch --nodes=2 slurm/multinode_fsdp2_ptq.slurm
 Without Slurm, start `torchrun` on every node yourself:
 
 ```bash
-MODELOPT_FSDP_SIZE=world torchrun \
+MODELOPT_EP_DEGREE=1 MODELOPT_FSDP_SIZE=world torchrun \
     --nnodes=<num_nodes> --node_rank=<current_node_rank> \
     --master_addr=<node0_ip_addr> --master_port=<port> \
     --nproc_per_node=<num_gpus_per_node> \

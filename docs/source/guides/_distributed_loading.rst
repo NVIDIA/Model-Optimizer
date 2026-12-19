@@ -29,7 +29,7 @@ Routes
   FSDP2-sharded as the plan says, and tokens reach their experts' ranks by all-to-all.
 * A plan with ``dense="fsdp"`` takes the FSDP2 load (``parallel_load_and_prepare_fsdp2``): a causal
   LM, or a text-only VLM it supports (Qwen3.5), is FSDP2-sharded over the process group, each rank
-  reading its own layers.
+  reading its own layers and loading their weights through Transformers' conversion engine.
 * Any other plan gives every rank the whole model, through ``auto_class.from_pretrained``
   (``auto_class`` defaults to ``AutoModelForCausalLM``).
 
