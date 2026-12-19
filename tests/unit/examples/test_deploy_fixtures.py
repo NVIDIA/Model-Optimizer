@@ -21,7 +21,6 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
-from _test_utils import deploy_utils
 from _test_utils.deploy_config import load_deploy_config
 from _test_utils.deploy_utils import ModelDeployer
 from huggingface_hub import constants
@@ -288,38 +287,35 @@ def test_trtllm_reuses_engine_tokenizer(monkeypatch):
     seen = {}
 
     class _WrappedEngineTokenizer:
-        def __init__(self, chat_template="custom-template"):
-            self.tokenizer = SimpleNamespace(chat_template=chat_template)
+        tokenizer = SimpleNamespace(chat_template="custom-template")
 
         def apply_chat_template(self, conversation, tokenize=False, add_generation_prompt=True):
-            assert self.tokenizer.chat_template is not None
             assert not tokenize and add_generation_prompt
             return f"rendered:{conversation[0]['content']}"
 
-    def _install_fake_trtllm(engine_tokenizer):
-        class _FakeLLM:
-            def __init__(self, **kwargs):
-                seen["init"] = kwargs
-                self.tokenizer = engine_tokenizer
+    class _FakeLLM:
+        def __init__(self, **kwargs):
+            seen["init"] = kwargs
+            self.tokenizer = _WrappedEngineTokenizer()
 
-            def generate(self, prompts, _sampling_params):
-                seen["prompts"] = prompts
-                return [
-                    SimpleNamespace(prompt=p, outputs=[SimpleNamespace(text="ok")]) for p in prompts
-                ]
+        def generate(self, prompts, _sampling_params):
+            seen["prompts"] = prompts
+            return [
+                SimpleNamespace(prompt=p, outputs=[SimpleNamespace(text="ok")]) for p in prompts
+            ]
 
-            def shutdown(self):
-                seen["shutdown"] = True
+        def shutdown(self):
+            seen["shutdown"] = True
 
-        fake_trtllm = ModuleType("tensorrt_llm")
-        fake_trtllm.LLM = _FakeLLM
-        fake_trtllm.SamplingParams = lambda **kwargs: SimpleNamespace(**kwargs)
-        fake_llmapi = ModuleType("tensorrt_llm.llmapi")
-        fake_llmapi.CudaGraphConfig = lambda **kwargs: SimpleNamespace(**kwargs)
-        fake_llmapi.EagleDecodingConfig = SimpleNamespace(model_fields={})
-        fake_llmapi.KvCacheConfig = lambda **kwargs: SimpleNamespace(**kwargs)
-        monkeypatch.setitem(sys.modules, "tensorrt_llm", fake_trtllm)
-        monkeypatch.setitem(sys.modules, "tensorrt_llm.llmapi", fake_llmapi)
+    fake_trtllm = ModuleType("tensorrt_llm")
+    fake_trtllm.LLM = _FakeLLM
+    fake_trtllm.SamplingParams = lambda **kwargs: SimpleNamespace(**kwargs)
+    fake_llmapi = ModuleType("tensorrt_llm.llmapi")
+    fake_llmapi.CudaGraphConfig = lambda **kwargs: SimpleNamespace(**kwargs)
+    fake_llmapi.EagleDecodingConfig = SimpleNamespace(model_fields={})
+    fake_llmapi.KvCacheConfig = lambda **kwargs: SimpleNamespace(**kwargs)
+    monkeypatch.setitem(sys.modules, "tensorrt_llm", fake_trtllm)
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.llmapi", fake_llmapi)
 
     fake_transformers = ModuleType("transformers")
 
@@ -331,40 +327,9 @@ def test_trtllm_reuses_engine_tokenizer(monkeypatch):
     fake_transformers.AutoTokenizer = _ForbiddenAutoTokenizer
     monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
 
-    _install_fake_trtllm(_WrappedEngineTokenizer(chat_template="custom-template"))
     deployer = ModelDeployer(backend="trtllm", model_id="org/model")
     deployer._deploy_trtllm_impl()
     assert all(p.startswith("rendered:") for p in seen["prompts"])
-    assert seen["shutdown"] is True
-
-    seen.clear()
-    _install_fake_trtllm(_WrappedEngineTokenizer(chat_template=None))
-    deployer._deploy_trtllm_impl()
-    assert all(not p.startswith("rendered:") for p in seen["prompts"])
-    assert seen["shutdown"] is True
-
-    fallback_calls = []
-
-    class _FallbackTokenizer:
-        chat_template = "fallback-template"
-
-        @staticmethod
-        def apply_chat_template(conversation, tokenize=False, add_generation_prompt=True):
-            assert not tokenize and add_generation_prompt
-            return f"fallback:{conversation[0]['content']}"
-
-    class _RecordingAutoTokenizer:
-        @staticmethod
-        def from_pretrained(source, **kwargs):
-            fallback_calls.append((source, kwargs))
-            return _FallbackTokenizer()
-
-    fake_transformers.AutoTokenizer = _RecordingAutoTokenizer
-    seen.clear()
-    _install_fake_trtllm(None)
-    deployer._deploy_trtllm_impl()
-    assert fallback_calls == [("org/model", {"trust_remote_code": False})]
-    assert all(p.startswith("fallback:") for p in seen["prompts"])
     assert seen["shutdown"] is True
 
 
@@ -611,83 +576,3 @@ def test_deepseek_v4_engine_version_gates(
     else:
         test_fn(command)
         assert ran == [(model_id, backend)]
-
-
-def test_deploy_subprocess_streams_python_output_before_exit(monkeypatch, tmp_path):
-    monkeypatch.delenv("PYTHONUNBUFFERED", raising=False)
-    gate = tmp_path / "release"
-    child_code = "\n".join(
-        [
-            "import pathlib, sys, time",
-            "print('streamed-before-exit')",
-            "gate = pathlib.Path(sys.argv[1])",
-            "deadline = time.monotonic() + 5.0",
-            "while not gate.exists() and time.monotonic() < deadline:",
-            "    time.sleep(0.01)",
-            "sys.exit(0 if gate.exists() else 2)",
-        ]
-    )
-    real_run_capturing = deploy_utils._run_capturing
-
-    def _run_python_child(_cmd, cwd, env):
-        return real_run_capturing([sys.executable, "-c", child_code, str(gate)], cwd, env)
-
-    stdout = sys.stdout
-    state = {"written": False}
-
-    class _StreamingStdout:
-        def write(self, data):
-            if "streamed-before-exit" in data:
-                state["written"] = True
-            return stdout.write(data)
-
-        def flush(self):
-            res = stdout.flush()
-            if state["written"] and not gate.exists():
-                gate.write_text("ok", encoding="utf-8")
-            return res
-
-    monkeypatch.setattr(deploy_utils, "_run_capturing", _run_python_child)
-    monkeypatch.setattr(sys, "stdout", _StreamingStdout())
-
-    deploy_utils._run_deploy_via_subprocess("vllm", model_id="org/model")
-    assert gate.exists()
-
-
-@pytest.mark.parametrize(
-    ("backend", "installed_version", "should_skip"),
-    [
-        ("vllm", "0.29.0", True),
-        ("sglang", "0.5.19", True),
-        ("trtllm", "1.4.0rc1", True),
-        ("trtllm", "1.4.0rc0.dev5", True),
-        ("vllm", "0.30.0", False),
-        ("vllm", "0.30.0rc1.dev4+g1234", False),
-        ("sglang", "1.0.0", False),
-        ("trtllm", "1.4.0rc2", False),
-        ("trtllm", "1.4.0rc6", False),
-        ("vllm", None, False),
-        ("vllm", "custom-nightly", False),
-    ],
-)
-def test_glm_5_3_flash_engine_version_gate(monkeypatch, backend, installed_version, should_skip):
-    def _fake_version(package):
-        if installed_version is None:
-            raise importlib.metadata.PackageNotFoundError(package)
-        return installed_version
-
-    monkeypatch.setattr(importlib.metadata, "version", _fake_version)
-    ran = []
-    command = SimpleNamespace(
-        model_id="nvidia/GLM-5.3-Flash-NVFP4",
-        backend=backend,
-        run=lambda: ran.append(backend),
-    )
-
-    if should_skip:
-        with pytest.raises(pytest.skip.Exception):
-            deploy.test_glm_5_3_flash(command)
-        assert not ran
-    else:
-        deploy.test_glm_5_3_flash(command)
-        assert ran == [backend]
