@@ -55,7 +55,7 @@ from modelopt.torch.quantization.plugins.huggingface import (
 from modelopt.torch.quantization.repair import IQRepairPolicy, plan_iq_repair
 from modelopt.torch.quantization.repair_formats import IQScaleState
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
-from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
+from modelopt.torch.utils.distributed import DistributionPlan
 
 pytest.importorskip("transformers")
 
@@ -129,12 +129,11 @@ def test_a_mesh_without_tp_sharded_linears_warns_unless_the_model_is_expert_para
     loaded expert-parallel: its mesh is the experts', and no Linear is meant to be sharded."""
     model = nn.Sequential(nn.Linear(4, 4))
     model._device_mesh = object()
-    if expert_parallel:
-        set_distribution_plan(model, DistributionPlan(2, ep_size=2))
+    plan = DistributionPlan(2, ep_size=2) if expert_parallel else None
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        convert_hf_parallel_linears_on_the_fly(model)
+        convert_hf_parallel_linears_on_the_fly(model, plan=plan)
 
     warned = any("no TP-sharded linear layer" in str(w.message) for w in caught)
     assert warned is not expert_parallel

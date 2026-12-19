@@ -15,6 +15,8 @@
 
 """Tests for modelopt.torch.quantization.quantize level APIs."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn as nn
@@ -26,6 +28,8 @@ from _test_utils.torch.quantization.models import (
 )
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization.plugins import custom
+from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
 
 
 def _is_quantized_linear_conv(module):
@@ -56,3 +60,27 @@ def test_quantize_replace(model_cls):
 
     if model_cls == SDPAAttention:
         mtq.unregister(SDPAAttention)
+
+
+@pytest.mark.parametrize("plugins", ["CUSTOM_MODEL_PLUGINS", "CUSTOM_POST_CONVERSION_PLUGINS"])
+def test_plugin_callbacks_get_the_facts_they_name(monkeypatch, plugins):
+    """A callback gets the facts about the model it names a parameter for; one taking only the
+    model, as one registered outside ModelOpt may, gets only the model."""
+    model = SimpleLinear()
+    model.config = SimpleNamespace(model_type="llama")
+    plan = DistributionPlan()
+    set_distribution_plan(model, plan)
+    got = {}
+
+    def names_facts(model, *, model_type, plan):
+        got["facts"] = (model_type, plan)
+
+    def takes_the_model(model):
+        got["model"] = model
+
+    monkeypatch.setattr(custom, plugins, {names_facts, takes_the_model})
+    mtq.quantize(
+        model, {"quant_cfg": [{"quantizer_name": "*", "enable": False}], "algorithm": None}
+    )
+
+    assert got == {"facts": ("llama", plan), "model": model}
