@@ -176,3 +176,20 @@ def test_cutlass_fp4_scale_to_modelopt_fp4_scale_undoes_the_swizzle(weight_shape
     assert restored.dtype == torch.float8_e4m3fn
     assert restored.is_contiguous()  # consumers index it flatly
     assert torch.equal(restored.view(torch.uint8), scale)
+
+
+
+@pytest.mark.parametrize("shape", [(4, 24), (2, 4, 24)])
+def test_nvfp4_dequantize_slices_non_divisible_last_dim_padding(shape):
+    """NVFP4QTensor.dequantize must strip block padding added when shape[-1] % block_size != 0."""
+    torch.manual_seed(0)
+    weight = torch.randn(*shape, dtype=torch.float32)
+    quantized, scale, double_scale = NVFP4QTensor.quantize(weight, block_size=16)
+    deq = quantized.dequantize(
+        dtype=torch.float32,
+        scale=scale,
+        double_scale=double_scale,
+        block_sizes={-1: 16},
+    )
+    assert deq.shape == weight.shape
+    assert (deq - weight).abs().mean().item() < 0.25
