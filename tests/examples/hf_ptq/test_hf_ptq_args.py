@@ -27,7 +27,7 @@ import torch
 import yaml
 from _test_utils.mlflow import clean_env  # noqa: F401
 from _test_utils.torch.transformers_models import get_tiny_qwen3
-from transformers import Qwen3_5MoeConfig, Qwen3MoeConfig
+from transformers import PreTrainedTokenizerFast, Qwen3_5MoeConfig, Qwen3MoeConfig
 
 import modelopt.torch.quantization as mtq
 from modelopt.recipe import load_recipe
@@ -790,9 +790,52 @@ def test_a_finalizing_run_sizes_its_batch_for_the_finalize_algorithm(monkeypatch
     assert batch_sizes == [7 if scored else 3]
 
 
+def test_sparsegpt_sizes_its_batch_for_rows_of_calib_seq_tokens(monkeypatch):
+    """--calib_pack fills every row with --calib_seq tokens."""
+    hf_ptq, args = _parse_hf_ptq_args(
+        monkeypatch,
+        *("--pyt_ckpt_path", "/models/Qwen3-0.6B", "--sparsity_fmt", "sparsegpt"),
+        *("--calib_seq", "4096", "--calib_pack"),
+    )
+    # The memory fits 64 rows of 512 tokens.
+    monkeypatch.setattr(
+        hf_ptq,
+        "get_max_batch_size",
+        lambda model, max_sample_length=512, **kwargs: 64 * 512 // max_sample_length,
+    )
+
+    class _DataloaderReachedError(Exception):
+        pass
+
+    loaders = []
+
+    def get_dataset_dataloader(**kwargs):
+        loaders.append(kwargs)
+        raise _DataloaderReachedError
+
+    monkeypatch.setattr(hf_ptq, "get_dataset_dataloader", get_dataset_dataloader)
+    with pytest.raises(_DataloaderReachedError):
+        hf_ptq.sparsity_main(
+            args, None, object.__new__(PreTrainedTokenizerFast), torch.device("cpu")
+        )
+    # 8 rows of 4096 tokens fit, and the sparse algorithm takes a quarter of them.
+    assert [(x["batch_size"], x["pack"]) for x in loaders] == [(2, True)]
+
+
 def test_calib_seq_must_be_positive(monkeypatch):
     with pytest.raises(SystemExit):
         _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--calib_seq", "0")
+
+
+@pytest.mark.parametrize(
+    "data", [["--calib_with_images"], ["--specdec_offline_dataset", "/data/offline"]]
+)
+def test_calib_pack_is_refused_for_calibration_data_that_is_not_text(monkeypatch, capsys, data):
+    with pytest.raises(SystemExit):
+        _parse_hf_ptq_args(
+            monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--calib_pack", *data
+        )
+    assert "--calib_pack" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

@@ -99,6 +99,55 @@ def test_image_calibration_model_target_follows_recipe(
     )
 
 
+def test_calib_pack_is_refused_for_a_vlm_wrappers_default_image_calibration(hf_ptq, monkeypatch):
+    """Without --calib_with_images, which parse_args refuses with --calib_pack, load_model still
+    turns on image-text calibration for a VLM wrapper; --calib_pack is refused before any image
+    is read."""
+    full_model = torch.nn.Linear(2, 2)
+    full_model.device = torch.device("cpu")
+    tokenizer = SimpleNamespace(pad_token="<pad>", eos_token="</s>", padding_side="right")
+    args = SimpleNamespace(
+        use_fsdp2=False,
+        specdec_offline_dataset=None,
+        low_memory_mode=False,
+        local_checkpoint_path="dummy",
+        hub_model_id=None,
+        dist_state=SimpleNamespace(rank=0, device=torch.device("cpu")),
+        gpu_max_mem_percentage=0.8,
+        trust_remote_code=False,
+        use_seq_device_map=False,
+        attn_implementation=None,
+        experts_implementation=None,
+        offload_folder=None,
+        max_cpu_memory_gb=None,
+        max_gpu_memory_gb=None,
+        calib_with_images=False,
+        calib_pack=True,
+        recipe=None,
+        calib_size=[8],
+        batch_size=1,
+    )
+    monkeypatch.setattr(hf_ptq, "get_model", lambda *args, **kwargs: full_model)
+    monkeypatch.setattr(hf_ptq, "resolve_distribution", lambda args: (DistributionPlan(), None))
+    monkeypatch.setattr(hf_ptq, "hf_model_type", lambda model: "NemotronH_Nano_VL_V2")
+    monkeypatch.setattr(
+        hf_ptq.AutoProcessor,
+        "from_pretrained",
+        lambda *args, **kwargs: SimpleNamespace(tokenizer=tokenizer),
+    )
+    monkeypatch.setattr(hf_ptq, "extract_and_prepare_language_model_from_vl", lambda model: None)
+
+    def get_vlm_dataset_dataloader(**kwargs):
+        raise AssertionError("refused too late: images were requested")
+
+    monkeypatch.setattr(hf_ptq, "get_vlm_dataset_dataloader", get_vlm_dataset_dataloader)
+
+    _, language_model, model_type, _, processor, tokenizer, device = hf_ptq.load_model(args)
+    assert args.calib_with_images
+    with pytest.raises(ValueError, match="--calib_pack"):
+        hf_ptq.make_calib_dataloader(args, language_model, processor, tokenizer, device, model_type)
+
+
 def test_image_calibration_uses_full_vlm_forward(hf_ptq, monkeypatch):
     args = SimpleNamespace(
         qformat="fp8",
