@@ -65,7 +65,7 @@ def pytest_addoption(parser):
 # Every collectible test group must be listed here else collection errors occur
 # A test can override its cap by adding ``@pytest.mark.timeout(...)``
 _DEFAULT_TIMEOUT = {
-    "examples": int(os.environ.get("MODELOPT_QA_TEST_TIMEOUT", 300)),
+    "examples": 300,
     "gpu": 120,
     "gpu_megatron": 120,
     "gpu_trtllm": 60,
@@ -76,6 +76,26 @@ _DEFAULT_TIMEOUT = {
     # xdist, over 60 s on a slow runner).
     "unit": 120,
 }
+
+# Per-file fallback timeouts under tests/examples/ when MODELOPT_QA_TEST_TIMEOUT is unset
+# (deployment cases include checkpoint download, engine startup, and JIT/CUDA-graph setup).
+_EXAMPLE_PATH_DEFAULT_TIMEOUT = {
+    "examples/hf_ptq/test_deploy.py": 14400,
+}
+
+
+def _default_timeout(rel_path: Path) -> int:
+    group = rel_path.parts[0]
+    if group not in _DEFAULT_TIMEOUT:
+        raise pytest.UsageError(
+            f"tests/{group}/ has no default timeout; add '{group}' to "
+            "_DEFAULT_TIMEOUT in tests/conftest.py."
+        )
+    if group == "examples":
+        if (env_timeout := os.environ.get("MODELOPT_QA_TEST_TIMEOUT")) is not None:
+            return int(env_timeout)
+        return _EXAMPLE_PATH_DEFAULT_TIMEOUT.get(rel_path.as_posix(), _DEFAULT_TIMEOUT[group])
+    return _DEFAULT_TIMEOUT[group]
 
 
 def pytest_collection_modifyitems(config, items):
@@ -102,13 +122,7 @@ def pytest_collection_modifyitems(config, items):
         # First path component under tests/ is the group dir (unit, gpu, examples, ...).
         # Crash loudly (rather than silently skip) if a group has no configured default, so a
         # newly added tests/<group>/ must be given an explicit timeout in the mapping above.
-        group = item.path.relative_to(tests_root).parts[0]
-        if group not in _DEFAULT_TIMEOUT:
-            raise pytest.UsageError(
-                f"tests/{group}/ has no default timeout; add '{group}' to "
-                "_DEFAULT_TIMEOUT in tests/conftest.py."
-            )
-        item.add_marker(pytest.mark.timeout(_DEFAULT_TIMEOUT[group]))
+        item.add_marker(pytest.mark.timeout(_default_timeout(item.path.relative_to(tests_root))))
 
     for item in items:
         only_rerun = [TransientError, *map(re.escape, TRANSIENT_MARKERS)]

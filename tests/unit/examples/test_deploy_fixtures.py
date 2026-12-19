@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib.metadata
 import importlib.util
 import os
 import sys
@@ -338,3 +339,190 @@ def test_draft_revision_resolves_pinned_snapshot_across_backends(
     )
     assert extract(local_deployer._engine_arguments()) == str(staged)
     assert len(calls) == 1
+
+
+def _load_root_conftest(request):
+    root_conftest = Path(__file__).resolve().parents[2] / "conftest.py"
+    for plugin in request.config.pluginmanager.get_plugins():
+        if getattr(plugin, "__file__", None) and Path(plugin.__file__).resolve() == root_conftest:
+            return plugin
+    spec = importlib.util.spec_from_file_location("modelopt_tests_conftest", root_conftest)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _FakeItem:
+    def __init__(self, path: Path, markers=()):
+        self.path = path
+        self.keywords = {mark.name: mark for mark in markers}
+        self._markers = list(markers)
+
+    def get_closest_marker(self, name: str):
+        for mark in self._markers:
+            if mark.name == name:
+                return mark
+        return None
+
+    def add_marker(self, marker):
+        self._markers.append(marker)
+        self.keywords[marker.name] = marker
+
+
+@pytest.mark.parametrize(
+    ("env_timeout", "expected_deploy", "expected_sibling"),
+    [(None, 14400, 300), ("7200", 7200, 7200), ("21600", 21600, 21600)],
+    ids=["default", "override-shorter", "override-longer"],
+)
+def test_deploy_timeout_resolution(
+    request, monkeypatch, env_timeout, expected_deploy, expected_sibling
+):
+    if env_timeout is None:
+        monkeypatch.delenv("MODELOPT_QA_TEST_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("MODELOPT_QA_TEST_TIMEOUT", env_timeout)
+    root_conftest = _load_root_conftest(request)
+    deploy_path = Path(deploy.__file__).resolve()
+    sibling_path = deploy_path.with_name("test_hf_ptq_args.py")
+    deploy_item = _FakeItem(deploy_path, markers=[pytest.mark.release])
+    sibling_item = _FakeItem(sibling_path)
+    explicit_item = _FakeItem(deploy_path, markers=[pytest.mark.release, pytest.mark.timeout(900)])
+    config = SimpleNamespace(getoption=lambda name: name == "--run-release")
+
+    root_conftest.pytest_collection_modifyitems(config, [deploy_item, sibling_item, explicit_item])
+
+    assert deploy_item.get_closest_marker("timeout").args == (expected_deploy,)
+    assert sibling_item.get_closest_marker("timeout").args == (expected_sibling,)
+    assert explicit_item.get_closest_marker("timeout").args == (900,)
+    raw_marks = (
+        deploy.pytestmark if isinstance(deploy.pytestmark, (list, tuple)) else [deploy.pytestmark]
+    )
+    assert {mark.name for mark in raw_marks} == {"release"}
+    qwen_marks = getattr(deploy.test_qwen_image_nvfp4, "pytestmark", [])
+    assert all(mark.name != "timeout" for mark in qwen_marks)
+
+
+@pytest.mark.parametrize(
+    ("installed_version", "should_skip"),
+    [
+        ("0.32.0", True),
+        ("0.32.0+cu128", True),
+        ("0.33.0", False),
+        ("0.33.0rc1.dev2+g1234", False),
+        ("0.35.0", False),
+        (None, False),
+        ("custom-nightly", False),
+    ],
+)
+def test_nemotron_dory_engine_version_gate(monkeypatch, installed_version, should_skip):
+    def _fake_version(package):
+        if installed_version is None:
+            raise importlib.metadata.PackageNotFoundError(package)
+        return installed_version
+
+    monkeypatch.setattr(importlib.metadata, "version", _fake_version)
+    ran = []
+    command = SimpleNamespace(
+        model_id="nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4",
+        backend="vllm",
+        run=lambda: ran.append("vllm"),
+    )
+
+    if should_skip:
+        with pytest.raises(pytest.skip.Exception):
+            deploy.test_nemotron_dory(command)
+        assert not ran
+    else:
+        deploy.test_nemotron_dory(command)
+        assert ran == ["vllm"]
+
+
+@pytest.mark.parametrize(
+    ("test_fn", "model_id", "backend", "installed_version", "should_skip"),
+    [
+        (deploy.test_deepseek, "nvidia/DeepSeek-V4-Flash-0731-NVFP4", "vllm", "0.27.1", True),
+        (deploy.test_deepseek, "nvidia/DeepSeek-V4-Flash-0731-NVFP4", "vllm", "0.28.0", False),
+        (deploy.test_deepseek, "nvidia/DeepSeek-V4-Flash-0731-NVFP4", "sglang", "0.5.19", False),
+        (deploy.test_deepseek, "nvidia/DeepSeek-R1-0528-FP4", "vllm", "0.27.1", False),
+        (
+            deploy.test_deepseek_v41_flash,
+            "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "vllm",
+            "0.34.0",
+            True,
+        ),
+        (
+            deploy.test_deepseek_v41_flash,
+            "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "vllm",
+            "0.35.0",
+            False,
+        ),
+        (
+            deploy.test_deepseek_v41_flash,
+            "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "vllm",
+            "0.35.0rc1.dev4+g1234",
+            False,
+        ),
+        (
+            deploy.test_deepseek_v41_flash,
+            "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "sglang",
+            "0.5.23",
+            True,
+        ),
+        (
+            deploy.test_deepseek_v41_flash,
+            "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "sglang",
+            "1.0.0",
+            False,
+        ),
+        (
+            deploy.test_deepseek_v41_flash,
+            "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "trtllm",
+            "1.4.0rc0",
+            True,
+        ),
+        (
+            deploy.test_deepseek_v41_flash,
+            "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "trtllm",
+            "1.4.0rc1",
+            False,
+        ),
+        (deploy.test_deepseek_v41_flash, "nvidia/DeepSeek-V4.1-Flash-NVFP4", "vllm", None, False),
+        (
+            deploy.test_deepseek_v41_flash,
+            "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "vllm",
+            "custom-nightly",
+            False,
+        ),
+    ],
+)
+def test_deepseek_v4_engine_version_gates(
+    monkeypatch, test_fn, model_id, backend, installed_version, should_skip
+):
+    def _fake_version(package):
+        if installed_version is None:
+            raise importlib.metadata.PackageNotFoundError(package)
+        return installed_version
+
+    monkeypatch.setattr(importlib.metadata, "version", _fake_version)
+    ran = []
+    command = SimpleNamespace(
+        model_id=model_id,
+        backend=backend,
+        run=lambda: ran.append((model_id, backend)),
+    )
+
+    if should_skip:
+        with pytest.raises(pytest.skip.Exception):
+            test_fn(command)
+        assert not ran
+    else:
+        test_fn(command)
+        assert ran == [(model_id, backend)]

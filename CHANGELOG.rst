@@ -23,6 +23,7 @@ Changelog
 
 - FSDP2 weight access accepts opt-in ``rollback=True`` to isolate staged aliases and coordinate recoverable local failures; callers retain backups to restore any values already published.
 - ``max`` calibration, and the algorithms that start from it, calibrate each weight once instead of again on every calibration batch, which cut Llama-3.1-8B's calibration time by a quarter with ``NVFP4_DEFAULT_CFG`` and by more than half with static NVFP4 or MSE-searched weights. Scales are unchanged, except that a native FP8 checkpoint's per-tensor-scaled weights now take theirs only from the float32-scaled weight that export encodes, as they already did without a forward loop.
+- Add experimental GPTQ-initialized Gumbel-Softmax refinement for the five native IQ formats. Call ``modelopt.torch.quantization.ggml.gsq.quantize_iq_gsq`` with an IQ GPTQ config, then activate a refinement budget, or the paired GPTQ baseline, on the returned result.
 
 *Quantization - QAT / QAD*
 
@@ -59,6 +60,7 @@ Changelog
 - Add native MTP offline training recipes with FSDP2, Trainer checkpoint resume, and DSV4 Pro MTP-only FP8/MXFP4 export for serving alongside the original target checkpoint.
 - Add ``examples/speculative_decoding/collect_hidden_states/compute_sparse_policy_vllm.py``: it generates the target's responses with vLLM and records its top-k policy in the same pass, writing the shards external draft training reads, so the target no longer runs a second time to score its own responses.
 - Add ``dflash_lilicorr_w_tv`` (default ``0.0``, off), a LiLiCorr loss term that maximizes the expected number of accepted draft tokens.
+- Add ``modelopt.torch.speculative.hlm`` to train a hierarchical LM head for an existing draft: the draft's LM head stays frozen and a small router picks which vocabulary clusters to score each step. Exports a draft checkpoint that vLLM serves; validated on NemotronH MTP (Nemotron-3.5-Lightning). See `examples/speculative_decoding/hlm <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/speculative_decoding/hlm>`_.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
@@ -87,6 +89,7 @@ Changelog
 - Expert-parallel loading and export now support Muse Spark (transformers 5.20+), whose experts normalize their outputs with a post-expert norm; models from remote code with such norms load, but their export refuses the norms.
 - Add ``modelopt.torch.distill.bypass`` for streaming IQ scale-only repair with Lion, a direct 0.001 peak learning rate, and fractional warmup.
 - The helper modules of ``examples/hf_ptq`` (``vlm_utils.py``, ``cast_mxfp4_to_nvfp4.py`` and most of ``example_utils.py``) moved into the library, so other scripts can import them: model and tokenizer loading into ``modelopt.torch.utils.plugins.model_load_utils``, VLM calibration into ``modelopt.torch.utils.vlm_dataset_utils``, generation previews into ``modelopt.torch.utils.plugins.hf_generate``, the layerwise-config helpers into ``modelopt.torch.quantization.utils.layerwise_calib`` and the MXFP4 cast into ``modelopt.torch.quantization.utils.cast_mxfp4_to_nvfp4``. Scripts that imported them from the example directory import them from these modules; ``example_utils.py`` keeps the run checks and the MLflow tool, which read ``hf_ptq.py``'s parsed arguments, and ``autoquant_utils.py`` keeps recipe-driven AutoQuantize.
+- The ``evaluation`` agent skill has an opt-in GPU-efficient mode for agentic evaluations (Terminal-Bench, SWE-bench): when asked, it turns on MTP speculative decoding where the model supports it, starts each shard's hardest tasks first, and sizes per-shard concurrency with ``scripts/agentic_concurrency.py`` so fewer GPU nodes serve the same trials. Each trial runs longer, so use the same setting for baseline and candidate runs.
 
 **Backward Breaking Changes**
 
@@ -134,6 +137,7 @@ Changelog
 - A distributed KV-cache AutoQuantize search no longer refuses a valid run in which a quantizer of the stage before it, with per-token or per-channel scales set by block sizes such as ``FP8_PER_CHANNEL_PER_TOKEN_CFG``'s inputs, saw no tokens on one rank, e.g. on experts that routing sent none.
 - Fix ``examples/vllm_serve/vllm_serve_fakequant.py`` calibration failing with a CUDA illegal memory access on vLLM 0.34.0 and later by committing extensible KV-cache blocks before executing calibration steps.
 - Quantized Hugging Face exports (including Megatron-Bridge's and ``export_mcore_gpt_to_hf``) now warn when a MoE layer's routed experts aren't all quantized in one format, e.g. NVFP4 ``gate_proj`` with FP8 ``down_proj`` or some experts left unquantized: vLLM, TensorRT-LLM and SGLang apply one format to a layer's whole experts module, so such a checkpoint does not load correctly in them. Experts quantized with a GGML format are exempt. An expert-parallel export of fused experts now refuses, on every rank, a projection whose experts differ in format, which it cannot pack.
+- Static NVFP4 weight calibration with the FP8 scale sweep (``mse`` with ``fp8_scale_sweep`` since 0.45.0, ``local_hessian`` since 0.46.0) now finds the right block scales for a weight of more than ``2**31`` elements, such as a large embedding table; the blocks past the first ``2**31`` elements of such a weight were calibrated on the wrong values. Re-quantize affected checkpoints.
 
 
 *ONNX*
@@ -176,6 +180,7 @@ Changelog
 - Fix a gated (SwiGLU) ``linear_fc1``'s 2D-block weight quantizer state (e.g. ``FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG``) silently loading on the wrong rows when a Megatron checkpoint is restored at another (expert) tensor-parallel size. Restore such checkpoints with ``restore_sharded_modelopt_state``.
 - Megatron calibration now refuses a quantizer whose calibrated state a Megatron distributed checkpoint wouldn't save, instead of saving a checkpoint whose restore (e.g. to resume QAD) fails on missing ``_amax`` keys; disable such quantizers in the quantization config. Checkpoints from ModelOpt 0.47 and earlier with a quantized Gated DeltaNet ``conv1d`` (quantized by default in 0.46) have this problem: re-run PTQ with ModelOpt 0.48 or later.
 - Fix ``examples/megatron_bridge/distill.py`` failing at startup with ``AttributeError: ... has no attribute 'language_model'`` when ``--recompute_num_layers_per_stage`` is used with a vision-language student (e.g. Qwen3.8-27B).
+- Megatron-Bridge PTQ now keeps the provider's expert layout for MoE architectures without a ModelOpt export mapping. QAD and Hugging Face export reuse the saved layout when the checkpoint identifies it.
 
 *Sparsity*
 
@@ -265,6 +270,8 @@ Changelog
 - Add GLM-5.3-Flash (``glm5_next``) support to ``examples/megatron_bridge`` PTQ and unified HF export with the ``models/zai-org/GLM-5.3-Flash-BF16/ptq/nvfp4_experts_dense_mlp-kv_fp8_cast`` recipe, matching ``nvidia/GLM-5.3-Flash-NVFP4``, and two GGML IQ2_S recipes for its routed experts: ``models/zai-org/GLM-5.3-Flash-BF16/ptq/iq2_s_experts-q8_0_shared_dense-gptq`` and, with weight-only NVFP4 on the experts' down projections, ``iq2_s_experts-nvfp4_down-q8_0_shared_dense-gptq``. Requires a Megatron-Bridge newer than the ``nemo:26.10`` container; see ``examples/megatron_bridge/README.md``. GGML-pinned Megatron checkpoints load at another tensor-parallel size through ModelOpt's restores, except padded row-parallel weights, grouped experts at another expert tensor-parallel size, weights Megatron splits by component (e.g. Mamba ``in_proj``) and Hadamard-rotated row-parallel weights whose rotation block the new size changes, which raise at restore. Sequential experts (``--no_moe_grouped_gemm``) still save their quantizer state with the dense tensor-parallel group, so their GGML checkpoints load at another tensor-parallel size only where expert and dense tensor parallelism change together.
 - Add ``modelopt.torch.utils.plugins.mbridge.read_megatron_checkpoint_layout`` (needs Megatron-Bridge): call it immediately before Megatron-Bridge's own loader loads a checkpoint into an already quantized model, with the exact checkpoint directory (e.g. ``iter_*``) that load takes, so the model plans that load in the checkpoint's layout. Without Megatron-Bridge, ``modelopt.torch.opt.plugins.restore_sharded_modelopt_state`` does the same for a checkpoint with ModelOpt state.
 - Add ``modelopt.torch.opt.plugins.forget_megatron_checkpoint_layout`` (also in ``modelopt.torch.utils.plugins.mbridge``): call it on every rank right after the load that used a layout ModelOpt's restore or ``read_megatron_checkpoint_layout`` read, so later saves write the model's own layout again.
+
+- Add optional ``logit_kl_chunk_size`` for TP1 full-vocabulary distillation, bounding FP32 temporary memory in both the forward and backward pass. Enable it in the Megatron-Bridge example with ``--logit_kl_chunk_size``; it is disabled by default.
 
 *Sparsity*
 

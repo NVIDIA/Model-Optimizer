@@ -5,14 +5,7 @@ gate.
 
 ## Step 0 — Identify the experiment
 
-Find the most recent experiment directory (or ask the user for the path):
-
-```bash
-ls -td experiments/cicd/cicd_* | head -5
-```
-
-Each experiment directory has one subdirectory per task, each containing a log file
-whose name varies by launch mode (Slurm: `sbatch_*.out`, local Docker: `*.log`).
+Find the experiment and its logs as in `review-logs.md` Step 0.
 
 ## Step 1 — Check task outcomes
 

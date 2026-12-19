@@ -2178,7 +2178,9 @@ class GroupedQuantizer(_QuantizerContainerBase, nn.ModuleList):
         return outputs
 
 
-def _is_plain_fake_quant(q: nn.Module) -> TypeGuard[TensorQuantizer]:
+def _is_plain_fake_quant(
+    q: nn.Module, *, allow_forward_pre_hooks: bool = False
+) -> TypeGuard[TensorQuantizer]:
     """Whether ``q(x)`` only fake-quantizes ``x`` with its calibrated amax, in any format.
 
     Each group rules out something ``TensorQuantizer.forward`` can do that a stacked kernel does not.
@@ -2186,6 +2188,9 @@ def _is_plain_fake_quant(q: nn.Module) -> TypeGuard[TensorQuantizer]:
     return (
         # Subclasses (e.g. static NVFP4, sequential) quantize differently.
         type(q) is TensorQuantizer
+        and "forward" not in q.__dict__
+        and "_fake_quantize" not in q.__dict__
+        and q._compiled_call_impl is None
         # Fake-quantizing with its calibrated amax, not calibrating.
         and q.is_enabled
         and q._if_quant
@@ -2198,10 +2203,9 @@ def _is_plain_fake_quant(q: nn.Module) -> TypeGuard[TensorQuantizer]:
         and q.bias is None
         and not q.rotate_is_enabled
         and not q.rotate_back_is_enabled
-        # Hooks expect the quantizer itself to run, forward and backward.
-        and not (
-            q._forward_hooks or q._forward_pre_hooks or q._backward_hooks or q._backward_pre_hooks
-        )
+        and not (q._forward_hooks or q._backward_hooks or q._backward_pre_hooks)
+        and not q._forward_pre_hooks_with_kwargs
+        and (allow_forward_pre_hooks or not q._forward_pre_hooks)
     )
 
 
@@ -2221,9 +2225,19 @@ def _try_stacked_fake_quant(weight: torch.Tensor, quantizers: nn.ModuleList) -> 
         or weight.shape[0] != len(quantizers)
     ):
         return None
-    plain = [q for q in quantizers if _is_plain_fake_quant(q)]
-    if len(plain) != len(quantizers):
-        return None
+    params = _stacked_fake_quant_params(quantizers, weight)
+    return tensor_quant.stacked_nvfp4_fake_quant(weight, *params) if params is not None else None
+
+
+def _stacked_fake_quant_params(
+    quantizers: nn.ModuleList, like: torch.Tensor, *, allow_forward_pre_hooks: bool = False
+) -> tuple[torch.Tensor, bool] | None:
+    """Return per-expert maxima and the shared backward mode for compatible quantizers."""
+    plain = []
+    for q in quantizers:
+        if not _is_plain_fake_quant(q, allow_forward_pre_hooks=allow_forward_pre_hooks):
+            return None
+        plain.append(q)
     # One autograd function quantizes every slice, so they must share its backward.
     pass_through_bwd = plain[0]._pass_through_bwd
     if any(q._pass_through_bwd != pass_through_bwd for q in plain):
@@ -2236,14 +2250,18 @@ def _try_stacked_fake_quant(weight: torch.Tensor, quantizers: nn.ModuleList) -> 
         amaxes = []
         for q in plain:
             amax = getattr(q, "_amax", None)
-            if amax is None or amax.numel() != 1:  # the kernel takes one per-tensor amax per slice
+            # Offloaded or sharded scales need each quantizer's own device handling.
+            if (
+                amax is None
+                or type(amax) is not torch.Tensor
+                or amax.numel() != 1
+                or amax.device != like.device
+            ):
                 return None
             # A clipped backward compares weight and amax: in one dtype, type promotion cannot
             # change it.
-            if not pass_through_bwd and amax.dtype != weight.dtype:
+            if not pass_through_bwd and amax.dtype != like.dtype:
                 return None
             amaxes.append(amax.reshape(1))
-        return tensor_quant.stacked_nvfp4_fake_quant(
-            weight, torch.cat(amaxes).to(weight.device), pass_through_bwd
-        )
+        return torch.cat(amaxes), pass_through_bwd
     return None

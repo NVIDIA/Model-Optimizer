@@ -22,6 +22,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import yaml
 from megatron.bridge import AutoBridge
 from megatron.core import dist_checkpointing, parallel_state
 from megatron.core.dist_checkpointing.mapping import ShardedObject
@@ -107,6 +108,7 @@ __all__ = [
     "load_mbridge_model_from_hf",
     "load_modelopt_megatron_checkpoint",
     "read_megatron_checkpoint_layout",
+    "resolve_megatron_moe_layout",
     "resolve_modelopt_megatron_checkpoint",
     "set_moe_expert_layout",
     "use_moe_grouped_gemm",
@@ -149,13 +151,25 @@ def use_moe_grouped_gemm(
     hf_model_name_or_path: str,
     trust_remote_code: bool = False,
     force_sequential: bool = False,
-) -> bool:
-    """Pick the MoE expert layout: grouped GEMM unless that would not be HF-exportable.
+    *,
+    checkpoint_layout: bool | None = None,
+    quantized: bool = True,
+    lora_target_modules: list[str] | None = None,
+) -> bool | None:
+    """Use the saved expert layout when known, otherwise choose one for HF export.
 
-    Grouped GEMM calibrates faster, but only architectures with an ``experts.linear_fc1`` export
-    rule can be converted to HuggingFace from it. Every script that builds the model must agree,
-    since the layout is baked into the Megatron checkpoint -- hence a pure function of the config.
+    Architectures without a ModelOpt export mapping rely on Megatron-Bridge for export.
+    Return ``None`` to keep the provider's native layout and layer spec. Full-precision
+    students can override the layout when Megatron saves interchangeable expert weights.
     """
+    if not quantized:
+        return not force_sequential and checkpoint_layout is not False
+    if checkpoint_layout is not None:
+        if force_sequential and checkpoint_layout:
+            raise ValueError(
+                "The checkpoint uses grouped MoE experts. Remove --no_moe_grouped_gemm."
+            )
+        return checkpoint_layout
     if force_sequential:
         return False
     config = _hf_config(hf_model_name_or_path, trust_remote_code)
@@ -169,7 +183,16 @@ def use_moe_grouped_gemm(
     from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mapping
 
     architectures = getattr(config, "architectures", None) or [""]
-    exportable = "experts.linear_fc1" in all_mcore_hf_export_mapping.get(architectures[0], {})
+    mapping = all_mcore_hf_export_mapping.get(architectures[0])
+    if mapping is None:
+        # Grouped experts have no single weight for LoRA. Before the model exists,
+        # a wildcard in the final component could match a routed projection.
+        for target in lora_target_modules or ():
+            leaf = target.rsplit(".", 1)[-1]
+            if leaf in ("linear_fc1", "linear_fc2") or any(c in leaf for c in "*?[]"):
+                return False
+        return None
+    exportable = "experts.linear_fc1" in mapping
     if not exportable:
         warn_rank_0(
             f"{architectures[0]} has no export rule for fused (grouped GEMM) MoE experts; "
@@ -178,7 +201,7 @@ def use_moe_grouped_gemm(
     return exportable
 
 
-def set_moe_expert_layout(provider, moe_grouped_gemm: bool) -> None:
+def set_moe_expert_layout(provider, moe_grouped_gemm: bool | None) -> None:
     """Apply the MoE expert layout to a provider, hybrid stack spec included.
 
     Set ``moe_grouped_gemm`` on the provider (the bridge's native, possibly custom/hybrid spec
@@ -195,6 +218,8 @@ def set_moe_expert_layout(provider, moe_grouped_gemm: bool) -> None:
     ``MLPSubmodules`` / ``MoESubmodules``. Such a checkpoint cannot be reloaded or exported. The
     provider calls the factory at build time, so behavior is unchanged.
     """
+    if moe_grouped_gemm is None:
+        return
     is_hybrid = (
         hasattr(provider, "hybrid_stack_spec")
         if _BUILDER_BRIDGE
@@ -248,7 +273,7 @@ def load_mbridge_model_from_hf(
     trust_remote_code: bool = False,
     provider_overrides: dict[str, Any] | None = None,
     init_model_parallel: bool = True,
-    moe_grouped_gemm: bool = True,
+    moe_grouped_gemm: bool | None = True,
     load_weights: bool = True,
 ) -> tuple[
     AutoBridge,
@@ -264,7 +289,7 @@ def load_mbridge_model_from_hf(
         trust_remote_code: Whether to trust remote code.
         provider_overrides: Overrides for the provider.
         init_model_parallel: Whether to initialize model parallel.
-        moe_grouped_gemm: Whether to use grouped GEMM for MoE.
+        moe_grouped_gemm: Whether to use grouped GEMM for MoE. ``None`` keeps the provider default.
         load_weights: Whether to load the HF weights into the model. Set to ``False`` when the
             weights will be loaded from a Megatron checkpoint instead (e.g. for export), in which
             case only the model structure (with the correct layer spec) is built.
@@ -365,14 +390,32 @@ def _checkpoint_holds(model, megatron_path: str) -> tuple[str, tuple[bool, bool,
 
     def holds() -> tuple[bool, bool, bool, bool]:
         keys = _checkpoint_keys(checkpoint_path)
+        grouped = any(_GROUPED_EXPERTS.search(key) for key in keys)
+        sequential = any(".local_experts." in key for key in keys)
+        # Megatron can save both layouts under the same experts.experts.<id> keys.
+        # Use the provider setting only as a pre-build hint, and only for MoE checkpoints.
+        if model is None and not (grouped or sequential) and any(".experts." in k for k in keys):
+            config_path = Path(checkpoint_path) / "run_config.yaml"
+            if config_path.is_file():
+                config = yaml.safe_load(config_path.read_text()).get("model") or {}
+                layout = (config.get("transformer") or config).get("moe_grouped_gemm")
+                grouped, sequential = layout is True, layout is False
         return (
-            _language_model_only(model, keys),
-            any(_GROUPED_EXPERTS.search(key) for key in keys),
-            any(".local_experts." in key for key in keys),
+            model is not None and _language_model_only(model, keys),
+            grouped,
+            sequential,
             any("_quantizer." in key for key in keys),
         )
 
     return checkpoint_path, dist.all_reduce(f"What {checkpoint_path} holds", holds, combine=alike)
+
+
+def resolve_megatron_moe_layout(megatron_path: str) -> tuple[str, bool | None]:
+    """Pin the iteration to load and identify its expert layout before building the model."""
+    path, (_, grouped, sequential, _) = _checkpoint_holds(None, megatron_path)
+    if grouped and sequential:
+        raise ValueError(f"{path} contains both grouped and sequential MoE experts.")
+    return path, grouped if grouped or sequential else None
 
 
 def resolve_modelopt_megatron_checkpoint(

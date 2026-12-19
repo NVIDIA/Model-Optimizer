@@ -66,7 +66,8 @@ prints the resolved spec, so check there if a run behaves unexpectedly.
 | task sandboxes + grading | **remote AWS ECS Fargate** (acct `463701203462`), reached over SSH tunnels |
 
 `shards: N` → N compute nodes, each running its own vLLM + eval_image pair on 1/N
-of the trials; the sbatch auto-merges when all shards finish.
+of the trials; the sbatch auto-merges when all shards finish. To serve the same trials on
+fewer nodes (only when the user asks), see `gpu-efficient-agentic.md`.
 
 ## Config schema (self-contained)
 
@@ -84,7 +85,7 @@ services:
     tensor_parallel_size: 8     # STRUCTURED — don't repeat parallelism in extra_args
     data_parallel_size: 1
     num_nodes: 1
-    image: vllm/vllm-openai:<ver>   # the vLLM SERVING image (≠ eval_image); bump to recipes.vllm.ai min
+    image: vllm/vllm-openai:<ver>   # the vLLM SERVING image (≠ eval_image); pick per launcher-workflow Step 3
     startup_timeout: 3600.0
     extra_args: [...]           # raw vllm flags — everything EXCEPT parallelism/served-model-name/port (see "vLLM deployment" below)
     extra_env: {...}            # VLLM_* backend env (e.g. NVFP4 MoE flags)
@@ -131,7 +132,7 @@ SKILL.md Step 3 (same vLLM). The 0.2.6 `command:` maps to structured `services.<
 | `--tensor/-data/-pipeline-parallel-size`, multi-node | `tensor_parallel_size`/`data_parallel_size`/`pipeline_parallel_size` + `num_nodes` (**not** in `extra_args`) |
 | all other serve flags (`--max-model-len`, `--max-num-seqs`, parsers, `--enable-*`, `--model-loader-extra-config`, …) | `extra_args:` |
 | `env_vars` (`VLLM_*`, NVFP4 MoE flags) | `extra_env:` |
-| `image:` (bump to the model's recipe min; NVFP4 on sm_103 → CUDA-13 build, see Step 3) | `image:` (serving image, ≠ `eval_image`) |
+| `image:` (pick per launcher-workflow Step 3) | `image:` (serving image, ≠ `eval_image`) |
 
 Size TP/DP + backend defaults (`--max-num-seqs = ceil(max_parallelism/DP)`, MoE
 `--enable-expert-parallel`, …) per `references/parallelism.md` + Step 3. **Sampling

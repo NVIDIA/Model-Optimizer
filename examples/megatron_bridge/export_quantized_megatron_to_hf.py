@@ -104,6 +104,7 @@ get_language_model = partial(_mbridge_call, "get_language_model")
 is_vlm_config = partial(_mbridge_call, "is_vlm_config")
 load_mbridge_model_from_hf = partial(_mbridge_call, "load_mbridge_model_from_hf")
 load_modelopt_megatron_checkpoint = partial(_mbridge_call, "load_modelopt_megatron_checkpoint")
+resolve_megatron_moe_layout = partial(_mbridge_call, "resolve_megatron_moe_layout")
 resolve_modelopt_megatron_checkpoint = partial(
     _mbridge_call, "resolve_modelopt_megatron_checkpoint"
 )
@@ -178,8 +179,7 @@ def get_args() -> argparse.Namespace:
         action="store_true",
         help=(
             "Force SequentialMLP for MoE experts instead of the fused TEGroupedMLP (grouped GEMM). "
-            "By default grouped GEMM is used unless the architecture cannot export it to "
-            "HuggingFace, in which case SequentialMLP is selected automatically."
+            "The expert layout must match the saved Megatron checkpoint."
         ),
     )
     parser.add_argument(
@@ -363,6 +363,7 @@ def preflight_export(args: argparse.Namespace, *, native: bool = False) -> dict:
             args.num_layers_in_last_pipeline_stage,
             args.megatron_path,
             getattr(args, "exclude_mtp", False),
+            args.no_moe_grouped_gemm,
             args.vllm_fakequant_export,
             args.modelopt_megatron_exporter,
             args.export_extra_modules,
@@ -613,7 +614,9 @@ def use_bridge_export(bridge, model: list, args: argparse.Namespace) -> bool:
     return False
 
 
-def load_quantized_checkpoint(bridge, model: list, args: argparse.Namespace) -> None:
+def load_quantized_checkpoint(
+    bridge, model: list, args: argparse.Namespace, checkpoint_path: str
+) -> None:
     """Load the quantized Megatron checkpoint into ``model``.
 
     Megatron-Bridge saves the whole in-memory model, and a VLM's QAD checkpoint holds only the
@@ -621,7 +624,7 @@ def load_quantized_checkpoint(bridge, model: list, args: argparse.Namespace) -> 
     first and the checkpoint over them. The checkpoint iteration is resolved once for both steps.
     """
     checkpoint_path, language_model_only = resolve_modelopt_megatron_checkpoint(
-        model, args.megatron_path
+        model, checkpoint_path
     )
     # The vLLM fake-quant export loaded the HF weights already, ModelOpt's exporter, when selected
     # up front, copies the vision tower from the HF source itself, and a draft export needs none.
@@ -720,6 +723,7 @@ def main(args: argparse.Namespace):
         provider_overrides["mtp_num_layers"] = 0
 
     # Build the model structure from HF
+    checkpoint_path, checkpoint_layout = resolve_megatron_moe_layout(args.megatron_path)
     bridge, _provider, model, _unwrapped_model, _tokenizer = load_mbridge_model_from_hf(
         hf_model_name_or_path=args.local_checkpoint_path,
         trust_remote_code=trust_remote_code,
@@ -727,6 +731,7 @@ def main(args: argparse.Namespace):
             args.local_checkpoint_path,
             trust_remote_code=trust_remote_code,
             force_sequential=args.no_moe_grouped_gemm,
+            checkpoint_layout=checkpoint_layout,
         ),
         provider_overrides=provider_overrides,
         init_model_parallel=True,
@@ -741,7 +746,7 @@ def main(args: argparse.Namespace):
         exclude_mtp_from_hf_config(bridge.hf_pretrained.config)
     # Load the quantized checkpoint (with the correct layer spec) rather than reconstructing it from the checkpoint
     # config, which avoids the non-serializable layer-spec issue for MoE / Mamba models.
-    load_quantized_checkpoint(bridge, model, args)
+    load_quantized_checkpoint(bridge, model, args, checkpoint_path)
     unwrapped_model = unwrap_model(model[0])
     mtq.merge_quant_lora(unwrapped_model)
 
