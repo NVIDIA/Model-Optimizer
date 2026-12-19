@@ -108,22 +108,11 @@ def test_a_spec_with_a_build_step_prepares(model_type):
     """The build step runs only where prepare does not, for the plan decision: the expert-parallel
     load runs prepare instead, so a spec stating a build step and no prepare would load the model
     with nothing making the checkpoint's code build."""
-    ep = get_spec(model_type).ep_spec
-    assert not ep.make_buildable or ep.prepare, (
+    spec = get_spec(model_type)
+    ep = spec.ep_spec
+    assert not ep.make_buildable or ep.prepare or spec.prepare_sharded, (
         f"{model_type} states a make_buildable and no prepare, so nothing runs it on the "
         "expert-parallel load: do its work in a prepare too"
-    )
-
-
-@pytest.mark.parametrize("model_type", EP_MODEL_TYPES)
-def test_a_spec_decompresses_only_in_a_prepare(model_type):
-    """The decision counts a format in decompressed_formats as one the expert-parallel load takes,
-    on the strength of prepare installing the decompressor: a spec stating formats and no prepare
-    would have it plan a checkpoint expert-parallel that nothing decompresses."""
-    ep = get_spec(model_type).ep_spec
-    assert not ep.decompressed_formats or ep.prepare, (
-        f"{model_type} states decompressed_formats and no prepare, so nothing decompresses its "
-        "experts: install the decompressor in a prepare"
     )
 
 
@@ -143,8 +132,9 @@ def test_a_spec_states_a_prepared_plan_only_with_a_prepare(model_type):
 def test_a_spec_states_what_prepare_refuses_only_with_a_prepare(model_type):
     """The decision plans a model whose spec states a refusal without expert parallelism: with no
     ``prepare`` to make that refusal, it would rule expert parallelism out for nothing."""
-    ep = get_spec(model_type).ep_spec
-    assert not ep.prepare_refusal or ep.prepare, (
+    spec = get_spec(model_type)
+    ep = spec.ep_spec
+    assert not ep.prepare_refusal or ep.prepare or spec.prepare_sharded, (
         f"{model_type} states a prepare_refusal and no prepare, which nothing then refuses for"
     )
 

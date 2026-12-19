@@ -220,24 +220,33 @@ def test_fsdp2_flags_force_whole_model_sharding(hf_ptq, monkeypatch, torchrun, f
     assert hf_ptq.resolve_distribution(args)[0] == DistributionPlan(2, dense="fsdp")
 
 
-def test_an_explicit_fsdp2_only_plan_refuses_packed_weights_before_a_build(
-    hf_ptq, monkeypatch, torchrun
+@pytest.mark.parametrize("supported", [False, True], ids=["unsupported", "kimi"])
+def test_an_explicit_fsdp2_plan_checks_checkpoint_format_before_a_build(
+    hf_ptq, monkeypatch, torchrun, supported
 ):
     monkeypatch.setenv("MODELOPT_EP_DEGREE", "1")
     monkeypatch.setenv("MODELOPT_FSDP_SIZE", "world")
-    _serve(
-        monkeypatch,
-        hf_ptq,
-        LlamaConfig(
+    if supported:
+        try:
+            config = AutoConfig.for_model("kimi_k25")
+        except ValueError:
+            pytest.skip("Kimi-K2.5 requires a more recent Transformers")
+        config.text_config.quantization_config = {"quant_method": "compressed-tensors"}
+    else:
+        config = LlamaConfig(
             architectures=["LlamaForCausalLM"], quantization_config={"quant_method": "fp8"}, **_TINY
-        ),
-    )
+        )
+    _serve(monkeypatch, hf_ptq, config)
     monkeypatch.setattr(
         model_load_utils, "build_meta_causal_lm", lambda *a, **k: pytest.fail("built the model")
     )
 
-    with pytest.raises(NotImplementedError, match="pack-quantized"):
-        hf_ptq.resolve_distribution(_args(torchrun(world_size=2)))
+    args = _args(torchrun(world_size=2))
+    if supported:
+        assert hf_ptq.resolve_distribution(args)[0] == DistributionPlan(2, dense="fsdp")
+    else:
+        with pytest.raises(NotImplementedError, match="pack-quantized"):
+            hf_ptq.resolve_distribution(args)
 
 
 def test_a_dense_model_too_large_to_replicate_shards_automatically(hf_ptq, monkeypatch, torchrun):

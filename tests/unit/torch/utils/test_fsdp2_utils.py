@@ -28,7 +28,7 @@ from modelopt.torch.utils.distributed import (
     distribution_plan,
     set_distribution_plan,
 )
-from modelopt.torch.utils.fsdp2_utils import _off_dtype_params
+from modelopt.torch.utils.fsdp2_utils import _auxiliary_modules, _off_dtype_params
 
 
 def _model(*sizes_and_dtypes) -> nn.Module:
@@ -111,3 +111,23 @@ def test_fsdp2_wrap_refuses_a_model_with_a_plan_recorded(monkeypatch, plan, reco
     # A ValueError, as set_distribution_plan raises for the same record: one type to catch.
     with pytest.raises(ValueError, match="already recorded as distributed"):
         fsdp2_utils.fsdp2_wrap(model)
+
+
+class _WeightHolder(nn.Module):
+    """A weight its parent reads; it never runs."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight = nn.Parameter(torch.zeros(1, 4))
+
+
+def test_a_module_that_never_runs_stays_in_its_parents_group():
+    """Its own group would be gathered only by a forward it never has. Modules that run beside the
+    decoder stack, a container of them included, get groups of their own."""
+    model = nn.Module()
+    model.layers = nn.ModuleList(nn.Linear(4, 4) for _ in range(2))
+    model.tower = nn.Linear(4, 4)
+    model.heads = nn.ModuleList([nn.Linear(4, 4)])
+    model.residual_proj = _WeightHolder()
+
+    assert _auxiliary_modules(model, list(model.layers)) == [model.tower, model.heads]

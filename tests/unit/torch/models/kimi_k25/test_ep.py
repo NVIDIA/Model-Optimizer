@@ -42,7 +42,12 @@ from transformers import DeepseekV3Config, PretrainedConfig
 
 from modelopt.torch.models import _kimi, _onfly_decompress, _remote_code, get_spec
 from modelopt.torch.models.kimi_k25 import ep as kimi_k25
-from modelopt.torch.utils.moe import _routed_expert_keys, check_distributed_support
+from modelopt.torch.utils.moe import (
+    _routed_expert_keys,
+    apply_distributed_support,
+    check_distributed_support,
+    prepare_sharded_model,
+)
 
 QUANT = {"quant_method": "compressed-tensors", "format": "pack-quantized"}
 REMOTE = "transformers_modules.Kimi_hyphen_K2_dot_5.0123abcd"  # how the loader names remote code
@@ -90,6 +95,9 @@ def remote(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "route", [apply_distributed_support, prepare_sharded_model], ids=["ep", "fsdp2"]
+)
+@pytest.mark.parametrize(
     "quantization_config",
     [
         QUANT,
@@ -102,7 +110,7 @@ def remote(monkeypatch):
     ids=["compressed-tensors", "bf16", "block-fp8"],
 )
 def test_prepare_rebuilds_the_language_model_config_as_native_deepseek_v3(
-    monkeypatch, remote, quantization_config
+    monkeypatch, remote, quantization_config, route
 ):
     """The text config becomes transformers' own ``DeepseekV3Config`` (no remote ``auto_map``, no
     stale ``quantization_config``) with an EP plan for the fused experts, naming the experts the
@@ -111,18 +119,19 @@ def test_prepare_rebuilds_the_language_model_config_as_native_deepseek_v3(
     formats the spec states it decompresses, which the plan decision, made before prepare runs, does
     not hold against the expert-parallel load; the remote-code staging shim is left installed."""
     installs = []
-    monkeypatch.setattr(
-        _onfly_decompress,
-        "install_onfly_decompress",
-        lambda cfg: installs.append(_onfly_decompress._find_quantization_config(cfg)),
-    )
+
+    def install(cfg):
+        installs.append(_onfly_decompress._find_quantization_config(cfg))
+        _onfly_decompress._mark(cfg, ("weight_packed",))
+
+    monkeypatch.setattr(_onfly_decompress, "install_onfly_decompress", install)
     staging = dmu.get_cached_module_file
     config = _vlm_config()
     config.text_config.quantization_config = quantization_config
     if quantization_config is not QUANT:
         config.quantization_config = quantization_config  # the top-level copy the load reads
 
-    assert kimi_k25.prepare(config, ckpt_path="/ckpt", trust_remote_code=True) is config
+    assert route("kimi_k25", config, ckpt_path="/ckpt", trust_remote_code=True) is config
 
     text = config.text_config
     assert type(text) is DeepseekV3Config
@@ -132,9 +141,9 @@ def test_prepare_rebuilds_the_language_model_config_as_native_deepseek_v3(
     assert text.base_model_ep_plan["layers.*.mlp.experts.gate_up_proj"] == "grouped_gemm"
     assert text.base_model_ep_plan["layers.*.mlp.experts.down_proj"] == "grouped_gemm"
     assert _routed_expert_keys(text.base_model_ep_plan) == _routed_expert_keys(
-        get_spec("kimi_k25").ep_spec.prepared_ep_plan
+        get_spec("kimi_k25").ep_spec.base_model_ep_plan
     )
-    decompressed = get_spec("kimi_k25").ep_spec.decompressed_formats
+    decompressed = get_spec("kimi_k25").decompressed_formats
     expected = (quantization_config or {}).get("quant_method") in decompressed
     assert installs == ([QUANT] if expected else [])
     assert dmu.get_cached_module_file is not staging
@@ -144,12 +153,14 @@ def test_the_swap_leaves_a_sibling_remote_module_alone(monkeypatch, remote):
     """Kimi-K2.5's ``modeling_kimi_k25`` imports ``modeling_deepseek``, which defines a
     ``DeepseekV3ForCausalLM`` of its own; the swap, scoped to ``modeling_kimi_k25``, must not reach
     it. The swap itself is the shared adapter tests'."""
-    monkeypatch.setattr(_onfly_decompress, "install_onfly_decompress", lambda cfg: None)
+    monkeypatch.setattr(
+        _onfly_decompress, "install_onfly_decompress", lambda cfg: _onfly_decompress._mark(cfg, ())
+    )
     bystander = types.ModuleType(f"{REMOTE}.modeling_deepseek")
     remote_lm = bystander.DeepseekV3ForCausalLM = type("DeepseekV3ForCausalLM", (), {})
     monkeypatch.setitem(sys.modules, bystander.__name__, bystander)
 
-    kimi_k25.prepare(_vlm_config(), ckpt_path="/ckpt", trust_remote_code=True)
+    prepare_sharded_model("kimi_k25", _vlm_config(), ckpt_path="/ckpt", trust_remote_code=True)
 
     assert bystander.DeepseekV3ForCausalLM is remote_lm
 
@@ -188,7 +199,7 @@ def test_a_checkpoint_the_decompressor_refuses_is_refused_before_anything_change
     text = config.text_config
 
     with pytest.raises(NotImplementedError, match="config groups"):
-        kimi_k25.prepare(config, ckpt_path="/ckpt", trust_remote_code=True)
+        prepare_sharded_model("kimi_k25", config, ckpt_path="/ckpt", trust_remote_code=True)
 
     assert config.text_config is text
     assert dmu.get_cached_module_file is staging
@@ -233,10 +244,7 @@ def test_a_transformers_too_old_to_decompress_is_refused_before_prepare(monkeypa
 def test_transformers_own_port_loads_as_it_is_unless_its_checkpoint_is_quantized(
     monkeypatch, quantized
 ):
-    """From 5.13 a load without ``trust_remote_code`` builds transformers' port, whose text config
-    carries deepseek_v3's plan. An unquantized checkpoint read that way loads expert-parallel as it
-    is, so ``prepare`` returns it unchanged and ``prepare_refusal`` finds nothing; a compressed one,
-    whose experts only the checkpoint's own code decompresses here, is refused."""
+    """Transformers' native port keeps its DeepSeek-V3 backbone for either checkpoint format."""
     native = pytest.importorskip("transformers.models.kimi_k25.configuration_kimi_k25")
     monkeypatch.setattr(
         dmu,
@@ -245,16 +253,16 @@ def test_transformers_own_port_loads_as_it_is_unless_its_checkpoint_is_quantized
     )
     config = native.Kimi_K25Config()
     text = config.text_config
+    text.model_type = "kimi_k2"
     if quantized:
         text.quantization_config = dict(QUANT)
     kwargs = {"ckpt_path": "/ckpt", "trust_remote_code": False}
-
-    if quantized:
-        assert "own port" in kimi_k25.prepare_refusal(config, **kwargs)
-        with pytest.raises(ValueError, match="runs on the checkpoint's own modeling code"):
-            kimi_k25.prepare(config, **kwargs)
-    else:
-        assert kimi_k25.prepare_refusal(config, **kwargs) is None
-        assert kimi_k25.prepare(config, **kwargs) is config
-        assert config.text_config is text
-        assert text.base_model_ep_plan == DeepseekV3Config.base_model_ep_plan
+    monkeypatch.setattr(_onfly_decompress, "decompression_refusal", lambda cfg: None)
+    monkeypatch.setattr(
+        _onfly_decompress, "install_onfly_decompress", lambda cfg: _onfly_decompress._mark(cfg, ())
+    )
+    assert kimi_k25.prepare_refusal(config, **kwargs) is None
+    assert prepare_sharded_model("kimi_k25", config, **kwargs) is config
+    assert _onfly_decompress.is_marked(config) == quantized
+    assert config.text_config is text
+    assert text.base_model_ep_plan == DeepseekV3Config.base_model_ep_plan

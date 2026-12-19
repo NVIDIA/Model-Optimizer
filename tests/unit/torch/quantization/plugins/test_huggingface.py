@@ -547,14 +547,20 @@ def test_is_homogeneous_hf_model_llama():
     assert is_homogeneous_hf_model(model)
 
 
-def test_is_homogeneous_hf_vlm_language_model():
+@pytest.mark.parametrize("outer", [True, False], ids=["outer", "nested"])
+@pytest.mark.parametrize("has_lm_head", [True, False], ids=["lm-head", "decoder"])
+def test_is_homogeneous_hf_vlm_language_model(outer, has_lm_head):
     model = get_tiny_llama()
-    language_model = nn.Module()
-    language_model.layers = nn.ModuleList([nn.Linear(4, 4), nn.Linear(4, 4)])
-    model.model.language_model = language_model
+    decoder = nn.Module()
+    decoder.layers = nn.ModuleList([nn.Linear(4, 4), nn.Linear(4, 4)])
+    language_model = decoder
+    if has_lm_head:
+        language_model = nn.Module()
+        language_model.model = decoder
+    (model if outer else model.model).language_model = language_model
 
     assert is_homogeneous_hf_model(model)
-    assert get_homogeneous_hf_decoder_layers(model) is language_model.layers
+    assert get_homogeneous_hf_decoder_layers(model) is decoder.layers
 
 
 def test_is_homogeneous_hf_model_gpt_oss():

@@ -16,6 +16,7 @@
 """Kimi-K3's expert-parallel adapter on a stand-in of its remote code, on tiny CPU tensors."""
 
 import copy
+import shutil
 import sys
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -35,10 +36,13 @@ if Version(transformers.__version__) < Version("5.8"):
 import transformers.conversion_mapping as cm
 import transformers.dynamic_module_utils as dmu
 import transformers.utils.generic as hf_generic
+from _test_utils.torch import kimi_k3_tiny_modeling
 
 from modelopt.torch.export.quant_aware_conversion import build_reverse_name_mapper
 from modelopt.torch.models import _onfly_decompress, _remote_code, get_spec
 from modelopt.torch.models.kimi_k3 import ep as kimi_k3
+from modelopt.torch.utils.moe import apply_distributed_support, prepare_sharded_model
+from modelopt.torch.utils.plugins.model_load_utils import build_meta_causal_lm
 
 
 def _restore(monkeypatch, owner, name):
@@ -254,41 +258,64 @@ def remote_checkpoint(monkeypatch):
     return remote
 
 
-def _prepare(config):
-    return kimi_k3.prepare(config, ckpt_path="/ckpt", trust_remote_code=True)
-
-
-@pytest.mark.usefixtures("private_conversion_registry", "remote_checkpoint")
-def test_prepare_sets_the_plan_and_a2a_experts_and_hands_the_quant_config_to_the_decompressor(
-    monkeypatch,
+@pytest.mark.usefixtures("private_conversion_registry")
+@pytest.mark.parametrize("ep", [False, True], ids=["fsdp2", "ep"])
+def test_sharded_preparation_registers_fusion_and_selects_the_experts_backend(
+    monkeypatch, remote_checkpoint, ep
 ):
-    """``prepare`` puts the spec's plan and ``torch_a2a`` on the text config, registers the fusion, hands
-    the decompressor the scheme and then drops ``quantization_config`` at every level.
-    """
     seen = []
-    monkeypatch.setattr(
-        _onfly_decompress,
-        "install_onfly_decompress",
-        lambda cfg: seen.append((cfg.quantization_config, cfg.text_config.quantization_config)),
-    )
+
+    def install(cfg):
+        seen.append((cfg.quantization_config, cfg.text_config.quantization_config))
+        _onfly_decompress._mark(cfg, ("weight_packed",))
+
+    monkeypatch.setattr(_onfly_decompress, "install_onfly_decompress", install)
     quant = {"quant_method": "compressed-tensors", "format": "mxfp4-pack-quantized"}
-    text = SimpleNamespace(quantization_config=quant.copy())
+    text = _config(quantization_config=quant.copy())
     config = SimpleNamespace(text_config=text, quantization_config=quant.copy(), auto_map=_AUTO_MAP)
     config.llm_config = SimpleNamespace(quantization_config=quant.copy())
 
-    assert _prepare(config) is config
+    prepare = apply_distributed_support if ep else prepare_sharded_model
+    assert prepare("kimi_k3", config, ckpt_path="/ckpt", trust_remote_code=True) is config
 
-    assert text.base_model_ep_plan == kimi_k3.BASE_MODEL_EP_PLAN
-    assert text.base_model_ep_plan is not kimi_k3.BASE_MODEL_EP_PLAN
-    assert text.base_model_ep_plan == get_spec("kimi_k3").ep_spec.prepared_ep_plan
+    if ep:
+        assert text.base_model_ep_plan == get_spec("kimi_k3").ep_spec.prepared_ep_plan
+    else:
+        assert not hasattr(text, "base_model_ep_plan")
     assert not hasattr(config, "base_model_ep_plan")
-    assert text._experts_implementation == "torch_a2a"
+    assert text._experts_implementation == ("torch_a2a" if ep else "grouped_mm")
+    with torch.device("meta"):
+        experts = remote_checkpoint.KimiSparseMoeBlock(text).experts
+    assert experts.gate_up_proj.ndim == experts.down_proj.ndim == 3
     registered = cm.get_checkpoint_conversion_mapping("kimi_linear")
     assert any("block_sparse_moe.experts.*.w1.weight" in c.source_patterns for c in registered)
     assert seen == [(quant, quant)]
-    assert config.quantization_config is None
-    assert text.quantization_config is None
-    assert config.llm_config.quantization_config is None
+    assert _onfly_decompress.is_marked(config)
+
+
+@pytest.mark.usefixtures("private_conversion_registry")
+@pytest.mark.parametrize("backend", [None, "eager"], ids=["default", "unsupported-eager"])
+def test_whole_model_sharded_preparation_selects_a_supported_backend(
+    monkeypatch, tmp_path, backend
+):
+    monkeypatch.setattr(dmu, "get_cached_module_file", dmu.get_cached_module_file)
+    _restore(monkeypatch, hf_generic, "OutputRecorder")
+    shutil.copyfile(kimi_k3_tiny_modeling.__file__, tmp_path / "modeling_kimi_k3.py")
+    config = kimi_k3_tiny_modeling.KimiK3Config(auto_map=_AUTO_MAP, name_or_path=str(tmp_path))
+    config._experts_implementation = backend
+
+    if backend == "eager":
+        with pytest.raises(ValueError, match="experts_implementation='eager'"):
+            prepare_sharded_model(
+                "kimi_k3", config, ckpt_path=str(tmp_path), trust_remote_code=True
+            )
+        return
+    prepare_sharded_model("kimi_k3", config, ckpt_path=str(tmp_path), trust_remote_code=True)
+    model = build_meta_causal_lm(str(tmp_path), True, None, hf_config=config)
+
+    assert model.language_model.config._experts_implementation == "grouped_mm"
+    experts = model.language_model.model.layers[1].block_sparse_moe.experts
+    assert experts.gate_up_proj.shape == (8, 64, 32)
 
 
 @pytest.mark.usefixtures("private_conversion_registry")
@@ -314,7 +341,7 @@ def test_prepare_refuses_before_changing_anything(monkeypatch, kwargs, match):
 
     assert match in kimi_k3.prepare_refusal(SimpleNamespace(text_config=text), **kwargs)
     with pytest.raises(ValueError, match=match):
-        kimi_k3.prepare(SimpleNamespace(text_config=text), **kwargs)
+        kimi_k3.prepare_sharded(SimpleNamespace(text_config=text), **kwargs)
     assert vars(text) == {}
     registered = cm.get_checkpoint_conversion_mapping("kimi_linear") or []
     assert not any("block_sparse_moe.experts.*.w1.weight" in c.source_patterns for c in registered)
