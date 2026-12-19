@@ -53,8 +53,11 @@ def is_const_input(tensor: Tensor) -> bool:
         return False
 
     producer_node = tensor.inputs[0]  # Generally tensors has single producer
-    if producer_node.op in ["Constant", "Identity"]:
+    if producer_node.op == "Constant":
         return True
+
+    if producer_node.op == "Identity" and producer_node.inputs:
+        return is_const_input(producer_node.inputs[0])
 
     # Second axes input to Squeeze/Unsqueeze is a constant, we need to check the first input
     if producer_node.op in ["Squeeze", "Unsqueeze"] and is_const_input(producer_node.inputs[0]):
@@ -62,8 +65,19 @@ def is_const_input(tensor: Tensor) -> bool:
 
     # Const -> Clip -> Exp -> Mul pattern matching for swin_v2
     if producer_node.op == "Exp":
+        if not producer_node.inputs or not producer_node.inputs[0].inputs:
+            return False
         clip_node = producer_node.i()
-        if clip_node.op == "Clip" and has_const_input(clip_node):
+        if (
+            clip_node.op == "Clip"
+            and clip_node.inputs
+            and is_const_input(clip_node.inputs[0])
+            and all(
+                is_const_input(input_tensor)
+                for input_tensor in clip_node.inputs[1:]
+                if input_tensor.name
+            )
+        ):
             return True
 
     return False
