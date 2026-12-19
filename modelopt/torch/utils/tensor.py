@@ -46,7 +46,9 @@ def torch_to(data, *args, **kwargs):
     if isinstance(data, torch.Tensor):
         return data.to(*args, **kwargs)
     elif isinstance(data, (tuple, list)):
-        return type(data)([torch_to(val, *args, **kwargs) for val in data])
+        vals = [torch_to(val, *args, **kwargs) for val in data]
+        # namedtuples take their fields as positional args, not one iterable
+        return type(data)(*vals) if hasattr(data, "_fields") else type(data)(vals)
     elif isinstance(data, abc.Mapping):
         return {k: torch_to(val, *args, **kwargs) for k, val in data.items()}
     return data
@@ -57,7 +59,8 @@ def torch_detach(data):
     if isinstance(data, torch.Tensor):
         return torch.detach(data)
     elif isinstance(data, (tuple, list)):
-        return type(data)([torch_detach(val) for val in data])
+        vals = [torch_detach(val) for val in data]
+        return type(data)(*vals) if hasattr(data, "_fields") else type(data)(vals)
     elif isinstance(data, abc.Mapping):
         return {k: torch_detach(val) for k, val in data.items()}
     return data
