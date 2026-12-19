@@ -26,7 +26,6 @@ from _test_utils.torch.megatron.models import get_mcore_hybrid_model
 from _test_utils.torch.megatron.utils import run_mcore_inference
 from megatron.core.parallel_state import is_pipeline_first_stage, is_pipeline_last_stage
 from megatron.core.ssm.mamba_mixer import MambaMixer
-from megatron.core.transformer.transformer_config import TransformerConfig
 
 import modelopt.torch.nas as mtn
 from modelopt.torch.nas.plugins.megatron import (
@@ -164,8 +163,6 @@ def _test_mamba_search_space(rank, size):
 
 def _assert_decode_uses_active_heads(model):
     """A single-token decode step matches one using MCore's own ``-exp(A_log)``, computed afresh."""
-    if not hasattr(MambaMixer, "_get_decode_A_neg_exp"):  # an MCore without the decode cache
-        return
     for layer in model.decoder.layers:
         mixer = layer.mixer
         conv_shape, ssm_shape = mixer.mamba_state_shapes_per_request()
@@ -210,8 +207,6 @@ def _test_mamba_cudnn_keeps_head_dim(rank, size):
 
 
 def test_mamba_cudnn_keeps_head_dim(dist_workers):
-    if not hasattr(TransformerConfig, "mamba_kernel_backend"):
-        pytest.skip("Megatron-Core without the cuDNN Mamba backend")
     dist_workers.run(_test_mamba_cudnn_keeps_head_dim)
 
 

@@ -20,9 +20,9 @@ The process is as follows:
   2. Load the quantized Megatron checkpoint (ModelOpt state + weights are restored automatically).
   3. Export the model to a HuggingFace (unified) checkpoint. Megatron-Bridge writes it at any
      TP / EP / PP when it provides ``AutoBridge.save_hf_pretrained_modelopt`` and can export every
-     enabled quantizer (e.g. the KV-cache ones only since Megatron-Bridge #7057). Otherwise
-     ModelOpt's Megatron exporter writes it at tensor_model_parallel_size=1: use --pp_size and/or
-     --ep_size to shard a large model, except GGML / IQ formats (TP=1 and PP=1). A VLM's
+     enabled quantizer. Otherwise ModelOpt's Megatron exporter writes it at
+     tensor_model_parallel_size=1: use --pp_size and/or --ep_size to shard a large model, except
+     GGML / IQ formats (TP=1 and PP=1). A VLM's
      language-model-only (QAD) checkpoint is loaded over the HF weights, so its export carries the
      HF vision tower. --export_extra_modules writes the speculative-decoding (EAGLE-3) draft
      instead of the model, at any parallelism.
@@ -420,8 +420,7 @@ def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
     if not callable(getattr(bridge._model_bridge, "build_modelopt_quantizer_recipe", None)):
         raise RuntimeError(
             "--vllm_fakequant_export needs a Megatron-Bridge that writes the quantizer sidecars "
-            "(quantizer_state.pth and quant_recipe.yaml); see the Pre-Requisites in "
-            "examples/megatron_bridge/README.md."
+            "(quantizer_state.pth and quant_recipe.yaml), such as the one in nemo:26.12."
         )
     if _bridge_preserves_parameter_dtype(bridge):
         save_options = {"weight_dtype": "megatron"}
@@ -508,7 +507,7 @@ def bridge_export_unsupported(
     ``AutoBridge.save_hf_pretrained_modelopt`` and doesn't cover models whose bridge it rejects
     (see :func:`bridge_rejected_by_quantized_export`), and packs fewer weight formats (see
     :func:`unexportable_weight`), e.g. not a GGML / IQ weight whose TP shards would split its
-    blocks. Older Megatron-Bridge versions also reject some quantizers (e.g. KV-cache ones).
+    blocks.
     """
     module_name = _bridge_module_name("conversion.modelopt_utils")
     try:

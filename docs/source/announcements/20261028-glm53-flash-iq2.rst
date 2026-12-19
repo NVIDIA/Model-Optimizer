@@ -319,9 +319,14 @@ PTQ with ``examples/megatron_bridge/quantize.py``, QAD with ``distill.py``, expo
 ``export_quantized_megatron_to_hf.py``, and evaluation with NeMo Evaluator. Only the differences for
 GLM-5.3-Flash are listed here.
 
-**Software.** Use the ``nemo:26.10`` container with Megatron-Bridge and Model Optimizer from source,
-as described in the `Megatron-Bridge example README
+**Software.** For PTQ and QAD, use the ``nemo:26.12`` container (or newer) with Model Optimizer
+mounted, as described in the `Megatron-Bridge example README
 <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge#pre-requisites>`__.
+The fake-quant export below takes the FP8 checkpoint as its HF reference, which needs
+Megatron-Bridge's dtype-preserving export (``weight_dtype="megatron"``) that ``nemo:26.12`` lacks:
+run that step in the consolidated Bridge environment from the README's `fake-quant section
+<https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge#evaluating-a-qad-checkpoint-in-vllm-with-fake-quantization>`__,
+or pass a BF16 copy of GLM-5.3-Flash as the reference.
 
 **PTQ (IQ2_S; for IQ2_S + NVFP4 use** ``iq2_s_experts-nvfp4_down-q8_0_shared_dense-gptq`` **):**
 
