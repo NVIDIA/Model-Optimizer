@@ -73,13 +73,7 @@ from ..ggml.common import (
     pins_fit,
     resize_pins,
 )
-from ..nn import (
-    GroupedQuantizer,
-    QuantModule,
-    QuantModuleRegistry,
-    SequentialQuantizer,
-    TensorQuantizer,
-)
+from ..nn import GroupedQuantizer, QuantModule, QuantModuleRegistry, TensorQuantizer
 from ..nn.modules.quant_linear import RealQuantLinear
 from ..qtensor import QTensorWrapper
 from ..utils import sync_moe_expert_amax
@@ -118,38 +112,6 @@ def _in_proj_split_mixers() -> tuple[type, ...]:
 
 
 __all__ = []
-
-
-def _check_nvfp4_static_tp_supported(model: torch.nn.Module) -> None:
-    """Raise if using NVFP4-static weight quantization with TP>1.
-
-    Static-block _amax is shard-local but sharded_state_dict treats it as replicated.
-    """
-    offending = []
-    for name, module in model.named_modules():
-        if not isinstance(module, QuantModule):
-            continue
-        parallel_state = getattr(module, "parallel_state", None)
-        if parallel_state is None:
-            continue
-        tp_group = getattr(parallel_state, "tensor_parallel_group", None)
-        if tp_group is None or not tp_group.is_initialized() or tp_group.world_size() <= 1:
-            continue
-        weight_quantizer = getattr(module, "weight_quantizer", None)
-        if weight_quantizer is None:
-            continue
-        leaves = (
-            list(weight_quantizer)
-            if isinstance(weight_quantizer, (SequentialQuantizer, GroupedQuantizer))
-            else [weight_quantizer]
-        )
-        if any(leaf.is_nvfp4_static for leaf in leaves):
-            offending.append((name, tp_group.world_size()))
-    if offending:
-        raise NotImplementedError(
-            "Static-block NVFP4 weight quantization (e.g. MSE) is not supported with TP > 1. Please re-run with TP=1. "
-            f"Offending modules (showing first 5 of {len(offending)}): {offending[:5]}"
-        )
 
 
 def _saves_quantizer_state(module: torch.nn.Module) -> bool:
@@ -1020,13 +982,9 @@ class _MegatronRowParallelLinear(_MegatronParallelLinear):
             if k.endswith("_global_amax"):
                 continue
             if "weight_quantizer." in k:
-                weight_quantizer_axis = None
-                if isinstance(self.weight_quantizer, TensorQuantizer):
-                    weight_quantizer_axis = self.weight_quantizer.axis
-                elif "weight_quantizer.0." in k:
-                    weight_quantizer_axis = self.weight_quantizer[0].axis
-                elif "weight_quantizer.1." in k:
-                    weight_quantizer_axis = self.weight_quantizer[1].axis
+                # The leaf quantizer holding k: a SequentialQuantizer's stage, or a grouped
+                # linear's expert, which can be past index 1.
+                weight_quantizer_axis = self.get_submodule(k.rsplit(".", 1)[0]).axis
                 # A pinned payload's importance spans the input columns this layer shards. GGML
                 # quantizers have a tuple axis, so this is checked first.
                 if PINNED_IMPORTANCE_PREFIX in k:

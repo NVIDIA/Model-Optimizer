@@ -1074,3 +1074,33 @@ def test_fused_input_norm_linear_calibrates_on_its_gemm_input(quant_cfg, algorit
     for name, value in states[0].items():
         if torch.is_tensor(value):
             assert torch.equal(value, states[1][name]), name
+
+
+class _TensorParallelGroupOf2:
+    def is_initialized(self):
+        return True
+
+    def world_size(self):
+        return 2
+
+
+def test_static_nvfp4_at_tp2_needs_distributed_sync():
+    """Without the sync each shard would keep its own global amax, so the refusal comes first."""
+    linear = torch.nn.Linear(32, 16)
+    linear._is_column_parallel = True
+    linear._parallel_state = ParallelState(data_parallel_group=-1)  # kept by quantize
+    linear._parallel_state.tensor_parallel_group = _TensorParallelGroupOf2()
+    weight_cfg = {
+        "num_bits": (2, 1),
+        "block_sizes": {-1: 16, "type": "static", "scale_bits": (4, 3)},
+    }
+    config = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*weight_quantizer", "cfg": weight_cfg},
+        ],
+        "algorithm": {"method": "max", "distributed_sync": False},
+    }
+    with pytest.raises(NotImplementedError):
+        mtq.quantize(linear, config, lambda m: m(torch.randn(2, 32)))
+    assert linear.weight_quantizer.amax is None
