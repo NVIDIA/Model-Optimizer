@@ -261,7 +261,7 @@ class TestControlMasterSSHTunnel:
         assert any("/data/modelopt/exp_xyz:/scratchspace" in m for m in mounts)
         assert any("/data/modelopt:/modelopt" in m for m in mounts)
 
-    @pytest.mark.parametrize("workspace", [None, "/lustre/ws", "ws"])
+    @pytest.mark.parametrize("workspace", [None, "/lustre/ws", "ws", "/lustre/w,s"])
     @patch("core.run.SlurmExecutor")
     @patch("core.run.SSHTunnel")
     def test_workspace_mounted_at_host_path(
@@ -289,8 +289,8 @@ class TestControlMasterSSHTunnel:
             "packager": MagicMock(),
         }
 
-        if workspace == "ws":
-            with pytest.raises(ValueError, match="absolute"):
+        if workspace in ("ws", "/lustre/w,s"):
+            with pytest.raises(ValueError, match="SLURM_WORKSPACE"):
                 build_slurm_executor(**kwargs)
             return
         build_slurm_executor(**kwargs)

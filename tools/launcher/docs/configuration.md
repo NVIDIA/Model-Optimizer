@@ -8,7 +8,7 @@
 | `SLURM_ACCOUNT` | Slurm account for billing | Yes (remote) |
 | `SLURM_JOB_DIR` | Remote directory for job artifacts | Yes (remote) |
 | `SLURM_HF_LOCAL` | Path to HuggingFace model cache on the cluster | Yes (remote) |
-| `SLURM_WORKSPACE` | Absolute cluster path mounted into Slurm jobs at the same path, so jobs read and write it as the host does | No |
+| `SLURM_WORKSPACE` | Absolute cluster path mounted into Slurm jobs at the same path, so jobs read and write it as the host does; no `:`, `,` or whitespace | No |
 | `HF_TOKEN` | HuggingFace API token | No |
 | `NEMORUN_HOME` | NeMo Run home directory (default: cwd) | No |
 

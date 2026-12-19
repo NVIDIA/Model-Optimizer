@@ -528,8 +528,12 @@ def build_slurm_executor(
     # Jobs see the cluster workspace at its host path, so paths handed between jobs need no rewriting.
     workspace = os.environ.get("SLURM_WORKSPACE")
     if workspace:
-        if not os.path.isabs(workspace):
-            raise ValueError(f"SLURM_WORKSPACE must be an absolute path, got {workspace!r}")
+        # Mounts are joined with "," and split on ":"; env exports are unquoted.
+        if not os.path.isabs(workspace) or any(c in ":," or c.isspace() for c in workspace):
+            raise ValueError(
+                "SLURM_WORKSPACE must be an absolute path without ':', ',' or whitespace, "
+                f"got {workspace!r}"
+            )
         container_mounts.append(f"{workspace}:{workspace}")
     if modelopt_src_path:
         modelopt_dst = slurm_config.modelopt_install_path
