@@ -93,6 +93,7 @@ Changelog
 
 - Multi-rank Hugging Face PTQ can automatically select whole-model FSDP2 for a model too large to replicate on one GPU. Set ``MODELOPT_EP_DEGREE=1 MODELOPT_FSDP_SIZE=world`` to select it explicitly.
 - Whole-model FSDP2 can load supported Kimi checkpoints with packed experts directly and uses the same fused expert model as expert parallelism.
+- Whole-model FSDP2 reads each rank's own weight shards when checkpoint conversions can run on shards. Packed checkpoints and conversions that need complete weights use parallel layer reads and broadcasts.
 
 **Backward Breaking Changes**
 

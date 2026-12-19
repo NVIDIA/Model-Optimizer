@@ -39,7 +39,6 @@ import torch.nn as nn
 import transformers
 import transformers.distributed as hf_distributed
 import transformers.modeling_utils as hf_modeling_utils
-from huggingface_hub import snapshot_download
 from packaging.version import parse
 
 if TYPE_CHECKING:
@@ -84,9 +83,7 @@ from modelopt.torch.utils.distributed import (
     DistributionPlan,
     ParallelState,
     _hf_parameter_plan_lookup,
-    barrier,
     broadcast_state_dict,
-    is_initialized,
     set_distribution_plan,
 )
 from modelopt.torch.utils.fsdp2_utils import _off_dtype_params, fsdp2_wrap
@@ -110,6 +107,11 @@ from modelopt.torch.utils.moe import (
     config_levels,
     prepare_sharded_model,
     register_torch_a2a,
+)
+from modelopt.torch.utils.plugins._fsdp2_shard_reader import (
+    RankLocalWeight,
+    rank_local_read_mode,
+    read_rank_local_weights,
 )
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     checkpoint_tensor_files,
@@ -163,17 +165,6 @@ def _meta_model_factory(config):
     ):
         return AutoModelForImageTextToText
     return AutoModelForCausalLM
-
-
-def _resolve_checkpoint_dir(ckpt_path: str, rank: int) -> str:
-    """Local dir for ``ckpt_path``; resolves an HF Hub ID (rank 0 downloads, others wait)."""
-    if os.path.isdir(ckpt_path):
-        return ckpt_path
-    if rank == 0:
-        snapshot_download(ckpt_path)
-    if is_initialized():
-        barrier()
-    return snapshot_download(ckpt_path)
 
 
 def _materialize_meta_model(model: nn.Module, device: torch.device) -> None:
@@ -519,26 +510,36 @@ def _fsdp2_source_groups(
     conversions: list,
     meta_state: dict[str, torch.Tensor],
     layer_prefixes: list[str],
-) -> tuple[list[dict[str, str]], dict[str, str], list[str], list]:
-    """Assign source keys to readers by the first target that Transformers resolves."""
+    *,
+    try_rank_local: bool,
+) -> tuple[
+    list[dict[str, str]], dict[str, str], list[str], list, dict[str, RankLocalWeight] | None
+]:
+    """Assign sources by Transformers' target names and identify shard-safe conversions."""
     renamings = [entry for entry in conversions if not isinstance(entry, WeightConverter)]
     converters = [entry for entry in conversions if isinstance(entry, WeightConverter)]
     layer_sources: list[dict[str, str]] = [{} for _ in layer_prefixes]
     non_layer_sources: dict[str, str] = {}
     unplaced: list[str] = []
     used: set[int] = set()
+    computed_buffers = {name for name, _ in model.named_buffers()} - meta_state.keys()
+    rank_sources: dict[str, RankLocalWeight] | None = {} if try_rank_local else None
     with _flagging_used_conversions(defer_to_was_used=False) as matched:
         for key in ckpt_keys:
             matched.clear()
-            target, _ = rename_source_key(
+            target, pattern = rename_source_key(
                 key, renamings, converters, model.base_model_prefix, meta_state
             )
             if target not in meta_state and key in meta_state:
                 # Match Transformers' fallback for a source key already in model layout.
-                target, _ = rename_source_key(key, [], [], model.base_model_prefix, meta_state)
+                target, pattern = rename_source_key(
+                    key, [], [], model.base_model_prefix, meta_state
+                )
                 matched.clear()
             if target not in meta_state:
-                unplaced.append(key)
+                # Transformers keeps computed buffers such as rotary frequencies from the build.
+                if target not in computed_buffers and key not in computed_buffers:
+                    unplaced.append(key)
             elif key in weight_map:
                 used.update(matched)
                 for i, prefix in enumerate(layer_prefixes):
@@ -547,7 +548,29 @@ def _fsdp2_source_groups(
                         break
                 else:
                     non_layer_sources[key] = weight_map[key]
-    return layer_sources, non_layer_sources, unplaced, [c for c in conversions if id(c) in used]
+                if rank_sources is not None:
+                    converter = next(
+                        (c for c in matched.values() if isinstance(c, WeightConverter)), None
+                    )
+                    group = rank_sources.get(target)
+                    if group is None:
+                        mode = rank_local_read_mode(converter)
+                        if mode is None:
+                            rank_sources = None
+                            continue
+                        group = rank_sources[target] = RankLocalWeight(converter, mode)
+                    elif converter is None or converter is not group.converter:
+                        # Leave competing sources for one target to the full Transformers loader.
+                        rank_sources = None
+                        continue
+                    group.keys[key] = pattern
+    return (
+        layer_sources,
+        non_layer_sources,
+        unplaced,
+        [c for c in conversions if id(c) in used],
+        rank_sources,
+    )
 
 
 def _check_every_param_sourced(
@@ -2165,10 +2188,10 @@ def parallel_load_and_prepare_fsdp2(
 ) -> nn.Module:
     """Load and FSDP2-shard a HuggingFace causal LM via parallel safetensors reads.
 
-    Round-robin assigns decoder layers to ranks; each rank reads only its owned
-    layers' weights from disk in parallel and loads them through Transformers'
-    weight conversion engine before broadcasting to the others. Rank 0 reads
-    and converts the non-decoder weights.
+    When conversions can operate on dim-0 shards, each rank reads and converts its own shards.
+    For packed checkpoints or conversions that need full weights, round-robin assigns decoder
+    layers to ranks. Each rank reads and loads its layers through Transformers' weight conversion
+    engine before broadcasting the results. Rank 0 reads and converts the non-decoder weights.
 
     Requires an initialized ``torch.distributed`` process group (FSDP2's ``fully_shard``
     and the per-layer broadcasts both need it). A 1-rank PG (e.g. ``torchrun
@@ -2176,7 +2199,7 @@ def parallel_load_and_prepare_fsdp2(
 
     Pass ``hf_config`` if the caller has already fetched it (skips a redundant fetch).
 
-    ``broadcast_chunk_size`` sets how many of a source's owned layers are broadcast per collective:
+    On the broadcast path, ``broadcast_chunk_size`` sets the number of layers per collective:
     a smaller value lowers the peak transient GPU memory at the cost of more collectives (default 8;
     pass ``None`` to broadcast all of a source's layers at once). Compressed checkpoints stage and
     broadcast one layer per owner at a time to bound the unpacked weights in host memory.
@@ -2184,7 +2207,13 @@ def parallel_load_and_prepare_fsdp2(
     It records no distribution plan: a caller records its own, as :func:`load_pretrained` does
     (:func:`~modelopt.torch.utils.distributed.set_distribution_plan`).
     """
-    resolved_path = _resolve_checkpoint_dir(ckpt_path, rank)
+    with dist.fail_together("FSDP2 process group"):
+        if (rank, world_size) != (dist.rank(), dist.size()):
+            raise ValueError(
+                f"rank={rank}, world_size={world_size}, but this process is rank {dist.rank()} of "
+                f"{dist.size()}."
+            )
+    _, resolved_path = ensure_local_checkpoint(ckpt_path)
     with dist.fail_together("FSDP2 checkpoint setup"):
         from modelopt.torch.models import _onfly_decompress
 
@@ -2229,13 +2258,14 @@ def parallel_load_and_prepare_fsdp2(
         )
         # Rebuilds reuse these converters and do not need the load-only decompression marker.
         _onfly_decompress.clear_decompression_mark(hf_config)
-        layer_sources, non_layer_sources, unplaced, used = _fsdp2_source_groups(
+        layer_sources, non_layer_sources, unplaced, used, rank_sources = _fsdp2_source_groups(
             model,
             tensor_files,
             weight_map,
             conversions,
             meta_state,
             layer_prefixes,
+            try_rank_local=not compressed_names,
         )
         if packed_key := next(
             (
@@ -2268,6 +2298,21 @@ def parallel_load_and_prepare_fsdp2(
                 attn_implementation,
                 copy.deepcopy(hf_config),
             )
+
+    # Source layouts and the selected reader must agree before any weight broadcast.
+    if dist.all_reduce("FSDP2 rank-local reads", lambda: rank_sources is not None, all):
+        assert rank_sources is not None
+        with dist.fail_together("FSDP2 rank-local sources"):
+            _check_every_param_sourced(model, set(rank_sources))
+            if rank == 0 and broadcast_chunk_size != 8:
+                warnings.warn(
+                    "broadcast_chunk_size applies only to the FSDP2 broadcast reader.", stacklevel=2
+                )
+        fsdp2_wrap(model, mp_policy=mp_policy, cpu_offload=cpu_offload)
+        with dist.fail_together("FSDP2 rank-local weight reads"):
+            _materialize_meta_model(model, torch.device("cpu") if cpu_offload else device)
+            read_rank_local_weights(model, resolved_path, weight_map, rank_sources)
+        return _finish_fsdp2_load(model, device, cpu_offload, resolved_path, used, unplaced)
 
     decoder_prefixes = tuple(layer_prefixes)
     loaded_names: set[str] = set()
@@ -2356,6 +2401,11 @@ def parallel_load_and_prepare_fsdp2(
         options=StateDictOptions(full_state_dict=True, broadcast_from_rank0=False, strict=False),
     )
 
+    return _finish_fsdp2_load(model, device, cpu_offload, resolved_path, used, unplaced)
+
+
+def _finish_fsdp2_load(model, device, cpu_offload, resolved_path, used, unplaced) -> nn.Module:
+    """Complete placement and retain the weight conversion record for export."""
     if cpu_offload:
         # Loaded on CPU for set_model_state_dict; FSDP2 streams decoder shards per forward, but
         # the unwrapped root must live on GPU, so promote it.
