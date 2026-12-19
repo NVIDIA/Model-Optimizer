@@ -422,7 +422,8 @@ class NVFP4QTensor(BaseQuantizedTensor):
         if kwarg["scale"].dtype == torch.uint8 and kwarg["scale"].ndim == 1:
             # If quantization is done by trtllm, convert cutlass fp4 scale to modelopt fp4 scale
             kwarg["scale"] = cutlass_fp4_scale_to_modelopt_fp4_scale(
-                kwarg["scale"], self.metadata["shape"][-2:]
+                kwarg["scale"],
+                (self.metadata["shape"][-2], self._quantized_data.shape[-1] * 2),
             )
 
         if fast:

@@ -193,3 +193,34 @@ def test_nvfp4_dequantize_slices_non_divisible_last_dim_padding(shape):
     )
     assert deq.shape == weight.shape
     assert (deq - weight).abs().mean().item() < 0.25
+
+
+def test_nvfp4_dequantize_cutlass_1d_scale_uses_padded_width():
+    """dequantize with 1D uint8 CUTLASS scales must use padded packed width so second block scale is not dropped."""
+    from modelopt.torch.quantization.qtensor.nvfp4_tensor import NVFP4QTensor
+
+    m, orig_n, padded_n = 2, 24, 32
+    # Two 16-column blocks per row: block 0 scale = 1.0, block 1 scale = 4.0, stored in 128x4 CUTLASS tile layout
+    padded_scales = torch.zeros((128, 4), dtype=torch.float8_e4m3fn)
+    padded_scales[:m, 0] = 1.0
+    padded_scales[:m, 1] = 4.0
+    swizzled_1d = (
+        padded_scales.reshape(1, 4, 32, 1, 4).permute(0, 3, 2, 1, 4).contiguous().view(torch.uint8).reshape(-1)
+    )
+    # Packed FP4 data where every nibble is 0x2 (1.0 in E2M1): 0x22 per byte
+    packed = torch.full((m, padded_n // 2), 0x22, dtype=torch.uint8)
+    qt = NVFP4QTensor(
+        original_shape=torch.Size([m, orig_n]),
+        original_dtype=torch.float32,
+        quantized_data=packed,
+    )
+    out = qt.dequantize(
+        dtype=torch.float32,
+        fast=False,
+        scale=swizzled_1d,
+        double_scale=torch.tensor(1.0, dtype=torch.float32),
+        block_sizes={-1: 16},
+    )
+    assert out.shape == (m, orig_n)
+    torch.testing.assert_close(out[:, :16], torch.ones(m, 16))
+    torch.testing.assert_close(out[:, 16:], torch.full((m, 8), 4.0))
