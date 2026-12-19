@@ -258,6 +258,8 @@ class EagleExporter(SpeculativeDecodingExporter):
         allowed_keys_single_layer = (
             expected_keys_single_layer["required"] | expected_keys_single_layer["optional"]
         )
+        if self._target_hidden_size() is not None:
+            allowed_keys_single_layer = allowed_keys_single_layer | {"embed_tokens"}
         for key in export_sd:
             assert (
                 re.sub(r"layers\.\d+\.", "layers.0.", key.rsplit(".", 1)[0])
@@ -274,6 +276,17 @@ class EagleExporter(SpeculativeDecodingExporter):
         # Use base model's lm head if draft model doesn't have one
         if "lm_head.weight" not in export_sd:
             export_sd["lm_head.weight"] = full_state_dict["lm_head.weight"]
+
+        # Fold a narrow draft's input_adapter into its own [vocab, hidden_size] embedding. A
+        # quantized export packs the adapter in place, so export() folds it beforehand.
+        adapter = export_sd.pop("input_adapter.weight", None)
+        export_sd = {k: v for k, v in export_sd.items() if not k.startswith("input_adapter.")}
+        embed_tokens = getattr(self, "_embed_tokens", None)
+        if embed_tokens is None and adapter is not None:
+            embedding = full_state_dict[f"{self.model.base_model_embeddings_path}.weight"]
+            embed_tokens = self._fold_input_adapter(embedding, adapter)
+        if embed_tokens is not None:
+            export_sd["embed_tokens.weight"] = embed_tokens
 
         self._check_valid_sd(export_sd)
 
@@ -322,7 +335,38 @@ class EagleExporter(SpeculativeDecodingExporter):
         if template_config.get("rope_theta") is None and rope_cfg:
             template_config["rope_theta"] = rope_cfg.get("rope_theta")
 
+        # A runtime sizes fc from the target's width; written only when it differs.
+        target_hidden_size = self._target_hidden_size()
+        if target_hidden_size is not None:
+            template_config["target_hidden_size"] = target_hidden_size
+
         return template_config
+
+    @staticmethod
+    @torch.no_grad()
+    def _fold_input_adapter(embedding, adapter):
+        """``embedding @ W^T`` on the embedding's device, which may differ from the draft's.
+
+        ``adapter`` is the weight or the adapter module. For a module, the pre-quant scales that
+        SmoothQuant and AWQ move out of its weight are applied back, giving the dense product.
+        """
+        if isinstance(adapter, nn.Module):
+            weight = adapter.weight.float()
+            for name in ("input_quantizer", "weight_quantizer"):
+                scale = getattr(getattr(adapter, name, None), "pre_quant_scale", None)
+                if scale is not None:
+                    weight = weight * scale.to(weight.device).float().reshape(1, -1)
+            adapter = weight
+        adapter = adapter.to(embedding.device).float()
+        return (embedding.float() @ adapter.T).to(embedding.dtype)
+
+    def _target_hidden_size(self):
+        """The base model's width if the draft runs at another, else None."""
+        eagle_config = self.model.eagle_config
+        target_hidden_size = getattr(eagle_config, "target_hidden_size", None)
+        if target_hidden_size is None or target_hidden_size == eagle_config.hidden_size:
+            return None
+        return target_hidden_size
 
     def _export_lora(self, export_dir: Path, full_sd: dict):
         """Export base model LoRA adapter weights alongside the eagle module artifacts."""
@@ -369,6 +413,14 @@ class EagleExporter(SpeculativeDecodingExporter):
         # Make export dir
         export_dir = Path(export_dir)
         export_dir.mkdir(parents=True, exist_ok=True)
+
+        # Fold a narrow draft's input_adapter before a quantized export packs it in place.
+        self._embed_tokens = None
+        if self._target_hidden_size() is not None:
+            self._embed_tokens = self._fold_input_adapter(
+                self.model.get_submodule(self.model.base_model_embeddings_path).weight,
+                self.model.eagle_module.input_adapter,
+            )
 
         # Export quantized modules
         if has_quant_opt(self.model):

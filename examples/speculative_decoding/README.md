@@ -413,6 +413,29 @@ This will produce a `d2t.pt` file in `save_dir`, which is the mapping from draft
 
 Then, set `eagle_architecture_config.draft_vocab_size: 32000` and `data.draft_vocab_cache: <path_to_d2t.pt>` in your YAML. The draft model will use this provided vocab table during training and export.
 
+### Draft Width
+
+An EAGLE-3 draft may set a `hidden_size` other than the base model's
+([NarrowSpec](https://arxiv.org/abs/2611.23835)) if it trains its own `lm_head`, through a
+compressed draft vocabulary (above) or `has_lm_head: true`. For Qwen3-8B (`hidden_size` 4096):
+
+```yaml
+eagle:
+  eagle_architecture_config:
+    hidden_size: 2048
+    draft_vocab_size: 32000
+```
+
+The export folds the trained `input_adapter` into the draft's own `embed_tokens` and adds
+`target_hidden_size` to `config.json`.
+
+The folded checkpoint has the same format as existing narrow EAGLE-3 drafts (for example
+[`yuhuili/EAGLE3-LLaMA3.3-Instruct-70B`](https://huggingface.co/yuhuili/EAGLE3-LLaMA3.3-Instruct-70B)),
+so SGLang and TensorRT-LLM serve it without changes. Folding stores a `[vocab, hidden_size]`
+embedding (about 0.6 GB for Qwen3-8B at `hidden_size` 2048). Exporting the adapter unfolded
+would save that memory, but needs `input_adapter` support in SGLang, TensorRT-LLM and other
+runtimes; that is left to a future PR.
+
 ### Interact with `modelopt.torch.speculative`
 
 `main.py` provides a complete example for converting a HF base model for speculative decoding and training it. The core steps are loading the base model, converting it with an eagle config dict, and training with HF Trainer:
