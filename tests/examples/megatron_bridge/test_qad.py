@@ -35,7 +35,13 @@ from _test_utils.torch.transformers_models import (
     create_tiny_qwen3_5_moe_vl_dir,
     create_tiny_qwen3_dir,
 )
-from torch.distributed.checkpoint import FileSystemReader
+from torch.distributed.checkpoint import (
+    DefaultLoadPlanner,
+    DefaultSavePlanner,
+    FileSystemReader,
+    FileSystemWriter,
+)
+from torch.distributed.checkpoint.metadata import TensorStorageMetadata
 
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import TensorQuantizer
@@ -56,12 +62,51 @@ def _load_checkpoint_tensors(
     return tensors
 
 
+def _seed_frozen_fp32_weights(checkpoint_path: Path) -> dict[str, torch.Tensor]:
+    """Give the last norm and its output projection matching FP32 storage."""
+    reader = FileSystemReader(str(checkpoint_path))
+    state = {
+        name: torch.empty(meta.size, dtype=meta.properties.dtype)
+        if isinstance(meta, TensorStorageMetadata)
+        else None
+        for name, meta in reader.read_metadata().state_dict_metadata.items()
+    }
+    dcp.load(
+        state,
+        storage_reader=reader,
+        planner=DefaultLoadPlanner(flatten_state_dict=False, flatten_sharded_tensors=False),
+    )
+    # Keep the norm and projection at the same dtype for the logits matmul.
+    reference = {}
+    for name in ("decoder.final_layernorm.weight", "output_layer.weight"):
+        tensor = state[name]
+        assert isinstance(tensor, torch.Tensor) and tensor.dtype == torch.bfloat16
+        fp32 = tensor.float()
+        fp32.reshape(-1)[0] = 1 + 2**-14
+        state[name] = fp32
+        reference[name] = fp32
+    # Rewrite the tensor payload of this tiny fixture. The common and ModelOpt state
+    # files stay in the iteration directory for the real restore.
+    dcp.save(
+        state,
+        storage_writer=FileSystemWriter(checkpoint_path, overwrite=True),
+        planner=DefaultSavePlanner(flatten_state_dict=False),
+    )
+    return reference
+
+
 @pytest.mark.timeout(720)  # Multiple steps in one test hence takes longer than the default timeout
 @pytest.mark.parametrize(
     ("create_student", "lora_rank", "full_rank"),
     [
         (lambda tmp_path: create_tiny_qwen3_dir(tmp_path, with_tokenizer=True), 0, False),
-        (lambda tmp_path: create_tiny_qwen3_dir(tmp_path, with_tokenizer=True), 0, True),
+        (
+            lambda tmp_path: create_tiny_qwen3_dir(
+                tmp_path, with_tokenizer=True, tie_word_embeddings=False
+            ),
+            0,
+            True,
+        ),
         (
             lambda tmp_path: create_tiny_qwen3_dir(
                 tmp_path,
@@ -146,6 +191,10 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
     # Megatron names these differently from HF, so the recipe's patterns must have aliases.
     assert_no_quantizers_matching(quantized_megatron_path, "conv1d", "mlp.router", "output_layer")
 
+    if full_rank:
+        initial_checkpoint = max(quantized_megatron_path.glob("iter_*"))
+        frozen_fp32 = _seed_frozen_fp32_weights(initial_checkpoint)
+
     # Step 2: QAD -- load the quantized student from the Megatron checkpoint (restoring the ModelOpt
     # quantizers) and distill from the (unquantized) HF teacher. The distilled checkpoint must keep the
     # ModelOpt state so the quantizers survive distillation.
@@ -153,7 +202,11 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
     distill_cmd = extend_cmd_parts(
         ["torchrun", f"--nproc_per_node={num_gpus}", "distill.py", "--use_mock_data"]
         + ([] if lora_rank else ["--fake_quant_weight_cache"])
-        + (["--trainable_params", *trainable_patterns] if full_rank else []),
+        + (
+            ["--preserve_checkpoint_dtype", "--trainable_params", *trainable_patterns]
+            if full_rank
+            else []
+        ),
         student_hf_path=hf_model_path,
         student_megatron_path=quantized_megatron_path,
         teacher_hf_path=hf_model_path,
@@ -185,7 +238,6 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
     assert_has_modelopt_state(distilled_megatron_path)
 
     if full_rank:
-        initial_checkpoint = max(quantized_megatron_path.glob("iter_*"))
         initial = _load_checkpoint_tensors(initial_checkpoint)
         trained = _load_checkpoint_tensors(distilled_megatron_path / f"iter_{early_exit_iter:07d}")
         parameters = {name for name in initial if name.endswith((".weight", ".bias"))}
@@ -196,6 +248,10 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
         }
         frozen = parameters - selected
         assert selected and any(".self_attention." in name for name in frozen)
+        assert frozen_fp32.keys() <= frozen
+        for name, expected in frozen_fp32.items():
+            assert trained[name].dtype == torch.float32
+            assert torch.equal(trained[name].view(torch.uint8), expected.view(torch.uint8)), name
         # Warmup starts at zero LR: the first saved weights expose initialization before updates.
         initialized = _load_checkpoint_tensors(distilled_megatron_path / "iter_0000001")
         for name in selected:

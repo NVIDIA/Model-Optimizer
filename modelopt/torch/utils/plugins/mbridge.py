@@ -19,13 +19,20 @@ from __future__ import annotations
 import re
 from functools import cache, partial
 from importlib import import_module
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import torch
 import yaml
 from megatron.bridge import AutoBridge
 from megatron.core import dist_checkpointing, parallel_state
-from megatron.core.dist_checkpointing.mapping import ShardedObject
+from megatron.core.dist_checkpointing.dict_utils import nested_values
+from megatron.core.dist_checkpointing.mapping import (
+    ShardedObject,
+    ShardedTensor,
+    ShardedTensorFactory,
+)
 from megatron.core.dist_checkpointing.strategies.common import COMMON_STATE_FNAME
 from megatron.core.dist_checkpointing.validation import StrictHandling
 from megatron.core.models.gpt import GPTModel
@@ -508,7 +515,11 @@ def _restorable_modelopt_state(checkpoint_path: str) -> bool:
 
 
 def load_modelopt_megatron_checkpoint(
-    model: list[MegatronModule], megatron_path: str, restore_modelopt_state: bool = True
+    model: list[MegatronModule],
+    megatron_path: str,
+    restore_modelopt_state: bool = True,
+    *,
+    preserve_checkpoint_dtype: bool = False,
 ) -> list[MegatronModule]:
     """Load Megatron checkpoint weights (with modelopt_state).
 
@@ -518,6 +529,8 @@ def load_modelopt_megatron_checkpoint(
         restore_modelopt_state: Whether to restore the ModelOpt state (e.g. quantizers) before loading
             weights. Set ``False`` to load weights only -- e.g. to reload a full-precision distilled
             student without reconstructing the ``kd_loss`` mode (which would require a teacher model).
+        preserve_checkpoint_dtype: Match floating-point destination storage to the checkpoint
+            before loading weights and retain saved FP32 tensors through mixed-precision wrapping.
 
     Returns:
         The modules loaded into: ``.language_model`` for a language-model-only VLM checkpoint,
@@ -539,10 +552,17 @@ def load_modelopt_megatron_checkpoint(
     param_names = [name for m in unwrap_model(model) for name, _ in m.named_parameters()]
     model_has_experts = any(".experts." in name for name in param_names)
     model_grouped = any(_GROUPED_EXPERTS.search(name) for name in param_names)
-    model_has_experts, model_grouped = dist.all_reduce(
-        "Built model expert layout",
-        lambda: (model_has_experts, model_grouped),
-        combine=lambda values: tuple(map(any, zip(*values))),
+
+    def combine_load_options(values: list[tuple[bool, bool, bool]]) -> tuple[bool, bool, bool]:
+        has_experts, grouped, preserve_dtype = zip(*values)
+        if len(set(preserve_dtype)) != 1:
+            raise ValueError("preserve_checkpoint_dtype must agree across all ranks.")
+        return any(has_experts), any(grouped), preserve_dtype[0]
+
+    model_has_experts, model_grouped, preserve_checkpoint_dtype = dist.all_reduce(
+        "Checkpoint load options and built expert layout",
+        lambda: (model_has_experts, model_grouped, preserve_checkpoint_dtype),
+        combine=combine_load_options,
     )
     if model_has_experts and (
         (ckpt_grouped and not model_grouped) or (ckpt_sequential and model_grouped)
@@ -600,6 +620,18 @@ def load_modelopt_megatron_checkpoint(
         _read_checkpoint_layout(chunks, checkpoint_path, prefix="", metadata=metadata)
     # Every rank then forgets the layout it read, whatever failed: a save writes the model's own.
     try:
+        if preserve_checkpoint_dtype:
+            with dist.fail_together("Restore checkpoint tensor dtypes"):
+                load_metadata = (
+                    metadata
+                    if _BUILDER_BRIDGE
+                    else dist_checkpointing.load_content_metadata(checkpoint_path)
+                )
+                restore_metadata = dict(load_metadata or {})
+                restore_metadata["dp_cp_group"] = parallel_state.get_data_parallel_group(
+                    with_context_parallel=True
+                )
+                _restore_checkpoint_dtypes(chunks, checkpoint_path, restore_metadata)
         if _BUILDER_BRIDGE:
             # The standard model/modelN envelope, using the same checkpoint metadata.
             with dist.fail_together("Plan native model tensors"):
@@ -636,3 +668,78 @@ def load_modelopt_megatron_checkpoint(
         for chunk in chunks:
             _forget_checkpoint_layout(chunk)
     return model
+
+
+def _floating_storage_key(tensor: torch.Tensor | None) -> tuple[torch.device, int] | None:
+    if tensor is None or tensor.is_meta or not tensor.is_floating_point() or not tensor.numel():
+        return None
+    return tensor.device, tensor.untyped_storage().data_ptr()
+
+
+def _restore_checkpoint_dtypes(
+    chunks: list[MegatronModule], checkpoint_path: str, metadata: dict[str, Any]
+) -> None:
+    saved = dist_checkpointing.load_tensors_metadata(checkpoint_path)
+    targets = {}
+    for chunk in chunks:
+        for tensor in chain(chunk.parameters(), chunk.buffers()):
+            if (storage := _floating_storage_key(tensor)) is not None:
+                targets.setdefault(storage, {})[id(tensor)] = tensor
+
+    dtypes = {}
+    for chunk in chunks:
+        for shard in nested_values(chunk.sharded_state_dict(metadata=metadata)):
+            if not isinstance(shard, (ShardedTensor, ShardedTensorFactory)):
+                continue
+            storage = _floating_storage_key(shard.data)
+            if storage not in targets:
+                continue
+            if shard.key in saved:
+                keys = (shard.key,)
+            elif isinstance(shard, ShardedTensorFactory):
+                # Factories can save their pieces under different keys from the factory.
+                keys = (
+                    part.key
+                    for part in nested_values([shard.build()])
+                    if isinstance(part, ShardedTensor)
+                )
+            else:
+                continue
+            for key in keys:
+                if key not in saved or not saved[key].dtype.is_floating_point:
+                    continue
+                dtype = saved[key].dtype
+                if dtypes.setdefault(storage, dtype) != dtype:
+                    raise ValueError(
+                        f"Checkpoint saves shared tensor storage in different dtypes: {key}"
+                    )
+
+    for storage in dtypes:
+        if len({tensor.dtype for tensor in targets[storage].values()}) != 1:
+            raise ValueError(
+                "Cannot restore a common checkpoint dtype for mixed-dtype storage views."
+            )
+
+    converted_count = 0
+    for storage, dtype in dtypes.items():
+        tensors = list(targets[storage].values())
+        first = tensors[0]
+        if first.dtype != dtype:
+            converted_count += 1
+            if len(tensors) == 1:
+                first.data = first.data.to(dtype=dtype)
+            else:
+                # Convert shared storage once so tied parameters and local views stay aliased.
+                size = first.untyped_storage().nbytes() // first.element_size()
+                converted = first.data.as_strided((size,), (1,), 0).to(dtype=dtype)
+                for tensor in tensors:
+                    tensor.data = converted.as_strided(
+                        tensor.shape, tensor.stride(), tensor.storage_offset()
+                    )
+        for tensor in tensors:
+            tensor.keep_in_fp32 = dtype == torch.float32
+    print_rank_0(
+        f"Checkpoint dtype restore on rank 0 matched {len(dtypes)} local storages "
+        f"({converted_count} converted, {sum(dtype == torch.float32 for dtype in dtypes.values())} "
+        "marked to keep FP32)."
+    )

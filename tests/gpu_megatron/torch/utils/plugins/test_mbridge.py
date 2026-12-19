@@ -16,6 +16,7 @@
 import copy
 import json
 from functools import partial
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -24,10 +25,13 @@ import yaml
 from megatron.bridge.models.hybrid.hybrid_provider import HybridModelProvider
 from megatron.bridge.utils.instantiate_utils import instantiate, register_allowed_target_prefix
 from megatron.bridge.utils.yaml_utils import dump_dataclass_to_yaml
+from megatron.core import dist_checkpointing, parallel_state
+from megatron.core.dist_checkpointing.mapping import ShardedTensor, ShardedTensorFactory
 from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.spec_utils import ModuleSpec, get_submodules
 
@@ -315,3 +319,74 @@ def test_custom_hybrid_stack_object_requires_a_factory():
         set_moe_expert_layout(provider, moe_grouped_gemm=False)
     assert provider.hybrid_stack_spec is original
     assert provider.moe_grouped_gemm == original_grouped
+
+
+class _MixedDtypeModel(torch.nn.Module):
+    def __init__(self, device, *, checkpoint_dtypes):
+        super().__init__()
+        self.config = SimpleNamespace(
+            fp16=False, bf16=True, virtual_pipeline_model_parallel_size=None
+        )
+        weight_dtype = torch.float32 if checkpoint_dtypes else torch.bfloat16
+        buffer_dtype = torch.bfloat16 if checkpoint_dtypes else torch.float32
+        self.controller = torch.nn.Parameter(
+            torch.tensor([1 + 2**-14, 1 + 2**-13], dtype=weight_dtype, device=device)
+        )
+        self.register_buffer("controller_tail", self.controller.detach()[1:])
+        self.register_buffer("state", torch.ones(2, dtype=buffer_dtype, device=device))
+        self.state.keep_in_fp32 = not checkpoint_dtypes
+        self.register_buffer("indices", torch.tensor([1, 2], dtype=torch.int32, device=device))
+
+    def sharded_state_dict(self, metadata=None):
+        # Checkpoint keys can differ from the module's parameter names.
+        shards = {
+            name: ShardedTensor.from_rank_offsets(f"decoder.{name}", tensor)
+            for name, tensor in self.state_dict().items()
+        }
+        shards["state"] = ShardedTensorFactory(
+            "decoder.state", self.state, _split_checkpoint_state, torch.cat
+        )
+        return shards
+
+
+def _split_checkpoint_state(key, tensor, replica_id, flattened_range):
+    return [
+        ShardedTensor.from_rank_offsets(f"{key}_{i}", part, replica_id=replica_id)
+        for i, part in enumerate(tensor.chunk(2))
+    ]
+
+
+def _check_checkpoint_dtype_restore(tmp_path, rank, world_size):
+    parallel_state.initialize_model_parallel()
+    device = torch.device("cuda", torch.cuda.current_device())
+    source = _MixedDtypeModel(device, checkpoint_dtypes=True)
+    checkpoint = tmp_path / "iter_0000001"
+    checkpoint.mkdir()
+    dist_checkpointing.save({"model": source.sharded_state_dict()}, str(checkpoint))
+
+    for preserve_dtype in (True, False):
+        model = _MixedDtypeModel(device, checkpoint_dtypes=False)
+        mbridge.load_modelopt_megatron_checkpoint(
+            [model],
+            str(checkpoint),
+            restore_modelopt_state=False,
+            preserve_checkpoint_dtype=preserve_dtype,
+        )
+        if preserve_dtype:
+            assert model.state.dtype == torch.bfloat16
+            Float16Module(model.config, model)
+            assert model.controller.dtype == torch.float32
+            torch.testing.assert_close(model.controller, source.controller, rtol=0, atol=0)
+            torch.testing.assert_close(model.state, source.state, rtol=0, atol=0)
+            assert model.controller_tail.data_ptr() == model.controller[1:].data_ptr()
+        else:
+            assert model.controller.dtype == torch.bfloat16
+            torch.testing.assert_close(
+                model.controller, source.controller.bfloat16(), rtol=0, atol=0
+            )
+            assert model.state.dtype == torch.float32
+        torch.testing.assert_close(model.indices, source.indices, rtol=0, atol=0)
+
+
+def test_megatron_checkpoint_restores_floating_storage_dtype(tmp_path, dist_workers_size_1):
+    dist_workers_size_1.run(partial(_check_checkpoint_dtype_restore, tmp_path))

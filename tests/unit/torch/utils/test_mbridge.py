@@ -343,13 +343,10 @@ def test_consolidated_export_uses_real_builder_config_before_native_construction
     assert json.loads((tmp_path / "config.json").read_text()) == source_config
 
 
-@pytest.fixture(params=["standalone", "standalone-both", "consolidated"])
-def bridge_api(request, monkeypatch, tmp_path):
+def _stub_bridge_api(api_kind, monkeypatch, tmp_path):
     """Exercise the real adapter while isolating the two external Bridge APIs."""
-    pytest.importorskip("transformers")
-    import modelopt.torch.utils.distributed as distributed
-
-    consolidated = request.param == "consolidated"
+    parent = import_module("modelopt.torch.utils.plugins")
+    consolidated = api_kind == "consolidated"
 
     def module(name, **members):
         value = ModuleType(name)
@@ -451,6 +448,7 @@ def bridge_api(request, monkeypatch, tmp_path):
     group = object()
     checkpointing = SimpleNamespace(
         load_common_state_dict=lambda path: {},
+        load_tensors_metadata=lambda path: {},
         load_content_metadata=lambda **kwargs: {"singleton_local_shards": False},
         check_is_distributed_checkpoint=lambda path: Path(path).is_dir(),
         load=lambda state, path, **kwargs: dict.fromkeys(state, expected),
@@ -468,7 +466,7 @@ def bridge_api(request, monkeypatch, tmp_path):
             "standalone": ProviderBridge,
             "standalone-both": BothBridge,
             "consolidated": BuilderBridge,
-        }[request.param],
+        }[api_kind],
     )
     prefix = "megatron.bridge" if consolidated else "megatron.bridge.models"
     module(
@@ -481,7 +479,13 @@ def bridge_api(request, monkeypatch, tmp_path):
     module("megatron.core.transformer.module", MegatronModule=Tiny)
     module("megatron.core.transformer.spec_utils", ModuleSpec=type("ModuleSpec", (), {}))
     module("megatron.core.utils", unwrap_model=lambda value: value)
-    module("megatron.core.dist_checkpointing.mapping", ShardedObject=type("ShardedObject", (), {}))
+    module("megatron.core.dist_checkpointing.dict_utils", nested_values=dict.values)
+    module(
+        "megatron.core.dist_checkpointing.mapping",
+        ShardedObject=type("ShardedObject", (), {}),
+        ShardedTensor=type("ShardedTensor", (), {}),
+        ShardedTensorFactory=type("ShardedTensorFactory", (), {}),
+    )
     module("megatron.core.dist_checkpointing.strategies.common", COMMON_STATE_FNAME="common.pt")
     module(
         "megatron.core.dist_checkpointing.validation",
@@ -540,12 +544,6 @@ def bridge_api(request, monkeypatch, tmp_path):
         te_hybrid_stack_spec_sequential_mlp=lambda: None,
     )
     monkeypatch.setattr(
-        distributed,
-        "all_reduce",
-        lambda name, action, combine=None: combine([action()]) if combine else action(),
-    )
-    monkeypatch.setattr(distributed, "fail_together", lambda *args: nullcontext())
-    monkeypatch.setattr(
         "torch.distributed.checkpoint.FileSystemReader",
         lambda path: SimpleNamespace(
             read_metadata=lambda: SimpleNamespace(state_dict_metadata=dict.fromkeys(keys))
@@ -556,7 +554,6 @@ def bridge_api(request, monkeypatch, tmp_path):
     spec = util.spec_from_file_location(name, path)
     adapter = util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, name, adapter)
-    parent = import_module("modelopt.torch.utils.plugins")
     monkeypatch.setattr(parent, "mbridge", adapter, raising=False)
     spec.loader.exec_module(adapter)
     tokenizer = SimpleNamespace(pad_token=None, eos_token="</s>", padding_side="right")
@@ -570,6 +567,47 @@ def bridge_api(request, monkeypatch, tmp_path):
         keys=keys,
         config=config,
         consolidated=consolidated,
+    )
+
+
+@pytest.fixture(params=["standalone", "standalone-both", "consolidated"])
+def bridge_api(request, monkeypatch, tmp_path):
+    pytest.importorskip("transformers")
+    fixture = _stub_bridge_api(request.param, monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        fixture.adapter.dist,
+        "all_reduce",
+        lambda name, action, combine=None: combine([action()]) if combine else action(),
+    )
+    monkeypatch.setattr(fixture.adapter.dist, "fail_together", lambda *args: nullcontext())
+    return fixture
+
+
+def _check_disagreeing_checkpoint_dtype(checkpoint, rank, world_size):
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        rank_dir = checkpoint.parent / f"rank_{rank}"
+        rank_dir.mkdir()
+        fixture = _stub_bridge_api("consolidated", monkeypatch, rank_dir)
+        initial = {name: value.clone() for name, value in fixture.fresh.state_dict().items()}
+        fixture.keys[:] = initial
+        with pytest.raises(ValueError, match="preserve_checkpoint_dtype"):
+            fixture.adapter.load_modelopt_megatron_checkpoint(
+                [fixture.fresh],
+                str(checkpoint),
+                restore_modelopt_state=False,
+                preserve_checkpoint_dtype=rank == 0,
+            )
+        assert not fixture.fresh.applied
+        for name, value in initial.items():
+            torch.testing.assert_close(fixture.fresh.state_dict()[name], value, rtol=0, atol=0)
+
+
+def test_checkpoint_load_rejects_different_dtype_options_across_ranks(request, tmp_path):
+    pytest.importorskip("transformers")
+    checkpoint = tmp_path / "iter_0000500"
+    checkpoint.mkdir()
+    request.getfixturevalue("cpu_dist_workers").run(
+        partial(_check_disagreeing_checkpoint_dtype, checkpoint)
     )
 
 
