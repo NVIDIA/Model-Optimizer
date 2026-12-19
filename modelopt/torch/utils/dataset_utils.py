@@ -30,7 +30,7 @@ from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 from tqdm import tqdm
 
-from .distributed import all_reduce, recorded_distribution_plan, shard_dataloader
+from .distributed import DistributionPlan, all_reduce, recorded_distribution_plan, shard_dataloader
 from .logging import print_rank_0, warn_rank_0
 from .perf import clear_cuda_cache
 
@@ -1256,6 +1256,8 @@ def _forward_loop(
     model: torch.nn.Module,
     dataloader: DataLoader,
     allowed_non_tensor_keys: set | None = None,
+    *,
+    plan: DistributionPlan | None,
 ) -> None:
     """Runs forward passes through the model using data from the dataloader.
 
@@ -1263,11 +1265,11 @@ def _forward_loop(
         model: The PyTorch model to run inference on
         dataloader: DataLoader containing the batched input data
         allowed_non_tensor_keys: Set of key names whose values may be non-tensor types
+        plan: The plan recorded on the model, or ``None`` if none was.
     """
     # A batch that runs out of GPU memory is retried in halves, except for a model whose recorded plan
     # spans several ranks: its forward can hold collectives, and a rank that retried would run more
     # forwards than its peers, which would wait in them.
-    plan = recorded_distribution_plan(model)
     split_on_oom = plan is None or plan.world_size == 1
     with _disable_use_cache(model), torch.no_grad():
         is_enc_dec = model_type_is_enc_dec(model)
@@ -1354,7 +1356,9 @@ def create_forward_loop(
             include_labels=include_labels,
         )
 
-    return lambda model: _forward_loop(model, dataloader, allowed_non_tensor_keys)
+    return lambda model: _forward_loop(
+        model, dataloader, allowed_non_tensor_keys, plan=recorded_distribution_plan(model)
+    )
 
 
 def model_type_is_enc_dec(model):

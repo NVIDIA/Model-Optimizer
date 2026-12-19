@@ -35,7 +35,7 @@ from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import NVFP4StaticQuantizer
 from modelopt.torch.quantization.qtensor import INT4QTensor, MXFP4QTensor, NF4QTensor, NVFP4QTensor
 from modelopt.torch.quantization.utils import fsdp2_aware_weight_update, module_name_maps
-from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
+from modelopt.torch.utils.distributed import DistributionPlan
 
 
 def _raw_bytes(tensor):
@@ -160,8 +160,11 @@ def test_quant_linear_handlers_pack_an_fsdp2_unit_in_one_weight_window(
         fully_shard(unit, mesh=gloo_world_of_one)
     if layout == "fsdp2":
         fully_shard(model, mesh=gloo_world_of_one)
-    set_distribution_plan(model, DistributionPlan(dense="fsdp"))
-    ctx = ExportContext(model=model, dtype=torch.bfloat16, keep_fused_experts=True)
+    ctx = ExportContext(
+        model=model,
+        dtype=torch.bfloat16,
+        sharded_by=DistributionPlan(dense="fsdp"),
+    )
     unshards = []
     unshard = FSDPModule.unshard
     monkeypatch.setattr(
@@ -200,8 +203,11 @@ def test_a_module_joins_its_units_held_window_once(gloo_world_of_one):
     ExportModuleRegistry.match(ref)("0.0", ref, ExportContext(model=ref, dtype=torch.bfloat16))
     fully_shard(layer, mesh=gloo_world_of_one)
     fully_shard(model, mesh=gloo_world_of_one)
-    set_distribution_plan(model, DistributionPlan(dense="fsdp"))
-    ctx = ExportContext(model=model, dtype=torch.bfloat16, keep_fused_experts=True)
+    ctx = ExportContext(
+        model=model,
+        dtype=torch.bfloat16,
+        sharded_by=DistributionPlan(dense="fsdp"),
+    )
 
     with handlers.held_fsdp2_weight_windows(ctx):
         ExportModuleRegistry.match(layer[0])("0.0", layer[0], ctx)
@@ -283,8 +289,11 @@ def _two_rank_packing_job(rank, world_size):
     for unit in model.units:
         fully_shard(unit, mesh=mesh)
     fully_shard(model, mesh=mesh)
-    set_distribution_plan(model, DistributionPlan(world_size, dense="fsdp"))
-    ctx = ExportContext(model=model, dtype=torch.bfloat16, keep_fused_experts=True)
+    ctx = ExportContext(
+        model=model,
+        dtype=torch.bfloat16,
+        sharded_by=DistributionPlan(world_size, dense="fsdp"),
+    )
 
     with bounded_collectives(), handlers.held_fsdp2_weight_windows(ctx):
         for name, linear in linears:

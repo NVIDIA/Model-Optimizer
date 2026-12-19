@@ -253,7 +253,7 @@ class _ToyKVModel(nn.Module):
 
 def test_kv_autoquant_rejects_missing_scale_after_calibration(monkeypatch):
     model = _ToyKVModel()
-    monkeypatch.setattr(model_quant, "calibrate", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(model_quant, "_calibrate", lambda *_args, **_kwargs: None)
 
     with pytest.raises(ValueError, match="no persistent export scale after calibration"):
         mtq.auto_quantize(

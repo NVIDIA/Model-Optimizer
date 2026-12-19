@@ -528,7 +528,8 @@ def _test_sharded_root_calibration(rank, size):
     assert isinstance(model.embed.weight, DTensor)
 
     batches = [{"input_ids": torch.randint(0, 16, (2, 8), device=rank)} for _ in range(2)]
-    mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: _forward_loop(m, batches))
+    plan = DistributionPlan(size, dense="fsdp")
+    mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: _forward_loop(m, batches, plan=plan))
 
     # Root params are resharded after calibration (needed for export / get_model_state_dict),
     # and the model still runs.
