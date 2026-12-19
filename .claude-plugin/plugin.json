@@ -23,7 +23,11 @@
     "./.claude/agents/modelopt-model-evaluator.md",
     "./.claude/agents/modelopt-model-performance-benchmarker.md",
     "./.claude/agents/modelopt-model-quantize-recipe-searcher.md",
-    "./.claude/agents/modelopt-model-quantizer.md"
+    "./.claude/agents/modelopt-model-quantizer.md",
+    "./.claude/agents/modelopt-specdec-benchmarker.md",
+    "./.claude/agents/modelopt-specdec-data-generator.md",
+    "./.claude/agents/modelopt-specdec-drafter-trainer.md",
+    "./.claude/agents/modelopt-specdec-recipe-searcher.md"
   ],
   "mcpServers": "./.claude-plugin/mcp.json"
 }
