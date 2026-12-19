@@ -244,3 +244,37 @@ def test_layerwise_stale_output_warning_is_bounded(layerwise_distillation_model)
             layerwise_distillation_model(get_input_tensor())
         stale = [x for x in w if "already has an intermediate output stored" in str(x.message)]
         assert len(stale) == 2  # teacher's input/output hook and the student's output hook
+
+
+def test_layerwise_export_removes_internal_lm_head_backup_attribute():
+    """LayerwiseDistillationModel.export must remove temporary _lm_head attribute from student and teacher."""
+
+    class _LM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer = torch.nn.Linear(8, 8)
+            self.lm_head = torch.nn.Linear(8, 4)
+
+        def forward(self, x):
+            return self.lm_head(self.layer(x))
+
+    student = _LM()
+    teacher = _LM()
+    orig_student_keys = set(student.state_dict().keys())
+    orig_teacher_keys = set(teacher.state_dict().keys())
+
+    config = {
+        "teacher_model": teacher,
+        "criterion": {("layer", "layer"): torch.nn.MSELoss()},
+        "loss_balancer": mtd.StaticLossBalancer(),
+    }
+    kd_model = mtd.convert(student, mode=[("layerwise_kd", config)])
+    exported = mtd.export(kd_model)
+
+    assert not hasattr(exported, "_lm_head")
+    assert not hasattr(teacher, "_lm_head")
+    assert set(exported.state_dict().keys()) == orig_student_keys
+    assert set(teacher.state_dict().keys()) == orig_teacher_keys
+    # Verify strict state_dict reload succeeds
+    fresh = _LM()
+    fresh.load_state_dict(exported.state_dict(), strict=True)
