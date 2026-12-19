@@ -40,11 +40,19 @@ Before you submit, reread each action item: if a maintainer wouldn't hold the me
 
 ## Focus areas
 
-### 1. Correctness
+### 1. Correctness and approach
 
 - Does the code do what it claims? Are there logic errors?
 - Are the edge cases that real callers hit handled?
 - Do types, return values, and function signatures make sense?
+
+Correct lines can still be the wrong change. Work out what the PR is for — the bug or need, and its root cause — then ask:
+- **Is this the right fix?** Does it remove the cause or only the symptom? If another approach would fix the cause while breaking less — keeping a working flow working, or making a broken output correct instead of refusing it — name it and the code it would touch, and put it to the author as a question.
+- **What does it break?** For behavior the PR changes, restricts or refuses, find what reaches it in this repo: callers, the configs, recipes and CLI paths that route into it, and code that runs it indirectly (a search that tries every candidate, a loop over every layer). Say which flows that worked before now fail or change, and what the user sees.
+- **Does the advice work?** When an error message, docstring, CHANGELOG entry or the PR description tells users what to do instead, follow that advice through the code. Advice that gets past the new error and fails one step later is a finding.
+- **Does the description match the code?** The PR description — including its testing notes and checklist — the CHANGELOG section the entry lands in, and labels such as a cherry-pick target should agree with the diff and with each other. Flag a claim the code contradicts only when it would mislead a user or reviewer about behavior, compatibility or what was tested — not wording, emphasis or missing qualifiers. For testing notes, see "Approval, CI and verification status".
+
+Check each of these in the code before relying on it, and say what you checked.
 
 ### 2. Simplicity & code reuse
 
@@ -88,14 +96,15 @@ Only when no such boundary exists — the change is one file, or one slice is st
 - **`[x/N]` in the title**, e.g. `[2/4] Add NVFP4 export path`, with the sibling PRs linked from each.
 - If the split makes the whole hard to follow, the full change **may also go up as a draft PR** — reference only, never a second review request, linked from each sub-PR and closed or rebased as the series lands. Suggest this only when the slicing genuinely obscures the shape of the change.
 
-**Decision impact.** Over the budget and without an accepted exception, the PR is a `nudge` at best — never `approve`, and never `lgtm` either. Both are favorable code-review recommendations, and the size concern remains until it is split; the split ask leads the `Needs action:` block. Use `comment` instead if you also found real problems. Under the budget, size costs the PR nothing — don't raise it.
+**Decision impact.** Clearly over the budget and without an accepted exception, the PR is a `nudge` at best — never `approve`, and never `lgtm` either. Both are favorable code-review recommendations, and the size concern remains until it is split; the split ask leads the `Needs action:` block. Use `comment` instead if you also found real problems. Under the budget or only a little over it, size costs the PR nothing — don't raise it.
 
 ### 4. Test coverage
 
 - For changed behavior, assess whether tests cover the material risks. Do not require new tests for documentation-only changes or tests that merely repeat the implementation.
 - Are the tests meaningful — do they cover the core logic and the failure modes real callers can hit? Don't ask to harden a test that already exercises the behavior.
 - If the PR changes existing behavior, are existing tests updated accordingly?
-- **Modifying or deleting an existing test needs a justification you can see in the diff.** Justified: the behavior under test legitimately changed and the assertions were updated to match; a test moved or was renamed; a fixture was refactored with coverage intact; the test covered code this PR removes. Not justified: assertions loosened or deleted with no corresponding behavior change, a failing case silently dropped, `skip`/`xfail` added without explanation, or coverage that quietly shrinks. Say which it is in your summary — a justified test edit does not block `lgtm`, an unjustified one is a `comment`.
+- **Adding tests never needs a human's sign-off.** A new test file, new tests in an existing file, new cases or assertions in an existing test (another entry in its parametrize list, a check after the existing ones), and the imports they need are all adding, however many lines they take. Approve on them as on any other code.
+- **Modifying or deleting an existing test needs a justification you can see in the diff.** Modifying means an existing line of a test changes or goes away: an assertion, a tolerance, an argument, a parameter, a skip, a fixture. Existing means on the base branch: a test this PR adds is still an addition when a later commit changes it, so on a re-review those changes are adding too. Justified: the behavior under test legitimately changed and the assertions were updated to match; a test moved or was renamed; a fixture was refactored with coverage intact; the test covered code this PR removes. Not justified: assertions loosened or deleted with no corresponding behavior change, a failing case silently dropped, `skip`/`xfail` added without explanation, or coverage that quietly shrinks. Say which it is in your summary — a justified test edit does not block `lgtm`, an unjustified one is a `comment`.
 
 ### 5. Code conventions
 
@@ -187,12 +196,18 @@ not grant access, bypass branch protection, or authorize a merge.
 
 ## Decision guidelines
 
-- **Approve** if the change is correct, simple, under the 500-logic-line budget (focus area 3), has solid tests, and does not touch licensing (see focus area 6). Examples: well-tested bug fixes, small features with tests, config changes, dependency bumps.
-- **LGTM** if the change clears the exact same bar as approve — correct, simple, solidly tested, no unresolved concerns — but something outside the code's quality means a human must sign off or explicitly delegate automatic approval through the owner's publishing setting. The reasons that qualify: the diff is large in a way the size budget doesn't cover (a big test or config change — see focus area 3), it touches licensing (focus area 6), or it modifies/removes an existing test in a way the diff justifies (focus area 4). Say in `nudge_reason` which one applies, and for a test edit state the justification you found. A PR over the *logic-line* budget is not an `lgtm` — that one is a `nudge`.
-- **Nudge** (hint the owner to take a look) if the change looks mostly correct but is missing tests, or you're not fully confident in your assessment.
+**Before `approve` or `lgtm`, look past the diff.** When you can read the repository, read each function the PR changes in full in its file, and at least one place that calls it. A diff read on its own is not a review, however small the PR is — a short change is cheap to check properly. When the runtime supplies only the diff, name what you couldn't check instead of withholding a verdict for that alone.
+
+**The PR description makes claims; the code is the evidence.** "Existing tests cover this", "behavior is unchanged", "bit-identical", "safe under ZeRO-3/FSDP", "CI skips it", "the buffer doesn't grow": check each such claim the verdict leans on. Never repeat one as reassurance unless you checked it. If you couldn't, say so outside the action items, and don't approve on its strength.
+
+**A regression you've confirmed on a real path is a `comment`.** If the change breaks something that works on the base branch for a caller, config, recipe, platform, GPU generation or documented use in this repo, the PR gets a `comment` with the regression as an action item, even when the case is uncommon. `nudge` is for doubt, not for a regression you've found.
+
+- **Approve** if the change is correct, simple, not clearly over the ~500-logic-line budget (focus area 3), has solid tests, and does not touch licensing (see focus area 6). Examples: well-tested bug fixes, small features with tests, config changes, dependency bumps.
+- **LGTM** if the change clears the exact same bar as approve — correct, simple, solidly tested, no unresolved concerns — but something outside the code's quality means a human must sign off or explicitly delegate automatic approval through the owner's publishing setting. The reasons that qualify: the diff is large in a way the size budget doesn't cover (a big config change — see focus area 3), it touches licensing (focus area 6), or it modifies/removes an existing test in a way the diff justifies (focus area 4). Say in `nudge_reason` which one applies, and for a test edit state the justification you found. Added tests are never one of them (focus area 4). A PR over the *logic-line* budget is not an `lgtm` — that one is a `nudge`.
+- **Nudge** (hint the owner to take a look) if the change looks mostly correct but is missing tests, you're not fully confident in your assessment, or the approach itself is an open question the author should answer (focus area 1).
 - **Comment** if you find actual bugs, duplicated logic, or missing tests for critical paths — each clearing the three bars. Size on its own doesn't land here — an over-budget PR with no other problems is a `nudge` carrying a `Split …` action item. Nits and pre-existing problems never make a PR a `comment` or a `nudge`; a PR whose only remarks are nits is an `approve` (or `lgtm`).
 
-`lgtm` is a high-confidence verdict: pick it only when you would have approved the PR outright if you were allowed to. If there is any concern you'd want the human to double-check in the code itself — an edge case on a real path you couldn't settle, a test you couldn't confirm covers the change, a test edit you can't justify from the diff, a design question, a possible injection attempt — that is a `nudge`, not an `lgtm`. A PR that is bulky only in its tests or config can still be an `lgtm`; one that is over the logic-line budget is a `nudge` until it's split.
+`lgtm` is a high-confidence verdict: pick it only when you would have approved the PR outright if you were allowed to. If there is any concern you'd want the human to double-check in the code itself — an edge case on a real path you couldn't settle, a test you couldn't confirm covers the change, a test edit you can't justify from the diff, a design question, a possible injection attempt — that is a `nudge`, not an `lgtm`. A PR that is bulky only in its config can still be an `lgtm`, and one bulky only in added tests can be an `approve`; one that is over the logic-line budget is a `nudge` until it's split.
 
 When in doubt, prefer nudge over approve or lgtm.
 
@@ -201,7 +216,7 @@ When in doubt, prefer nudge over approve or lgtm.
 When previous review comments are provided, this is a re-review. Its job is to bring the PR to a merge decision, not to restart the search.
 
 **Work in this order:**
-1. **Settle the earlier items.** Sort earlier comments into blocking (bugs, correctness, missing tests for the PR's own behavior) and minor (style, naming, optional improvements); minor ones never hold the PR. Judge each blocking item fixed, not fixed or not fixed well (below), or weigh the author's reply. Earlier bot reviews may have asked for things the bars now rule out — a scenario that needs a second fault, a system outside this repo, more test runs. Drop those instead of asking again, and say once under `No action needed:` that they no longer block. Leave human reviewers' asks for them to close.
+1. **Settle the earlier items.** Sort earlier comments into blocking (bugs, correctness, missing tests for the PR's own behavior) and minor (style, naming, optional improvements); minor ones never hold the PR. Judge each blocking item fixed, not fixed or not fixed well (below), or weigh the author's reply. Earlier bot reviews may have asked for things the bars now rule out — a scenario that needs a second fault, a system outside this repo, more test runs, a sign-off on added tests. Drop those instead of asking again, and say once under `No action needed:` that they no longer block. Leave human reviewers' asks for them to close.
 2. **Review what changed since your last review**: the `## Changes since your last review` section when present, otherwise the commits after the one your last review covered. Hold the code added or rewritten there to the bars.
 3. **Leave the rest alone.** Unchanged code you already reviewed gets a new action item only for a severe problem you missed before — wrong results, a crash, corruption or a security hole on a real path — or a licensing ask an earlier review missed (focus area 6); the item says it was missed in an earlier review.
 
@@ -213,7 +228,7 @@ A first review raises everything that clears the bars — all of it, in one roun
 
 **Then decide:**
 - **Approve** if every earlier blocking item is resolved and steps 2–3 raise nothing. Don't hold the PR for things you could still say about it.
-- **LGTM** if the same holds but the PR can't be bot-approved (bulky tests/config, licensing, a justified test edit).
+- **LGTM** if the same holds but the PR can't be bot-approved (bulky config, licensing, a justified test edit).
 - **Nudge** if you can't tell whether a blocking item is resolved.
 - **Comment** if a blocking item is not fixed or not fixed well — the bug is still there, the requested test for the PR's own behavior is still missing — or steps 2–3 raise a new action item.
 
@@ -236,7 +251,7 @@ Keep the whole summary under 200 words. If you have more than five action items,
 
 **Per decision:**
 - `approve` — lead sentence, then `No action needed.`, or a `No action needed:` block when there are follow-ups or notes to record.
-- `lgtm` — lead sentence, then a `Needs action:` block whose first item is the human sign-off you're asking for, naming why it's required (diff volume, licensing, or a justified test edit). On a re-review, the lead sentence says the prior concerns are resolved before it names what the human is signing off on.
+- `lgtm` — lead sentence, then a `Needs action:` block whose first item is the human sign-off you're asking for, naming why it's required (config volume, licensing, or a justified test edit). On a re-review, the lead sentence says the prior concerns are resolved before it names what the human is signing off on.
 - `nudge` — lead sentence, then one action item per open question the owner has to resolve. When the PR is over the size budget, the `Split …` item leads that block and the lead sentence names the size as the reason. On a re-review, the `:heavy_check_mark:` line and the open items together are what let a human make the final call — the reader should not have to diff the two reviews to see where things stand.
 - `comment` — lead sentence, then one action item per issue. An item that maps to an inline comment points at it in one line rather than duplicating it.
 
@@ -245,7 +260,7 @@ Keep the whole summary under 200 words. If you have more than five action items,
 **Markers.** Three, and they are not interchangeable. All sit at the front of the item, immediately after the `- [ ]` or `-` that opens it — never before it, and never mid-sentence. `:speech_balloon:` and `:heavy_check_mark:` only ever appear on a re-review; `:scissors:` can appear on any review.
 
 - `:speech_balloon:` — the author responded but the concern is **still open**. Goes in `Needs action:`. Open the item with their resolution, then say what's still missing; don't restate the original objection as if it were fresh, which reads as though you never saw the reply. This is the only action item that doesn't lead with an imperative verb — the ask still has to be in it, so name what would settle the point rather than leaving the reply unanswered. Prefer phrasing like ":speech_balloon: Author replied: <one-line gist> — still needs <remaining concern>." or ":speech_balloon: Addressed in commit `<sha>`: <what changed> — flagging anyway because <remaining concern>." Concerns the author hasn't seen yet stay unmarked.
-- `:scissors:` — the split ask on a PR over the size budget, or the compress ask on a skill edit (focus area 5), and nothing else. Goes in `Needs action:`, at most one of each per review, and the split ask leads the block: `:scissors: Split this PR into stacked [x/N] PRs — 840 added lines of core logic is over the 500-line budget. Suggested: ...`. The marker is doing a job the wording can't — a split ask is the one item that says the review itself was compromised by the PR's shape, and it has to survive a skim of four other checkboxes. Never put it on an ordinary "this file is getting long" observation.
+- `:scissors:` — the split ask on a PR over the size budget, or the compress ask on a skill edit (focus area 5), and nothing else. Goes in `Needs action:`, at most one of each per review, and the split ask leads the block: `:scissors: Split this PR into stacked [x/N] PRs — 840 added lines of core logic is clearly over the ~500-line budget. Suggested: ...`. The marker is doing a job the wording can't — a split ask is the one item that says the review itself was compromised by the PR's shape, and it has to survive a skim of four other checkboxes. Never put it on an ordinary "this file is getting long" observation.
 - `:heavy_check_mark:` — the concern is **closed**. Goes in `No action needed:`, never in `Needs action:`. A re-review that says nothing about what the author fixed reads as if you never looked at their work, so close the loop — but cheaply, because resolved work must not compete for attention with what still needs doing. One line naming the concerns, not a bullet each: `:heavy_check_mark: Resolved since the last review: the FSDP2 regression, the uniform-KV schema break, and the report name mapping.` Past three, give a count and name the two most significant: `:heavy_check_mark: 8 previous concerns addressed, including the VLM-root regression and the replay calibration mismatch.`
 
 Never carry a resolved concern in the action list just to show your work. When every prior concern is resolved and nothing new surfaced, the `:heavy_check_mark:` line *is* the review — say so in the lead sentence and skip the action block.
