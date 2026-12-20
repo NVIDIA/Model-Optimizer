@@ -196,6 +196,7 @@ class _FusedExperts(nn.Module):
 
 def test_refuses_fused_expert_weights_tied_to_another_module():
     """Each expert's weight is a view, whose base the other module also holds."""
+    pytest.importorskip("transformers")  # its plugin quantizes the 3-D experts
     model = nn.Sequential(_FusedExperts())
     model.add_module("tied", nn.Module())
     model.tied.weight = model[0].gate_up_proj
