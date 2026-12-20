@@ -17,6 +17,7 @@
 
 """Distillation loss function(s)."""
 
+import copy
 import logging
 import re
 import warnings
@@ -32,6 +33,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import yaml
 from megatron.core import parallel_state
+from megatron.core.models.gpt import GPTModel
 from megatron.core.pipeline_parallel.schedules import get_tensor_shapes
 from megatron.core.transformer import MegatronModule, TransformerLayer
 from megatron.core.utils import get_model_config
@@ -40,6 +42,7 @@ from torch.nn.modules.loss import _Loss
 
 import modelopt.torch.distill as mtd
 from modelopt.torch.distill.config import Criterion
+from modelopt.torch.distill.losses import _chunked_logits_kl
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.utils import warn_rank_0
 
@@ -66,6 +69,8 @@ class DistillationConfig:
             ``(1 - alpha) * lm_loss + alpha * kd_loss``. Must be in [0, 1]. Default: ``1.0``. When ``1.0``,
             the standard language model loss is skipped entirely (see :attr:`skip_lm_loss`).
         logit_kl_temperature: Temperature for the logit KL-divergence loss.
+        logit_kl_chunk_size: Optional sequence rows per full-vocabulary KL chunk.
+            Bounds FP32 temporaries in forward and backward; requires TP1 and no Top-K.
         logit_kl_topk: If not None, use TopLogitsKLLoss instead of LogitsKLLoss with this top-k value.
         logit_kl_top_p: Optional nucleus (top-P) threshold applied on top of the teacher's Top-K.
             Only the smallest prefix of the (sorted) Top-K whose cumulative teacher probability
@@ -76,18 +81,24 @@ class DistillationConfig:
             it and ``False`` keeps it training. ``None`` (default) freezes it only when
             ``kd_loss_alpha == 1.0`` and the student is quantized except for its MTP head, since
             there is then no quantization error for the MTP loss to recover.
+        skip_frozen_mtp: Skip the frozen MTP head (its layers and its extra output-layer pass) in the
+            student's and teacher's training forwards; evaluation still runs it and its weights are
+            kept. Needs the student's MTP head frozen (see ``freeze_mtp``), a GPTModel and no pipeline
+            parallelism. The gradients lose only what the MTP layers add through MoE auxiliary losses.
     """
 
     intermediate_layer_pairs: list[tuple[str, ...]] = field(default_factory=list)
     logit_layers: tuple[str, str] = ("output_layer", "output_layer")
     kd_loss_alpha: float = 1.0
     logit_kl_temperature: float = 1.0
+    logit_kl_chunk_size: int | None = field(default=None, kw_only=True)
     logit_kl_topk: int | None = None
     logit_kl_top_p: float | None = None
     logit_kl_top_p_min_k: int = 1
     freeze_mtp: bool | None = None
     criterion: Criterion | None = None
     loss_balancer: mtd.DistillationLossBalancer | None = None
+    skip_frozen_mtp: bool = False
 
     def __new__(cls, *args, **kwargs):
         """Reject removed fields with a migration hint before the dataclass ``__init__`` runs.
@@ -117,10 +128,18 @@ class DistillationConfig:
         )
         assert 0 <= self.kd_loss_alpha <= 1, f"{self.kd_loss_alpha=}"
         assert self.logit_kl_temperature > 0, f"{self.logit_kl_temperature=}"
+        if self.logit_kl_chunk_size is not None:
+            if self.logit_kl_chunk_size < 1 or self.logit_kl_topk is not None:
+                raise ValueError(
+                    "Chunked full-vocabulary KL needs a positive chunk size and no Top-K"
+                )
         if self.logit_kl_top_p is not None:
             assert self.logit_kl_topk is not None, "logit_kl_top_p requires logit_kl_topk"
             assert 0 < self.logit_kl_top_p <= 1, f"{self.logit_kl_top_p=}"
         assert self.logit_kl_top_p_min_k >= 1, f"{self.logit_kl_top_p_min_k=}"
+        assert not (self.skip_frozen_mtp and self.freeze_mtp is False), (
+            "skip_frozen_mtp skips the MTP head, which freeze_mtp=False keeps training."
+        )
 
     @staticmethod
     def parse_intermediate_entry(entry: tuple[str, ...]) -> tuple[str, str, Callable]:
@@ -181,7 +200,9 @@ def setup_distillation_config(
                 )
             else:
                 criterion[tuple(cfg.logit_layers)] = LogitsKLLoss(
-                    student_cfg, temperature=cfg.logit_kl_temperature
+                    student_cfg,
+                    temperature=cfg.logit_kl_temperature,
+                    chunk_size=cfg.logit_kl_chunk_size,
                 )
             # NOTE: Projection layer shared among intermediate layer pairs.
             projection_layer = ProjectionLayer(student_cfg, teacher_cfg)
@@ -342,7 +363,12 @@ class LogitsKLLoss(BaseLoss):
     """Calculates KL-Divergence loss between two logits tensors without reducing the sequence dim."""
 
     def __init__(
-        self, model_config: "TransformerConfig", temperature: float = 1.0, reverse: bool = False
+        self,
+        model_config: "TransformerConfig",
+        temperature: float = 1.0,
+        reverse: bool = False,
+        *,
+        chunk_size: int | None = None,
     ):
         """Constructor.
 
@@ -350,10 +376,18 @@ class LogitsKLLoss(BaseLoss):
             model_config: MCore transformer config.
             temperature: Divide tensors by this value prior to calculating loss.
             reverse: Whether to reverse the loss as KLD(teacher, student) instead of KLD(student, teacher)
+            chunk_size: Optional sequence chunk size for bounded-memory TP1 forward KL.
         """
         super().__init__(model_config)
         self._temperature = temperature
         self._reverse = reverse
+        if chunk_size is not None and (
+            chunk_size < 1 or model_config.tensor_model_parallel_size != 1 or reverse
+        ):
+            raise ValueError(
+                "Chunked full-vocabulary KL requires positive chunks, TP1 and forward KL"
+            )
+        self._chunk_size = chunk_size
 
     def forward(self, predictions: Tensor, targets: Tensor) -> Tensor:
         """Forward function.
@@ -366,6 +400,10 @@ class LogitsKLLoss(BaseLoss):
             KLD loss of tensors (size [b, s])
         """
         predictions, targets = self.pre_forward(predictions, targets)
+
+        if self._chunk_size is not None:
+            loss = _chunked_logits_kl(predictions, targets, self._temperature, self._chunk_size)
+            return self.post_forward(loss, tp_reduce=True)
 
         # Division by temp should happen prior to finding max for both student and teacher.
         output_teacher = targets.float() / self._temperature
@@ -758,18 +796,50 @@ def _has_quantized_backbone_with_unquantized_mtp(model: nn.Module) -> bool:
     return has_mtp and backbone_quantized and not mtp_quantized
 
 
+def _mtp_models_to_skip(
+    model: mtd.DistillationModel, distill_cfg: DistillationConfig, mtp_frozen: bool
+) -> list[GPTModel]:
+    """Return the student and teacher whose MTP head ``skip_frozen_mtp`` skips; raise where it can't."""
+    if parallel_state.get_pipeline_model_parallel_world_size() > 1:
+        # The last stage's embedding copy is used only by MTP there: skipped, it gets no gradient.
+        raise ValueError("skip_frozen_mtp does not support pipeline parallelism.")
+    # The criterion holds every KD pair, however they were given; it is unset only without setup.
+    pairs = distill_cfg.criterion or [pair[:2] for pair in distill_cfg.intermediate_layer_pairs]
+    if any("mtp" in name.split(".") for pair in pairs for name in pair):
+        raise ValueError("skip_frozen_mtp skips the MTP heads, which a KD loss reads.")
+    models = []
+    for module in (model, model.teacher_model):
+        with model.hide_teacher_model(enable=module is model):
+            mtp = [m for name, m in module.named_modules() if "mtp" in name.split(".")]
+        if not mtp:
+            continue
+        if module is model and not mtp_frozen:
+            raise ValueError(
+                "skip_frozen_mtp needs the student's MTP head frozen (freeze_mtp=True)."
+            )
+        # Megatron resets a training router's micro-batch quantile-balancing bias when it saw no tokens.
+        if module is model and any(getattr(m, "qb_beta_accum", None) is not None for m in mtp):
+            raise ValueError(
+                "skip_frozen_mtp would reset the MTP routers' quantile-balancing bias (qb_beta)."
+            )
+        if not isinstance(module, GPTModel):
+            raise NotImplementedError(
+                f"skip_frozen_mtp supports GPTModel, not {type(module).__name__}."
+            )
+        if getattr(module.config, "cuda_graph_impl", "none") != "none" or getattr(
+            module.config, "overlap_moe_expert_parallel_comm", False
+        ):
+            raise ValueError(
+                "skip_frozen_mtp does not support CUDA graphs or overlap_moe_expert_parallel_comm."
+            )
+        models.append(module)
+    return models
+
+
 def adjust_distillation_model_for_mcore(
     model: mtd.DistillationModel, distill_cfg: DistillationConfig
 ):
     """Extra modifications to ``mtd.DistillationModel`` required for Megatron-Core."""
-
-    # Hide teacher during `sharded_state_dict` method.
-    def _sharded_state_dict(self, *args, **kwargs) -> "ShardedStateDict":
-        with self.hide_teacher_model():
-            return type(self).sharded_state_dict(self, *args, **kwargs)
-
-    model.sharded_state_dict = MethodType(_sharded_state_dict, model)
-
     # Skip `lm_loss` bypassing it when training if not needed for backprop.
     # Uses a per-forward call counter so that MTP head calls (which always precede the
     # main LM head call in _postprocess) still receive real CE loss even when
@@ -783,6 +853,20 @@ def adjust_distillation_model_for_mcore(
             skip_mtp_loss = skip_lm_loss and _has_quantized_backbone_with_unquantized_mtp(model)
     else:
         skip_mtp_loss = distill_cfg.freeze_mtp
+    # Checked before anything is patched or frozen, so that a refusal leaves the model as it was.
+    skipped_mtp_models = (
+        _mtp_models_to_skip(model, distill_cfg, skip_mtp_loss)
+        if distill_cfg.skip_frozen_mtp
+        else []
+    )
+
+    # Hide teacher during `sharded_state_dict` method.
+    def _sharded_state_dict(self, *args, **kwargs) -> "ShardedStateDict":
+        with self.hide_teacher_model():
+            return type(self).sharded_state_dict(self, *args, **kwargs)
+
+    model.sharded_state_dict = MethodType(_sharded_state_dict, model)
+
     if skip_mtp_loss:
         # Freeze the untrained MTP head: DDP's overlapped grad reduce asserts on params with no grad.
         num_frozen = 0
@@ -805,6 +889,9 @@ def adjust_distillation_model_for_mcore(
         is_mtp_call = self._lm_loss_call_count <= mtp_num_layers
         if self.training and (skip_mtp_loss if is_mtp_call else skip_lm_loss):
             return torch.zeros_like(labels, dtype=logits.dtype)
+        # Native Core cross-entropy also mutates FP32 inputs, which KD hooks retain.
+        if logits.dtype == torch.float32:
+            logits = logits.clone()
         return type(self).compute_language_model_loss(self, labels, logits)
 
     model.compute_language_model_loss = MethodType(_compute_student_lm_loss, model)
@@ -816,6 +903,28 @@ def adjust_distillation_model_for_mcore(
     model.teacher_model.compute_language_model_loss = MethodType(
         _compute_teacher_lm_loss, model.teacher_model
     )
+
+    def _postprocess_without_mtp(self, *args, **kwargs):
+        if not model.training:  # follow the DistillationModel: the teacher always runs in eval()
+            return type(self)._postprocess(self, *args, **kwargs)
+        # Hide `mtp_num_layers`, which runs the MTP loss, from this call only: the config is shared
+        # by all submodules, and Megatron-Bridge mirrors writes to the student's onto the teacher's.
+        config = self.config
+        self.config = copy.copy(config)
+        object.__setattr__(self.config, "mtp_num_layers", None)
+        try:
+            return type(self)._postprocess(self, *args, **{**kwargs, "mtp_in_postprocess": False})
+        finally:
+            self.config = config
+
+    for module in skipped_mtp_models:
+        module._postprocess = MethodType(_postprocess_without_mtp, module)
+    if distill_cfg.skip_frozen_mtp:
+        warn_rank_0(
+            "Training forwards skip the MTP head (skip_frozen_mtp); evaluation still runs it."
+            if skipped_mtp_models
+            else "skip_frozen_mtp is set but no model has an MTP head: nothing to skip."
+        )
 
     # HACK: Pipeline-parallel Distillation requires splitting input tensor into student and teacher parts.
     def _set_student_input_tensor_shape(self, shapes: list[tuple[int]]):

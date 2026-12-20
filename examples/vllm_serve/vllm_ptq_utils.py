@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import dataclasses
+import inspect
 import warnings
 from collections.abc import Callable
 from pathlib import Path
@@ -78,6 +79,20 @@ def _get_calibration_block_count(
             kpool_tail_spec_types = (KpoolTailSpec,)
             uniform_kv_cache_spec_types = (UniformTypeKVCacheSpecs,)
 
+        try:
+            reserved_params = inspect.signature(_reserved_block_count).parameters
+        except (TypeError, ValueError):
+            reserved_params = {}
+
+        extra_kwargs: dict[str, Any] = {}
+        if "vllm_config" in reserved_params:
+            extra_kwargs["vllm_config"] = vllm_config
+        if "dcp_world_size" in reserved_params:
+            parallel_config = getattr(vllm_config, "parallel_config", None)
+            dcp_world_size = getattr(parallel_config, "decode_context_parallel_size", None)
+            if dcp_world_size is not None:
+                extra_kwargs["dcp_world_size"] = dcp_world_size
+
         def block_count(num_tokens: int, kv_cache_spec: Any) -> int:
             """Calculate the current vLLM warmup block reservation."""
             # KpoolTailSpec is a one-block circular scratch cache. The generic
@@ -99,6 +114,7 @@ def _get_calibration_block_count(
                 num_lookahead_tokens=vllm_config.num_lookahead_tokens,
                 max_model_len=model_runner.max_model_len,
                 max_encoder_len=0,
+                **extra_kwargs,
             )
 
     return block_count
@@ -133,19 +149,34 @@ def _allocate_calibration_blocks(
     for sequence_length in sequence_lengths:
         request_block_ids = []
         for group in kv_cache_groups:
-            num_blocks = block_count(sequence_length, group.kv_cache_spec)
+            num_blocks = block_count(sequence_length, getattr(group, "kv_cache_spec", group))
             block_ids = list(range(next_block_id, next_block_id + num_blocks))
             next_block_id += num_blocks
             allocated_block_ids.extend(block_ids)
             request_block_ids.append(block_ids)
         block_ids_batch.append(tuple(request_block_ids))
 
-    if next_block_id > kv_cache_config.num_blocks:
+    try:
+        # Optional vLLM >= 0.34 helpers; older releases back all KV-cache blocks up front.
+        from vllm.v1.worker.extensible_kv_cache import (
+            ensure_kv_cache_blocks,
+            num_committable_kv_blocks,
+        )
+    except ImportError:
+        available_blocks = kv_cache_config.num_blocks
+        ensure_kv_cache_blocks = None
+    else:
+        available_blocks = num_committable_kv_blocks(self.model_runner)
+
+    if next_block_id > available_blocks:
         raise RuntimeError(
             "Calibration batch requires "
             f"{next_block_id - 1} KV cache blocks, but only "
-            f"{kv_cache_config.num_blocks - 1} non-null blocks are available."
+            f"{max(available_blocks - 1, 0)} non-null blocks are available."
         )
+
+    if ensure_kv_cache_blocks is not None and allocated_block_ids:
+        ensure_kv_cache_blocks(self.model_runner, next_block_id)
 
     scheduler_fields = {field.name for field in dataclasses.fields(SchedulerOutput)}
     if "new_block_ids_to_zero" in scheduler_fields:
@@ -311,6 +342,12 @@ def update_kv_cfg_for_mla(model: torch.nn.Module, kv_quant_cfg: list) -> list:
         warnings.warn("The affine KV-cache bias is not applied to the MLA KV cache.")
 
     kv_config = kv_entries[0].get("cfg", {})
+    block_sizes = kv_config.get("block_sizes") if isinstance(kv_config, dict) else None
+    if isinstance(block_sizes, dict) and "fp8_upcast" in block_sizes:
+        # vLLM reads the per-head K/V cache as FP8 (fp8_upcast) but the MLA latent cache as BF16,
+        # which is plain NVFP4 (see configs/ptq/units/kv_nvfp4_mla).
+        block_sizes = {k: v for k, v in block_sizes.items() if k != "fp8_upcast"}
+        kv_config = {**kv_config, "block_sizes": block_sizes}
     names = ["*kv_c_bmm_quantizer"]
     if any(getattr(m, "qk_rope_head_dim", 1) for m in mla_layers):
         names.append("*k_pe_bmm_quantizer")

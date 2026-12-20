@@ -246,6 +246,7 @@ To use remote autotuning during Q/DQ placement optimization, run with ``trtexec`
        --output_dir ./model_remote_autotuned \
        --schemes_per_region 50 \
        --use_trtexec \
+       --remote_model_path /data/modelopt/engine.trt \
        --trtexec_benchmark_args "--remoteAutoTuningConfig=\"ssh://user@192.0.2.10:22?remote_exec_path=/opt/tensorrt/bin/timing_server&remote_lib_path=/opt/tensorrt/lib\" --safe --skipInference"
 
 **Requirements:**
@@ -258,7 +259,7 @@ To use remote autotuning during Q/DQ placement optimization, run with ``trtexec`
 * ``--use_trtexec`` must be set (benchmarking uses ``trtexec`` instead of the TensorRT Python API)
 * ``--safe --skipInference`` must be enabled via ``--trtexec_benchmark_args``
 
-The example uses ``user`` on the reserved documentation address ``192.0.2.10``. Replace the user, target address, and TensorRT paths with values for your target (see ``trtexec --help`` for configuration details). ModelOpt uses the configuration to build the engine with remote autotuning, copies the generated engine to an internal temporary path on the target, and runs ``trtexec_safe`` there to measure GPU compute time. ModelOpt attempts to remove the temporary engine after each benchmark.
+The example uses ``user`` on the reserved documentation address ``192.0.2.10``. Replace the user, target address, and TensorRT paths with values for your target (see ``trtexec --help`` for configuration details). ModelOpt uses the configuration to build the engine with remote autotuning, copies the generated engine to the requested target path, and runs ``trtexec_safe`` there to measure GPU compute time. A custom path accepts only letters, digits, ``.``, ``_``, ``/``, and ``-``; ``~`` is not expanded. It is overwritten and removed after each benchmark, so concurrent runs must use distinct paths. Without ``--remote_model_path``, ModelOpt uses a unique temporary filename in the remote user's working directory.
 
 Other TensorRT benchmark options (e.g. ``--timing_cache``, ``--warmup_runs``, ``--timing_runs``, ``--plugin_libraries``) are also available; run ``--help`` for details.
 
@@ -437,7 +438,11 @@ The ``Config`` class controls autotuner behavior:
    config = Config(
        default_quant_type="int8",             # "int8" or "fp8"
        default_dq_dtype="float32",            # float16, float32, bfloat16 (bfloat16 needs NumPy with np.bfloat16)
-       default_q_scale=0.1,
+       default_q_scale=0.1,                   # weight Q/DQ scale
+       use_varied_activation_scales=True,     # False: default_q_scale on activations too
+       concat_elimination=True,               # share Concat scales as the concat_elimination pass does
+       final_nodes_to_quantize=None,          # nodes_to_quantize of the final quantization, if any
+       final_nodes_to_exclude=None,           # nodes the final quantization excludes
        default_q_zero_point=0,
        top_percent_to_mutate=0.1,
        minimum_schemes_to_mutate=10,

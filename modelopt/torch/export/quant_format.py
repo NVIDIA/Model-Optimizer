@@ -20,6 +20,7 @@ constants, for example, are in :mod:`modelopt.torch.export.trtllm.model_config`.
 """
 
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY, IQ_FORMAT_REGISTRY
+from modelopt.torch.quantization.prq import PRQ_FORMATS as _PRQ_FORMAT_REGISTRY
 
 QUANTIZATION_NONE = None
 QUANTIZATION_FP8 = "fp8"
@@ -56,6 +57,8 @@ QUANTIZATION_Q8_0 = "q8_0"
 # packer and block geometry that are all export reads.
 IQ_FORMATS = frozenset(IQ_FORMAT_REGISTRY)
 GGML_FORMATS = frozenset(GGML_FORMAT_REGISTRY)
+# PRQ shares weight_scale_2 across a fusion group, like NVFP4, so it is not fusion-free.
+PRQ_FORMATS = frozenset(_PRQ_FORMAT_REGISTRY)
 
 
 # Formats whose scales are purely per-module, so export never merges them across the q/k/v
@@ -66,6 +69,20 @@ FUSION_FREE_FORMATS = GGML_FORMATS | frozenset(
         QUANTIZATION_FP8,
         QUANTIZATION_NONE,
         QUANTIZATION_FP8_PB_REAL,
+    }
+)
+
+# Formats whose checkpoint declares a static input_scale, which export takes from calibration.
+STATIC_INPUT_SCALE_FORMATS = frozenset(
+    {
+        QUANTIZATION_FP8,
+        QUANTIZATION_INT8_SQ,
+        QUANTIZATION_NVFP4,
+        QUANTIZATION_NVFP4_AWQ,
+        QUANTIZATION_NVFP4_SVDQUANT,
+        QUANTIZATION_W4A8_AWQ,
+        QUANTIZATION_W4A8_NVFP4_FP8,
+        QUANTIZATION_W4A8_MXFP4_FP8,
     }
 )
 

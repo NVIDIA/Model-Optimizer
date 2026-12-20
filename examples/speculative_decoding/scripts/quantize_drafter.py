@@ -73,6 +73,9 @@ SUPPORTED_QFORMATS = [
 # cannot see), and confidence_head has a single output whose per-channel scale is 0-dim.
 # All tiny. `fc` is left to the presets; `lm_head` is excluded by the preset itself.
 DEFAULT_EXCLUDE = ["*markov_head*", "*confidence_head*", "*embed_tokens*"]
+# The width adapters of a draft narrower or wider than its target are tiny too, and SGLang
+# loads them as plain unquantized Linear layers.
+DEFAULT_EXCLUDE += ["*input_adapter*", "*output_adapter*"]
 
 # Sidecars carried over to the export, and -- with the weights and config.json -- the only
 # files fetched when --drafter_path is a repo id rather than a local directory.

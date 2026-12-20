@@ -25,14 +25,11 @@ Output is gzipped JSONL, one conversation per line, matching the schema
 """
 
 import argparse
-import gzip
-import json
-import os
-import sys
 from pathlib import Path
 
 import torch
 from common import (
+    PolicyShardWriter,
     add_answer_only_loss_args,
     load_conversations,
     load_tokenizer,
@@ -179,42 +176,8 @@ def main(args: argparse.Namespace) -> None:
     model.eval()
     tokenizer = load_tokenizer(args)
 
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    # A second, shorter export overwrites only the shard names it reaches, so the extra
-    # shards from the first run stay visible to the trainer's glob and it reads records
-    # from both. Refuse rather than silently mix two dumps.
-    existing = sorted(args.output_dir.glob(f"policy-{args.dp_rank:03d}-*.jsonl.gz"))
-    if existing:
-        raise FileExistsError(
-            f"{args.output_dir} already holds {len(existing)} shard(s) for DP rank "
-            f"{args.dp_rank}, starting with {existing[0].name}. Remove them or pass a "
-            "fresh --output-dir; a shorter run here would leave the earlier dump's "
-            "extra shards behind and training would read both."
-        )
-    num_skipped = num_invalid = num_success = 0
-    shard_idx = 0
-    written_in_shard = 0
-    shard_file = None
-
-    def open_shard(idx: int):
-        # Write-then-rename: a partial shard left by an interrupted run would otherwise
-        # be picked up by the trainer's glob and decoded as damaged input.
-        tmp = args.output_dir / f"policy-{args.dp_rank:03d}-{idx:05d}.jsonl.gz.tmp"
-        # Exclusive create: the existing-shard check above is a point-in-time test, so
-        # two exports for the same rank can both pass it and then write the same file.
-        # "xt" makes the second one fail here instead of interleaving records.
-        try:
-            return gzip.open(tmp, "xt"), tmp
-        except FileExistsError:
-            raise FileExistsError(
-                f"{tmp} already exists: another export is writing DP rank "
-                f"{args.dp_rank} into {args.output_dir}, or a previous one was killed. "
-                "Remove the .tmp files or use a fresh --output-dir."
-            ) from None
-
-    completed = False
-    try:
-        shard_file, shard_tmp = open_shard(shard_idx)
+    num_skipped = num_invalid = 0
+    with PolicyShardWriter(args.output_dir, args.dp_rank, args.shard_size) as writer:
         for entry in tqdm(dataset, desc=f"DP#{args.dp_rank} dumping policy"):
             conversation_id = entry.get("conversation_id", entry.get("uuid"))
             conversations = entry.get("messages") or entry.get("conversations")
@@ -240,51 +203,27 @@ def main(args: argparse.Namespace) -> None:
 
             with torch.inference_mode():
                 logits = model(input_ids=input_ids.to(model.device)).logits.squeeze(0)
-            for turn, (span_start, span_end) in enumerate(spans):
-                record = policy_record(
-                    f"{conversation_id}-{turn}" if len(spans) > 1 else conversation_id,
-                    ids,
-                    span_start,
-                    span_end,
-                    logits,
-                    args.top_k,
-                    args.top_p,
-                    entry.get("source"),
-                )
-                shard_file.write(json.dumps(record) + "\n")
-                written_in_shard += 1
-            num_success += 1
-
-            if written_in_shard >= args.shard_size:
-                shard_file.close()
-                os.replace(shard_tmp, shard_tmp.with_suffix(""))
-                shard_idx += 1
-                written_in_shard = 0
-                shard_file, shard_tmp = open_shard(shard_idx)
-        completed = True
-    finally:
-        if shard_file is not None:
-            shard_file.close()
-            # Publish the last shard only on a clean pass. Renaming it after a failure
-            # hands the trainer a truncated export that looks complete.
-            if written_in_shard and completed:
-                os.replace(shard_tmp, shard_tmp.with_suffix(""))
-            else:
-                Path(shard_tmp).unlink(missing_ok=True)
-        if not completed:
-            done = sorted(args.output_dir.glob(f"policy-{args.dp_rank:03d}-*.jsonl.gz"))
-            print(
-                f"Export failed after {num_success} conversations. {len(done)} completed "
-                f"shard(s) remain in {args.output_dir} and are a partial dump; remove "
-                "them before training or re-exporting.",
-                file=sys.stderr,
+            writer.write(
+                [
+                    policy_record(
+                        f"{conversation_id}-{turn}" if len(spans) > 1 else conversation_id,
+                        ids,
+                        span_start,
+                        span_end,
+                        logits,
+                        args.top_k,
+                        args.top_p,
+                        entry.get("source"),
+                    )
+                    for turn, (span_start, span_end) in enumerate(spans)
+                ]
             )
 
     if num_skipped:
         print(f"Skipped {num_skipped} conversations due to length constraints.")
     if num_invalid:
         print(f"Skipped {num_invalid} conversations without a usable response span.")
-    print(f"Wrote {num_success} conversations to {args.output_dir}")
+    print(f"Wrote {writer.num_conversations} conversations to {args.output_dir}")
 
 
 if __name__ == "__main__":

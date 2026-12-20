@@ -13,7 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import inspect
+import random
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -61,6 +63,7 @@ def make_speculative_data_module(
     shift_labels=True,
     final_aux_is_base_hidden=False,
     aux_hidden_states_optional=False,
+    seed: int = 42,
 ) -> dict:
     """Create data module for speculative decoding training.
 
@@ -72,6 +75,7 @@ def make_speculative_data_module(
             the base (KD-target) hidden instead of an extra dedicated plane.
         aux_hidden_states_optional: accept dumps written with ``--no-aux-hidden-states``.
             Only modes that never read the aux planes may set this.
+        seed: Seed for shuffling offline files before applying ``sample_size``.
     """
 
     # Validated once for every mode: each branch consumes sample_size differently
@@ -90,6 +94,7 @@ def make_speculative_data_module(
         print_rank_0(f"Loaded chat template from {template_path}")
 
     mode = getattr(data_args, "mode", "online")
+    eval_dataset = None
     if mode == "streaming":
         # ``train_len`` right-truncates during tokenization and is also the collator's
         # pad target; caller must ensure ``train_len <= vllm.max_model_len``.
@@ -182,17 +187,30 @@ def make_speculative_data_module(
         files = discover_shards(data_args.sparse_data_path)
         if not files:
             raise ValueError(f"No .jsonl.gz or .jsonl files found in {data_args.sparse_data_path}")
+        eval_fraction = data_args.sparse_eval_fraction
         train_dataset = SparsePolicyDataset(
             files,
             max_length=train_len,
             limit=data_args.sample_size if data_args.sample_size > 0 else None,
             source_weights=data_args.sparse_source_weights,
             cache_dir=data_args.sparse_cache_dir,
+            eval_fraction=eval_fraction,
         )
         print_rank_0(
             f"Loaded {len(train_dataset)} records from {len(files)} shard(s), "
             f"teacher top-k={train_dataset.top_k}"
         )
+        if eval_fraction:
+            # Unweighted and unsampled: the eval loss should describe the corpus as dumped,
+            # not the mixture the training side was steered towards.
+            eval_dataset = SparsePolicyDataset(
+                files,
+                max_length=train_len,
+                cache_dir=data_args.sparse_cache_dir,
+                eval_fraction=eval_fraction,
+                split="eval",
+            )
+            print_rank_0(f"Held out {len(eval_dataset)} records for evaluation")
         if data_args.sparse_source_weights:
             print_rank_0(f"[sparse] source weights applied: {data_args.sparse_source_weights}")
         data_collator = SparsePolicyCollator(train_len=train_len)
@@ -202,25 +220,31 @@ def make_speculative_data_module(
         assert not data_args.vlm_processor, "Offline data is not supported for VLM."
 
         offline_data_path = Path(data_args.offline_data_path)
-        dumped_files = [str(p) for p in offline_data_path.rglob("*.pt")]
+        # All ranks and resumed runs must assign the same file to each dataset index.
+        dumped_files = sorted(str(p) for p in offline_data_path.rglob("*.pt"))
+        # Avoid source-prefix bias without changing the training RNG state.
+        random.Random(seed).shuffle(dumped_files)
         if not dumped_files:
             raise ValueError(f"No .pt files found in {data_args.offline_data_path}")
 
-        # sample_size=-1 means use all samples; positive integer selects that many
-        if data_args.sample_size > 0:
-            dumped_files = dumped_files[: data_args.sample_size]
+        if sample_size > 0:
+            dumped_files = dumped_files[:sample_size]
         train_dataset = OfflineSupervisedDataset(
             dumped_files,
             answer_only_loss=answer_only_loss,
             tokenizer=tokenizer,
             aux_hidden_states_optional=aux_hidden_states_optional,
+            feature_key_mapping=data_args.offline_feature_key_mapping,
         )
-        data_collator = EagleOfflineDataCollator(train_len=train_len)
+        data_collator = EagleOfflineDataCollator(
+            train_len=train_len,
+            feature_keys=tuple(train_dataset.feature_key_mapping.values()),
+        )
 
-    return {
-        "train_dataset": train_dataset,
-        "data_collator": data_collator,
-    }
+    module = {"train_dataset": train_dataset, "data_collator": data_collator}
+    if eval_dataset is not None:
+        module["eval_dataset"] = eval_dataset
+    return module
 
 
 class EagleTrainerWithAccLog(Trainer):
@@ -234,6 +258,8 @@ class EagleTrainerWithAccLog(Trainer):
     ):
         super().__init__(*args, **kwargs)
         self.lora_lr_multiplier = lora_lr_multiplier
+        # compute_loss drops num_items_in_batch, so Trainer must average the mean loss.
+        self.model_accepts_loss_kwargs = False
 
     def get_train_dataloader(self):
         """Apply ``dataloader_in_order``, which ``Trainer`` forwards only from transformers 5.15."""
@@ -322,14 +348,40 @@ class EagleTrainerWithAccLog(Trainer):
                 self.optimizer.param_groups = new_groups
         return self.optimizer
 
-    def compute_loss(self, *args, **kwargs):
+    def training_step(self, *args, **kwargs):
+        """Average mean losses once and restore the shared accumulation count."""
+        accumulation_steps = self.accelerator.gradient_accumulation_steps
+        try:
+            if not self.model_accepts_loss_kwargs and self.compute_loss_func is None:
+                # Trainer already averages these losses before calling backward.
+                self.accelerator.gradient_accumulation_steps = 1
+            return super().training_step(*args, **kwargs)
+        finally:
+            self.accelerator.gradient_accumulation_steps = accumulation_steps
+
+    def _prepare_context_parallel_inputs(self, model, inputs):
+        """Let a DFlash draft shard its own context, without torch's ring attention.
+
+        Ring attention covers causal self-attention only, and shards the token inputs that
+        every DFlash rank needs whole.
+        """
+        if getattr(self.model, "context_parallel_enabled", False):
+            self.model.shard_context(inputs["base_model_outputs"])
+            return contextlib.nullcontext, inputs
+        return super()._prepare_context_parallel_inputs(model, inputs)
+
+    def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
         """Override compute_loss to save train accs and per-component losses in trainer state."""
         if not hasattr(self.state, "training_accs"):
             self.state.training_accs = []
         if not hasattr(self.state, "component_losses"):
             self.state.component_losses = {"eagle": [], "preservation": []}
         kwargs.pop("num_items_in_batch", None)
-        loss, outputs = super().compute_loss(return_outputs=True, *args, **kwargs)
+        loss, outputs = super().compute_loss(model, inputs, return_outputs=True, **kwargs)
+        # prediction_step asks for the outputs too, and its batches are not training ones:
+        # recording them would fold eval accuracy into the logged train_acc.
+        if not model.training:
+            return (loss, outputs) if return_outputs else loss
         if hasattr(outputs, "train_acc") and any(outputs.train_acc):
             self.state.training_accs.append(outputs.train_acc)
         # Track per-component losses
@@ -364,6 +416,30 @@ class LoRAWarmupCallback(TrainerCallback):
                     f"Step {state.global_step}: LoRA warmup complete, enabling co-training."
                 )
             self._activated = True
+        return control
+
+
+class StopAtStepCallback(TrainerCallback):
+    """Stop and save at ``stop_step``; ``max_steps`` still sets the learning-rate schedule."""
+
+    def __init__(self, stop_step: int):
+        self.stop_step = stop_step
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        """Refuse a stop step outside (resumed step, max_steps]."""
+        if not state.global_step < self.stop_step <= state.max_steps:
+            raise ValueError(
+                f"training.stop_step {self.stop_step} must lie after the step training starts "
+                f"from ({state.global_step}) and at most at max_steps ({state.max_steps})."
+            )
+        return control
+
+    def on_step_end(self, args, state, control, **kwargs):
+        """End training at ``stop_step`` with a checkpoint, as at the end of the schedule."""
+        if state.global_step >= self.stop_step:
+            control.should_training_stop = True
+            if args.save_strategy != "no":
+                control.should_save = True
         return control
 
 

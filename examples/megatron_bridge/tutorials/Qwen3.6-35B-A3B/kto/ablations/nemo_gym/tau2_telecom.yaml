@@ -1,0 +1,41 @@
+# Saved 114 tasks x nine trials (1,026 rows); do not repeat those rows nine more times.
+config_paths:
+  - common.yaml
+  - responses_api_agents/tau2/configs/tau2.yaml
+approved_qwen235b:
+  responses_api_models:
+    vllm_model:
+      entrypoint: app.py
+      base_url: ${oc.env:TAU2_USER_URL}
+      api_key: ${oc.env:INFERENCE_API_KEY}
+      model: ${oc.env:TAU2_USER_MODEL_ID}
+      return_token_id_information: false
+      uses_reasoning_parser: true
+tau2_telecom_agent:
+  _inherit_from: tau2_agent
+  responses_api_agents:
+    tau2:
+      user_model_server:
+        type: responses_api_models
+        name: approved_qwen235b
+      num_workers: 16
+      user_llm_args:
+        max_tokens: 4096
+      datasets:
+        - name: tau2_telecom
+          type: benchmark
+          jsonl_fpath: ${oc.env:GYM_DATA_DIR}/tau2_telecom.jsonl
+          prompt_config:
+          prepare_script:
+          num_repeats: 1
+tau2_telecom_environment:
+  _inherit_from: tau2_environment_server
+  environment_servers:
+    legacy_agent:
+      agent_server:
+        type: responses_api_agents
+        name: tau2_telecom_agent
+num_repeats: 1
+responses_create_params:
+  max_output_tokens: 65536
+num_repeats_add_seed: false
