@@ -15,7 +15,7 @@
 
 """Nemotron-H specs (HF model type ``nemotron_h``)."""
 
-from ..specs import EPSpec, ExportSpec, ModelSpec, MoESpec, register
+from ..specs import EPSpec, ExportSpec, ModelSpec, MoESpec, PTQSpec, SoloSpecSpec, register
 
 __all__: list[str] = []
 
@@ -29,16 +29,32 @@ BASE_MODEL_EP_PLAN = {
     "layers.*.mixer.experts": "nemotron_experts_ep",
 }
 
+# The hybrid SSM/Mamba modeling code does not work with accelerate's big model inference when several
+# GPUs are used, in the checkpoint's own code and in transformers' port from v5.3.
+GENERATION_UNSUPPORTED = (
+    "its hybrid SSM modeling code does not work with accelerate's big model inference "
+    "on several GPUs"
+)
+
 register(
     ModelSpec(
         model_type="nemotron_h",
         min_transformers_version="5.5",
+        ptq_spec=PTQSpec(generation_unsupported=GENERATION_UNSUPPORTED),
         export_spec=ExportSpec(grouped_expert_export=True),
         ep_spec=EPSpec(base_model_ep_plan=BASE_MODEL_EP_PLAN),
         moe_spec=MoESpec(
             # NemotronHMOE experts (NemotronHMLP) use up_proj and down_proj only (no gate).
             block_names=("NemotronHMOE",),
             expert_linear_names=("up_proj", "down_proj"),
+        ),
+        solospec_spec=SoloSpecSpec(
+            # PEFT refuses a LoRA on a Mamba out_proj because HF's fused training kernel reads
+            # out_proj.weight directly and would skip it; draft mode always runs with a cache, which
+            # never takes that kernel.
+            lora_target_modules=r".*\.mixer\.(q_proj|k_proj|v_proj|o_proj|in_proj|out_proj)$",
+            recurrent_mixer="mixer",
+            config_defaults=(("solospec_serving_dt_limit", True),),
         ),
     )
 )

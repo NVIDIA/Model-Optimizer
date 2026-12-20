@@ -97,3 +97,51 @@ def test_fold_is_noop_below_min_opset(fold_fn, build_model, scale_name):
     assert "Cast" in {n.op_type for n in folded.graph.node}
     scale = next(i for i in folded.graph.initializer if i.name == scale_name)
     assert scale.data_type == TensorProto.FLOAT
+
+
+def _dq(scale, output, name=""):
+    return helper.make_node("DequantizeLinear", ["w_q", scale, "zp"], [output], name)
+
+
+@pytest.mark.parametrize(
+    "kept_nodes",
+    [
+        # The kept DQ dequantizes the folded DQ's scale.
+        [_dq("tiny_scale", "s", "kept_dq"), _dq("s", "dq_out")],
+        # A kept sibling shares the folded DQ's scale.
+        [_dq("tiny_scale", "kept", "kept_dq"), _dq("tiny_scale", "dq_out")],
+        # A kept DQ's own scale DQ shares a scale with the folded DQ's scale DQ.
+        [
+            _dq("tiny_scale", "kept_s"),
+            _dq("kept_s", "kept", "kept_dq"),
+            _dq("tiny_scale", "s"),
+            _dq("s", "dq_out"),
+        ],
+    ],
+)
+def test_fold_keeps_scales_of_fp32_dq_nodes(kept_nodes):
+    # FP16 rounds this scale to zero, so the DQ chains that read it must stay in FP32.
+    model = helper.make_model(
+        helper.make_graph(
+            [
+                *kept_nodes,
+                helper.make_node("Cast", ["dq_out"], ["cast_out"], "cast", to=TensorProto.FLOAT16),
+                helper.make_node("Relu", ["cast_out"], ["y"]),
+            ],
+            "g",
+            [],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [4, 4])],
+            initializer=[
+                numpy_helper.from_array(np.array(1e-10, dtype=np.float32), "tiny_scale"),
+                numpy_helper.from_array(np.array(0, dtype=np.int8), "zp"),
+                numpy_helper.from_array(np.ones((4, 4), dtype=np.int8), "w_q"),
+            ],
+        ),
+        opset_imports=[helper.make_opsetid("", 19)],
+    )
+
+    folded = fold_dq_fp32_to_fp16_casts(model, keep_fp32_dq_nodes=["kept_dq"])
+
+    scale = next(i for i in folded.graph.initializer if i.name == "tiny_scale")
+    assert scale.data_type == TensorProto.FLOAT
+    assert "cast" in {n.name for n in folded.graph.node}

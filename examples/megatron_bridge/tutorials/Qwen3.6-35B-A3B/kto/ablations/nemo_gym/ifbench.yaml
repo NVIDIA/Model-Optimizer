@@ -1,0 +1,5 @@
+# Native 300-question IFBench cohort, 16 repeats.
+config_paths:
+  - common.yaml
+  - benchmarks/ifbench/config.yaml
+num_repeats: 16

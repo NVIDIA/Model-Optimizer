@@ -18,6 +18,8 @@
 import argparse
 import importlib.util
 import os
+import pickle
+import random
 
 # ---------------------------------------------------------------------------
 # Load eagle_utils from examples/ via importlib (not a package, so no import).
@@ -26,11 +28,14 @@ import os
 # ---------------------------------------------------------------------------
 import sys
 import types
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 import torch
 from _test_utils.torch.transformers_models import get_tiny_llama, get_tiny_tokenizer
+from accelerate import Accelerator
+from pydantic import ValidationError
 from transformers import TrainingArguments
 
 import modelopt.torch.speculative as mtsp
@@ -39,6 +44,7 @@ from modelopt.torch.speculative.eagle.utils import (
     EagleOfflineDataCollator,
     OfflineSupervisedDataset,
 )
+from modelopt.torch.speculative.plugins.hf_training_args import DataArguments
 from modelopt.torch.utils.plugins import transformers_dataset
 
 _mock_scripts = types.ModuleType("scripts")
@@ -189,6 +195,46 @@ def test_vlm_collator_applies_image_limits_to_video_processor():
     assert video_processor.size == {"shortest_edge": 64, "longest_edge": 512}
 
 
+def test_vlm_collator_applies_pixel_limits_to_image_processor():
+    """VLM_MIN_PIXELS/VLM_MAX_PIXELS must bind for images, not only for video.
+
+    The Qwen3-VL image processor reads its bounds from ``size``, not from the
+    ``min_pixels``/``max_pixels`` from_pretrained kwargs, so passing the kwargs alone
+    left images uncapped -- measured token counts per image were identical at
+    max_pixels 3145728, 1048576 and 524288.
+    """
+    image_processor = types.SimpleNamespace(size={"shortest_edge": 32, "longest_edge": 16777216})
+    processor = types.SimpleNamespace(image_processor=image_processor)
+
+    transformers_dataset.VisionLanguageDataCollator._configure_image_processor(
+        processor, {"min_pixels": 64, "max_pixels": 512}
+    )
+
+    assert image_processor.size == {"shortest_edge": 64, "longest_edge": 512}
+
+
+def test_vlm_collator_image_limits_noop_without_bounds():
+    """With no pixel env set, the checkpoint's own image size is left untouched."""
+    original = {"shortest_edge": 32, "longest_edge": 16777216}
+    image_processor = types.SimpleNamespace(size=dict(original))
+    processor = types.SimpleNamespace(image_processor=image_processor)
+
+    transformers_dataset.VisionLanguageDataCollator._configure_image_processor(processor, {})
+
+    assert image_processor.size == original
+
+
+def test_vlm_collator_rejects_inverted_image_pixel_bounds():
+    """A min above max is a configuration error, not a silently clamped range."""
+    image_processor = types.SimpleNamespace(size={"shortest_edge": 32, "longest_edge": 256})
+    processor = types.SimpleNamespace(image_processor=image_processor)
+
+    with pytest.raises(ValueError, match="VLM_MIN_PIXELS must not exceed VLM_MAX_PIXELS"):
+        transformers_dataset.VisionLanguageDataCollator._configure_image_processor(
+            processor, {"min_pixels": 512, "max_pixels": 256}
+        )
+
+
 @pytest.mark.parametrize(
     ("env_name", "value", "message"),
     [
@@ -274,9 +320,77 @@ def test_vlm_collator_pads_template_output_and_builds_unshifted_labels():
         tokenize=True,
         return_tensors="pt",
         return_dict=True,
+        processor_kwargs={"padding": True, "padding_side": "left"},
         add_generation_prompt=False,
         return_assistant_tokens_mask=True,
     )
+
+
+_CHATML_TEMPLATE = (
+    "{% for m in messages %}<|im_start|>{{ m.role }}\n"
+    "{% for c in m.content %}{{ c.text }}{% endfor %}<|im_end|>\n{% endfor %}"
+)
+_GENERATION_TAG_TEMPLATE = (
+    "{% for m in messages %}{{ m.role }}: {% if m.role == 'assistant' %}{% generation %}"
+    "{% for c in m.content %}{{ c.text }}{% endfor %}{% endgeneration %}"
+    "{% else %}{% for c in m.content %}{{ c.text }}{% endfor %}{% endif %}\n{% endfor %}"
+)
+
+
+@pytest.mark.parametrize("chat_template", [_CHATML_TEMPLATE, _GENERATION_TAG_TEMPLATE])
+def test_vlm_collator_batches_unequal_length_samples(monkeypatch, chat_template):
+    """A batch of unequal-length samples stacks, and each row matches its single-sample collation."""
+    tokenizer = get_tiny_tokenizer()
+    vision_tokens = {
+        "image_token": "<|image_pad|>",
+        "video_token": "<|video_pad|>",
+        "vision_start_token": "<|vision_start|>",
+        "vision_end_token": "<|vision_end|>",
+    }
+    tokenizer.add_special_tokens(
+        {"additional_special_tokens": [*vision_tokens.values(), "<|im_start|>", "<|im_end|>"]}
+    )
+    tokenizer._set_model_specific_special_tokens(vision_tokens)
+    processor = transformers_dataset.transformers.Qwen3VLProcessor(
+        image_processor=transformers_dataset.transformers.Qwen2VLImageProcessor(),
+        video_processor=transformers_dataset.transformers.Qwen3VLVideoProcessor(),
+        tokenizer=tokenizer,
+    )
+    monkeypatch.setattr(
+        transformers_dataset.transformers.AutoProcessor,
+        "from_pretrained",
+        lambda *_args, **_kwargs: processor,
+    )
+    collator = transformers_dataset.VisionLanguageDataCollator(
+        processor="tiny-vlm-processor",
+        chat_template=chat_template,
+        train_len=128,
+        answer_only_loss=True,
+        return_labels=True,
+    )
+    samples = [
+        {
+            "messages": [
+                {"role": "user", "content": "Hi."},
+                {"role": "assistant", "content": "Yo there."},
+            ]
+        },
+        {
+            "messages": [
+                {"role": "user", "content": "Say hello to the world."},
+                {"role": "assistant", "content": "Hello world, nice to meet you."},
+            ]
+        },
+    ]
+
+    batch = collator(samples)
+
+    for row, sample in enumerate(samples):
+        single = collator([sample])
+        assert single["assistant_masks"].any()
+        for key in ("input_ids", "attention_mask", "assistant_masks", "labels"):
+            assert batch[key].shape == (2, 128)
+            assert torch.equal(batch[key][row], single[key][0]), (row, key)
 
 
 def test_vlm_collator_preserves_processor_length_when_it_matches_training_length():
@@ -540,17 +654,48 @@ def _make_data_args(sample_size, tmp_path, n_files=5):
         vlm_processor=None,
         vlm_img_dir=None,
         offline_data_path=str(tmp_path),
+        offline_feature_key_mapping=None,
         lazy_preprocess=True,
         sample_size=sample_size,
     )
 
 
-def test_sample_size_positive_truncates(tmp_path):
-    """sample_size > 0 should truncate the dataset to that many samples."""
-    data_args = _make_data_args(sample_size=3, tmp_path=tmp_path, n_files=5)
-    tokenizer = MagicMock()
-    module = make_speculative_data_module(tokenizer, data_args, train_len=8)
-    assert len(module["train_dataset"]) == 3
+def test_sample_size_selects_reproducible_mixed_subset(tmp_path, monkeypatch):
+    """Every limit selects a prefix of the same reproducible shuffled file order."""
+    data_args = _make_data_args(sample_size=9, tmp_path=tmp_path, n_files=0)
+    for source in ("daring-anteater", "magpie", "sharegpt"):
+        for i in range(12):
+            (tmp_path / f"{source}-{i}.pt").touch()
+    files = list(tmp_path.rglob("*.pt"))
+    selections = []
+    rng_state = random.getstate()
+    try:
+        for listing in (files, files[::-1]):
+            # Filesystem enumeration and training RNG state may differ between ranks.
+            monkeypatch.setattr(Path, "rglob", lambda self, pattern, files=listing: iter(files))
+            random.random()
+            before = random.getstate()
+            selected = {}
+            for seed in (0, 42):
+                selected[seed] = {}
+                for sample_size in (-1, 9, 18):
+                    data_args.sample_size = sample_size
+                    module = make_speculative_data_module(
+                        MagicMock(), data_args, train_len=8, seed=seed
+                    )
+                    selected[seed][sample_size] = module["train_dataset"].dumped_files
+            assert random.getstate() == before
+            selections.append(selected)
+    finally:
+        random.setstate(rng_state)
+    assert selections[0] == selections[1]
+    assert selections[0][0][9] != selections[0][42][9]
+    for selected in selections[0].values():
+        assert len(selected[-1]) == len(set(selected[-1])) == len(files)
+        assert set(selected[-1]) == {str(path) for path in files}
+        for sample_size in (9, 18):
+            assert selected[sample_size] == selected[-1][:sample_size]
+        assert len({Path(path).stem.rsplit("-", 1)[0] for path in selected[9]}) > 1
 
 
 def test_sample_size_minus_one_uses_all(tmp_path):
@@ -559,6 +704,9 @@ def test_sample_size_minus_one_uses_all(tmp_path):
     tokenizer = MagicMock()
     module = make_speculative_data_module(tokenizer, data_args, train_len=8)
     assert len(module["train_dataset"]) == 5
+    assert sorted(module["train_dataset"].dumped_files) == sorted(
+        str(p) for p in tmp_path.glob("*.pt")
+    )
 
 
 def test_sample_size_zero_raises(tmp_path):
@@ -569,12 +717,16 @@ def test_sample_size_zero_raises(tmp_path):
         make_speculative_data_module(tokenizer, data_args, train_len=8)
 
 
-def test_sample_size_larger_than_dataset_uses_all(tmp_path):
-    """sample_size > number of files should use all samples without error."""
-    data_args = _make_data_args(sample_size=100, tmp_path=tmp_path, n_files=5)
+@pytest.mark.parametrize("sample_size", [5, 100])
+def test_sample_size_at_least_dataset_size_uses_all(tmp_path, sample_size):
+    """A limit covering every file preserves the full dataset's order."""
+    data_args = _make_data_args(sample_size=sample_size, tmp_path=tmp_path, n_files=5)
     tokenizer = MagicMock()
     module = make_speculative_data_module(tokenizer, data_args, train_len=8)
     assert len(module["train_dataset"]) == 5
+    assert sorted(module["train_dataset"].dumped_files) == sorted(
+        str(p) for p in tmp_path.glob("*.pt")
+    )
 
 
 def test_sample_size_no_pt_files_raises(tmp_path):
@@ -639,13 +791,18 @@ def test_get_dummy_inputs_offline(eagle_model):
 
 
 @pytest.mark.parametrize("accumulation_steps", [2, 3])
-def test_eagle_trainer_accumulated_gradients(tmp_path, accumulation_steps):
-    """Trainer averages native EAGLE losses for full and partial accumulation groups."""
+@pytest.mark.parametrize("mode", ["eagle", "medusa", "external"])
+def test_speculative_trainer_accumulated_gradients(tmp_path, accumulation_steps, mode):
+    """Trainer averages native losses for full and partial accumulation groups."""
     model = get_tiny_llama(num_hidden_layers=4, dtype=torch.float32)
-    mtsp.convert(
-        model,
-        mode=[("eagle", {**TINY_EAGLE_MODE_CFG, "eagle_use_torch_compile": False})],
-    )
+    configs = {
+        "eagle": {**TINY_EAGLE_MODE_CFG, "eagle_use_torch_compile": False},
+        "medusa": {"medusa_num_heads": 2, "medusa_num_layers": 1},
+        "external": {"external_loss": "soft_ce"},
+    }
+    mtsp.convert(model, mode=[(mode, configs[mode])])
+    if mode == "external":
+        model.attach_base_lm_head(model.get_output_embeddings())
     trainer = _eagle_utils.EagleTrainerWithAccLog(
         model=model,
         args=TrainingArguments(
@@ -655,23 +812,39 @@ def test_eagle_trainer_accumulated_gradients(tmp_path, accumulation_steps):
             gradient_accumulation_steps=accumulation_steps,
         ),
     )
+    # Hyperparameter search recreates the accelerator between trials.
+    trainer.create_accelerator_and_postprocess()
+    other_accelerator = Accelerator(cpu=True, gradient_accumulation_steps=accumulation_steps)
     batches = [
         {"input_ids": torch.randint(0, 32, (1, 8)), "labels": torch.zeros(1, 8, dtype=torch.long)}
         for _ in range(2)
     ]
+    if mode == "external":
+        for batch in batches:
+            batch.pop("labels")
+            batch["base_model_outputs"] = {
+                "base_model_hidden_states": torch.randn(1, 8, model.config.hidden_size)
+            }
     trainer.current_gradient_accumulation_steps = len(batches)
     model.train()
+    expected_loss = torch.tensor(0.0)
     for batch in batches:
-        (model(**batch).loss / len(batches)).backward()
+        loss = model(**batch).loss / len(batches)
+        expected_loss += loss.detach()
+        loss.backward()
     expected = {
-        name: parameter.grad.clone()
+        name: None if parameter.grad is None else parameter.grad.clone()
         for name, parameter in model.named_parameters()
         if parameter.requires_grad
     }
     model.zero_grad(set_to_none=True)
 
+    reported_loss = torch.tensor(0.0)
     for batch in batches:
-        trainer.training_step(model, batch, num_items_in_batch=torch.tensor(16))
+        reported_loss += trainer.training_step(model, batch, num_items_in_batch=torch.tensor(16))
+        assert trainer.accelerator.gradient_accumulation_steps == accumulation_steps
+        assert other_accelerator.gradient_accumulation_steps == accumulation_steps
+    torch.testing.assert_close(reported_loss, expected_loss)
 
     for name, parameter in model.named_parameters():
         if parameter.requires_grad:
@@ -734,11 +907,18 @@ def test_offline_dataset_len_and_getitem(tmp_path):
         (True, "empty"),
     ],
 )
-def test_offline_dataset_handles_a_dump_without_aux_hidden_states(tmp_path, optional, expect):
-    """--no-aux-hidden-states dumps are readable only by modes that opt in."""
+@pytest.mark.parametrize("aux_storage", ["missing", "empty"])
+def test_offline_dataset_handles_a_dump_without_aux_hidden_states(
+    tmp_path, optional, expect, aux_storage
+):
+    """Missing or empty aux planes are readable only by modes that opt in."""
     p = tmp_path / "sample.pt"
     data = _make_offline_pt(p)
-    del data["aux_hidden_states"]
+    if aux_storage == "empty":
+        # vLLM writes this placeholder when only the final layer is extracted.
+        data["aux_hidden_states"] = torch.empty(0)
+    else:
+        del data["aux_hidden_states"]
     torch.save(data, p)
 
     ds = OfflineSupervisedDataset([str(p)], aux_hidden_states_optional=optional)
@@ -746,7 +926,11 @@ def test_offline_dataset_handles_a_dump_without_aux_hidden_states(tmp_path, opti
         with pytest.raises(KeyError, match="aux_hidden_states missing"):
             ds[0]
     else:
-        assert ds[0]["aux_hidden_states"].shape == (SEQ_LEN, 0)
+        item = ds[0]
+        assert item["aux_hidden_states"].shape == (SEQ_LEN, 0)
+        collator = EagleOfflineDataCollator(train_len=SEQ_LEN + 1)
+        batch = collator([item, item])
+        assert batch["base_model_outputs"]["aux_hidden_states"].shape == (2, SEQ_LEN + 1, 0)
 
 
 def test_offline_dataset_labels_shift(tmp_path):
@@ -806,3 +990,109 @@ def test_collator_batches_multiple(tmp_path):
         train_len,
         HIDDEN_SIZE,
     )
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "input_ids",
+        "attention_mask",
+        "loss_mask",
+        "labels",
+        "base_hidden_prenorm",
+        "draft_hidden_states",
+    ],
+)
+def test_offline_feature_mapping_rejects_collisions(target):
+    """Cached features cannot replace another feature or pipeline-derived field."""
+    with pytest.raises(ValidationError):
+        DataArguments(
+            offline_data_path="unused",
+            offline_feature_key_mapping={
+                "native_states": "draft_hidden_states",
+                "custom_feature": target,
+            },
+        )
+
+
+@pytest.mark.parametrize("source", ["direct", "directory"])
+def test_offline_custom_features_and_collation(tmp_path, source):
+    """Native state layouts reuse mask handling, padding and truncation without EAGLE metadata."""
+    mapping = {"raw_state": "target_state", "head_input": "teacher_hidden"}
+    records = []
+    files = []
+    for length in (4, 12):
+        record = {
+            "input_ids": torch.arange(length),
+            "loss_mask": torch.arange(length) % 2,
+            "raw_state": torch.randn(length, 4, 8),
+            "head_input": torch.randn(length, 8),
+            "hidden_states_prenorm": True,
+        }
+        path = tmp_path / f"{length}.pt"
+        torch.save(record, path)
+        records.append(record)
+        files.append(path)
+    if source == "direct":
+        dataset = OfflineSupervisedDataset(
+            files, answer_only_loss=True, feature_key_mapping=mapping
+        )
+        collator = EagleOfflineDataCollator(
+            8,
+            batch_keys=("input_ids", "attention_mask", "loss_mask"),
+            feature_keys=tuple(mapping.values()),
+            feature_output_key="mtp_boost_inputs",
+        )
+        output_key = "mtp_boost_inputs"
+        batch_keys = {"input_ids", "attention_mask", "loss_mask", output_key}
+    else:
+        args = DataArguments(
+            offline_data_path=str(tmp_path),
+            offline_feature_key_mapping=mapping,
+        )
+        module = make_speculative_data_module(None, args, train_len=8, answer_only_loss=True)
+        dataset, collator = module["train_dataset"], module["data_collator"]
+        records = [records[files.index(Path(path).resolve())] for path in dataset.dumped_files]
+        output_key = "base_model_outputs"
+        batch_keys = {"input_ids", "attention_mask", "loss_mask", "labels", output_key}
+    batch = collator([dataset[0], dataset[1]])
+    assert set(batch) == batch_keys
+    assert set(batch[output_key]) == set(mapping.values())
+    for i, record in enumerate(records):
+        length = min(len(record["input_ids"]), 8)
+        torch.testing.assert_close(batch["loss_mask"][i, :length], record["loss_mask"][:length])
+        assert not batch["attention_mask"][i, length:].any()
+        assert not batch["loss_mask"][i, length:].any()
+        for source_key, destination in mapping.items():
+            value = batch[output_key][destination][i]
+            torch.testing.assert_close(value[:length], record[source_key][:length])
+            assert not value[length:].any()
+
+
+@pytest.mark.parametrize(
+    ("failure", "error"),
+    [
+        ("missing", KeyError),
+        ("corrupt", pickle.UnpicklingError),
+        ("short_feature", ValueError),
+        ("long_feature", ValueError),
+    ],
+)
+def test_offline_dump_failure_identifies_file_without_substitution(tmp_path, failure, error):
+    bad_path, good_path = tmp_path / "bad.pt", tmp_path / "good.pt"
+    _make_offline_pt(good_path)
+    if failure == "corrupt":
+        bad_path.write_bytes(b"not a checkpoint")
+    elif failure == "missing":
+        torch.save({"input_ids": torch.arange(4)}, bad_path)
+    else:
+        data = _make_offline_pt(bad_path)
+        if failure == "short_feature":
+            data["hidden_states"] = data["hidden_states"][:-1]
+        else:
+            data["aux_hidden_states"] = torch.randn(SEQ_LEN + 1, 4, HIDDEN_SIZE)
+        torch.save(data, bad_path)
+    dataset = OfflineSupervisedDataset([bad_path, good_path])
+    with pytest.raises(error) as exc:
+        dataset[0]
+    assert str(bad_path) in "\n".join(exc.value.__notes__)

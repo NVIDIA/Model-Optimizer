@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for skip-softmax sparse attention on Wan 2.2 (examples/diffusers/sparsity/).
+"""Tests for sparse attention on Wan 2.2 (examples/diffusers/sparsity/).
 
 Uses a tiny Wan 2.2 model (dual transformer, 2 layers, hidden_dim=24) created
 from scratch. Tests run the wan22_skip_softmax.py example script in baseline,
@@ -30,7 +30,7 @@ import torch
 from _test_utils.examples.run_command import run_example_command
 from diffusers import AutoencoderKLWan, WanPipeline
 
-import modelopt.torch.sparsity.attention_sparsity as mtsa
+import modelopt.torch.sparsity as mts
 from modelopt.torch.export import export_hf_checkpoint
 from modelopt.torch.sparsity.attention_sparsity.sparse_attention import SparseAttentionModule
 
@@ -111,6 +111,22 @@ def test_wan22_skip_softmax_threshold(tiny_wan22_path, tmp_path):
     run_example_command(cmd, EXAMPLE_PATH)
 
 
+def test_wan22_sol_attn(tiny_wan22_path, tmp_path):
+    """Sol-Attn on self-attention; tiny heads (dim != 128) exercise the dense fallback."""
+    cmd = [
+        "python",
+        "wan22_sol_attn.py",
+        "--model-path",
+        tiny_wan22_path,
+        "--prompt",
+        "test",
+        "--output",
+        str(tmp_path / "sol_attn.mp4"),
+        *_TINY_ARGS,
+    ]
+    run_example_command(cmd, EXAMPLE_PATH)
+
+
 def test_wan22_export_sparse_checkpoint(tiny_wan22_path, tmp_path):
     """Export a fixed-threshold checkpoint and verify the structure.
 
@@ -183,7 +199,7 @@ def test_wan22_calibrated_export(tiny_wan22_path, tmp_path):
     }
     config = {"sparse_cfg": sparse_cfg}
     for transformer in [pipe.transformer, pipe.transformer_2]:
-        mtsa.sparsify(transformer, config)
+        mts.sparsify(transformer, config)
 
     # Inject calibration params (simulating a successful log-space calibration).
     test_log_a = math.log(1.5)
