@@ -139,8 +139,9 @@ class RemoveExpertsIndependentHook(ForwardHook, ABC):
 
     def to_dict(self) -> dict[str, torch.Tensor]:
         """Convert accumulated statistics to dict format."""
-        expert_ranks_mse = torch.argsort(self.diffs["mse"])
-        expert_ranks_cosine = torch.argsort(self.diffs["cosine"])
+        # Double argsort maps each expert ID to its ascending rank; stable=True breaks ties by index.
+        expert_ranks_mse = torch.argsort(torch.argsort(self.diffs["mse"], stable=True))
+        expert_ranks_cosine = torch.argsort(torch.argsort(self.diffs["cosine"], stable=True))
         return {
             "expert_ranks_mse": expert_ranks_mse.cpu(),
             "expert_ranks_cosine": expert_ranks_cosine.cpu(),
