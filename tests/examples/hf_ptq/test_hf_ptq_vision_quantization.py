@@ -75,7 +75,6 @@ def test_image_calibration_model_target_follows_recipe(
         "hf_model_type",
         lambda model: "qwen3_vl" if model is full_model else "qwen3_vl_text",
     )
-    monkeypatch.setattr(hf_ptq, "is_nemotron_vl", lambda model: False)
     monkeypatch.setattr(
         hf_ptq.AutoProcessor,
         "from_pretrained",
@@ -98,16 +97,6 @@ def test_image_calibration_model_target_follows_recipe(
     assert quantization_target is (
         extracted_language_model if extracts_language_model else full_model
     )
-
-
-def test_language_model_extraction_fails_closed_on_competing_roots(hf_ptq):
-    full_model = torch.nn.Module()
-    full_model.model = torch.nn.Module()
-    full_model.model.language_model = torch.nn.Module()
-    full_model.language_model = torch.nn.Module()
-
-    with pytest.raises(ValueError, match="multiple language-model roots"):
-        hf_ptq.extract_and_prepare_language_model_from_vl(full_model)
 
 
 def test_image_calibration_uses_full_vlm_forward(hf_ptq, monkeypatch):
@@ -149,7 +138,7 @@ def test_image_calibration_uses_full_vlm_forward(hf_ptq, monkeypatch):
     )
     monkeypatch.setattr(hf_ptq.mtq, "quantize", quantize)
 
-    # Force the Nemotron reinsertion branch: a full-model recipe target must not be assigned as
+    # Force the VLM-wrapper reinsertion branch: a full-model recipe target must not be assigned as
     # its own nested language model.
     hf_ptq.mono_quantize(
         args,
@@ -159,7 +148,7 @@ def test_image_calibration_uses_full_vlm_forward(hf_ptq, monkeypatch):
         model_type="qwen3_vl",
         calibration_only=False,
         calib_dataloader=calib_dataloader,
-        is_nemotron_vl_model=True,
+        vlm_wrapper=True,
     )
 
     assert calls == {

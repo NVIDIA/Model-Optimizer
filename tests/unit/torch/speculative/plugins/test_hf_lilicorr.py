@@ -228,8 +228,9 @@ class TestLiLiCorrValidation:
             ({}, True),
             ({"dflash_lilicorr_w_pen": 0.0}, False),
             ({"dflash_lilicorr_w_pen": 0.0, "dflash_lilicorr_w_cal": 0.5}, True),
+            ({"dflash_lilicorr_w_pen": 0.0, "dflash_lilicorr_w_tv": 0.5}, True),
         ],
-        ids=["penalty", "no_target_terms", "calibration_only"],
+        ids=["penalty", "no_target_terms", "calibration_only", "acceptance_only"],
     )
     def test_offline_reconstructs_target_logits_only_when_needed(self, weights, needs_logits):
         """Offline converts; target logits are rebuilt only for terms that read them."""
@@ -269,7 +270,7 @@ class TestLiLiCorrForward:
         assert out.loss.dim() == 0
         assert torch.isfinite(out.loss)
 
-        metrics = out.lilicorr_metrics
+        metrics = out.draft_metrics
         for key in (
             "origin_loss",
             "lilicorr_loss",
@@ -285,15 +286,41 @@ class TestLiLiCorrForward:
         for name, expected in VARIANTS[variant].items():
             assert metrics[f"lilicorr_{name}"] == expected
 
+    def test_weight_metrics_ignore_the_global_default_dtype(self):
+        """The reported weights are the configured ones, whatever ``set_default_dtype`` is.
+
+        They are built by ``torch.full``, which takes the global default unless told
+        otherwise: under float16 a configured 1e-8 would report as 0 while the objective
+        still trains with it. The model is built first and the default changed only around
+        the forward, as a script that sets it once at import would leave things.
+
+        Only these four are pinned. The rest of the dict, and the loss itself, follow the
+        dtype the step computes in, which this test does not constrain.
+        """
+        model = _converted(variant="base")
+        model.train()
+        model.dflash_lilicorr_w_cal = 1e-8
+        batch = _make_batch(model.dflash_config.vocab_size)
+        names = ["lilicorr_w_ce", "lilicorr_w_margin", "lilicorr_w_pen", "lilicorr_w_cal"]
+        previous = torch.get_default_dtype()
+        try:
+            for default in (torch.float16, torch.float64):
+                torch.set_default_dtype(default)
+                metrics = model(**batch).draft_metrics
+                assert [metrics[n].dtype for n in names] == [torch.float32] * 4, default
+                assert metrics["lilicorr_w_cal"].item() == pytest.approx(1e-8, rel=1e-6)
+        finally:
+            torch.set_default_dtype(previous)
+
     @pytest.mark.parametrize("variant", list(VARIANTS))
     def test_loss_is_exactly_origin_plus_lilicorr(self, variant):
         """The parity check the training recipe relies on: no outer multiplier."""
         model = _converted(variant=variant)
         model.train()
         out = model(**_make_batch(model.dflash_config.vocab_size))
-        metrics = out.lilicorr_metrics
+        metrics = out.draft_metrics
         assert out.loss.item() == pytest.approx(
-            metrics["origin_loss"] + metrics["lilicorr_loss"], abs=1e-5
+            (metrics["origin_loss"] + metrics["lilicorr_loss"]).item(), abs=1e-5
         )
 
     def test_hinge_only_active_in_the_margin_variant(self):
@@ -301,20 +328,20 @@ class TestLiLiCorrForward:
         base = _converted(variant="base")
         base.train()
         assert (
-            base(**_make_batch(base.dflash_config.vocab_size)).lilicorr_metrics["lilicorr_margin"]
+            base(**_make_batch(base.dflash_config.vocab_size)).draft_metrics["lilicorr_margin"]
             == 0.0
         )
 
         margin = _converted(variant="margin")
         margin.train()
-        metrics = margin(**_make_batch(margin.dflash_config.vocab_size)).lilicorr_metrics
+        metrics = margin(**_make_batch(margin.dflash_config.vocab_size)).draft_metrics
         # The hinge is relu(margin - gap) on an untrained head, so it is active.
         assert metrics["lilicorr_margin"] > 0.0
 
     def test_penalty_term_is_active(self):
         model = _converted()
         model.train()
-        metrics = model(**_make_batch(model.dflash_config.vocab_size)).lilicorr_metrics
+        metrics = model(**_make_batch(model.dflash_config.vocab_size)).draft_metrics
         assert metrics["lilicorr_penalty"] > 0.0
 
     @pytest.mark.parametrize("w_cal", [0.0, 0.5])
@@ -324,14 +351,16 @@ class TestLiLiCorrForward:
         # term has supervised slots to be positive on.
         model = _converted(topk=VOCAB_SIZE, dflash_lilicorr_w_cal=w_cal)
         model.train()
-        metrics = model(**_make_batch(model.dflash_config.vocab_size)).lilicorr_metrics
+        metrics = model(**_make_batch(model.dflash_config.vocab_size)).draft_metrics
         assert metrics["lilicorr_w_cal"] == w_cal
-        assert (metrics["lilicorr_calibration"] > 0.0) is (w_cal > 0.0)
+        assert bool(metrics["lilicorr_calibration"] > 0.0) is (w_cal > 0.0)
         weights = VARIANTS["base"]
-        assert metrics["lilicorr_loss"] == pytest.approx(
-            weights["w_ce"] * metrics["lilicorr_ce"]
-            + weights["w_pen"] * metrics["lilicorr_penalty"]
-            + w_cal * metrics["lilicorr_calibration"],
+        assert metrics["lilicorr_loss"].item() == pytest.approx(
+            (
+                weights["w_ce"] * metrics["lilicorr_ce"]
+                + weights["w_pen"] * metrics["lilicorr_penalty"]
+                + w_cal * metrics["lilicorr_calibration"]
+            ).item(),
             abs=1e-5,
         )
 
@@ -373,6 +402,35 @@ class TestLiLiCorrForward:
         assert loss > 1e-3
         assert grad.abs().max() > 1e-3
 
+    def test_acceptance_term_alone_trains_head_and_body(self):
+        model = _converted(
+            topk=VOCAB_SIZE,
+            dflash_lilicorr_w_ce=0.0,
+            dflash_lilicorr_w_pen=0.0,
+            dflash_lilicorr_w_tv=0.5,
+        )
+        model.train()
+        out = model(**_make_batch(model.dflash_config.vocab_size))
+        metrics = out.draft_metrics
+        assert metrics["lilicorr_tv"] < 0.0
+        assert metrics["lilicorr_loss"].item() == pytest.approx(0.5 * metrics["lilicorr_tv"].item())
+        out.loss.backward()
+        assert model.dflash_module.lilicorr.out_head.weight.grad.abs().sum() > 0
+
+    def test_acceptance_matches_the_closed_form(self):
+        """Uniform target and head accept each slot with probability r = k / V: block 0 keeps
+        the ground truth in the lattice (r + r^2 + r^3), block 1 loses it at slot 0 (r)."""
+        num_slots = BLOCK_SIZE - 1
+        rate = CANDIDATE_TOPK / VOCAB_SIZE
+        loss = HFLiLiCorrModel._tv_loss(
+            node_potentials=[torch.zeros(2, CANDIDATE_TOPK)] * num_slots,
+            target_probs=torch.full((2, num_slots, CANDIDATE_TOPK), 1 / VOCAB_SIZE),
+            forced_prefix=torch.tensor([[True] * num_slots, [False] * num_slots]),
+            valid_block=torch.ones(2, 1, dtype=torch.bool),
+            denominator=torch.tensor(1.0),
+        )
+        assert loss.item() == pytest.approx(-(rate + rate**2 + rate**3 + rate))
+
     @pytest.mark.parametrize("prenorm", [False, True], ids=["post_norm", "pre_norm"])
     def test_offline_forward_matches_online(self, prenorm):
         """Target logits rebuilt from a captured hidden state give the online loss.
@@ -385,7 +443,10 @@ class TestLiLiCorrForward:
             model = get_tiny_llama(num_hidden_layers=4)
             model.config.num_orig_hidden_layers = model.config.num_hidden_layers
             config = _get_lilicorr_config(
-                topk=VOCAB_SIZE, dflash_lilicorr_w_cal=0.5, dflash_offline=offline
+                topk=VOCAB_SIZE,
+                dflash_lilicorr_w_cal=0.5,
+                dflash_lilicorr_w_tv=0.5,
+                dflash_offline=offline,
             )
             mtsp.convert(model, [("dflash", config)])
             models.append(model)
@@ -423,9 +484,9 @@ class TestLiLiCorrForward:
 
         assert offline_out.loss.item() == pytest.approx(online_out.loss.item(), abs=1e-5)
         for term in ("lilicorr_penalty", "lilicorr_calibration"):
-            assert online_out.lilicorr_metrics[term] > 0.0
-            assert offline_out.lilicorr_metrics[term] == pytest.approx(
-                online_out.lilicorr_metrics[term], abs=1e-5
+            assert online_out.draft_metrics[term] > 0.0
+            assert offline_out.draft_metrics[term].item() == pytest.approx(
+                online_out.draft_metrics[term].item(), abs=1e-5
             )
 
     @pytest.mark.parametrize(
@@ -449,8 +510,8 @@ class TestLiLiCorrForward:
         out = model(**_make_batch(model.dflash_config.vocab_size))
 
         assert torch.isfinite(out.loss), degenerate
-        for name, value in out.lilicorr_metrics.items():
-            assert math.isfinite(value), f"{name} is {value} ({degenerate})"
+        for name, value in out.draft_metrics.items():
+            assert torch.isfinite(value), f"{name} is {value} ({degenerate})"
 
     def test_gradient_reaches_head_and_drafter_body(self):
         """Co-training: the lattice terms must reach the backbone, not only the head.
@@ -492,20 +553,33 @@ class TestLiLiCorrForward:
         """
         wide = _converted(topk=VOCAB_SIZE)
         wide.train()
-        metrics = wide(**_make_batch(wide.dflash_config.vocab_size)).lilicorr_metrics
+        metrics = wide(**_make_batch(wide.dflash_config.vocab_size)).draft_metrics
         assert metrics["lilicorr_slot_gt_in_lattice"] == 1.0
         assert metrics["lilicorr_oracle_prefix"] == float(BLOCK_SIZE - 1)
         assert metrics["lilicorr_zero_prefix_rate"] == 0.0
 
         narrow = _converted(topk=CANDIDATE_TOPK)
         narrow.train()
-        metrics = narrow(**_make_batch(narrow.dflash_config.vocab_size)).lilicorr_metrics
+        metrics = narrow(**_make_batch(narrow.dflash_config.vocab_size)).draft_metrics
         assert metrics["lilicorr_slot_gt_in_lattice"] < 1.0
         assert metrics["lilicorr_zero_prefix_rate"] > 0.0
 
-    def test_lattice_terms_alone_reach_the_drafter_body(self):
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {},
+            {
+                "topk": VOCAB_SIZE,
+                "dflash_lilicorr_w_ce": 0.0,
+                "dflash_lilicorr_w_pen": 0.0,
+                "dflash_lilicorr_w_tv": 0.5,
+            },
+        ],
+        ids=["default", "acceptance_only"],
+    )
+    def test_lattice_terms_alone_reach_the_drafter_body(self, overrides):
         """Zero out the block cross-entropy: the reranker still trains the backbone."""
-        model = _converted()
+        model = _converted(**overrides)
         model.train()
         batch = _make_batch(model.dflash_config.vocab_size)
 
@@ -531,7 +605,7 @@ class TestLiLiCorrForward:
         model.eval()
         batch = _make_batch(model.dflash_config.vocab_size)
         out = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"])
-        assert not hasattr(out, "lilicorr_metrics") or out.get("lilicorr_metrics") is None
+        assert not hasattr(out, "draft_metrics") or out.get("draft_metrics") is None
 
     def test_pseudo_speculative_generate_still_runs(self):
         """AR validation falls back to the backbone; it must not raise."""
@@ -658,7 +732,7 @@ class TestLiLiCorrOptimization:
             out = model(**batch)
             out.loss.backward()
             optimizer.step()
-            losses.append(out.lilicorr_metrics["lilicorr_loss"])
+            losses.append(out.draft_metrics["lilicorr_loss"].item())
 
         assert all(math.isfinite(loss) for loss in losses), losses
         # A trend, not two endpoints. The DFlash forward draws its own masks, so successive
@@ -727,6 +801,63 @@ class TestLiLiCorrExporter:
         )
         rank_embedding = state_dict["lilicorr.rank_embedding"]
         assert rank_embedding.shape[-2] == dflash_config["lilicorr_candidate_topk"]
+
+    def test_export_round_trips_under_the_serving_names(self, tmp_path):
+        """The export names the reranker MLPs as vLLM/SGLang do and reloads tensor for tensor."""
+        source = _converted()
+        torch.manual_seed(0)
+        with torch.no_grad():
+            for param in source.dflash_module.lilicorr.parameters():
+                param.copy_(torch.randn_like(param))  # distinct values, so a swap is caught
+        export_dir = tmp_path / "drafter"
+        source.get_exporter().export(export_dir)
+
+        state_dict = load_file(str(export_dir / "model.safetensors"))
+        mlp_keys = {
+            k for k in state_dict if k.startswith("lilicorr.") and ("feature_" in k or ".mlp." in k)
+        }
+        assert mlp_keys == {
+            "lilicorr.feature_norm.weight",
+            "lilicorr.feature_norm.bias",
+            *(
+                f"lilicorr.{mlp}.{proj}.{leaf}"
+                for mlp in ["feature_mlp"] + [f"layers.{i}.mlp" for i in range(HEAD_LAYERS)]
+                for proj in ("up_proj", "down_proj")
+                for leaf in ("weight", "bias")
+            ),
+        }
+
+        warm = _converted(dflash_init_checkpoint=str(export_dir))
+        expected = dict(source.dflash_module.lilicorr.named_parameters())
+        for name, param in warm.dflash_module.lilicorr.named_parameters():
+            assert torch.equal(param, expected[name]), name
+
+    def test_positional_names_from_older_releases_still_load(self):
+        """Heads saved by ModelOpt 0.47/0.48 used positional ``nn.Sequential`` names."""
+        module = _converted().dflash_module
+        current = {
+            k: torch.randn_like(v) if v.is_floating_point() else v.clone()
+            for k, v in module.state_dict().items()
+        }
+        positional = {}
+        for key, value in current.items():
+            for new, old in (
+                ("lilicorr.feature_norm.", "lilicorr.feature_mlp.0."),
+                ("lilicorr.feature_mlp.up_proj.", "lilicorr.feature_mlp.1."),
+                ("lilicorr.feature_mlp.down_proj.", "lilicorr.feature_mlp.3."),
+                (".mlp.up_proj.", ".mlp.0."),
+                (".mlp.down_proj.", ".mlp.2."),
+            ):
+                if key.startswith("lilicorr.") and new in key:
+                    key = key.replace(new, old, 1)
+                    break
+            positional[key] = value
+        assert positional.keys() != current.keys()
+
+        result = module.load_state_dict(positional, strict=True)
+        assert not result.missing_keys and not result.unexpected_keys
+        for key, value in module.state_dict().items():
+            assert torch.equal(value, current[key]), key
 
 
 class TestLiLiCorrRoundTrip:

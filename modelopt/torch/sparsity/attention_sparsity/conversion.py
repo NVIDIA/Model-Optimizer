@@ -27,6 +27,7 @@ from modelopt.torch.opt.mode import ConvertReturnType, MetadataDict
 from modelopt.torch.utils import atomic_print, get_unwrapped_name
 
 from .config import SparseAttentionConfig
+from .methods import get_sparse_method
 from .plugins import register_custom_model_plugins_on_the_fly
 from .sparse_attention import SparseAttentionModule, SparseAttentionRegistry
 from .utils import get_named_sparse_attention_modules, get_sparse_attention_modules
@@ -62,6 +63,34 @@ def export_config_producer() -> dict[str, str]:
     return {"name": "modelopt", "version": mo_version}
 
 
+def _check_methods_and_backends(sparse_cfg: dict) -> tuple[set[str], set[str]]:
+    """Return the methods and backends of the layer configs, rejecting mixes conversion can't apply.
+
+    It reads only ``sparse_cfg``, so ``mts.sparsify`` can call it before changing the model.
+    """
+    # Collect methods and backends only from layer configs (identified by having a "method" key).
+    # Other dict entries (e.g. "calibration") are not layer configs.
+    layer_cfgs = [v for v in sparse_cfg.values() if isinstance(v, dict) and "method" in v]
+    methods = {v["method"] for v in layer_cfgs}
+    backends = {v.get("backend", "pytorch") for v in layer_cfgs}
+
+    sdpa_methods = {m for m in methods if get_sparse_method(m).patches_sdpa}
+    other_methods = methods - sdpa_methods
+    if sdpa_methods and other_methods:
+        raise ValueError(
+            f"Cannot mix SDPA-replacing methods {sdpa_methods} with other sparse attention "
+            f"methods ({other_methods}). "
+            f"They patch F.scaled_dot_product_attention, which is incompatible "
+            f"with softmax-patching or triton methods."
+        )
+    if not sdpa_methods and "triton" in backends and "pytorch" in backends:
+        raise ValueError(
+            "Mixed backends ('triton' and 'pytorch') in the same model are not "
+            "supported. All sparse attention layers must use the same backend."
+        )
+    return methods, backends
+
+
 def _set_attn_implementation(model: nn.Module, config: SparseAttentionConfig) -> None:
     """Set the correct attn_implementation based on the sparse attention method/backend.
 
@@ -70,43 +99,22 @@ def _set_attn_implementation(model: nn.Module, config: SparseAttentionConfig) ->
     - ``backend="pytorch"`` (default): sets ``attn_implementation="eager"`` so that
       softmax-patching methods (e.g. skip-softmax) work correctly.  FlashAttention
       and SDPA bypass ``F.softmax``, so eager is required.
-    - ``method="vsa"``: no-op. VSA patches ``F.scaled_dot_product_attention``
-      directly in ``SparseAttentionModule.forward()``, so no ``attn_implementation``
-      change is needed.
+    - SDPA-replacing methods (``"vsa"``, ``"sol_attn"``): no-op. They patch
+      ``F.scaled_dot_product_attention`` directly in ``SparseAttentionModule.forward()``,
+      so no ``attn_implementation`` change is needed.
 
-    This is called automatically during ``mtsa.sparsify()`` so users never need
+    This is called automatically during ``mts.sparsify()`` so users never need
     to manually set ``attn_implementation``.
     """
     sparse_cfg = config.sparse_cfg if hasattr(config, "sparse_cfg") else {}
+    methods, backends = _check_methods_and_backends(sparse_cfg)
 
-    # Collect methods and backends only from layer configs (identified by having a "method" key).
-    # Other dict entries (e.g. "calibration") are not layer configs.
-    layer_cfgs = [v for v in sparse_cfg.values() if isinstance(v, dict) and "method" in v]
-    methods = {v.get("method") for v in layer_cfgs}
-    backends = {v.get("backend", "pytorch") for v in layer_cfgs}
-
-    # VSA patches F.scaled_dot_product_attention directly — it does not change
-    # attn_implementation.  Skip the rest for VSA-only configs.
-    if methods == {"vsa"}:
+    # SDPA-replacing methods do not change attn_implementation; skip the rest for them.
+    sdpa_methods = {m for m in methods if get_sparse_method(m).patches_sdpa}
+    if methods and methods == sdpa_methods:
         return
 
-    # Reject mixed VSA + non-VSA configs (VSA patches SDPA globally per-module,
-    # while softmax-patching methods need attn_implementation="eager").
-    non_vsa_methods = methods - {"vsa"}
-    if "vsa" in methods and non_vsa_methods:
-        raise ValueError(
-            f"Cannot mix VSA with other sparse attention methods ({non_vsa_methods}). "
-            f"VSA patches F.scaled_dot_product_attention, which is incompatible "
-            f"with softmax-patching or triton methods."
-        )
-
     model_config = getattr(model, "config", None)
-
-    if "triton" in backends and "pytorch" in backends:
-        raise ValueError(
-            "Mixed backends ('triton' and 'pytorch') in the same model are not "
-            "supported. All sparse attention layers must use the same backend."
-        )
 
     if "triton" in backends:
         from modelopt.torch.kernels.sparsity.attention import register_triton_attention
@@ -354,6 +362,21 @@ def update_sparse_attention_metadata(
     )
 
 
+def get_sparse_attention_mode_state(
+    model: nn.Module,
+) -> tuple[SparseAttentionConfig, MetadataDict] | None:
+    """Return the config and metadata of the latest ``sparse_attention`` mode applied to ``model``."""
+    # Wrappers and containers of converted models have no mode state of their own.
+    if not hasattr(model, ModeloptStateManager._state_key):
+        return None
+    mode_states = [
+        (config, metadata)
+        for mode, config, metadata in ModeloptStateManager(model).modes_with_states()
+        if str(mode) == "sparse_attention"
+    ]
+    return mode_states[-1] if mode_states else None
+
+
 def _get_sparse_softmax_export_config(module: SparseAttentionModule) -> dict[str, Any] | None:
     """Return N:M sparse-softmax export metadata for one sparse attention module."""
     method_config = getattr(module, "_method_config", {})
@@ -523,8 +546,9 @@ def disable_sparse_attention(model: nn.Module, wildcard_or_filter_func: str | Ca
             For example: "*lm_head*", "*layer_0*", etc.
 
     Example:
+        >>> import modelopt.torch.sparsity as mts
         >>> import modelopt.torch.sparsity.attention_sparsity as sparse_attn
-        >>> model = sparse_attn.sparsify(model, config)
+        >>> model = mts.sparsify(model, config)
         >>> # Disable sparse attention for lm_head
         >>> sparse_attn.disable_sparse_attention(model, "*lm_head*")
     """
@@ -550,8 +574,9 @@ def enable_sparse_attention(model: nn.Module, wildcard_or_filter_func: str | Cal
             For example: "*attention*", "*attn*", etc.
 
     Example:
+        >>> import modelopt.torch.sparsity as mts
         >>> import modelopt.torch.sparsity.attention_sparsity as sparse_attn
-        >>> model = sparse_attn.sparsify(model, config)
+        >>> model = mts.sparsify(model, config)
         >>> # Re-enable sparse attention for all attention modules
         >>> sparse_attn.enable_sparse_attention(model, "*attention*")
     """
@@ -585,6 +610,10 @@ def _format_threshold(info: dict) -> str:
         if isinstance(v, dict):
             return f"threshold={v}"
         return f"threshold={v:.2e}" if isinstance(v, float) else f"threshold={v}"
+    if t == "sol_attn":
+        return (
+            f"tau={info['tau']}, thresh_type={info['thresh_type']}, kv_splits={info['kv_splits']}"
+        )
     return "threshold=N/A"
 
 

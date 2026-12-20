@@ -21,10 +21,12 @@ import hashlib
 import importlib.abc
 import importlib.util
 import json
+import os
 import sys
 import warnings
 from collections import Counter, defaultdict, deque
 from collections.abc import Mapping
+from pathlib import Path
 
 import torch
 import torch.distributed
@@ -33,6 +35,8 @@ from huggingface_hub import hf_hub_download
 from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers.cache_utils import DynamicCache
+
+from modelopt.torch.utils import warn_rank_0
 
 KIMI_K2_REPO_ID = "moonshotai/Kimi-K2-Thinking"
 # These third-party files are executed, so pin them; bump the revision and hashes together after
@@ -48,6 +52,19 @@ KIMI_K2_PACKAGE_NAME = "kimi_k2_temp"
 # Attributes under which a checkpoint may nest its text-tower config. Mirrors
 # modelopt.torch.speculative.plugins.modeling_fakebase._VLM_CONFIG_ATTRS.
 NESTED_CONFIG_ATTRS = ["text_config", "llm_config"]
+
+# Class-name markers of a speculative-decoding draft checkpoint's architecture, e.g.
+# ``LlamaForCausalLMEagle3``. A draft keeps its base model's ``model_type``, so the architecture
+# is what tells the two apart.
+SPECULATIVE_ARCHITECTURE_MARKERS = ("Eagle", "Medusa")
+
+
+def is_speculative_config(hf_config) -> bool:
+    """Whether a Hugging Face config describes a speculative-decoding draft model."""
+    architectures = getattr(hf_config, "architectures", None)
+    if not architectures:
+        return False
+    return any(marker in architectures[0] for marker in SPECULATIVE_ARCHITECTURE_MARKERS)
 
 
 REMOVE_THINK_CHAT_TEMPLATE = (
@@ -671,6 +688,34 @@ def parse_config_overrides(raw: str | None) -> dict | None:
             f"{type(parsed).__name__}: {raw!r}"
         )
     return parsed
+
+
+def get_last_complete_checkpoint(output_dir: str | os.PathLike) -> str | None:
+    """The newest ``checkpoint-<step>`` in ``output_dir`` whose ``trainer_state.json`` is complete.
+
+    The Trainer writes that file last, so a checkpoint without it, or with a truncated one, was
+    cut off while saving and resuming from it would fail on every restart.
+    """
+    checkpoints = [
+        path
+        for path in Path(output_dir).glob("checkpoint-*")
+        if path.is_dir() and path.name.removeprefix("checkpoint-").isdigit()
+    ]
+    newest_first = sorted(
+        checkpoints, key=lambda p: int(p.name.removeprefix("checkpoint-")), reverse=True
+    )
+    for path in newest_first:
+        try:
+            # Written in place, so a kill mid-write leaves a prefix that does not parse.
+            json.loads((path / "trainer_state.json").read_text())
+        except (OSError, ValueError):
+            warn_rank_0(
+                f"Skipping {path}: its trainer_state.json is missing or incomplete, so its save "
+                "did not finish."
+            )
+            continue
+        return str(path)
+    return None
 
 
 def load_vlm_or_llm(

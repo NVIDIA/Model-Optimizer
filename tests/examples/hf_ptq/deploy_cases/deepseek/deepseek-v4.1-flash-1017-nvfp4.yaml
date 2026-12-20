@@ -1,0 +1,52 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Source: https://huggingface.co/nvidia/DeepSeek-V4.1-Flash-1017-NVFP4
+# Mixed FP8 + NVFP4 checkpoint with MXFP4 Engram tables; omit quantization so engines auto-detect.
+test_deepseek_v41_flash_1017:
+  - model_id: nvidia/DeepSeek-V4.1-Flash-1017-NVFP4
+    tensor_parallel_size: 4
+    mini_sm: 100
+    backends:
+      vllm:
+        # Needs vllm-project/vllm#61530 (v0.35.0+); forced indexer_sparse_logits requires SM100 family.
+        sm_family: 100
+        engine_kwargs:
+          trust_remote_code: true
+          max_model_len: 4096
+          kv_cache_dtype: fp8
+          tokenizer_mode: deepseek_v41
+          attention_config:
+            backend: FLASHINFER_MLA_SPARSE_DSV41
+            indexer_kv_dtype: mxfp4
+            indexer_sparse_logits: true
+          # Engram lookup tables are ~97 GiB; keep them in host memory per the model card.
+          engram_config:
+            cpu_offload: true
+        sampling_kwargs:
+          temperature: 0.8
+          top_p: 0.9
+      sglang:
+        # Needs sgl-project/sglang#47935.
+        engine_kwargs:
+          trust_remote_code: true
+          context_length: 4096
+          kv_cache_dtype: fp8_e4m3
+          dsv4_attn_backend: flashmla
+          mem_fraction_static: 0.9
+          engram_config:
+            placement: cpu
+            replication: none
+            lookup: auto

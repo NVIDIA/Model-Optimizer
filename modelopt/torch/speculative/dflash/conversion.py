@@ -15,6 +15,8 @@
 
 """DFlash conversion/restore utilities."""
 
+import warnings
+
 from torch import nn
 
 from modelopt.torch.opt.conversion import ModelLikeModule
@@ -58,6 +60,40 @@ _REGISTRY_BY_PROJECTOR_TYPE = {
     "lilicorr": LiLiCorrDMRegistry,
 }
 
+# Deprecated dflash_architecture_config keys (removed in 0.50), each with the model attribute
+# that now fixes its value, and why.
+_DEPRECATED_ARCHITECTURE_KEYS = {
+    "shift_label": (
+        "_label_shift",
+        (
+            "projector_type fixes the label alignment (dspark and domino predict the token at "
+            "anchor + k + 1, the others the token at anchor + k)"
+        ),
+    ),
+}
+
+
+def _drop_deprecated_keys(arch_config: dict, dm_cls: type) -> dict:
+    """Return ``arch_config`` without the deprecated keys, warning on each value ``dm_cls`` matches.
+
+    A value ``dm_cls`` contradicts raises instead: it never took effect, so the run would not
+    train what its config says.
+    """
+    for key in sorted(_DEPRECATED_ARCHITECTURE_KEYS.keys() & arch_config.keys()):
+        attr, reason = _DEPRECATED_ARCHITECTURE_KEYS[key]
+        if arch_config[key] != getattr(dm_cls, attr):
+            raise ValueError(
+                f"dflash_architecture_config.{key}={arch_config[key]!r} contradicts the model: "
+                f"{reason}. Remove it."
+            )
+        warnings.warn(
+            f"dflash_architecture_config.{key} is deprecated and will be removed in 0.50: "
+            f"{reason}. Remove it.",
+            FutureWarning,
+            stacklevel=2,
+        )
+    return {k: v for k, v in arch_config.items() if k not in _DEPRECATED_ARCHITECTURE_KEYS}
+
 
 def convert_to_dflash_model(model: nn.Module, config: DFlashConfig) -> ConvertReturnType:
     """Convert the model to a DFlash (or Domino) model as per `config`."""
@@ -79,11 +115,26 @@ def convert_to_dflash_model(model: nn.Module, config: DFlashConfig) -> ConvertRe
         )
 
     registry.register_subclass(type(model), "base_model_class")
+    dm_cls = registry[type(model)]
+    config.dflash_architecture_config = _drop_deprecated_keys(
+        config.dflash_architecture_config, dm_cls
+    )
+    # Check before converting, which modifies the model in place, so a rejected config
+    # leaves the caller's model unchanged.
+    dm_cls.check_config(model, config)
 
     dflash_model = registry.convert(model)
     dflash_model.modify(config)
 
-    metadata = {}
+    # Record a width other than the base model's, so restore_dflash_model can tell such a
+    # draft from one saved before a draft could set its own width. Equal-width drafts keep
+    # the empty metadata older ModelOpt versions expect.
+    draft_hidden_size = dflash_model.dflash_config.hidden_size
+    metadata = (
+        {"draft_hidden_size": draft_hidden_size}
+        if draft_hidden_size != dflash_model.dflash_config.target_hidden_size
+        else {}
+    )
     return dflash_model, metadata
 
 
@@ -91,8 +142,19 @@ def restore_dflash_model(
     model: nn.Module, config: DFlashConfig, metadata: MetadataDict
 ) -> nn.Module:
     """Function for restoring a previously converted model to a DFlash model."""
-    assert not metadata, "No metadata expected!"
     # Warm start is a one-time training-time init; the restored weights would overwrite it
     # anyway, and replaying it on the meta device would raise.
     config = config.model_copy(update={"dflash_init_checkpoint": None})
+    # Unchecked: checkpoints saved before the deprecation carry values that never took effect.
+    config.dflash_architecture_config = {
+        k: v
+        for k, v in config.dflash_architecture_config.items()
+        if k not in _DEPRECATED_ARCHITECTURE_KEYS
+    }
+    if "draft_hidden_size" not in metadata:
+        # Built at the base model's width: saved before a draft could set its own width (its
+        # hidden_size, if any, was ignored then) or at equal widths. Rebuild it at that width.
+        config.dflash_architecture_config = {
+            k: v for k, v in config.dflash_architecture_config.items() if k != "hidden_size"
+        }
     return convert_to_dflash_model(model, config)[0]

@@ -21,7 +21,7 @@ export it; it lives here so that a model whose decoder layers are registered wit
 """
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
@@ -31,7 +31,7 @@ from torch.distributed.tensor import DTensor
 from modelopt.torch.utils.distributed import _recorded_plan
 from modelopt.torch.utils.logging import warn_rank_0
 
-__all__ = ["fsdp2_root_unsharded", "fsdp2_wrap"]
+__all__ = ["fsdp2_call_context", "fsdp2_root_unsharded", "fsdp2_wrap"]
 
 
 def _off_dtype_params(model) -> set[torch.nn.Parameter]:
@@ -149,6 +149,15 @@ def fsdp2_root_unsharded(model: torch.nn.Module) -> Iterator[None]:
         model.reshard()
 
 
+def fsdp2_call_context(full_model: torch.nn.Module, model: torch.nn.Module):
+    """Context for calling ``model``, the quantization target, of a possibly FSDP2 ``full_model``.
+
+    Plain PTQ calibrates the extracted language model directly, which skips the FSDP2 root's
+    pre-forward; the root's own parameters (e.g. the embeddings) are gathered around the call.
+    """
+    return nullcontext() if model is full_model else fsdp2_root_unsharded(full_model)
+
+
 def _register_output_capture(model) -> None:
     """Re-key Transformers' output-capture registry for the classes ``fully_shard`` swapped in.
 
@@ -174,7 +183,9 @@ def _register_output_capture(model) -> None:
             )
         return
     for module in recorders:
-        _CAN_RECORD_REGISTRY[str(type(module))] = module._can_record_outputs
+        # dict's own setter: transformers 5.23+ wraps the registry in a dict subclass whose setter
+        # takes the model and keys it by its class name.
+        dict.__setitem__(_CAN_RECORD_REGISTRY, str(type(module)), module._can_record_outputs)
 
 
 def fsdp2_wrap(model, shard_root=True, mp_policy=None, cpu_offload: bool = False):
