@@ -486,6 +486,44 @@ def get_tiny_qwen3_5_vl_offline(**config_kwargs) -> PreTrainedModel:
     return _get_tiny_qwen3_5_vl(moe=False, tokenizer=_TinyQwen35Tokenizer(), **config_kwargs)
 
 
+##### MUSE SPARK #####
+def get_tiny_muse_spark_config(num_experts: int = 4):
+    """A tiny Muse Spark config (transformers 5.20+): its experts normalize their outputs with a
+    norm its plan replicates under the experts. Media token ids sit above 128."""
+    text = {
+        "vocab_size": 160,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "moe_intermediate_size": 32,
+        "moe_hidden_size": 64,
+        "num_local_experts": num_experts,
+        "num_experts_per_tok": 2,
+        "sliding_window": 8,
+        "bos_token_id": 1,
+        "eos_token_id": 2,
+        "pad_token_id": 0,
+    }
+    return transformers.MuseSparkConfig(
+        text_config=text,
+        vision_config={
+            "num_hidden_layers": 1,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_attention_heads": 2,
+        },
+        audio_config={"hidden_sizes": [16] * 4, "depths": [1] * 4, "out_hidden_size": 64},
+        image_token_id=157,
+        video_token_id=158,
+        audio_token_id=159,
+        out_hidden_size=64,
+        projector_hidden_size=64,
+    )
+
+
 ##### NEMOTRON #####
 def get_tiny_nemotron(**config_kwargs) -> PreTrainedModel:
     set_seed(SEED)

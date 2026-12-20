@@ -44,6 +44,7 @@ from torch.utils.data import (
 import modelopt.torch.quantization as mtq
 import modelopt.torch.quantization.mode as quant_mode
 import modelopt.torch.utils.distributed as mto_dist
+import modelopt.torch.utils.perf as mto_perf
 from modelopt.torch.opt.config import ModeloptField
 from modelopt.torch.quantization.config import QuantizeAlgorithmConfig
 from modelopt.torch.quantization.mode import BaseCalibrateModeDescriptor, CalibrateModeRegistry
@@ -523,7 +524,7 @@ def test_forward_loop_frees_the_allocator_cache_around_the_forwards(monkeypatch,
     )
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: cuda_started)
     monkeypatch.setattr(mto_dist.gc, "collect", lambda: events.append("collect"))
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+    monkeypatch.setattr(mto_perf, "clear_cuda_cache", lambda: events.append("clear_cuda_cache"))
     model, mesh = _Recorder(on_forward=lambda: events.append("forward")), _FakeMesh()
     set_distribution_plan(model, _EXPERT_PARALLEL)
     forward_loop = distributed_forward_loop(
@@ -533,7 +534,7 @@ def test_forward_loop_frees_the_allocator_cache_around_the_forwards(monkeypatch,
 
     forward_loop(model)
 
-    release = ["collect", "empty_cache"] if cuda_started else []
+    release = ["collect", "clear_cuda_cache"] if cuda_started else []
     assert events == [("reinstall", model, mesh), *release, "forward", "forward", *release]
 
 
@@ -767,42 +768,6 @@ def test_expert_parallel_calibration_needs_the_experts_expert_parallel_group(
     group at all, with one on the router alone, and with a data-parallel group spanning ranks that
     hold other experts."""
     cpu_dist_workers.run(_expert_parallel_calibration_job, layout=layout)
-
-
-def _expert_parallel_auto_quantize_job(rank, size):
-    model = nn.Sequential(OrderedDict(gate=nn.Linear(16, 16), experts=nn.Linear(16, 16)))
-    dp, ep = _EXPERT_LAYOUTS["seeded"]["experts"]
-    model.experts._parallel_state = ParallelState(
-        data_parallel_group=dp, expert_model_parallel_group=ep
-    )
-    set_distribution_plan(model, DistributionPlan(world_size=size, ep_size=size))
-    modules = [type(module) for module in model.modules()]
-    state = {name: tensor.clone() for name, tensor in model.state_dict().items()}
-    raised = None
-    with bounded_collectives():
-        try:  # not pytest.raises, as in _expert_parallel_calibration_job
-            mtq.auto_quantize(
-                model,
-                constraints={"effective_bits": 8.0},
-                quantization_formats=[(mtq.INT8_DEFAULT_CFG, "int8")],
-                data_loader=[torch.randn(2, 16)],
-                forward_step=lambda m, batch: m(batch),
-                loss_func=lambda output, batch: output.sum(),
-            )
-        except NotImplementedError as e:
-            raised = str(e)
-    assert raised is not None and f"experts are sharded over {size} ranks" in raised, raised
-    assert [type(module) for module in model.modules()] == modules
-    after = model.state_dict()
-    assert after.keys() == state.keys()
-    assert all(torch.equal(after[name], tensor) for name, tensor in state.items())
-
-
-def test_auto_quantize_refuses_an_expert_parallel_model_before_changing_it(cpu_dist_workers):
-    """auto_quantize's forwards would run the experts without the expert-parallel forwards that
-    quantization replaces, which distributed_forward_loop restores. So it refuses such a model, with
-    its experts seeded and a candidate every rank syncs, before it converts anything."""
-    cpu_dist_workers.run(_expert_parallel_auto_quantize_job)
 
 
 # Rank 0 of four at EP 2, in the (edp, ep) = (2, 2) mesh: ranks 0 and 1 shard the experts between

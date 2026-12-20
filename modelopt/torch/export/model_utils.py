@@ -19,10 +19,12 @@ from contextlib import contextmanager
 
 import torch.nn as nn
 
+import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
 
 __all__ = [
     "TiedWeightMap",
+    "extract_and_prepare_language_model_from_vl",
     "get_language_model_from_vl",
     "get_model_type",
     "is_multimodal_model",
@@ -173,6 +175,38 @@ def get_language_model_from_vl(model, *, strict: bool = False) -> list[nn.Module
         return [model, model.decoder]
 
     # Pattern 4: No language_model found
+    return None
+
+
+def extract_and_prepare_language_model_from_vl(full_model: nn.Module) -> nn.Module | None:
+    """Extract language model from VL model and disable quantization for non-language components.
+
+    Args:
+        full_model: The full VLM model
+
+    Returns:
+        The language model, or None if not a VLM
+    """
+    language_model_lineage = get_language_model_from_vl(full_model, strict=True)
+    if language_model_lineage is not None:
+        language_model = language_model_lineage.pop(-1)
+        ancestors = language_model_lineage
+        # Apply disabled quant to all modules that are not part of language_model
+        # This excludes them during HF export
+        disabled_quant_cfg = {
+            "quant_cfg": [{"quantizer_name": "*", "enable": False}],
+            "algorithm": "max",
+        }
+
+        memo = set(ancestors) | {language_model}
+        for ancestor in ancestors:
+            for _, module in ancestor.named_children():
+                if module not in memo:
+                    mtq.quantize(module, disabled_quant_cfg, forward_loop=None)
+                    memo.add(module)
+
+        return language_model
+
     return None
 
 

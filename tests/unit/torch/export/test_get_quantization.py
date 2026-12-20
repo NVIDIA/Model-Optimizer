@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import fnmatch
+import warnings
 from typing import cast
 
 import pytest
@@ -24,6 +25,7 @@ from _test_utils.torch.export.utils import (
     partial_nvfp4_config,
     partial_w4a8_config,
 )
+from _test_utils.torch.quantization.models import TOY_MOE_HIDDEN, ToyFusedExperts, ToyMoE
 
 import modelopt.torch.export.unified_export_megatron as unified_export_megatron
 import modelopt.torch.quantization as mtq
@@ -35,6 +37,7 @@ from modelopt.torch.export.quant_format import (
     QUANTIZATION_FP8,
     QUANTIZATION_IQ1_S,
     QUANTIZATION_IQ2_XS,
+    QUANTIZATION_NONE,
     QUANTIZATION_NVFP4,
     QUANTIZATION_Q8_0,
     QUANTIZATION_W4A8_AWQ,
@@ -51,13 +54,16 @@ from modelopt.torch.export.quant_utils import (
     seed_carried_over_exclusions,
     uses_iq_quantization,
 )
+from modelopt.torch.export.quantized_weight_export import capture_quantized_weight_export_state
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import (
     GroupedQuantizer,
     NVFP4StaticQuantizer,
+    QuantModuleRegistry,
     SequentialQuantizer,
     TensorQuantizer,
 )
+from modelopt.torch.quantization.qtensor.nvfp4_tensor import NVFP4QTensor
 
 
 class _FakeAttention(torch.nn.Module):
@@ -108,6 +114,38 @@ def test_iq_quantization_config(
     assert hf_config["effective_bits"] == effective_bits
     assert hf_config["packing"] == "ggml"
     assert hf_config["block_payload_bytes"] == payload_bytes
+
+
+@pytest.mark.parametrize(
+    ("block_size_1", "quant_algo", "groups"),
+    [
+        (128, "PRQ3", []),
+        (16, "MIXED_PRECISION", [("PRQ3", 16, ["1"]), ("PRQ3", 128, ["0"])]),
+    ],
+    ids=["uniform", "mixed"],
+)
+def test_prq_quantization_config_is_uniform_only_when_every_layer_matches(
+    block_size_1, quant_algo, groups
+):
+    prq = {"num_bits": "prq3", "backend": "prq"}
+    model = _quantize_sequential(
+        [
+            {"quantizer_name": "0.weight_quantizer", "cfg": {**prq, "block_sizes": {-1: 128}}},
+            {
+                "quantizer_name": "1.weight_quantizer",
+                "cfg": {**prq, "block_sizes": {-1: block_size_1}},
+            },
+        ]
+    )
+
+    quant_config = get_quant_config(model)
+    hf_config = convert_hf_quant_config_format(quant_config)
+
+    assert quant_config["quantization"]["quant_algo"] == hf_config["quant_algo"] == quant_algo
+    # A uniform PRQ model keeps its descriptor at the top level, as GGML does.
+    converted = sorted(hf_config.get("config_groups", {}).values(), key=lambda g: g["group_size"])
+    assert [(g["quant_algo"], g["group_size"], g["targets"]) for g in converted] == groups
+    assert all(set(g) == {"quant_algo", "group_size", "targets"} for g in converted)
 
 
 def _quantize_sequential(layer_cfgs):
@@ -270,6 +308,62 @@ def test_iq_quantization_config_rejects_mismatched_block_size():
         )
 
 
+def _mixed_experts_warnings(fn):
+    """The mixed-format experts warnings ``fn()`` emits."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fn()
+    return [str(w.message) for w in caught if "will not load correctly" in str(w.message)]
+
+
+@pytest.mark.parametrize(
+    ("experts", "mixed"),
+    [
+        ({"gate_proj": "nvfp4", "up_proj": "nvfp4", "down_proj": "nvfp4"}, False),
+        ({"gate_proj": None, "up_proj": None, "down_proj": None}, False),
+        ({"gate_proj": "iq2_xs", "up_proj": "iq2_xs", "down_proj": "w4a16_nvfp4"}, False),
+        ({"gate_proj": "nvfp4", "up_proj": "nvfp4", "down_proj": "fp8"}, True),
+        ({"gate_proj": "nvfp4", "up_proj": "nvfp4", "down_proj": None}, True),
+    ],
+)
+@pytest.mark.parametrize("expert_index", [".0", ""], ids=["per_expert", "collapsed"])
+def test_routed_experts_quantized_alike(experts, mixed, expert_index):
+    """Deployment frameworks quantize a MoE layer's experts in one format; GGML is per projection.
+
+    Experts mixing formats in four layers get one warning, naming three and counting the rest.
+    """
+    block = {"nvfp4": 16, "w4a16_nvfp4": 16, "fp8": 0, "iq2_xs": 256, None: 0}
+    config = {"model.layers.0.self_attn.q_proj.quantization": "fp8"}
+    for layer in range(4):
+        for proj, fmt in experts.items():
+            name = f"model.layers.{layer}.mlp.experts{expert_index}.{proj}"
+            config[f"{name}.quantization"] = fmt or QUANTIZATION_NONE
+            config[f"{name}.awq_block_size"] = block[fmt]
+
+    caught = _mixed_experts_warnings(lambda: process_layer_quant_config(config))
+
+    assert len(caught) == (1 if mixed else 0), caught
+    if mixed:
+        assert "model.layers.0.mlp.experts as" in caught[0] and "and 1 more" in caught[0]
+
+
+@pytest.mark.parametrize("disabled_experts", [(), (1,), (0, 1, 2, 3)])
+def test_fused_routed_experts_quantized_alike(disabled_experts):
+    """A fused-experts container gets one config entry, so its experts' own formats are checked."""
+    pytest.importorskip("transformers")
+    model = ToyMoE()
+    try:
+        mtq.quantize(model, mtq.FP8_DEFAULT_CFG, lambda m: m(torch.randn(8, TOY_MOE_HIDDEN)))
+        for expert in disabled_experts:
+            model.mlp.experts.down_proj_weight_quantizers[expert].disable()
+        caught = _mixed_experts_warnings(lambda: get_quant_config(model))
+        assert len(caught) == (1 if disabled_experts else 0), caught
+        assert all("mlp.experts as" in message for message in caught)
+    finally:
+        if QuantModuleRegistry.get(ToyFusedExperts) is not None:
+            QuantModuleRegistry.unregister(ToyFusedExperts)
+
+
 class _FakeKVCacheQuantizer(torch.nn.Module):
     """Minimal FP8 KV cache quantizer for scaling-factor tests."""
 
@@ -292,6 +386,43 @@ def test_get_kv_cache_scaling_factor_can_disable_fp8_clamping():
 
     assert all(torch.equal(scale, torch.tensor([1.0])) for scale in clamped_scales)
     assert all(torch.equal(scale, torch.tensor([0.5])) for scale in unclamped_scales)
+
+
+def test_fp8_upcast_exports_only_kv_cache_scales():
+    """fp8_upcast simulates the KV-cache scale amax / 448; NVFP4 weight/activation scales differ."""
+    cfg = QuantizerAttributeConfig(
+        num_bits=(2, 1),
+        block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3), "fp8_upcast": True},
+    )
+    attention = torch.nn.Module()
+    attention.k_bmm_quantizer = TensorQuantizer(cfg, amax=torch.tensor(224.0))
+    attention.v_bmm_quantizer = TensorQuantizer(cfg, amax=torch.tensor(224.0))
+
+    assert all(torch.equal(s, torch.tensor(0.5)) for s in get_kv_cache_scaling_factor(attention))
+    with pytest.raises(NotImplementedError, match="fp8_upcast"):
+        NVFP4QTensor.get_weights_scaling_factor_2_from_quantizer(attention.k_bmm_quantizer)
+    with pytest.raises(NotImplementedError, match="fp8_upcast"):
+        NVFP4QTensor.get_activation_scaling_factor(attention.k_bmm_quantizer)
+
+    # Weight exports resolve their format first, which refuses either quantizer. W4A8 (FP8
+    # activations) computes the NVFP4 weight scale itself, bypassing the helpers above.
+    plain_nvfp4 = cfg.model_copy(update={"block_sizes": {**cfg.block_sizes, "fp8_upcast": False}})
+    fp8 = QuantizerAttributeConfig(num_bits=(4, 3))
+
+    def sequential_with_upcast():
+        return SequentialQuantizer(TensorQuantizer(cfg, amax=torch.tensor(1.0)), TensorQuantizer())
+
+    for weight_cfg, input_quantizer in (
+        (cfg, TensorQuantizer(fp8, amax=torch.tensor(1.0))),
+        (plain_nvfp4, TensorQuantizer(cfg, amax=torch.tensor(1.0))),
+        (plain_nvfp4, sequential_with_upcast()),
+    ):
+        linear = torch.nn.Linear(16, 16)
+        linear.weight_quantizer = TensorQuantizer(weight_cfg, amax=torch.tensor(1.0))
+        linear.input_quantizer = input_quantizer
+        for export in (get_quantization_format, capture_quantized_weight_export_state):
+            with pytest.raises(NotImplementedError, match="fp8_upcast"):
+                export(linear)
 
 
 def test_large_fp8_scale_check_is_device_agnostic():
@@ -321,12 +452,13 @@ def test_export_mcore_gpt_to_hf_passes_kv_cache_clamping_option(
 
     monkeypatch.setattr(unified_export_megatron, "GPTModelExporter", FakeExporter)
 
-    unified_export_megatron.export_mcore_gpt_to_hf(
-        object(),
-        tmp_path,
-        export_dir=tmp_path,
-        clamp_kv_cache_scales=clamp_kv_cache_scales,
-    )
+    with pytest.warns(DeprecationWarning, match="export_mcore_gpt_to_hf is deprecated"):
+        unified_export_megatron.export_mcore_gpt_to_hf(
+            object(),
+            tmp_path,
+            export_dir=tmp_path,
+            clamp_kv_cache_scales=clamp_kv_cache_scales,
+        )
 
     assert exporter_args["clamp_kv_cache_scales"] is clamp_kv_cache_scales
 

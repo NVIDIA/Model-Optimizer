@@ -225,12 +225,35 @@ def invalidate_weight_cache(model: nn.Module | list[nn.Module]) -> None:
             session.drop(quantizer)
 
 
+@contextmanager
+def _suspend_weight_cache(model: nn.Module):
+    """Drop and bypass active entries during initialization, including for child modules."""
+    if not _num_open_scopes:
+        yield
+        return
+    sessions = {q: _ACTIVE[q] for q in model.modules() if q in _ACTIVE}
+    for quantizer, session in sessions.items():
+        session.drop(quantizer)
+        del _ACTIVE[quantizer]
+    try:
+        yield
+    finally:
+        _ACTIVE.update(sessions)
+
+
+def _has_active_weight_cache(quantizers: nn.ModuleList) -> bool:
+    """Whether any member of a group must go through its per-weight cache."""
+    return bool(_num_open_scopes) and any(q in _ACTIVE for q in quantizers)
+
+
 def cached_fake_quantize(quantizer, inputs: torch.Tensor, source: torch.Tensor) -> torch.Tensor:
     """``quantizer._fake_quantize(inputs)``, reused while ``quantizer`` is in an open scope.
 
     ``source`` is the tensor the quantizer received, from which ``inputs`` was derived (e.g. by
     padding). It keys the entry, so that a derived tensor made afresh on each call still hits.
     """
+    if getattr(quantizer, "_local_repair_active", False):
+        return quantizer._fake_quantize(inputs)
     session = _ACTIVE.get(quantizer) if _num_open_scopes else None
     if session is None:
         return quantizer._fake_quantize(inputs)

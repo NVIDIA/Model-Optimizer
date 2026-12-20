@@ -73,7 +73,7 @@ pipeline:
       - --speculative_algorithm DSPARK
       - --trust_remote_code
       - --temperature 0
-      - --runtime_params modules/Model-Optimizer/tools/launcher/examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/engine_args.json
+      - --runtime_params examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/engine_args.json
       - --mtbench /hf-local/HuggingFaceH4/mt_bench_prompts/raw/question.jsonl
       - --concurrency 8
     environment:

@@ -59,6 +59,7 @@ from modelopt.onnx.quantization.fp8 import quantize as quantize_fp8
 from modelopt.onnx.quantization.graph_rewrites import cast_custom_ops, remove_redundant_cast_nodes
 from modelopt.onnx.quantization.graph_selection import (
     find_nodes_from_mha_to_exclude,
+    find_nodes_to_exclude,
     get_input_shapes,
     validate_op_types_spelling,
 )
@@ -72,7 +73,7 @@ from modelopt.onnx.quantization.qdq_utils import (
     remove_graph_input_q,
     remove_input_dq_and_output_q,
 )
-from modelopt.onnx.trt_utils import interpret_trt_plugins_precision_flag, load_onnx_model
+from modelopt.onnx.trt_utils import _load_onnx_model, interpret_trt_plugins_precision_flag
 from modelopt.onnx.utils import (
     BASE_MIN_OPSET,
     QDQ_PRECISION_MIN_OPSET,
@@ -156,19 +157,23 @@ def _preprocess_onnx(
     simplify: bool = False,
     quantize_mode: str = "int8",
     opset: int | None = None,
-) -> tuple[str, onnx.ModelProto, list[str], bool, bool, bool, dict, dict]:
+    allow_cpu_fallback: bool = False,
+) -> tuple[str, onnx.ModelProto, list[str], bool, bool, bool, dict, dict, bool]:
     logger.info(f"Preprocessing the model {onnx_path}")
     intermediate_generated_files = []
     output_dir = os.path.dirname(output_path)
     model_name = os.path.splitext(os.path.basename(onnx_path))[0]
 
     # Load the model and weights
-    onnx_model, has_custom_op, custom_ops, onnx_path, use_external_data_format = load_onnx_model(
-        onnx_path,
-        trt_plugins,
-        override_shapes,
-        use_external_data_format,
-        intermediate_generated_files,
+    onnx_model, has_custom_op, custom_ops, onnx_path, use_external_data_format, trt_unavailable = (
+        _load_onnx_model(
+            onnx_path,
+            trt_plugins,
+            override_shapes,
+            use_external_data_format,
+            intermediate_generated_files,
+            allow_cpu_fallback=allow_cpu_fallback,
+        )
     )
 
     # Clear stale type metadata to prevent type check failures in ORT
@@ -314,6 +319,7 @@ def _preprocess_onnx(
         use_external_data_format,
         custom_ops_to_cast.get("fp32", {}),
         custom_ops_to_quantize,
+        trt_unavailable,
     )
 
 
@@ -339,6 +345,11 @@ def _find_nodes_to_quantize_autotune(
     warmup_runs: int = 50,
     timing_runs: int = 100,
     trtexec_args: str | None = None,
+    remote_model_path: str | None = None,
+    concat_elimination: bool = True,
+    nodes_to_quantize: list[str] | None = None,
+    nodes_to_exclude: list[str] | None = None,
+    op_types_to_exclude: list[str] | None = None,
 ) -> _AutotuneContext:
     """Extracts quantization information from Autotune to provide ORT quantization."""
     logger.info("Running Auto Q/DQ with TensorRT")
@@ -361,6 +372,7 @@ def _find_nodes_to_quantize_autotune(
         warmup_runs=warmup_runs,
         timing_runs=timing_runs,
         trtexec_args=trtexec_args.split() if trtexec_args else None,
+        remote_model_path=remote_model_path,
     )
 
     if benchmark_instance is None:
@@ -388,6 +400,11 @@ def _find_nodes_to_quantize_autotune(
 
     precision_map = {"fp16": "float16", "fp32": "float32", "bf16": "bfloat16"}
     try:
+        # What quantize_int8/quantize_fp8 quantize with autotune: these nodes_to_quantize if
+        # given, else Autotune's, minus the exclusions expanded as they expand them.
+        final_nodes_to_exclude = find_nodes_to_exclude(
+            gs.import_onnx(onnx_model), nodes_to_exclude or [], op_types_to_exclude or []
+        )
         autotuner = region_pattern_autotuning_workflow(
             onnx_model,
             output_dir=resolved_output_dir,
@@ -400,6 +417,9 @@ def _find_nodes_to_quantize_autotune(
             node_filter_list=node_filter_list,
             verbose=verbose,
             model_transform=model_transform,
+            concat_elimination=concat_elimination,
+            final_nodes_to_quantize=nodes_to_quantize,
+            final_nodes_to_exclude=final_nodes_to_exclude,
         )
         return _AutotuneContext(
             ort_config=autotuner.get_ort_quantization_config(),
@@ -513,6 +533,7 @@ def quantize(
     autotune_warmup_runs: int = 50,
     autotune_timing_runs: int = 100,
     autotune_trtexec_args: str | None = None,
+    autotune_remote_model_path: str | None = None,
     trt_rtx_backend: str = "legacy",
     **kwargs: Any,
 ) -> None:
@@ -686,9 +707,17 @@ def quantize(
         autotune_trtexec_args:
             Additional trtexec arguments as a single quoted string.
             Example: --autotune_trtexec_args '--fp16 --workspace=4096'
+        autotune_remote_model_path:
+            Path for the engine on the remote device. By default, a unique filename is created
+            in the remote user's working directory. A custom path is overwritten and removed after
+            each benchmark; concurrent runs must use distinct paths.
         kwargs:
             Additional keyword arguments for int4 quantization, including:
+
             - awqlite_alpha_step (float): Alpha step for lite, range [0, 1].
+            - awqlite_reuse_activations (bool): Default False. Share captured activations
+              across adjacent same-input weights in per-node AWQ Lite/Full when
+              enable_fast_path_using_high_sysram=False. Stochastic graphs share samples.
             - awqclip_alpha_step (float): Min alpha step for clip, range [awqclip_alpha_step, 1].
             - awqclip_alpha_min (float): Alpha step to find best alpha for clip.
             - awqclip_bsz_col (int): Batch size for processing the column dimension in clip.
@@ -708,6 +737,8 @@ def quantize(
             "Remove --trt_plugins or select the classic TensorRT EP."
         )
 
+    if autotune and autotune_verbose:
+        log_level = "DEBUG"
     configure_logging(log_level.upper(), log_file)
     logger.info(f"Starting quantization process for model: {onnx_path}")
     logger.info(f"Quantization mode: {quantize_mode}")
@@ -748,6 +779,12 @@ def quantize(
 
     # We need to preprocess the model with naming, weight duplication etc.
     enable_shared_constants_duplication = kwargs.get("enable_shared_constants_duplication", True)
+    allow_cpu_fallback = (
+        any("cpu" in ep for ep in calibration_eps)
+        and trt_plugins is None
+        and not trt_plugins_precision
+        and not autotune
+    )
     (
         onnx_path,
         onnx_model,
@@ -757,6 +794,7 @@ def quantize(
         use_external_data_format,
         custom_ops_to_cast_fp32,
         custom_ops_to_quantize,
+        trt_unavailable,
     ) = _preprocess_onnx(
         onnx_path,
         use_external_data_format,
@@ -768,12 +806,16 @@ def quantize(
         simplify,
         quantize_mode,
         opset,
+        allow_cpu_fallback=allow_cpu_fallback,
     )
     if autotune and _has_qdq_site(onnx_model):
         raise ValueError("Autotune requires an unquantized source model without Q/DQ nodes")
 
     original_calibration_eps = list(calibration_eps)
-    trt_plugins = update_trt_ep_support(calibration_eps, has_dds_op, has_custom_op, trt_plugins)  # type: ignore[arg-type]
+    if trt_unavailable:
+        calibration_eps = [ep for ep in calibration_eps if "cpu" in ep]
+    else:
+        trt_plugins = update_trt_ep_support(calibration_eps, has_dds_op, has_custom_op, trt_plugins)  # type: ignore[arg-type]
 
     if input_shapes_profile is not None:
         input_shapes_profile = _realign_input_shapes_profile(
@@ -845,6 +887,15 @@ def quantize(
                 warmup_runs=autotune_warmup_runs,
                 timing_runs=autotune_timing_runs,
                 trtexec_args=autotune_trtexec_args,
+                remote_model_path=autotune_remote_model_path,
+                # Per-node calibration ranges every tensor on its own and ignores the
+                # concat_elimination groups, so no Concat shares a scale in the final model then.
+                concat_elimination=bool(passes)
+                and "concat_elimination" in passes
+                and not calibrate_per_node,
+                nodes_to_quantize=nodes_to_quantize,
+                nodes_to_exclude=nodes_to_exclude,
+                op_types_to_exclude=op_types_to_exclude,
             )
             (
                 nodes_to_quantize_autotune,

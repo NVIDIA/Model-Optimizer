@@ -154,3 +154,21 @@ try:
 
 except ImportError:
     pass
+
+# Megatron-Bridge 0.8+ builds Qwen3.5-VL's language model as a HybridModel subclass that only overrides
+# ``forward`` (mRoPE); its layers reuse Megatron-Core's TransformerLayer and need no registration.
+try:
+    from megatron.bridge.models.qwen_vl.modeling_qwen35.hybrid_model import (
+        Qwen35VLHybridLanguageModel,
+    )
+
+    DMRegistry.register(
+        {
+            Qwen35VLHybridLanguageModel: (
+                "megatron.bridge.models.qwen_vl.modeling_qwen35.hybrid_model."
+                "Qwen35VLHybridLanguageModel"
+            )
+        }
+    )(_DynamicMCoreLanguageModel)
+except ImportError:
+    pass
