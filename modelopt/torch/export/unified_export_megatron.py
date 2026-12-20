@@ -545,12 +545,12 @@ class GPTModelExporter:
                             "modelopt.torch.export.ensure_local_checkpoint and pass that directory."
                         )
 
-        mtp_state_dict = self._collect_export_mtp_state_dict(
-            is_last_stage_main_rank, is_stage_layer_writer
-        )
-        if mtp_state_dict:
-            layer_state_dicts[self.model.config.num_layers].update(mtp_state_dict)
-            print(f"Successfully loaded {len(mtp_state_dict)} MTP tensors")
+            # The live MTP export runs EP collectives, so every last-stage main rank joins it; the
+            # collective-free copy from the source checkpoint only runs on the writer.
+            mtp_state_dict = self._get_mtp_state_dict(copy_from_pretrained=is_stage_layer_writer)
+            if len(mtp_state_dict) > 0:
+                layer_state_dicts[self.model.config.num_layers].update(mtp_state_dict)
+                print(f"Successfully loaded {len(mtp_state_dict)} MTP tensors")
 
         combined_exclude_modules = self._gather_exclude_modules()
         combined_layer_config_dict = self._gather_layer_config_dict()
@@ -1039,33 +1039,13 @@ class GPTModelExporter:
                 self.rules["linear_fc1"](layer.mlp.linear_fc1, layer_id, is_mtp=is_mtp)
                 self.rules["linear_fc2"](layer.mlp.linear_fc2, layer_id, is_mtp=is_mtp)
 
-    def _live_mtp(self):
-        mtp = getattr(getattr(self, "model", None), "mtp", None)
-        return mtp if getattr(mtp, "layers", None) else None
-
-    def _collect_export_mtp_state_dict(
-        self, is_last_stage_main_rank: bool, is_stage_layer_writer: bool
-    ) -> dict[str, torch.Tensor]:
-        """Collect live MTP on its stage and report checkpoint copy failures to every rank."""
-        if not self._export_mtp:
-            return {}
-
-        mtp_state_dict = {}
-        has_live_mtp = is_last_stage_main_rank and self._live_mtp() is not None
-        # Keep the live export's EP collectives outside the collective-free copy phase.
-        if has_live_mtp:
-            mtp_state_dict = self._get_mtp_state_dict(copy_from_pretrained=False)
-        with fail_together("Copying MTP tensors from the pretrained checkpoint"):
-            if is_last_stage_main_rank and is_stage_layer_writer and not has_live_mtp:
-                mtp_state_dict = self._get_mtp_state_dict()
-        return mtp_state_dict
-
     def _get_mtp_state_dict(self, copy_from_pretrained: bool = True) -> dict[str, torch.Tensor]:
         """Export the live MTP module, or copy it from the pretrained model if absent (and allowed)."""
         if not self._export_mtp:
             return {}
-        mtp = self._live_mtp()
-        if mtp is None:
+        model = getattr(self, "model", None)
+        mtp = getattr(model, "mtp", None)
+        if mtp is None or not hasattr(mtp, "layers") or len(mtp.layers) == 0:
             return self._copy_mtp_state_dict_from_pretrained() if copy_from_pretrained else {}
 
         # Inner layers reuse the base walker with is_mtp=True (retargets backbone -> mtp).
