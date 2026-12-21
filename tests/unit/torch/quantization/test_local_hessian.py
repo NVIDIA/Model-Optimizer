@@ -32,6 +32,7 @@ from modelopt.torch.quantization.model_calib import (
     _LocalHessianAccumulator,
     _make_weight_mse_calibrator,
     _register_fp8_sweep_calibrator,
+    _staging_buffer,
     _warn_if_block_size_mismatch,
     local_hessian_calibrate,
     mse_calibrate,
@@ -295,7 +296,7 @@ def _pooled_hessian(ranks):
     return ref
 
 
-def _calibrate_routed(rank, expert_ranks, expert_group=None, shared_group=None):
+def _calibrate_routed(rank, expert_ranks, expert_group=None, shared_group=None, autocast=None):
     torch.manual_seed(0)
     model = _RoutedLinears()
     mtq.quantize(model, INT8_WEIGHT_CFG, forward_loop=lambda m: m(torch.randn(8, 16)))
@@ -305,8 +306,9 @@ def _calibrate_routed(rank, expert_ranks, expert_group=None, shared_group=None):
 
     def forward_loop(m):
         m.route = rank in expert_ranks
-        for x in _rank_batches(rank):
-            m(x)
+        with torch.autocast("cpu", dtype=autocast, enabled=autocast is not None):
+            for x in _rank_batches(rank):
+                m(x)
         m.route = True
 
     local_hessian_calibrate(model, forward_loop, fp8_scale_sweep=False, debug=True)
@@ -342,7 +344,7 @@ def _data_parallel_local_hessian_job(rank, size):
 
     # A staging buffer smaller than one tensor: tensors span flushes and are summed in place.
     parts = [(rank + 1.0) * torch.arange(float(n)) for n in (5, 3, 9)]
-    _all_reduce_through(parts, None, torch.device("cpu"), buffer_numel=4)
+    _all_reduce_through(parts, None, _staging_buffer(17, torch.device("cpu"), buffer_numel=4))
     for part in parts:
         assert torch.equal(part, sum(r + 1.0 for r in range(size)) * torch.arange(float(len(part))))
 
@@ -371,6 +373,81 @@ def _float64_default_local_hessian_job(rank, size):
 def test_local_hessian_creates_a_missing_hessian_in_float32(cpu_dist_workers):
     """A rank that never fed a weight joins the sum with a float32 Hessian under any default dtype."""
     cpu_dist_workers.run(_float64_default_local_hessian_job)
+
+
+def _autocast_local_hessian_job(rank, size):
+    # Only rank 0 routes tokens to the expert, under autocast: without care its float32 GEMM would
+    # run in the autocast dtype, and it would stage a bfloat16 Hessian in the collective the other
+    # ranks, which create the expert's Hessian, enter with a float32 one.
+    model, accs = _calibrate_routed(rank, expert_ranks={0}, autocast=torch.bfloat16)
+    for module, ranks in ((model.shared, range(size)), (model.expert, [0])):
+        acc, ref = accs[id(module.weight_quantizer)], _pooled_hessian(ranks)
+        assert acc.hessian_per_block.dtype == torch.float32
+        assert acc.num_samples == ref.num_samples
+        assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+
+
+def test_local_hessian_accumulates_and_sums_float32_under_autocast(cpu_dist_workers):
+    """Under autocast every rank accumulates, and stages in the sum, a float32 Hessian."""
+    cpu_dist_workers.run(_autocast_local_hessian_job)
+
+
+def test_accumulate_leaves_autocast_for_the_gemm():
+    x = _rank_batches(0)[0]
+    ref = _LocalHessianAccumulator(8, 16, 16)
+    ref.accumulate(x)
+    for dtype in (torch.bfloat16, torch.float16):
+        acc = _LocalHessianAccumulator(8, 16, 16)
+        with torch.autocast("cpu", dtype=dtype):
+            acc.accumulate(x)
+        assert acc.hessian_per_block.dtype == torch.float32
+        assert torch.equal(acc.hessian_per_block, ref.hessian_per_block)
+
+
+def test_staging_buffer_is_float32_whatever_it_stages(monkeypatch):
+    # One rank's Hessian in another dtype still passes float32 to the collective.
+    parts = [torch.arange(5.0, dtype=torch.bfloat16), torch.arange(3.0, dtype=torch.float64)]
+    buffer = _staging_buffer(8, torch.device("cpu"), buffer_numel=4)
+    assert buffer.dtype == torch.float32 and buffer.numel() == 4
+    staged = []
+    monkeypatch.setattr(
+        model_calib.dist, "all_reduce", lambda t, group=None: staged.append(t.dtype)
+    )
+    _all_reduce_through(parts, None, buffer)
+    assert staged == [torch.float32, torch.float32]
+    assert [p.dtype for p in parts] == [torch.bfloat16, torch.float64]
+    assert torch.equal(parts[0], torch.arange(5.0, dtype=torch.bfloat16))
+    assert _staging_buffer(0, torch.device("cpu"), buffer_numel=4) is None
+
+
+def _allocation_fails_after_the_vote_job(rank, size):
+    # Only rank 0 feeds the expert, so the other ranks create its Hessian. The memory estimate
+    # passes on every rank (no probe on the CPU), then one rank's allocation fails all the same:
+    # the last rank's missing Hessian, or rank 0's staging buffer. That rank raises its error and
+    # every other rank refuses, instead of entering the sum the failing rank left.
+    for name, failing in (("_new_hessian", size - 1), ("_staging_buffer", 0)):
+        allocate = getattr(model_calib, name)
+
+        def fail(*args, **kwargs):
+            raise torch.OutOfMemoryError("injected")
+
+        try:
+            if rank == failing:
+                setattr(model_calib, name, fail)
+            match = "injected" if rank == failing else "could not allocate"
+            with pytest.raises(RuntimeError, match=match):
+                _calibrate_routed(rank, expert_ranks={0})
+        finally:
+            setattr(model_calib, name, allocate)
+    # The ranks are still in step: the next calibration sums as usual.
+    model, accs = _calibrate_routed(rank, expert_ranks={0})
+    acc, ref = accs[id(model.expert.weight_quantizer)], _pooled_hessian([0])
+    assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+
+
+def test_local_hessian_refuses_together_when_an_allocation_fails_after_the_vote(cpu_dist_workers):
+    """A rank whose Hessian or buffer allocation fails after the estimate passed strands no peer."""
+    cpu_dist_workers.run(_allocation_fails_after_the_vote_job)
 
 
 def _hessians_that_do_not_fit_job(rank, size):

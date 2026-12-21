@@ -1147,10 +1147,14 @@ class _LocalHessianAccumulator:
         bf16 = bfloat16_hessian_gemm(self.input_dtype, input_tensor)
         x = input_tensor.reshape(-1, self.cin).to(torch.bfloat16 if bf16 else torch.float32).T
         x = x.reshape(self.num_blocks_per_cin, self.block_size, -1)
-        if bf16:
-            hessian_batch = torch.bmm(x, x.transpose(-1, -2), out_dtype=torch.float32)
-        else:
-            hessian_batch = x @ x.transpose(-1, -2)
+        # Outside any autocast the forward runs under, which would run the float32 GEMM in its own
+        # dtype and leave a bfloat16 or float16 Hessian: less precise, and not the float32 one a
+        # rank that never fed this weight adds to the same sum (see _sync_local_hessians).
+        with torch.autocast(input_tensor.device.type, enabled=False):
+            if bf16:
+                hessian_batch = torch.bmm(x, x.transpose(-1, -2), out_dtype=torch.float32)
+            else:
+                hessian_batch = x @ x.transpose(-1, -2)
         if self.hessian_per_block is None:
             self.hessian_per_block = hessian_batch
         else:
@@ -1539,21 +1543,36 @@ def _refuse_expert_shards_pooled_over_ranks(names: ModuleNames) -> None:
             )
 
 
-@torch.no_grad()
-def _all_reduce_through(
-    tensors: list[torch.Tensor], group, device: torch.device, buffer_numel: int
-) -> None:
-    """Sum each of ``tensors`` over ``group`` in place, through one staging buffer on ``device``.
+def _staging_buffer(numel: int, device: torch.device, buffer_numel: int) -> torch.Tensor | None:
+    """The buffer :func:`_all_reduce_through` stages ``numel`` elements through, if there are any.
 
-    The buffer holds at most ``buffer_numel`` elements, so staging never takes more memory than that,
-    however many tensors there are or however large one is: a tensor larger than the free space is
-    split across flushes. The chunks depend only on the tensors' sizes, which every rank of the
-    group agrees on, so every rank issues the same collectives wherever its tensors are stored.
+    At most ``buffer_numel`` elements, and float32 whatever the tensors staged through it hold, so
+    every rank of a group passes the same dtype to the same collective.
     """
-    total = sum(t.numel() for t in tensors)
-    if total == 0:
+    if numel == 0:
+        return None
+    return torch.empty(min(numel, buffer_numel), dtype=torch.float32, device=device)
+
+
+def _new_hessian(acc: _LocalHessianAccumulator, device: torch.device) -> torch.Tensor:
+    """A zero Hessian for a weight this rank never fed: float32, as ``accumulate()`` makes it."""
+    return torch.zeros(
+        acc.num_blocks_per_cin, acc.block_size, acc.block_size, dtype=torch.float32, device=device
+    )
+
+
+@torch.no_grad()
+def _all_reduce_through(tensors: list[torch.Tensor], group, buffer: torch.Tensor | None) -> None:
+    """Sum each of ``tensors`` over ``group`` in place, through the staging ``buffer``.
+
+    Staging never takes more memory than the buffer (see :func:`_staging_buffer`), however many
+    tensors there are or however large one is: a tensor larger than the free space is
+    split across flushes. The chunks depend only on the tensors' sizes, which every rank of the
+    group agrees on, so every rank issues the same collectives wherever its tensors are stored
+    and whatever their dtype.
+    """
+    if buffer is None:
         return
-    buffer = torch.empty(min(total, buffer_numel), dtype=tensors[0].dtype, device=device)
     pending: list[tuple[torch.Tensor, int, int, int]] = []  # (flat tensor, start, offset, length)
     filled = 0
 
@@ -1647,7 +1666,11 @@ def _sync_local_hessians(
     Every group is planned before any Hessian is created or summed, so a rank knows whether it has
     room for the Hessians it creates and the buffers over all its groups (see
     :func:`_hessian_bytes_short`). Each group then agrees on a verdict, in one collective before
-    it creates or sums a Hessian, and refuses together if a rank of it is short. A rank that
+    it creates or sums a Hessian, and refuses together if a rank of it is short. That verdict is an
+    estimate, so the group's ranks then create their missing Hessians and the staging buffer, and
+    agree in a second collective that every one of them could, before the sum: a rank whose
+    allocation fails all the same (out of memory, say) raises that error, and its peers refuse
+    instead of waiting for it. A rank that
     refuses reports so in the verdict of every group it has left and sums none of them, so the
     ranks of those groups refuse with it instead of waiting for it in a sum. No collective here
     spans groups: ranks that share no group with a refusing rank calibrate on, and a calibration
@@ -1699,27 +1722,36 @@ def _sync_local_hessians(
         plans.append((group.group, device, ordered, missing))
 
     short, need = _hessian_bytes_short(plans, buffer_numel)
+    failed = 0.0  # whether an allocation failed, here or on a rank of a group this rank has summed
+    error: Exception | None = None
     for process_group, device, ordered, missing in plans:
-        # The group's verdict: this rank's shortfall, or the one a peer reported in an earlier group.
-        worst = torch.tensor([float(short)], dtype=torch.float64, device=device)
+        # The group's verdict: this rank's shortfall and whether an allocation failed, or what a
+        # peer reported of either in an earlier group.
+        worst = torch.tensor([float(short), failed], dtype=torch.float64, device=device)
         dist.all_reduce(worst, op=dist.ReduceOp.MAX, group=process_group)
-        short = int(worst.item())
-        if short > 0:
+        short, failed = int(worst[0].item()), worst[1].item()
+        if short > 0 or failed:
             continue
-        for acc, home in missing:
-            # float32 as accumulate() makes it, whatever the default dtype, so every rank
-            # stages the same dtype in the collectives below.
-            acc.hessian_per_block = torch.zeros(
-                acc.num_blocks_per_cin,
-                acc.block_size,
-                acc.block_size,
-                dtype=torch.float32,
-                device=home,
-            )
+        buffer = None
+        try:
+            for acc, home in missing:
+                acc.hessian_per_block = _new_hessian(acc, home)
+            numel = sum(a.hessian_per_block.numel() for a in ordered)
+            buffer = _staging_buffer(numel, device, buffer_numel)
+        except Exception as e:  # out of memory, whatever the estimate said
+            error = e
+            for acc, _ in missing:
+                acc.hessian_per_block = None
+        # Whether every rank of the group has what the sum needs, in the tensor of the verdict
+        # above: a rank that could not allocate has no room for another.
+        worst[0], worst[1] = 0.0, float(error is not None)
+        dist.all_reduce(worst, op=dist.ReduceOp.MAX, group=process_group)
+        failed = worst[1].item()
+        if failed:
+            continue
 
-        _all_reduce_through(
-            [a.hessian_per_block for a in ordered], process_group, device, buffer_numel
-        )
+        _all_reduce_through([a.hessian_per_block for a in ordered], process_group, buffer)
+        del buffer
         counts = torch.tensor(
             [float(a.num_samples) for a in ordered], device=device, dtype=torch.float64
         )
@@ -1727,6 +1759,15 @@ def _sync_local_hessians(
         for acc, count in zip(ordered, counts.tolist()):
             acc.num_samples = int(count)
             acc._normalized_hessian = None
+    if error is not None:
+        raise error
+    if failed:
+        raise RuntimeError(
+            "local_hessian: a rank sharing a data-parallel group with this one could not allocate "
+            "the Hessians or the staging buffer to sum the group's Hessians (see its error; most "
+            "likely it ran out of memory). Enable layerwise calibration to hold one layer's "
+            "Hessians at a time, or give each rank more memory."
+        )
     if short > 0:
         raise RuntimeError(
             f"local_hessian: a rank is {math.ceil(short / 2**20)} MiB short of the memory to sum "
