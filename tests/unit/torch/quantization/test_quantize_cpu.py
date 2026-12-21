@@ -39,7 +39,7 @@ import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.calib import MaxCalibrator
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.conversion import set_quantizer_attributes_full
-from modelopt.torch.quantization.nn import QuantModuleRegistry
+from modelopt.torch.quantization.nn import GroupedQuantizer, QuantModuleRegistry
 from modelopt.torch.quantization.nn.modules.tensor_quantizer import (
     SequentialQuantizer,
     TensorQuantizer,
@@ -1090,16 +1090,21 @@ _STATIC_NVFP4_WEIGHT_CFG = {
 }
 
 
+_FP8_THEN_STATIC_NVFP4 = [{"num_bits": (4, 3), "axis": None}, _STATIC_NVFP4_WEIGHT_CFG]
+
+
 @pytest.mark.parametrize(
-    ("weight_cfg", "distributed_sync"),
+    ("weight_cfg", "distributed_sync", "grouped"),
     [
         # Without the sync each shard would keep its own global amax.
-        (_STATIC_NVFP4_WEIGHT_CFG, False),
-        # Promotion, which gives the global amax the TP sync reads, takes a sequence's stage 0 only.
-        ([{"num_bits": (4, 3), "axis": None}, _STATIC_NVFP4_WEIGHT_CFG], True),
+        (_STATIC_NVFP4_WEIGHT_CFG, False, False),
+        # Promotion, which gives the global amax the TP sync reads, takes a sequence's stage 0 only,
+        # also when the sequence is a grouped linear's per-expert entry.
+        (_FP8_THEN_STATIC_NVFP4, True, False),
+        (_FP8_THEN_STATIC_NVFP4, True, True),
     ],
 )
-def test_static_nvfp4_at_tp2_refused_before_calibration(weight_cfg, distributed_sync):
+def test_static_nvfp4_at_tp2_refused_before_calibration(weight_cfg, distributed_sync, grouped):
     linear = torch.nn.Linear(32, 16)
     linear._is_column_parallel = True
     linear._parallel_state = ParallelState(data_parallel_group=-1)  # kept by quantize
@@ -1109,10 +1114,24 @@ def test_static_nvfp4_at_tp2_refused_before_calibration(weight_cfg, distributed_
             {"quantizer_name": "*", "enable": False},
             {"quantizer_name": "*weight_quantizer", "cfg": weight_cfg},
         ],
-        "algorithm": {"method": "max", "distributed_sync": distributed_sync},
+        "algorithm": None,
     }
+    mtq.quantize(linear, config)
+    if grouped:
+        linear.weight_quantizer = GroupedQuantizer(linear.weight_quantizer)
     with pytest.raises(NotImplementedError):
-        mtq.quantize(linear, config, lambda m: m(torch.randn(2, 32)))
-    quantizer = linear.weight_quantizer
-    for leaf in quantizer if isinstance(quantizer, SequentialQuantizer) else [quantizer]:
+        mtq.calibrate(
+            linear,
+            {"method": "max", "distributed_sync": distributed_sync},
+            lambda m: m(torch.randn(2, 32)),
+        )
+    for leaf in _iter_leaves(linear.weight_quantizer):
         assert leaf.amax is None
+
+
+def _iter_leaves(quantizer):
+    if isinstance(quantizer, (SequentialQuantizer, GroupedQuantizer)):
+        for q in quantizer:
+            yield from _iter_leaves(q)
+    else:
+        yield quantizer
