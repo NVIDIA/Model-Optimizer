@@ -66,6 +66,17 @@ length comes from serving the export on vLLM. From `tools/launcher`, run
 plus a dataset flag (`--mtbench`, `--random_isl` or `--specbench`).
 Domino has no acceptance evaluation yet, so its gate is Step 2's regression check.
 
+Check that the engine captures the target layers each drafter was trained on: the
+recipe's layer ids (Step 2) or, for a drafter trained elsewhere, those in its config. A
+wrong layer caps acceptance length without any error. Engines read the ids from
+different config keys or flags, may number them one higher, and may fall back to the
+target's default without warning, so read the layers used from the serving log or the
+engine's settings. Known EAGLE3 cases: vLLM ignores the nested
+`eagle_config.eagle_aux_hidden_state_layer_ids` that ModelOpt exports, logging
+`Using Eagle3 auxiliary layers from model` when it falls back; TensorRT-LLM reads only
+`eagle3_layers_to_capture`. On a mismatch, pass the trained layers the way the engine
+reads them and re-run.
+
 When comparing two drafters, their acceptance lengths are comparable only if their
 benchmark tasks differ in no setting but the drafter: path, algorithm and its block size
 or draft length, and output directory. Diff the benchmark tasks only (`job_name` and the
@@ -102,6 +113,7 @@ tokens; greedy outputs can differ between drafters.
 
 ### Acceptance Length
 - <benchmark>: X.XX (threshold: <threshold>) — PASS/FAIL
+- Captured layers, per drafter: <used, and where read> vs <trained> — match/mismatch
 - Matched settings: <diff> (when comparing two drafters)
 - Per drafter (when comparing): output tokens; training thinking mode and its source vs
   the benchmark's
