@@ -52,7 +52,6 @@ Changelog
 *Speculative Decoding*
 
 - The plain DFlash draft may now set ``dflash_architecture_config.hidden_size`` to a width other than the base model's (previously ignored); it then trains bias-free ``input_adapter``/``output_adapter`` layers, and the export adds ``target_hidden_size`` for SGLang (`sgl-project/sglang#54229 <https://github.com/sgl-project/sglang/pull/54229>`_). See ``examples/speculative_decoding/doc/dflash.md``.
-- An EAGLE-3 draft may now set ``eagle_architecture_config.hidden_size`` to a width other than the base model's (previously ignored), if it trains its own ``lm_head``; it then trains a bias-free ``input_adapter`` on the base embedding, which the export folds into the draft's own ``embed_tokens``, and the export adds ``target_hidden_size``. See "Draft Width" in ``examples/speculative_decoding/README.md``.
 - Offline training of the plain DFlash draft now supports context parallelism (``training.cp_size > 1``); other DFlash-family setups with ``cp_size > 1`` now raise an error.
 - Add the ``modelopt-measure-acceptance-length`` agent skill, which measures a drafter's acceptance length against a running vLLM server with AIPerf, as the mean over conversations and pooled over verification steps.
 - Add ``examples/speculative_decoding/scripts/evaluate_external_draft.py``: it measures the acceptance length of a standalone draft offline, by sampling the target once on SPEED-Bench and scoring any number of drafts against that trace. See the external draft guide.
@@ -62,6 +61,7 @@ Changelog
 - Add ``examples/speculative_decoding/collect_hidden_states/compute_sparse_policy_vllm.py``: it generates the target's responses with vLLM and records its top-k policy in the same pass, writing the shards external draft training reads, so the target no longer runs a second time to score its own responses.
 - Add ``dflash_lilicorr_w_tv`` (default ``0.0``, off), a LiLiCorr loss term that maximizes the expected number of accepted draft tokens.
 - Add ``modelopt.torch.speculative.hlm`` to train a hierarchical LM head for an existing draft: the draft's LM head stays frozen and a small router picks which vocabulary clusters to score each step. Exports a draft checkpoint that vLLM serves; validated on NemotronH MTP (Nemotron-3.5-Lightning). See `examples/speculative_decoding/hlm <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/speculative_decoding/hlm>`_.
+- An EAGLE-3 draft may now set ``eagle_architecture_config.hidden_size`` to a width other than the base model's (previously ignored), if it trains its own ``lm_head``. See "Draft Width" in ``examples/speculative_decoding/README.md``.
 
 *Megatron Framework (M-LM / M-Bridge)*
 

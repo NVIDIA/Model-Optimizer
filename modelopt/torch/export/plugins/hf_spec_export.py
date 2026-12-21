@@ -348,15 +348,27 @@ class EagleExporter(SpeculativeDecodingExporter):
     def _fold_input_adapter(embedding, adapter):
         """``embedding @ W^T`` on the embedding's device, which may differ from the draft's.
 
-        ``adapter`` is the weight or the adapter module. For a module, the pre-quant scales that
-        SmoothQuant and AWQ move out of its weight are applied back, giving the dense product.
+        ``adapter`` is the weight or the adapter module. For a module, what calibration moved out
+        of its weight is added back, as its forward applies it: the pre-quant scales of
+        SmoothQuant and AWQ, and the low-rank part of SVDQuant. This gives the dense product.
         """
         if isinstance(adapter, nn.Module):
             weight = adapter.weight.float()
-            for name in ("input_quantizer", "weight_quantizer"):
-                scale = getattr(getattr(adapter, name, None), "pre_quant_scale", None)
-                if scale is not None:
-                    weight = weight * scale.to(weight.device).float().reshape(1, -1)
+
+            def tensor(quantizer, name):
+                value = getattr(getattr(adapter, quantizer, None), name, None)
+                return None if value is None else value.to(weight.device).float()
+
+            weight_scale = tensor("weight_quantizer", "pre_quant_scale")
+            if weight_scale is not None:
+                weight = weight * weight_scale.reshape(1, -1)
+            lora_a = tensor("weight_quantizer", "svdquant_lora_a")
+            lora_b = tensor("weight_quantizer", "svdquant_lora_b")
+            if lora_a is not None and lora_b is not None:
+                weight = weight + lora_b @ lora_a
+            input_scale = tensor("input_quantizer", "pre_quant_scale")
+            if input_scale is not None:
+                weight = weight * input_scale.reshape(1, -1)
             adapter = weight
         adapter = adapter.to(embedding.device).float()
         return (embedding.float() @ adapter.T).to(embedding.dtype)

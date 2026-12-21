@@ -128,15 +128,16 @@ class HFEagleModel(EagleModel):
         draft_vocab_size = arch_config.get("draft_vocab_size") or base.vocab_size
         has_lm_head = arch_config.get("has_lm_head") or draft_vocab_size < base.vocab_size
         if not (
-            hidden_size > 0
+            isinstance(hidden_size, int)
+            and hidden_size > 0
             and config.eagle_decoder_type == "llama"
             and arch_config.get("use_aux_hidden_state")
             and has_lm_head
         ):
             raise ValueError(
                 f"eagle_architecture_config.hidden_size={hidden_size} differs from the base "
-                f"model's ({base.hidden_size}); that needs a positive width, the llama decoder, "
-                "EAGLE-3 (use_aux_hidden_state=True) and the draft's own lm_head "
+                f"model's ({base.hidden_size}); that needs a positive integer width, the llama "
+                "decoder, EAGLE-3 (use_aux_hidden_state=True) and the draft's own lm_head "
                 "(draft_vocab_size below the base vocab size, or has_lm_head=True)."
             )
 

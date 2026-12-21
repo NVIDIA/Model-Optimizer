@@ -19,13 +19,16 @@ from copy import deepcopy
 
 import pytest
 import torch
+from _test_utils.torch.quantization.quantize_common import get_awq_config
 from _test_utils.torch.transformers_models import (
     get_tiny_llama,
     tf_modelopt_state_and_output_tester,
 )
+from safetensors.torch import load_file
 from transformers import AutoModelForCausalLM
 
 import modelopt.torch.opt as mto
+import modelopt.torch.quantization as mtq
 import modelopt.torch.speculative as mtsp
 from modelopt.torch.speculative.config import EAGLE3_DEFAULT_CFG
 from modelopt.torch.speculative.plugins.hf_eagle import HFEagleModel
@@ -174,8 +177,6 @@ class TestEagleDraftWidth:
             assert "target_hidden_size" not in json.load(f)
 
     def test_export_folds_the_adapter_into_the_embedding(self, tmp_path):
-        from safetensors.torch import load_file
-
         width = BASE_HIDDEN // 2
         model = _eagle_with_width(width)
         adapter = model.eagle_module.input_adapter.weight
@@ -191,10 +192,6 @@ class TestEagleDraftWidth:
         assert torch.equal(sd["embed_tokens.weight"], expected.cpu())
 
     def test_quantized_export_folds_the_unquantized_adapter(self, tmp_path):
-        from safetensors.torch import load_file
-
-        import modelopt.torch.quantization as mtq
-
         model = _eagle_with_width(BASE_HIDDEN // 2)
         embedding = model.get_input_embeddings().weight
         adapter = model.eagle_module.input_adapter.weight
@@ -205,12 +202,15 @@ class TestEagleDraftWidth:
         assert not any(key.startswith("input_adapter.") for key in sd)
         assert torch.equal(sd["embed_tokens.weight"], expected.cpu())
 
-    def test_smoothquant_export_folds_the_dense_adapter(self, tmp_path):
-        # SmoothQuant moves a per-channel scale from the adapter's weight to its input.
-        from safetensors.torch import load_file
-
-        import modelopt.torch.quantization as mtq
-
+    @pytest.mark.parametrize("method", ["smoothquant", "svdquant"])
+    def test_calibrated_export_folds_the_dense_adapter(self, tmp_path, method):
+        # SmoothQuant moves a per-channel scale from the adapter's weight to its input; SVDQuant
+        # also moves a low-rank part of the weight to a separate branch.
+        if method == "smoothquant":
+            quant_cfg = mtq.INT8_SMOOTHQUANT_CFG
+        else:
+            quant_cfg = get_awq_config(block_size=8)
+            quant_cfg["algorithm"] = {"method": "svdquant", "lowrank": 8}
         model = _eagle_with_width(BASE_HIDDEN // 2)
         embedding = model.get_input_embeddings().weight
         adapter = model.eagle_module.input_adapter.weight
@@ -218,19 +218,21 @@ class TestEagleDraftWidth:
         input_ids = torch.randint(0, model.config.vocab_size, (2, 16))
         model.train()
         mtq.quantize(
-            model,
-            mtq.INT8_SMOOTHQUANT_CFG,
-            forward_loop=lambda m: m(input_ids=input_ids, labels=input_ids),
+            model, quant_cfg, forward_loop=lambda m: m(input_ids=input_ids, labels=input_ids)
         )
-        assert model.eagle_module.input_adapter.input_quantizer.pre_quant_scale is not None
+        quantizers = model.eagle_module.input_adapter
+        assert quantizers.input_quantizer.pre_quant_scale is not None
+        if method == "svdquant":
+            assert quantizers.weight_quantizer.svdquant_lora_a is not None
         model.get_exporter().export(tmp_path)
         sd = load_file(str(tmp_path / "model.safetensors"))
-        # W / s is stored rounded, so allow rounding error; the weight-only fold is off by ~95%.
+        # What calibration moved is stored rounded, so allow rounding error; a fold that drops
+        # it is off by far more.
         error = (sd["embed_tokens.weight"].float() - expected.float().cpu()).norm()
         assert error / expected.float().norm() < 1e-2
 
     @pytest.mark.parametrize(
-        ("width", "arch_config"), [(BASE_HIDDEN // 2, {"has_lm_head": False}), (-1, {})]
+        ("width", "arch_config"), [(BASE_HIDDEN // 2, {"has_lm_head": False}), (-1, {}), (16.5, {})]
     )
     def test_rejects_an_unsupported_width(self, width, arch_config):
         with pytest.raises(ValueError, match="differs from the base"):
