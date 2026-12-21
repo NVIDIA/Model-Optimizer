@@ -426,15 +426,16 @@ eagle:
     draft_vocab_size: 32000
 ```
 
-The export folds the trained `input_adapter` into the draft's own `embed_tokens` and adds
-`target_hidden_size` to `config.json`.
+Inference frameworks such as SGLang and TensorRT-LLM expect a narrow EAGLE-3 draft to carry its
+own `[vocab, hidden_size]` input embedding, as existing narrow drafts do (for example
+[`yuhuili/EAGLE3-LLaMA3.3-Instruct-70B`](https://huggingface.co/yuhuili/EAGLE3-LLaMA3.3-Instruct-70B/blob/main/config.json)).
+Instead of training that table, the draft trains a small bias-free `input_adapter` on the base
+model's embedding; the export folds it into the draft's own `embed_tokens` and adds
+`target_hidden_size` to `config.json`, so these frameworks load the checkpoint without changes.
 
-The folded checkpoint has the same format as existing narrow EAGLE-3 drafts (for example
-[`yuhuili/EAGLE3-LLaMA3.3-Instruct-70B`](https://huggingface.co/yuhuili/EAGLE3-LLaMA3.3-Instruct-70B)),
-so SGLang and TensorRT-LLM serve it without changes. Folding stores a `[vocab, hidden_size]`
-embedding (about 0.6 GB for Qwen3-8B at `hidden_size` 2048). Exporting the adapter unfolded
-would save that memory, but needs `input_adapter` support in SGLang, TensorRT-LLM and other
-runtimes; that is left to a future PR.
+The adapter also opens a path to save memory: once inference frameworks can run `input_adapter`
+on the base model's embedding, the export can keep it unfolded and the draft no longer needs its
+own embedding table (about 0.6 GB for Qwen3-8B at `hidden_size` 2048). That is left to a future PR.
 
 ### Interact with `modelopt.torch.speculative`
 

@@ -277,8 +277,9 @@ class EagleExporter(SpeculativeDecodingExporter):
         if "lm_head.weight" not in export_sd:
             export_sd["lm_head.weight"] = full_state_dict["lm_head.weight"]
 
-        # Fold a narrow draft's input_adapter into its own [vocab, hidden_size] embedding. A
-        # quantized export packs the adapter in place, so export() folds it beforehand.
+        # Runtimes expect a narrow draft's own [vocab, hidden_size] embedding, so fold the
+        # input_adapter into one. A quantized export packs the adapter in place, so export()
+        # folds it beforehand.
         adapter = export_sd.pop("input_adapter.weight", None)
         export_sd = {k: v for k, v in export_sd.items() if not k.startswith("input_adapter.")}
         embed_tokens = getattr(self, "_embed_tokens", None)
