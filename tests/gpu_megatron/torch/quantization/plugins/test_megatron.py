@@ -83,7 +83,6 @@ import modelopt.torch.opt as mto
 import modelopt.torch.peft as mtpeft
 import modelopt.torch.quantization as mtq
 from modelopt.recipe import load_recipe
-from modelopt.torch.opt.conversion import ApplyModeError
 from modelopt.torch.opt.dynamic import DynamicModule
 from modelopt.torch.opt.plugins import megatron_hooks
 from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
@@ -4263,10 +4262,6 @@ def test_native_sparse_attention_operand_checkpoint(request, tmp_path, monkeypat
         "sharded",
         "full",
         "rotate-full",
-        "legacy-full",
-        "legacy-rotate-full",
-        "legacy-rotate-sharded",
-        "partial-full",
         "fp8-affine",
         "nvfp4-affine",
         "non-scalar-save",
@@ -4306,25 +4301,31 @@ def test_sparse_attention_operand_checkpoint(distributed_setup_size_1, tmp_path,
         ],
         "algorithm": "max",
     }
-    legacy = checkpoint.startswith("legacy-")
-    rotated = "rotate" in checkpoint
-    if checkpoint in ("nvfp4-affine", "legacy-full"):
+    if checkpoint == "nvfp4-affine":
         quantize_config["quant_cfg"][1:] = mtq.NVFP4_AFFINE_KV_CFG["quant_cfg"]
     elif checkpoint == "fp8-affine":
         quantize_config["quant_cfg"][1:] = mtq.FP8_AFFINE_KV_CFG["quant_cfg"]
     elif checkpoint == "non-scalar-save":
         quantize_config["quant_cfg"][1]["cfg"] = {"num_bits": 8, "axis": -1}
-    elif rotated:
+    elif checkpoint == "rotate-full":
         quantize_config["quant_cfg"][1:] = mtq.NVFP4_KV_ROTATE_CFG["quant_cfg"]
+    else:
+        # An FP32 constant that cannot round-trip through the BF16 model dtype.
+        quantize_config["quant_cfg"].append(
+            {
+                "quantizer_name": "*v_bmm_quantizer",
+                "cfg": {"num_bits": (4, 3), "axis": None, "constant_amax": 1.001},
+            }
+        )
 
     query = torch.zeros((2, 16), device="cuda", dtype=torch.bfloat16)
-    if rotated:
+    if checkpoint == "rotate-full":
         query = torch.arange(query.numel(), device=query.device, dtype=query.dtype).view_as(query)
         query = query / 8
     qkv = (query, query + 3, query + 6)
-    register = QuantModuleRegistry.register({SparseAttentionCore: "test_sparse_attention"})
-    if not legacy:
-        register(_QuantSimplifiedSparseAttentionCore)
+    QuantModuleRegistry.register({SparseAttentionCore: "test_sparse_attention"})(
+        _QuantSimplifiedSparseAttentionCore
+    )
     try:
         if checkpoint.endswith("-affine"):
 
@@ -4347,54 +4348,33 @@ def test_sparse_attention_operand_checkpoint(distributed_setup_size_1, tmp_path,
                 torch.save(core.state_dict(), tmp_path / "weights.pt")
             assert not list(tmp_path.iterdir())
             return
-        if checkpoint.endswith("sharded"):
+        if checkpoint == "sharded":
             assert core.sharded_state_dict()["indexer.weight"].key == "indexer.native_weight"
             save_distributed_checkpoint(tmp_path, core)
             save_sharded_modelopt_state_with_hooks(core, tmp_path)
-            if legacy:
-                register(_QuantSimplifiedSparseAttentionCore)
             restored = [SparseAttentionCore()]
             megatron_hooks.restore_sharded(restored, tmp_path)
             try:
-                loaded = restored[0]
-                plan = loaded.sharded_state_dict()
-                if legacy:
-                    # Bridge omits missing optional extra-state shards before the strict load.
-                    assert loaded.modelopt_extra_state_is_optional()
-                    del plan["_extra_state"]
-                loaded.load_state_dict(dist_checkpointing.load(plan, tmp_path), strict=True)
+                loaded = load_distributed_checkpoint(tmp_path, restored[0])
             finally:
                 megatron_hooks.forget_checkpoint_layout(restored)
-        elif checkpoint in ("full", "rotate-full"):
+        else:
             path = tmp_path / "model.pt"
             mto.save(core, path)
             loaded = mto.restore(SparseAttentionCore(), path)
-        else:
-            modelopt_state = copy.deepcopy(mto.modelopt_state(core))
-            if checkpoint == "partial-full":
-                mode = modelopt_state["modelopt_state_dict"][0][1]
-                del mode["metadata"]["quantizer_state"]["v_bmm_quantizer"]
-                with pytest.raises(ApplyModeError):
-                    mto.restore_from_modelopt_state(SparseAttentionCore(), modelopt_state)
-                return
-            if legacy:
-                register(_QuantSimplifiedSparseAttentionCore)
-            loaded = mto.restore_from_modelopt_state(SparseAttentionCore(), modelopt_state)
-            loaded.load_state_dict(core.state_dict(), strict=True)
-
         assert isinstance(loaded, _QuantSimplifiedSparseAttentionCore)
         assert not loaded.q_bmm_quantizer.is_enabled
-        if legacy:
-            assert not loaded.k_bmm_quantizer.is_enabled
-            assert not loaded.v_bmm_quantizer.is_enabled
-            torch.testing.assert_close(loaded(*qkv), core(*qkv), rtol=0, atol=0)
-        elif rotated:
+        if checkpoint == "rotate-full":
             assert loaded.q_bmm_quantizer.rotate_is_enabled
             assert loaded.k_bmm_quantizer.rotate_is_enabled
             torch.testing.assert_close(loaded(*qkv), core(*qkv), rtol=0, atol=0)
         else:
             assert loaded.k_bmm_quantizer.is_enabled and loaded.k_bmm_quantizer.amax.item() == 3
-            assert loaded.v_bmm_quantizer.is_enabled and loaded.v_bmm_quantizer.amax.item() == 6
+            assert loaded.v_bmm_quantizer.is_enabled
+            assert core.v_bmm_quantizer.amax.dtype is torch.float32
+            torch.testing.assert_close(
+                loaded.v_bmm_quantizer.amax, core.v_bmm_quantizer.amax, rtol=0, atol=0
+            )
         assert loaded.indexer.weight.dtype is torch.float32
         torch.testing.assert_close(loaded.indexer.weight, core.indexer.weight)
     finally:

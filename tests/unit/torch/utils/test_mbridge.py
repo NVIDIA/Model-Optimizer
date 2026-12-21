@@ -60,12 +60,10 @@ def _native_restore(directory, case, rank, size):
 
     import modelopt.torch.opt as mto
     import modelopt.torch.quantization as mtq
-    from modelopt.torch.quantization.nn import QuantModuleRegistry
 
     adapter = _adapter()
     builder = not callable(getattr(adapter.AutoBridge, "to_megatron_provider", None))
     indexer_case = case.startswith("indexer-")
-    ssa_case = case == "ssa-legacy"
     saved_layout = False if builder else None
     owns_groups = not parallel_state.model_parallel_is_initialized()
     if owns_groups:
@@ -75,15 +73,6 @@ def _native_restore(directory, case, rank, size):
     # All tensors are on CPU; serializing extra state needs no CUDA driver barrier.
     cuda_barrier = patch.object(torch.cuda, "synchronize")
     cuda_barrier.start()
-
-    class SparseAttentionCore(MegatronModule):
-        def __init__(self, config):
-            super().__init__(config)
-            self.device = torch.device("cpu")
-            self.dtype = config.params_dtype
-
-        def forward(self, query, key, value):
-            return query + key + value
 
     class Tiny(MegatronModule):
         def __init__(self, require_restored=False):
@@ -112,8 +101,6 @@ def _native_restore(directory, case, rank, size):
                 gather_output=False,
                 tp_group=parallel_state.get_tensor_model_parallel_group(),
             )
-            if ssa_case:
-                self.sparse_core = SparseAttentionCore(config)
             if indexer_case:
                 from megatron.core.process_groups_config import ProcessGroupCollection
                 from megatron.core.transformer.experimental_attention_variant.csa import (
@@ -174,11 +161,6 @@ def _native_restore(directory, case, rank, size):
                         "cfg": {"num_bits": 8, "axis": None},
                         "enable": case == "indexer-active-state",
                     },
-                    {
-                        "quantizer_name": "*[qkv]_bmm_quantizer",
-                        "cfg": {"num_bits": 8, "axis": None},
-                        "enable": ssa_case,
-                    },
                 ],
                 "algorithm": "max",
             },
@@ -212,8 +194,6 @@ def _native_restore(directory, case, rank, size):
             if case == "indexer-legacy":
                 assert original.indexer_alias.indexer is original.indexer
                 saved.pop("indexer_alias.indexer._extra_state")
-        if ssa_case:
-            assert "sparse_core._extra_state" not in saved
         dist_checkpointing.save(
             {"model": saved, "iteration": 500},
             str(checkpoint),
@@ -227,14 +207,6 @@ def _native_restore(directory, case, rank, size):
             elif case == "stale-tracker":
                 (directory / "latest_checkpointed_iteration.txt").write_text("600\n")
         torch.distributed.barrier()
-        if ssa_case:
-            from modelopt.torch.quantization.plugins.megatron import (
-                _QuantSimplifiedSparseAttentionCore,
-            )
-
-            QuantModuleRegistry.register({SparseAttentionCore: "test_sparse_attention"})(
-                _QuantSimplifiedSparseAttentionCore
-            )
         fresh = Tiny(require_restored=True)
         initial = fresh.linear.weight.detach().clone()
         if case in ("missing-state", "stale-tracker"):
@@ -256,15 +228,6 @@ def _native_restore(directory, case, rank, size):
         assert adapter.load_modelopt_megatron_checkpoint([fresh], exact) == [fresh]
         assert fresh.applied and all(layout is saved_layout for layout in fresh.layouts)
         assert fresh.linear.weight_quantizer.num_bits == "iq2_xxs"
-        if ssa_case:
-            core = fresh.sparse_core
-            assert isinstance(core, _QuantSimplifiedSparseAttentionCore)
-            assert all(
-                not q.is_enabled and q.amax is None
-                for q in (core.q_bmm_quantizer, core.k_bmm_quantizer, core.v_bmm_quantizer)
-            )
-            qkv = tuple(torch.full((1, 2), i, dtype=torch.bfloat16) for i in (1, 3, 6))
-            torch.testing.assert_close(core(*qkv), original.sparse_core(*qkv), rtol=0, atol=0)
         # The separate pre-load planner must use the saved non-default Core layout too.
         adapter.read_megatron_checkpoint_layout([fresh], str(directory), ckpt_step=500)
         assert all(layout is saved_layout for layout in fresh.layouts)
@@ -276,8 +239,6 @@ def _native_restore(directory, case, rank, size):
                 restored[name].reshape(-1).view(torch.uint8), value.reshape(-1).view(torch.uint8)
             )
     finally:
-        if ssa_case and SparseAttentionCore in QuantModuleRegistry:
-            QuantModuleRegistry.unregister(SparseAttentionCore)
         cuda_barrier.stop()
         if owns_groups:
             parallel_state.destroy_model_parallel()
@@ -291,7 +252,6 @@ def _native_restore(directory, case, rank, size):
         "stale-tracker",
         "indexer-legacy",
         "indexer-active-state",
-        "ssa-legacy",
     ],
 )
 def test_native_checkpoint_restores_modes_before_tensors(request, tmp_path, case):
@@ -300,8 +260,6 @@ def test_native_checkpoint_restores_modes_before_tensors(request, tmp_path, case
         if callable(getattr(adapter.AutoBridge, "to_megatron_provider", None)):
             pytest.skip("Strict optional indexer planning uses the consolidated Core loader")
         pytest.importorskip("megatron.core.transformer.experimental_attention_variant.csa")
-    if case == "ssa-legacy" and callable(getattr(adapter.AutoBridge, "to_megatron_provider", None)):
-        pytest.skip("Strict optional SSA planning uses the consolidated Core loader")
     workers = request.getfixturevalue("cpu_dist_workers")
     workers.run(partial(_native_restore, tmp_path, case))
 

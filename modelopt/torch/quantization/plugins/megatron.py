@@ -2030,20 +2030,10 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
 
     def _setup(self):
         super()._setup()
-        self._register_load_state_dict_pre_hook(self._load_legacy_extra_state)
         self.register_state_dict_pre_hook(self._validate_operand_state_dict)
 
     def _operand_quantizers(self):
         return tuple(getattr(self, name) for name in self._operand_quantizer_names)
-
-    def _reset_legacy_operand_quantizers(self):
-        # A disabled quantizer still applies input transforms from the replayed recipe.
-        for operand in self._operand_quantizers():
-            for quantizer in operand.modules():
-                if isinstance(quantizer, TensorQuantizer):
-                    neutral = TensorQuantizer()
-                    neutral.disable()
-                    quantizer.set_from_modelopt_state(neutral.get_modelopt_state())
 
     def modelopt_validate_calibration(self):
         """Reject static affine bias with unreduced axes before collecting statistics."""
@@ -2061,38 +2051,6 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
                         f"Sparse attention {name} does not support axis-based static affine bias. "
                         "Use a scalar KV-cache recipe such as nvfp4."
                     )
-
-    def _load_legacy_extra_state(self, state_dict, prefix, *args):
-        key = f"{prefix}_extra_state"
-        if key in state_dict:
-            return
-        if getattr(self, "_modelopt_sharded_extra_state_restore", False):
-            self._reset_legacy_operand_quantizers()
-        if self.modelopt_extra_state_is_optional():
-            state_dict[key] = None
-
-    def modelopt_extra_state_is_optional(self):
-        """Allow Bridge to omit a legacy extra-state shard after disabling the operands."""
-        return not any(
-            isinstance(module, TensorQuantizer) and module.is_enabled
-            for quantizer in self._operand_quantizers()
-            for module in quantizer.modules()
-        )
-
-    def modelopt_restore_legacy_quantizer_state(self, name, saved):
-        """Fill newly introduced operand entries for a legacy unsharded checkpoint."""
-        operands = {
-            ".".join(filter(None, (name, handle, child_name))): child
-            for handle, quantizer in zip(
-                self._operand_quantizer_names, self._operand_quantizers(), strict=True
-            )
-            for child_name, child in quantizer.named_modules()
-            if isinstance(child, (TensorQuantizer, SequentialQuantizer))
-        }
-        if operands.keys() & saved.keys():
-            return  # The usual exact-name check still rejects a partial set of entries.
-        self._reset_legacy_operand_quantizers()
-        saved.update({key: quantizer.get_modelopt_state() for key, quantizer in operands.items()})
 
     def modelopt_check_saved_tensors(self, saved, layout=None):
         """Reject saved operand buffers that the checkpoint metadata did not reconstruct."""
@@ -2127,7 +2085,7 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
     def modelopt_post_restore(self, name=""):
         self.modelopt_validate_checkpoint()
         for quantizer in self._operand_quantizers():
-            quantizer.to(device=self.device, dtype=self.dtype)
+            quantizer.to(device=self.device)
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
         self.modelopt_validate_checkpoint()

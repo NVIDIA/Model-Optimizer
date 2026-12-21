@@ -181,10 +181,6 @@ def restore_quantizer_state(model: nn.Module, config: QuantizeConfig, metadata: 
             quantizer = getattr(module, handle)
             if key not in quantizer_state_dict and not quantizer.is_enabled:
                 quantizer_state_dict[key] = quantizer.get_modelopt_state()
-    for name, module in model.named_modules():
-        restore_legacy = getattr(module, "modelopt_restore_legacy_quantizer_state", None)
-        if callable(restore_legacy):
-            restore_legacy(get_unwrapped_name(name, model), quantizer_state_dict)
     unmatched_keys = quantizer_state_dict.keys() - quantizer_state(model).keys()
     extra_keys = quantizer_state(model).keys() - quantizer_state_dict.keys()
 
