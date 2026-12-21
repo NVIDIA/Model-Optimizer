@@ -141,6 +141,7 @@ Changelog
 - Quantized Hugging Face exports (including Megatron-Bridge's and ``export_mcore_gpt_to_hf``) now warn when a MoE layer's routed experts aren't all quantized in one format, e.g. NVFP4 ``gate_proj`` with FP8 ``down_proj`` or some experts left unquantized: vLLM, TensorRT-LLM and SGLang apply one format to a layer's whole experts module, so such a checkpoint does not load correctly in them. Experts quantized with a GGML format are exempt. An expert-parallel export of fused experts now refuses, on every rank, a projection whose experts differ in format, which it cannot pack.
 - Static NVFP4 weight calibration with the FP8 scale sweep (``mse`` with ``fp8_scale_sweep`` since 0.45.0, ``local_hessian`` since 0.46.0) now finds the right block scales for a weight of more than ``2**31`` elements, such as a large embedding table; the blocks past the first ``2**31`` elements of such a weight were calibrated on the wrong values. Re-quantize affected checkpoints.
 - Hugging Face export now shares the global weight scale across compatible Q, K and V projections in skipped multi-token prediction (MTP) heads for NVFP4, W4A8 AWQ and PRQ. Re-export affected checkpoints for engines that fuse these projections.
+- A legacy dict-format ``quant_cfg`` entry scoped to a module class, such as ``{"nn.Linear": {"*weight_quantizer": [{...}, {...}]}}``, now keeps a list of attribute dicts as the sequential quantizer config, as the unscoped form and 0.43 do. The list was read as key-value pairs, so ``mtq.quantize`` built a single quantizer with wrong attributes (for example ``num_bits='axis'``) without an error.
 
 
 *ONNX*
@@ -193,7 +194,6 @@ Changelog
 
 - Restoring PEFT LoRA layers from a ModelOpt state now refuses a ``lora_a_init`` / ``lora_b_init`` initializer name outside ``torch.nn.init`` before importing it, so a crafted checkpoint can no longer make ModelOpt import arbitrary modules.
 - ``load_multimodal_components`` (used by Megatron export of vision-language models) now refuses a shard name in ``model.safetensors.index.json``, or a link, that resolves outside the checkpoint, and the deprecated ``copy_non_safetensor_files_from_ckpt`` skips such links with a warning, so a crafted checkpoint can no longer read host files into an export.
-- A legacy dict-format ``quant_cfg`` entry scoped to a module class, such as ``{"nn.Linear": {"*weight_quantizer": [{...}, {...}]}}``, now keeps a list of attribute dicts as the sequential quantizer config, as the unscoped form and 0.43 do. The list was read as key-value pairs, so ``mtq.quantize`` built a single quantizer with wrong attributes (for example ``num_bits='axis'``) without an error.
 
 0.49.0 (2026-12-09)
 ^^^^^^^^^^^^^^^^^^^
