@@ -66,16 +66,20 @@ length comes from serving the export on vLLM. From `tools/launcher`, run
 plus a dataset flag (`--mtbench`, `--random_isl` or `--specbench`).
 Domino has no acceptance evaluation yet, so its gate is Step 2's regression check.
 
-Check that the engine captures the target layers each drafter was trained on: the
-recipe's layer ids (Step 2) or, for a drafter trained elsewhere, those in its config. A
-wrong layer caps acceptance length without any error. Engines read the ids from
-different config keys or flags, may number them one higher, and may fall back to the
-target's default without warning, so read the layers used from the serving log or the
-engine's settings. Known EAGLE3 cases: vLLM ignores the nested
-`eagle_config.eagle_aux_hidden_state_layer_ids` that ModelOpt exports, logging
-`Using Eagle3 auxiliary layers from model` when it falls back; TensorRT-LLM reads only
-`eagle3_layers_to_capture`. On a mismatch, pass the trained layers the way the engine
-reads them and re-run.
+Compare the target layers the engine captures with each drafter's trained layers: the
+recipe's layer ids from Step 2 (not `EAGLE_CAPTURE_IDS`) or, for a drafter trained
+elsewhere, those in its config. Compare them as sets in one numbering; vLLM numbers
+layers one higher than ModelOpt. Read the engine's layers from its serving log (vLLM:
+`Using Eagle3 auxiliary layers from config: (…)`, or `from model: (…)` when it used its
+default) or from the setting that fixes them (TensorRT-LLM: `eagle3_layers_to_capture`);
+if neither shows them, report the check `unverified`. For EAGLE3, vLLM and TensorRT-LLM
+ignore the nested `eagle_config.eagle_aux_hidden_state_layer_ids` that ModelOpt exports,
+so on a mismatch set the trained layers explicitly and re-run:
+
+- **vLLM:** copy the export, add a top-level `eagle_aux_hidden_state_layer_ids` in vLLM's
+  numbering to the copy's `config.json`, and pass the copy as `--draft_model_dir`.
+- **TensorRT-LLM:** set `engine_args.eagle3_layers_to_capture`, in ModelOpt's numbering,
+  in the `--runtime_params` YAML.
 
 When comparing two drafters, their acceptance lengths are comparable only if their
 benchmark tasks differ in no setting but the drafter: path, algorithm and its block size
@@ -113,7 +117,8 @@ tokens; greedy outputs can differ between drafters.
 
 ### Acceptance Length
 - <benchmark>: X.XX (threshold: <threshold>) — PASS/FAIL
-- Captured layers, per drafter: <used, and where read> vs <trained> — match/mismatch
+- Captured layers, per drafter: <used, and where read> vs <trained> —
+  match/mismatch/unverified
 - Matched settings: <diff> (when comparing two drafters)
 - Per drafter (when comparing): output tokens; training thinking mode and its source vs
   the benchmark's
