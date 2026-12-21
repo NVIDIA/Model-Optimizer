@@ -223,9 +223,7 @@ def _carry_quantizers_with_offload(hook):
         # Also those pre_forward onloaded that the window has since detached from ``module``, as
         # fused-expert export does with the per-expert quantizer lists it replaces: skipped, their
         # onloaded state would stay on the GPU for as long as anything still references them.
-        quantizers = list(dict.fromkeys(chain(_own_quantizers(module), carried)))
-        carried.clear()
-        return quantizers
+        return list(dict.fromkeys(chain(_own_quantizers(module), carried)))
 
     def abort_carried(module):
         nonlocal aborted
@@ -240,6 +238,7 @@ def _carry_quantizers_with_offload(hook):
                 tensor.data = tensor.data.cpu()
         for quantizer in quantizers:
             quantizer._quantizer_cache = None
+        carried.clear()
 
     def carrying_pre_forward(module, *args, **kwargs):
         nonlocal aborted
@@ -307,10 +306,11 @@ def _carry_quantizers_with_offload(hook):
                 onloaded.clear()
                 for quantizer in quantizers:
                     quantizer._quantizer_cache = None
+                carried.clear()
             return output
         except BaseException as exc:
             # A retained error keeps this frame; don't let it pin an onloaded CUDA view.
-            entry = onloaded_view = tensor = None
+            entry = onloaded_view = tensor = quantizers = None
             if hook.offload:
                 try:
                     abort_carried(module)
