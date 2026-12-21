@@ -13,13 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GPU tests for local-Hessian calibration's bfloat16 Hessian GEMM."""
+"""GPU tests for local-Hessian and MSE weight calibration."""
 
 import pytest
 import torch
 
 import modelopt.torch.quantization as mtq
-from modelopt.torch.quantization.model_calib import _LocalHessianAccumulator
+from modelopt.torch.quantization import model_calib
+from modelopt.torch.quantization.calib import MseCalibrator, NVFP4MSECalibrator
+from modelopt.torch.quantization.model_calib import (
+    _LocalHessianAccumulator,
+    local_hessian_calibrate,
+    mse_calibrate,
+)
+from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.quantization.utils import calib_utils
 
 
@@ -75,3 +82,60 @@ def test_local_hessian_input_dtype_reaches_the_hessian():
     diagonal = hessians["float32"].diagonal(dim1=-2, dim2=-1).mean()
     assert not torch.equal(hessians["float32"], hessians["bfloat16"])
     assert (hessians["float32"] - hessians["bfloat16"]).abs().max() < 1e-3 * diagonal
+
+
+NVFP4_STATIC_WEIGHT_CFG = {
+    "quant_cfg": [
+        {"quantizer_name": "*", "enable": False},
+        {
+            "quantizer_name": "*weight_quantizer",
+            "cfg": {
+                "num_bits": (2, 1),
+                "block_sizes": {-1: 16, "type": "static", "scale_bits": (4, 3)},
+            },
+        },
+    ],
+    "algorithm": "max",
+}
+
+
+@pytest.mark.parametrize("fp8_scale_sweep", [False, True])
+@pytest.mark.parametrize("algorithm", [mse_calibrate, local_hessian_calibrate])
+def test_weight_search_keeps_no_second_copy_of_the_block_amaxes(
+    algorithm, fp8_scale_sweep, monkeypatch
+):
+    """A static block-scale weight's amax lives on its quantizer only, not also in a calibrator:
+    the max-calibration stats are freed before the weight search, and the search's copy of the
+    initial amax after it. The FP8 scale sweep's calibrator keeps that copy when it is reset; the
+    multiplier search's drops it."""
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(64, 64), torch.nn.ReLU(), torch.nn.Linear(64, 32))
+    model = model.cuda()
+
+    def forward_loop(m):
+        for _ in range(3):
+            m(torch.randn(8, 64, device="cuda"))
+
+    def weight_quantizers(m):
+        return [
+            q
+            for n, q in m.named_modules()
+            if isinstance(q, TensorQuantizer) and n.endswith("weight_quantizer")
+        ]
+
+    seen = []
+    search = model_calib._mse_calibrate_weights
+
+    def spy(m, *args, **kwargs):
+        seen.extend(getattr(q._calibrator, "_calib_amax", None) for q in weight_quantizers(m))
+        return search(m, *args, **kwargs)
+
+    monkeypatch.setattr(model_calib, "_mse_calibrate_weights", spy)
+    mtq.quantize(model, NVFP4_STATIC_WEIGHT_CFG, forward_loop=forward_loop)
+    algorithm(model, forward_loop, fp8_scale_sweep=fp8_scale_sweep)
+
+    assert seen and all(stats is None for stats in seen)
+    search_calibrator = NVFP4MSECalibrator if fp8_scale_sweep else MseCalibrator
+    for quantizer in weight_quantizers(model):
+        assert type(quantizer._calibrator) is search_calibrator
+        assert quantizer._calibrator._initial_amax is None
