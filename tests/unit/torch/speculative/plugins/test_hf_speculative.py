@@ -232,10 +232,16 @@ class TestEagleDraftWidth:
         assert error / expected.float().norm() < 1e-2
 
     @pytest.mark.parametrize(
-        ("width", "arch_config"), [(BASE_HIDDEN // 2, {"has_lm_head": False}), (-1, {}), (16.5, {})]
+        ("width", "arch_config"),
+        [
+            (BASE_HIDDEN // 2, {"has_lm_head": False}),
+            (-1, {}),
+            (16.5, {}),
+            (float(BASE_HIDDEN), {}),
+        ],
     )
     def test_rejects_an_unsupported_width(self, width, arch_config):
-        with pytest.raises(ValueError, match="differs from the base"):
+        with pytest.raises(ValueError, match=r"differs from the base|must be an integer"):
             _eagle_with_width(width, **arch_config)
 
     def test_save_and_restore(self, tmp_path):
