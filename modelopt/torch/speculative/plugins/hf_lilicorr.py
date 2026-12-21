@@ -63,9 +63,8 @@ The objective adds weighted terms to the DFlash loss::
 - ``L_cal`` (optional, off by default): KL divergence from the target's distribution
   renormalized over the ``k`` candidates to the head's. An alternative to ``L_pen``
   whose gradient does not scale with the target's logit gap.
-- ``L_tv`` (optional, off by default): minus the expected number of accepted draft
-  tokens, ``sum_s prod_{j<=s} (1 - TV(p_j, q_j))`` per block against the target's
-  full-vocabulary distribution, normalized like the other terms.
+- ``L_tv`` (optional, off by default): negative mean teacher-forced acceptance
+  probability over reached slots, including the first uncovered slot.
 
 The weights are absolute, with no outer multiplier, so
 ``loss == origin_loss + lilicorr_loss`` holds exactly. Two variants ship and differ
@@ -419,7 +418,6 @@ class HFLiLiCorrModel(HFDFlashModel):
                 target_probs=target_probs,
                 forced_prefix=forced_prefix,
                 valid_block=valid_block,
-                denominator=denominator,
             )
             loss = loss + self.dflash_lilicorr_w_tv * tv_loss
 
@@ -557,19 +555,20 @@ class HFLiLiCorrModel(HFDFlashModel):
         return (per_slot * supervised).sum() / denominator
 
     @staticmethod
-    def _tv_loss(*, node_potentials, target_probs, forced_prefix, valid_block, denominator):
-        """Minus the expected number of accepted draft tokens.
+    def _tv_loss(*, node_potentials, target_probs, forced_prefix, valid_block):
+        """Negative mean teacher-forced acceptance probability over reached slots.
 
         Slot ``s`` is accepted with probability ``sum_x min(p_s(x), q_s(x))``, ``q_s`` the
         head's distribution over the slot's candidates and ``p_s`` the target's, and drafting
-        stops at the first rejection. Teacher-forced, and summed over blocks and divided by
-        ``denominator`` (the supervised-slot count), like the other terms.
+        stops at the first rejection. The first uncovered slot still has a valid
+        conditioning prefix, so count it in both the numerator and denominator.
         """
         reach = torch.cat([torch.ones_like(forced_prefix[:, :1]), forced_prefix[:, :-1]], dim=1)
         head_probs = F.softmax(torch.stack(node_potentials, dim=1).float(), dim=-1)
         alpha = torch.minimum(target_probs, head_probs).sum(dim=-1)
-        accepted = torch.cumprod(alpha, dim=1) * (reach & valid_block)
-        return -accepted.sum() / denominator
+        scored = reach & valid_block
+        accepted = torch.cumprod(alpha, dim=1) * scored
+        return -accepted.sum() / scored.sum().clamp_min(1)
 
     @torch.no_grad()
     def _lattice_metrics(
@@ -663,7 +662,7 @@ class HFLiLiCorrModel(HFDFlashModel):
             "lilicorr_oracle_prefix": block_mean(oracle_prefix),
             "lilicorr_oracle_gap": block_mean(oracle_prefix - selected_prefix),
             "lilicorr_exact": block_mean(selected_prefix == num_slots),
-            # Blocks with no correct token even at slot 0: they contribute no loss.
+            # A zero-prefix block still contributes its first slot to the TV term.
             "lilicorr_zero_prefix_rate": block_mean(~forced_prefix[:, 0].reshape(bsz, n_blocks)),
             "lilicorr_slot_gt_in_lattice": (
                 gt_in_slot.view(bsz, n_blocks, num_slots).float() * slot_weight
