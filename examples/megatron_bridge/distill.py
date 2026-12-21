@@ -22,13 +22,15 @@ See `README.md` in this directory for example usage and data preparation instruc
 
 import argparse
 import contextlib
-import inspect
 import os
 from pathlib import Path
 
 import torch
 from export_distilled_megatron_to_hf import export_llm_to_hf, save_vlm_to_hf
 from megatron.bridge import AutoBridge
+from megatron.bridge.data.builders import DirectHFSFTDatasetConfig
+from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
+from megatron.bridge.data.sources import HFDatasetSourceConfig
 from megatron.bridge.models.distillation_provider import convert_to_distillation_provider
 from megatron.bridge.recipes.utils.optimizer_utils import (
     distributed_fused_adam_with_cosine_annealing,
@@ -51,16 +53,6 @@ from megatron.bridge.training.distill import distill
 from megatron.bridge.training.post_training.checkpointing import has_modelopt_state
 from megatron.bridge.training.post_training.distillation import ModelOptDistillConfig
 from megatron.bridge.utils.vocab_utils import calculate_padded_vocab_size
-from trainable_params import configure_trainable_parameters
-
-try:
-    from megatron.bridge.data.builders import DirectHFSFTDatasetConfig
-    from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
-    from megatron.bridge.data.sources import HFDatasetSourceConfig
-
-    HAS_DIRECT_HF_SFT = True
-except ImportError:
-    HAS_DIRECT_HF_SFT = False
 from megatron.core import parallel_state
 from megatron.core.datasets.gpt_dataset import GPTDataset
 from megatron.core.datasets.indexed_dataset import IndexedDataset
@@ -77,6 +69,7 @@ from mlflow_utils import (
     record_checkpoint_provenance,
     resolve_mlflow_args,
 )
+from trainable_params import configure_trainable_parameters
 from transformers import AutoTokenizer
 
 import modelopt.torch.distill as mtd
@@ -350,6 +343,13 @@ def get_args():
         "CUDA context, which fails when the training process already fills the GPU.",
     )
     parser.add_argument(
+        "--logit_kl_chunk_size",
+        type=_positive_int,
+        default=None,
+        help="Sequence positions per full-vocabulary KL chunk. Each chunk processes up to "
+        "chunk size * micro-batch size token rows.",
+    )
+    parser.add_argument(
         "--logit_kl_top_k",
         type=int,
         default=None,
@@ -526,10 +526,6 @@ def get_args():
     if args.sft_hf_dataset:
         if not args.sft:
             raise ValueError("--sft_hf_dataset requires --sft.")
-        if not HAS_DIRECT_HF_SFT:
-            raise ValueError(
-                "--sft_hf_dataset needs a newer Megatron-Bridge (DirectHFSFTDatasetConfig)."
-            )
         if args.eval_iters > 0 and not args.sft_hf_validation:
             raise ValueError("--sft_hf_dataset with --eval_iters > 0 needs --sft_hf_validation.")
     elif args.sft_hf_validation or args.sft_loss_mode != "assistant" or args.sft_in_batch_packing:
@@ -634,14 +630,6 @@ def _load_batch_on_every_pp_stage() -> None:
     otherwise fail on ``position_ids=None``. Later stages also load these two fields, but not the
     full batch.
     """
-    if not hasattr(gpt_step, "_middle_pp_stage_needs_batch") or (
-        "include_full_batch_fields"
-        not in inspect.signature(gpt_step.get_batch_from_iterator).parameters
-    ):
-        raise ValueError(
-            "Pipeline-parallel distillation of an mRoPE model needs a newer Megatron-Bridge, "
-            "such as the one in nvcr.io/nvidia/nemo:26.10."
-        )
     get_batch_from_iterator = gpt_step.get_batch_from_iterator
 
     def _get_batch_from_iterator(*args, **kwargs):
@@ -693,8 +681,6 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
     student_has_modelopt_state = student_path is not None and has_modelopt_state(student_path)
     if args.fake_quant_weight_cache and not student_has_modelopt_state:
         raise ValueError("--fake_quant_weight_cache needs a quantized --student_megatron_path.")
-    if args.fake_quant_weight_cache and "callbacks" not in inspect.signature(distill).parameters:
-        raise ValueError("--fake_quant_weight_cache needs a newer Megatron-Bridge; see the README.")
     moe_grouped_gemm = use_moe_grouped_gemm(
         args.student_local_checkpoint_path,
         trust_remote_code=args.trust_remote_code,
@@ -774,6 +760,7 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
 
     kd_config = ModelOptDistillConfig(
         kd_loss_alpha=args.kd_loss_alpha,
+        logit_kl_chunk_size=args.logit_kl_chunk_size,
         logit_kl_topk=args.logit_kl_top_k,
         logit_kl_top_p=args.logit_kl_top_p,
         logit_kl_top_p_min_k=args.logit_kl_top_p_min_k,
@@ -1006,10 +993,9 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
     # Before training: a resumed run starts with the previous run's checkpoint in place, so
     # only a move in this marker shows that this run saved one of its own.
     saved_before = checkpoint_marker(args, DISTILL)
-    # Only a newer Megatron-Bridge's distill() takes callbacks, so pass them only when needed.
-    distill_kwargs = {"callbacks": [FakeQuantWeightCache()]} if args.fake_quant_weight_cache else {}
+    callbacks = [FakeQuantWeightCache()] if args.fake_quant_weight_cache else None
     try:
-        distill(config, **distill_kwargs)
+        distill(config, callbacks=callbacks)
     finally:
         # In a finally: when --exit_interval or --exit_duration_in_mins fires -- which is how
         # a Slurm run usually ends -- Megatron-Bridge calls sys.exit() from inside train(),

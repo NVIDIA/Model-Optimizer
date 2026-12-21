@@ -1,6 +1,6 @@
 ---
 name: modelopt-compare-results
-description: Establish baseline-vs-candidate evaluation plans, delegate missing evaluations, compare validated results, and decide quantization feasibility. Use when the user asks to compare baseline vs quantized runs, explain an accuracy drop/regression, verify whether a quantized checkpoint is acceptable, or compare evaluation outputs (from result files or MLflow). Do NOT use for generic single-model evaluation without comparison intent (use modelopt-eval-guidance, which picks the tool), live evaluation status/debugging (use the tool's own skills), or generic MLflow browsing without a comparison goal (use modelopt-accessing-mlflow).
+description: Establish baseline-vs-candidate evaluation plans, delegate missing evaluations, compare validated results, and decide quantization feasibility. Use when the user asks to compare baseline vs quantized runs, explain an accuracy drop/regression, verify whether a quantized checkpoint is acceptable, or compare evaluation outputs (from result files or MLflow). Do NOT use for generic single-model evaluation without comparison intent (use the evaluation tool's own skills), live evaluation status/debugging (use the tool's own skills), or generic MLflow browsing without a comparison goal (use modelopt-accessing-mlflow).
 license: Apache-2.0
 ---
 
@@ -17,8 +17,8 @@ change is being measured, typically a further quantized version of the baseline.
    to create the candidate. If it cannot be inferred, ask the user for the
    baseline checkpoint or an existing baseline invocation/run path.
 2. If a required baseline or candidate evaluation is missing, delegate it through
-   `modelopt-eval-guidance` with the same evaluation tool as the run you have, to
-   create, run, and verify it. The companion evaluation
+   the evaluation skills of the same tool as the run you have (its reference under
+   `references/tools/` names them), to create, run, and verify it. The companion evaluation
    config should match benchmark versions, task configs, serving args, token
    limits, dataset setup, credentials, cluster, and container as closely as
    possible; change only the model/checkpoint and checkpoint-specific serving or

@@ -37,7 +37,7 @@ pipeline:
       --export_unified_hf_path <<global_vars.output_dir>>/Nemotron-3.5-Lightning-30B-A3B-NVFP4-hf
     slurm_config: &sc
       _factory_: "slurm_factory"
-      container: nvcr.io/nvidia/nemo:26.08
+      container: nvcr.io/nvidia/nemo:26.12
       modelopt_install_path: /opt/venv/lib/python3.12/site-packages/modelopt
       docker_user: root
       nodes: 1
@@ -45,10 +45,16 @@ pipeline:
       gpus_per_node: 4
 
   # 2) MMLU (10% sample) on the exported NVFP4 checkpoint via vLLM, gated on a lower bound.
+  #    nemo:26.12 has no vLLM: run in vLLM's multi-arch image (python3 only). The nvidia-modelopt
+  #    wheel (for its package metadata and deps) installs into site-packages, apart from the
+  #    checkout's modelopt mount, which PYTHONPATH puts first for imports.
   task_1:
-    reqs_file: modules/Model-Optimizer/examples/llm_eval/requirements.txt
+    environment:
+      - PYTHONPATH: /opt/modelopt-src
     inline: >-
-      python modules/Model-Optimizer/examples/llm_eval/lm_eval_hf.py
+      python3 -m pip install -r modules/Model-Optimizer/examples/llm_eval/requirements.txt nvidia-modelopt
+      &&
+      python3 modules/Model-Optimizer/examples/llm_eval/lm_eval_hf.py
       --model vllm
       --model_args pretrained=<<global_vars.output_dir>>/Nemotron-3.5-Lightning-30B-A3B-NVFP4-hf,tensor_parallel_size=4
       --trust_remote_code
@@ -56,7 +62,9 @@ pipeline:
       --limit 0.1
       --batch_size auto
       --output_path /scratchspace/mmlu_results
-      --accuracy_lower_bound 0.75
+      --accuracy_lower_bound 0.77
     slurm_config:
       <<: *sc
+      container: vllm/vllm-openai:v0.31.0@sha256:c1c9f6fd5c109ba7f0546a59f5b2f15fb87f64c77782e90a27b648b42a8e67c3
+      modelopt_install_path: /opt/modelopt-src/modelopt
       ntasks_per_node: 1

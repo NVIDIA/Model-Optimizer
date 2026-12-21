@@ -8,6 +8,7 @@
 | `SLURM_ACCOUNT` | Slurm account for billing | Yes (remote) |
 | `SLURM_JOB_DIR` | Remote directory for job artifacts | Yes (remote) |
 | `SLURM_HF_LOCAL` | Path to HuggingFace model cache on the cluster | Yes (remote) |
+| `SLURM_WORKSPACE` | Absolute cluster path mounted into Slurm jobs at the same path, so jobs read and write it as the host does; no `:`, `,` or whitespace | No |
 | `HF_TOKEN` | HuggingFace API token | No |
 | `NEMORUN_HOME` | NeMo Run home directory (default: cwd) | No |
 
@@ -92,7 +93,7 @@ pipeline:
       --output_hf_path <<global_vars.output_dir>>/Qwen3-8B-Pruned-6B
     slurm_config:
       _factory_: "slurm_factory"
-      container: nvcr.io/nvidia/nemo:26.10
+      container: nvcr.io/nvidia/nemo:26.12
       modelopt_install_path: /opt/venv/lib/python3.12/site-packages/modelopt
       nodes: 1
       ntasks_per_node: 2
