@@ -25,4 +25,4 @@ Treat the *Find the experiment* through *Analyze* steps of `modelopt-speculative
 
 Also save the handoff as `handoffs/5-benchmarker.md` in the run workspace.
 
-Return only a concise handoff with these headings: `Status`, `Target`, `Drafter`, `Environment`, `Workload`, `Results`, `Comparability`, `Artifacts`, `Changes`, and `Blockers`. Include the acceptance length per drafter and benchmark, the engine and image, hardware, GPU count and parallelism, sampling, actual output length, the settings diff, the launcher YAMLs, job IDs, and absolute paths. Do not return raw logs.
+Return only a concise handoff with these headings: `Status`, `Target`, `Drafter`, `Environment`, `Workload`, `Results`, `Comparability`, `Artifacts`, `Changes`, and `Blockers`. Include the acceptance length per drafter and benchmark, the engine and image, hardware, GPU count and parallelism, sampling, actual output length, the settings diff, the launcher YAMLs, each job submission with its job ID, final state, and the fix that followed it, and absolute paths. Do not return raw logs.

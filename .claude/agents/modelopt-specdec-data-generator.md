@@ -27,4 +27,4 @@ Treat the *Find the experiment* through *Analyze* steps of `modelopt-speculative
 
 Also save the handoff as `handoffs/3-data-generator.md` in the run workspace.
 
-Return only a concise handoff with these headings: `Status`, `Target`, `Engine`, `Smoke test`, `Dataset`, `Generation`, `Validation`, `Artifacts`, `Changes`, and `Blockers`. Include the vLLM image, the serve settings that worked, the smoke test result, the dataset path and row count, the generation settings, the launcher YAMLs, job IDs, the gate report, and absolute paths. Do not return raw logs.
+Return only a concise handoff with these headings: `Status`, `Target`, `Engine`, `Smoke test`, `Dataset`, `Generation`, `Validation`, `Artifacts`, `Changes`, and `Blockers`. Include the vLLM image, the serve settings that worked, the smoke test result, the dataset path and row count, the generation settings, the launcher YAMLs, each job submission with its job ID, final state, and the fix that followed it, the gate report, and absolute paths. Do not return raw logs.
