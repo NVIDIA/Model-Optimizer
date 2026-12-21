@@ -366,15 +366,25 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     argparser.add_argument(
-        "--target_dla",
-        action="store_true",
+        "--trt_runtime",
+        choices=["general", "safety", "dla"],
+        default="general",
         help=(
-            "Expand INT8 Q/DQ coverage for DLA and preserve scalar operator constants. "
+            "TensorRT runtime the quantized model is deployed with. "
+            "'safety': INT8 only; rewrites Convs whose stride exceeds the Safety scope limit of 8 and "
+            "equals the kernel (e.g. ViT patch embeddings) into an exact MatMul and keeps the "
+            "transformer residual stream in high precision. Build with 'trtexec --safe --stronglyTyped'. "
+            "'dla': expand INT8 Q/DQ coverage for DLA and preserve scalar operator constants. "
             "TensorRT 10.7 and earlier require the separate Q/DQ Translator workflow. "
             "DLA deployment is unsupported after 10.7 through 11.3. TensorRT 11.4+ supports "
             "direct Q/DQ deployment with strongly typed DLA support enabled. "
             "Requires a compatible DLA platform and package. Only affects INT8; may reduce accuracy."
         ),
+    )
+    argparser.add_argument(
+        "--target_dla",
+        action="store_true",
+        help="Deprecated alias for '--trt_runtime dla'.",
     )
     argparser.add_argument(
         "--autotune",
@@ -584,6 +594,7 @@ def main():
         calibrate_per_node=args.calibrate_per_node,
         direct_io_types=args.direct_io_types,
         opset=args.opset,
+        trt_runtime=args.trt_runtime,
         target_dla=args.target_dla,
         autotune=autotune_enabled,
         autotune_output_dir=args.autotune_output_dir,
