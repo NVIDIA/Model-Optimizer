@@ -876,12 +876,12 @@ def test_carryable_unplaced_keys_works_without_the_loader_dependencies(tmp_path,
 
 
 def test_layerwise_finalize_sees_the_carried_keys(tmp_path, monkeypatch):
-    """The layerwise fix depends on an ordering: record the carried set, THEN call finalize().
+    """The layerwise fix depends on export_hf_checkpoint handing finalize() the carried set.
 
     LayerwiseExporter.bind() snapshots its quant config during calibration, so finalize() is the
-    only point where it can learn what the export carried. If export_hf_checkpoint ever records
-    _modelopt_carried_over_names after dispatching to the exporter -- or stops recording it on
-    that path -- the sidecar exclusions silently go missing again, with nothing else to catch it.
+    only point where it can learn what the export carried. If export_hf_checkpoint ever stops
+    handing it over on that path, the sidecar exclusions silently go missing again, with nothing
+    else to catch it.
     """
     from modelopt.torch.export import unified_export_hf as uehf
     from modelopt.torch.export.layerwise_export import LAYERWISE_EXPORTER_ATTR
@@ -891,8 +891,8 @@ def test_layerwise_finalize_sees_the_carried_keys(tmp_path, monkeypatch):
     class _Exporter:
         export_dir = tmp_path
 
-        def finalize(self, extra_state_dict=None):
-            seen["keys"] = getattr(model, "_modelopt_carried_over_names", "<unset>")
+        def finalize(self, extra_state_dict=None, carried_over_names=None):
+            seen["keys"] = carried_over_names
             return {}
 
     model = torch.nn.Module()
@@ -905,7 +905,7 @@ def test_layerwise_finalize_sees_the_carried_keys(tmp_path, monkeypatch):
     uehf.export_hf_checkpoint(model, export_dir=tmp_path)
 
     assert seen["keys"] == ["model.mtp.eh_proj.weight"], (
-        f"finalize() saw {seen['keys']!r}; the carried set must be recorded before dispatch"
+        f"finalize() saw {seen['keys']!r}; the export must hand it the carried set"
     )
 
 
@@ -929,10 +929,13 @@ def test_export_writes_the_off_index_safetensors(tmp_path, monkeypatch):
     )
     save_file({"model.mtp.eh_proj.weight": torch.ones(2)}, str(ckpt / "mtp.safetensors"))
 
+    carried = {}
+
     class _Exporter:
         export_dir = export
 
-        def finalize(self, extra_state_dict=None):
+        def finalize(self, extra_state_dict=None, carried_over_names=None):
+            carried["names"] = carried_over_names
             return {}
 
     model = _ProvenanceModel(name_or_path=ckpt)
@@ -943,7 +946,7 @@ def test_export_writes_the_off_index_safetensors(tmp_path, monkeypatch):
     uehf.export_hf_checkpoint(model, export_dir=tmp_path / "elsewhere")
 
     assert sorted(p.name for p in export.iterdir()) == ["mtp.safetensors"]
-    assert model._modelopt_carried_over_names == ["model.mtp.eh_proj.weight"]
+    assert carried["names"] == ["model.mtp.eh_proj.weight"]
 
 
 def test_exporters_copy_non_model_files_from_a_local_source(tmp_path):

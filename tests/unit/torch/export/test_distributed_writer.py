@@ -76,13 +76,14 @@ from modelopt.torch.utils.distributed import (
     experts_parallel_state,
     set_distribution_plan,
 )
+from modelopt.torch.utils.moe import _recorded_ep_replicas
 from modelopt.torch.utils.plugins.model_load_utils import _record_ep_replicas
 
 _WRITER = "modelopt.torch.export.distributed_writer"
 
 
 def _write(model, export_dir, plan=None, **kwargs):
-    """Hand the writer the model's plan, or ``plan``, and its experts' state, as the export does."""
+    """Hand the writer the model's plan, or ``plan``, and what the load recorded, as the export does."""
     plan = distribution_plan(model) if plan is None else plan
     distributed_save_hf_checkpoint(
         model,
@@ -92,6 +93,7 @@ def _write(model, export_dir, plan=None, **kwargs):
         max_shard_size="8KB",
         plan=plan,
         experts_parallel_state=experts_parallel_state(model) if plan.is_expert_parallel else None,
+        ep_replicas=_recorded_ep_replicas(model),
         **kwargs,
     )
 
