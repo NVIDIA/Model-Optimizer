@@ -283,6 +283,56 @@ def test_sglang_reuses_engine_tokenizer_for_pinned_separate_tokenizer(monkeypatc
     assert seen["shutdown"] is True
 
 
+def test_trtllm_reuses_engine_tokenizer(monkeypatch):
+    seen = {}
+
+    class _WrappedEngineTokenizer:
+        tokenizer = SimpleNamespace(chat_template="custom-template")
+
+        def apply_chat_template(self, conversation, tokenize=False, add_generation_prompt=True):
+            assert not tokenize and add_generation_prompt
+            return f"rendered:{conversation[0]['content']}"
+
+    class _FakeLLM:
+        def __init__(self, **kwargs):
+            seen["init"] = kwargs
+            self.tokenizer = _WrappedEngineTokenizer()
+
+        def generate(self, prompts, _sampling_params):
+            seen["prompts"] = prompts
+            return [
+                SimpleNamespace(prompt=p, outputs=[SimpleNamespace(text="ok")]) for p in prompts
+            ]
+
+        def shutdown(self):
+            seen["shutdown"] = True
+
+    fake_trtllm = ModuleType("tensorrt_llm")
+    fake_trtllm.LLM = _FakeLLM
+    fake_trtllm.SamplingParams = lambda **kwargs: SimpleNamespace(**kwargs)
+    fake_llmapi = ModuleType("tensorrt_llm.llmapi")
+    fake_llmapi.CudaGraphConfig = lambda **kwargs: SimpleNamespace(**kwargs)
+    fake_llmapi.EagleDecodingConfig = SimpleNamespace(model_fields={})
+    fake_llmapi.KvCacheConfig = lambda **kwargs: SimpleNamespace(**kwargs)
+    monkeypatch.setitem(sys.modules, "tensorrt_llm", fake_trtllm)
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.llmapi", fake_llmapi)
+
+    fake_transformers = ModuleType("transformers")
+
+    class _ForbiddenAutoTokenizer:
+        @staticmethod
+        def from_pretrained(*_args, **_kwargs):
+            raise AssertionError("Should reuse TensorRT-LLM's loaded tokenizer")
+
+    fake_transformers.AutoTokenizer = _ForbiddenAutoTokenizer
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    deployer = ModelDeployer(backend="trtllm", model_id="org/model")
+    deployer._deploy_trtllm_impl()
+    assert all(p.startswith("rendered:") for p in seen["prompts"])
+    assert seen["shutdown"] is True
+
+
 @pytest.mark.parametrize(
     ("backend", "engine_kwargs", "extract"),
     [
