@@ -66,15 +66,19 @@ length comes from serving the export on vLLM. From `tools/launcher`, run
 plus a dataset flag (`--mtbench`, `--random_isl` or `--specbench`).
 Domino has no acceptance evaluation yet, so its gate is Step 2's regression check.
 
-Compare the target layers the engine captures with each drafter's trained layers: the
+Compare the target layers the engine captures with each drafter's trained layers. For
+offline training, those are the dump's (its `--aux-layers`, as `resolve_aux_layers` in
+`collect_hidden_states/common.py` resolves it), not the recipe's. Otherwise they are the
 recipe's layer ids from Step 2 (not `EAGLE_CAPTURE_IDS`) or, for a drafter trained
-elsewhere, those in its config. Compare them as sets in one numbering; vLLM numbers
-layers one higher than ModelOpt. Read the engine's layers from its serving log (vLLM:
+elsewhere, those in its config. Compare them in one numbering; vLLM numbers layers one
+higher than ModelOpt. Engines capture layers in layer order, so a DFlash-family drafter
+trained online, which reads them in its ids' order, also needs ascending ids. Read the
+engine's layers from its serving log (vLLM:
 `Using Eagle3 auxiliary layers from config: (…)`, or `from model: (…)` when it used its
-default) or from the setting that fixes them (TensorRT-LLM: `eagle3_layers_to_capture`);
-if neither shows them, report the check `unverified`. For EAGLE3, vLLM and TensorRT-LLM
-ignore the nested `eagle_config.eagle_aux_hidden_state_layer_ids` that ModelOpt exports,
-so on a mismatch set the trained layers explicitly and re-run:
+default) or from the setting that fixes them (TensorRT-LLM: `eagle3_layers_to_capture`).
+If either side cannot be established, report the check `unverified`. For EAGLE3, vLLM and
+TensorRT-LLM ignore the nested `eagle_config.eagle_aux_hidden_state_layer_ids` that
+ModelOpt exports, so on a mismatch set the trained layers explicitly and re-run:
 
 - **vLLM:** copy the export, add a top-level `eagle_aux_hidden_state_layer_ids` in vLLM's
   numbering to the copy's `config.json`, and pass the copy as `--draft_model_dir`.
