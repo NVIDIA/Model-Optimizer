@@ -4372,9 +4372,8 @@ def test_sparse_attention_operand_checkpoint(distributed_setup_size_1, tmp_path,
             assert loaded.k_bmm_quantizer.is_enabled and loaded.k_bmm_quantizer.amax.item() == 3
             assert loaded.v_bmm_quantizer.is_enabled
             assert core.v_bmm_quantizer.amax.dtype is torch.float32
-            torch.testing.assert_close(
-                loaded.v_bmm_quantizer.amax, core.v_bmm_quantizer.amax, rtol=0, atol=0
-            )
+            expected_amax = core.v_bmm_quantizer.amax.to(device=loaded.device)
+            torch.testing.assert_close(loaded.v_bmm_quantizer.amax, expected_amax, rtol=0, atol=0)
         assert loaded.indexer.weight.dtype is torch.float32
         torch.testing.assert_close(loaded.indexer.weight, core.indexer.weight)
     finally:
