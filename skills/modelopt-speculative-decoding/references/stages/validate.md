@@ -67,9 +67,11 @@ plus a dataset flag (`--mtbench`, `--random_isl` or `--specbench`).
 Domino has no acceptance evaluation yet, so its gate is Step 2's regression check.
 
 Compare the target layers the engine captures with each drafter's trained layers. For
-offline training, those are the dump's (its `--aux-layers`, as `resolve_aux_layers` in
-`collect_hidden_states/common.py` resolves it), not the recipe's. Otherwise they are the
-recipe's layer ids from Step 2 (not `EAGLE_CAPTURE_IDS`) or, for a drafter trained
+offline training, those are the dump's, not the recipe's: from a vLLM dump, the ids its
+log prints after `Extracting hidden states from layers`, less the last (the final
+output), in vLLM's numbering; from an HF or TensorRT-LLM dump, its `--aux-layers` as
+`resolve_aux_layers` in `collect_hidden_states/common.py` resolves it. Otherwise they are
+the recipe's layer ids from Step 2 (not `EAGLE_CAPTURE_IDS`) or, for a drafter trained
 elsewhere, those in its config. Compare them in one numbering; vLLM numbers layers one
 higher than ModelOpt. Engines capture layers in layer order, so a DFlash-family drafter
 trained online, which reads them in its ids' order, also needs ascending ids. Read the
