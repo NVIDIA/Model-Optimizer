@@ -24,6 +24,7 @@ from contextlib import nullcontext
 import pytest
 import torch
 import torch.nn as nn
+from _test_utils.torch.quantization.models import TOY_MOE_HIDDEN, ToyFusedExperts, ToyMoE
 from _test_utils.torch.quantization.offload import (
     make_cpu_offloaded_model,
     make_layerwise_cfg,
@@ -41,8 +42,10 @@ from accelerate.hooks import AlignDevicesHook, add_hook_to_module
 from transformers import AutoConfig, AutoModelForCausalLM
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.export.model_utils import _release_exported_tensors
+from modelopt.torch.export.moe_utils import _export_fused_experts
 from modelopt.torch.quantization.extensions import get_cuda_ext_mx
-from modelopt.torch.quantization.nn import TensorQuantizer
+from modelopt.torch.quantization.nn import QuantModuleRegistry, TensorQuantizer
 from modelopt.torch.quantization.utils import (
     enable_weight_access_and_writeback,
     is_quantized_linear,
@@ -870,3 +873,52 @@ def test_offloaded_quantizer_releases_carried_state_on_failure(failure_stage, mo
         assert torch.cuda.memory_allocated() == allocated
     with enable_weight_access_and_writeback(owner, owner):
         assert owner.weight.is_cuda
+
+
+def test_offloaded_experts_release_the_quantizers_export_detaches():
+    """Fused-expert export replaces the per-expert weight quantizers inside the offload window.
+
+    Their onloaded amax and calibrator state must still leave the GPU when the window closes:
+    whatever still references them (the streaming export's module-name map) would otherwise keep
+    one layer of NVFP4 static amaxes on the GPU per exported layer.
+    """
+    torch.manual_seed(0)
+    model = ToyMoE().cuda()
+    inputs = torch.randn(8, TOY_MOE_HIDDEN, device="cuda")
+    try:
+        mtq.quantize(model, NVFP4_WEIGHT_MSE_FP8_SWEEP_CFG, lambda m: m(inputs))
+    finally:
+        QuantModuleRegistry.unregister(ToyFusedExperts)
+    experts = model.mlp.experts
+    detached = [*experts.gate_up_proj_weight_quantizers, *experts.down_proj_weight_quantizers]
+
+    def state():
+        for quantizer in detached:
+            yield from quantizer._buffers.values()
+            yield from vars(quantizer._calibrator).values()
+
+    # Where an offloaded calibration leaves it: model.cpu() does not move calibrator attributes.
+    model.cpu()
+    for quantizer in detached:
+        calibrator = vars(quantizer._calibrator)
+        for name, tensor in calibrator.items():
+            if isinstance(tensor, torch.Tensor):
+                calibrator[name] = tensor.cpu()
+    add_hook_to_module(
+        experts,
+        AlignDevicesHook(
+            execution_device="cuda:0", offload=True, weights_map=dict(experts.state_dict())
+        ),
+    )
+
+    with (
+        enable_weight_access_and_writeback(experts, model, writeback=False),
+        _release_exported_tensors(experts),
+    ):
+        assert all(quantizer._amax.is_cuda for quantizer in detached)
+        _export_fused_experts(experts, torch.bfloat16)
+    assert not hasattr(experts, "gate_up_proj_weight_quantizers")
+
+    tensors = [tensor for tensor in state() if isinstance(tensor, torch.Tensor)]
+    assert tensors
+    assert [tensor.shape for tensor in tensors if tensor.is_cuda] == []

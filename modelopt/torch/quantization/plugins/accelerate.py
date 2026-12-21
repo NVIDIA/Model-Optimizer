@@ -161,9 +161,9 @@ def _own_quantizers(module):
 _CALIBRATORS = ("_calibrator", "_bias_calibrator")
 
 
-def _quantizer_tensors(module):
-    """``(key, tensor, registry)`` for the state of ``module``'s own quantizers and their calibrators."""
-    for quantizer in _own_quantizers(module):
+def _quantizer_tensors(quantizers):
+    """``(key, tensor, registry)`` for the state of ``quantizers`` and their calibrators."""
+    for quantizer in quantizers:
         sources = {"_parameters": quantizer._parameters, "_buffers": quantizer._buffers}
         for source in _CALIBRATORS:
             calibrator = getattr(quantizer, source, None)
@@ -216,7 +216,16 @@ def _carry_quantizers_with_offload(hook):
     pre_forward, post_forward = hook.pre_forward, hook.post_forward
     onloaded = {}
     resident_keys = set()
+    carried = []
     aborted = False
+
+    def carried_quantizers(module):
+        # Also those pre_forward onloaded that the window has since detached from ``module``, as
+        # fused-expert export does with the per-expert quantizer lists it replaces: skipped, their
+        # onloaded state would stay on the GPU for as long as anything still references them.
+        quantizers = list(dict.fromkeys(chain(_own_quantizers(module), carried)))
+        carried.clear()
+        return quantizers
 
     def abort_carried(module):
         nonlocal aborted
@@ -225,10 +234,11 @@ def _carry_quantizers_with_offload(hook):
             tensor.data = master
             registry[key[-1]] = tensor
         onloaded.clear()
-        for key, tensor, _ in _quantizer_tensors(module):
+        quantizers = carried_quantizers(module)
+        for key, tensor, _ in _quantizer_tensors(quantizers):
             if key not in resident_keys and tensor.device.type not in ("cpu", "meta"):
                 tensor.data = tensor.data.cpu()
-        for quantizer in _own_quantizers(module):
+        for quantizer in quantizers:
             quantizer._quantizer_cache = None
 
     def carrying_pre_forward(module, *args, **kwargs):
@@ -238,13 +248,14 @@ def _carry_quantizers_with_offload(hook):
             resident_keys.clear()
             resident_keys.update(
                 key
-                for key, tensor, _ in _quantizer_tensors(module)
+                for key, tensor, _ in _quantizer_tensors(_own_quantizers(module))
                 if tensor.device.type not in ("cpu", "meta")
             )
         with _offload_buffer_persistence(module, hook):
             result = pre_forward(module, *args, **kwargs)
         if hook.offload:
-            for key, tensor, registry in _quantizer_tensors(module):
+            carried[:] = _own_quantizers(module)
+            for key, tensor, registry in _quantizer_tensors(carried):
                 if tensor.device.type == "cpu":
                     master = tensor.data
                     tensor.data = master.to(hook.execution_device)
@@ -258,7 +269,8 @@ def _carry_quantizers_with_offload(hook):
             with _offload_buffer_persistence(module, hook):
                 output = post_forward(module, output)
             if hook.offload and not aborted:
-                for key, tensor, _ in _quantizer_tensors(module):
+                quantizers = carried_quantizers(module)
+                for key, tensor, _ in _quantizer_tensors(quantizers):
                     # meta: a hook that places submodules offloaded it already.
                     if tensor.device.type in ("cpu", "meta"):
                         continue
@@ -293,7 +305,7 @@ def _carry_quantizers_with_offload(hook):
                     if registry.get(key[-1]) is not tensor:
                         tensor.data = master
                 onloaded.clear()
-                for quantizer in _own_quantizers(module):
+                for quantizer in quantizers:
                     quantizer._quantizer_cache = None
             return output
         except BaseException as exc:
