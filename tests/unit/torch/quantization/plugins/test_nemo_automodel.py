@@ -16,10 +16,15 @@
 """Tests for the quantization of NeMo AutoModel's grouped MoE experts."""
 
 import copy
+from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import Shard, distribute_tensor
 
 pytest.importorskip("nemo_automodel")
 
@@ -34,6 +39,7 @@ import modelopt.torch.quantization.plugins.nemo_automodel as automodel_plugin
 from modelopt.torch.quantization.plugins.nemo_automodel import (
     export_hf_experts,
     load_nvfp4_expert_scales,
+    set_data_parallel_group,
 )
 from modelopt.torch.quantization.qtensor import NVFP4QTensor
 from modelopt.torch.quantization.tensor_quant import fake_tensor_quant
@@ -173,3 +179,88 @@ def test_unsupported_forward_is_refused(kwargs, error):
     mtq.quantize(experts, mtq.INT8_DEFAULT_CFG)
     with pytest.raises(error):
         experts(*inputs)
+
+
+def _all_gather(tensor, size):
+    gathered = [torch.empty_like(tensor) for _ in range(size)]
+    dist.all_gather(gathered, tensor.contiguous())
+    return torch.cat(gathered)
+
+
+def _fake_ep_dispatcher(experts, rank, size):
+    """Route every rank's tokens to the ranks holding their experts, as DeepEP does, on gloo.
+
+    Sets what ``init_token_dispatcher`` would.
+    """
+    n_local = experts.config.n_routed_experts // size
+    first, routed = rank * n_local, {}
+
+    def dispatch(x, token_mask, weights, indices):
+        x, weights, indices = (_all_gather(t, size) for t in (x, weights, indices))
+        token, slot = ((indices >= first) & (indices < first + n_local)).nonzero(as_tuple=True)
+        order = indices[token, slot].argsort(stable=True)
+        token, slot = token[order], slot[order]
+        routed["token"] = token
+        counts = torch.bincount(indices[token, slot] - first, minlength=n_local)
+        return x[token], counts, weights[token, slot].unsqueeze(-1)
+
+    def combine(out):
+        y = out.new_zeros(size * routed["num_tokens"], out.shape[-1])
+        y.index_add_(0, routed["token"], out)
+        dist.all_reduce(y)
+        return y.view(size, routed["num_tokens"], -1)[rank]
+
+    experts.ep_size, experts.n_routed_experts = size, experts.config.n_routed_experts
+    experts._dispatch_tokens = dispatch
+    experts.token_dispatcher = SimpleNamespace(token_unpermutation=combine)
+    return routed
+
+
+def _expert_parallel_job(rank, size, deepep):
+    torch.manual_seed(0)
+    reference = get_tiny_grouped_experts()
+    experts = get_tiny_grouped_experts(deepep=deepep)
+    experts.load_state_dict(reference.state_dict())
+    # Each rank routes its own tokens; the reference calibrates on all of them.
+    inputs = []
+    for r in range(size):
+        torch.manual_seed(r + 1)
+        inputs.append(get_routed_inputs(reference))
+    mesh = init_device_mesh("cpu", (size,))
+    for name, param in list(experts.named_parameters()):
+        setattr(experts, name, nn.Parameter(distribute_tensor(param.detach(), mesh, [Shard(0)])))
+    if deepep:
+        routed = _fake_ep_dispatcher(experts, rank, size)
+        routed["num_tokens"] = len(inputs[rank][0])
+
+    with torch.no_grad():
+        mtq.quantize(reference, mtq.INT8_DEFAULT_CFG, lambda m: [m(*i) for i in inputs])
+        mtq.quantize(experts, mtq.INT8_DEFAULT_CFG, lambda m: m(*inputs[rank]))
+        # Every rank holds every expert's scales, though it calibrated those of its experts only.
+        for quantizer, expected in zip(experts._quantizers(), reference._quantizers(), strict=True):
+            torch.testing.assert_close(quantizer.amax, expected.amax)
+        torch.testing.assert_close(experts(*inputs[rank]), reference(*inputs[rank]))
+
+
+@pytest.mark.parametrize("deepep", [False, True], ids=["GroupedExperts", "GroupedExpertsDeepEP"])
+def test_expert_parallel_matches_unsharded(cpu_dist_workers, deepep):
+    cpu_dist_workers.run(_expert_parallel_job, deepep=deepep)
+
+
+def _pipeline_parallel_job(rank, size):
+    # Each stage holds other layers, with as many quantizers, at a scale of its own.
+    torch.manual_seed(rank)
+    stage = nn.Sequential(nn.Linear(8, 8))
+    with torch.no_grad():
+        stage[0].weight.mul_(10**rank)
+    x = torch.randn(4, 8) * 10**rank
+    set_data_parallel_group(stage, init_device_mesh("cpu", (size,), mesh_dim_names=("pp",)))
+    mtq.quantize(stage, mtq.INT8_DEFAULT_CFG, lambda m: m(x))
+    assert stage[0].input_quantizer.amax == x.abs().amax()
+    torch.testing.assert_close(
+        stage[0].weight_quantizer.amax, stage[0].weight.detach().abs().amax(1, keepdim=True)
+    )
+
+
+def test_pipeline_stages_calibrate_their_own_layers(cpu_dist_workers):
+    cpu_dist_workers.run(_pipeline_parallel_job)

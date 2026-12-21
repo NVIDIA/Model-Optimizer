@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 from nemo_automodel.components.models.common.utils import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.experts import GroupedExperts
+from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
 
 
 def get_tiny_grouped_experts(
@@ -31,8 +31,9 @@ def get_tiny_grouped_experts(
     apply_router_weight_after_down=True,
     dtype=torch.float32,
     device="cpu",
+    deepep=False,
 ):
-    """A ``GroupedExperts`` with SwiGLU experts and random weights."""
+    """A ``GroupedExperts``, or with ``deepep`` a ``GroupedExpertsDeepEP``, of random SwiGLU experts."""
     config = MoEConfig(
         n_routed_experts=num_experts,
         n_shared_experts=0,
@@ -51,7 +52,10 @@ def get_tiny_grouped_experts(
         apply_router_weight_after_down=apply_router_weight_after_down,
         dtype=dtype,
     )
-    experts = GroupedExperts(config, BackendConfig(experts=experts_backend, dispatcher="torch"))
+    if deepep:
+        experts = GroupedExpertsDeepEP(config)
+    else:
+        experts = GroupedExperts(config, BackendConfig(experts=experts_backend, dispatcher="torch"))
     with torch.no_grad():
         experts.gate_and_up_projs.normal_(0, 0.1)
         experts.down_projs.normal_(0, 0.1)

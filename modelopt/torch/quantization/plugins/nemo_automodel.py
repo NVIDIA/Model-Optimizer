@@ -19,26 +19,33 @@ AutoModel's ``GroupedExperts`` stores each projection of its routed experts as o
 ``[experts, in, out]`` parameter and computes it with one grouped GEMM, which no ``nn.Linear``
 quantizer reaches. Its quantized version gives each expert a weight quantizer per projection and
 each projection an input quantizer shared by its experts, named as for Hugging Face fused experts
-so that the same configs apply. It quantizes the ``experts="torch_mm"`` backend.
+so that the same configs apply. It quantizes the ``experts="torch_mm"`` backend, with the experts
+sharded over expert-parallel ranks or not: ``GroupedExperts`` and the DeepEP/HybridEP
+``GroupedExpertsDeepEP``. Every rank holds the quantizers of all experts, numbered as in the
+checkpoint, and calibrates those of its own.
 
 :func:`load_nvfp4_expert_scales` and :func:`export_hf_experts` map its quantizers from and to the
-per-expert tensors of a Hugging Face NVFP4 checkpoint.
+per-expert tensors of a Hugging Face NVFP4 checkpoint. Under pipeline parallelism, call
+:func:`set_data_parallel_group` before quantizing.
 """
 
 from collections.abc import Mapping
 from functools import partial
 
 import torch
+import torch.distributed
 import torch.nn as nn
 from nemo_automodel.components.moe import experts as automodel_experts
-from nemo_automodel.components.moe.experts import GroupedExperts
+from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
 
+from ...utils.distributed import DistributedProcessGroup, ParallelState
 from ..nn import QuantModuleRegistry, TensorQuantizer
 from ..nn.modules.tensor_quantizer import _is_plain_fake_quant, _try_stacked_fake_quant
 from .custom import _QuantFunctionalMixin
 
-__all__ = ["export_hf_experts", "load_nvfp4_expert_scales"]
+__all__ = ["export_hf_experts", "load_nvfp4_expert_scales", "set_data_parallel_group"]
 
 # E2M1 max times E4M3 max: an NVFP4 global scale is the amax divided by it.
 _NVFP4_AMAX_PER_SCALE = 6.0 * 448.0
@@ -88,7 +95,8 @@ class _QuantGroupedExperts(_QuantFunctionalMixin):
     """``GroupedExperts`` with per-expert weight quantizers and per-projection input quantizers."""
 
     def _setup(self):
-        n = self.n_routed_experts
+        # GroupedExpertsDeepEP sets n_routed_experts only once expert parallelism is applied.
+        n = self.config.n_routed_experts
         self.gate_up_proj_input_quantizer = TensorQuantizer()
         self.gate_up_proj_weight_quantizers = nn.ModuleList(TensorQuantizer() for _ in range(n))
         self.down_proj_input_quantizer = TensorQuantizer()
@@ -109,19 +117,47 @@ class _QuantGroupedExperts(_QuantFunctionalMixin):
         # Refuse before AutoModel's forward issues its expert-parallel collectives.
         if any(q.is_enabled for q in self._quantizers()):
             self._check_quantizable()
-        return super().forward(x, *args, **kwargs)
-
-    def _forward_grouped_mm(self, x, token_mask, weights, indices, gate_up, down, *args, **kwargs):
-        self._projections = (
-            (gate_up, self.gate_up_proj_input_quantizer, self.gate_up_proj_weight_quantizers),
-            (down, self.down_proj_input_quantizer, self.down_proj_weight_quantizers),
-        )
         try:
-            return super()._forward_grouped_mm(
-                x, token_mask, weights, indices, gate_up, down, *args, **kwargs
-            )
+            return super().forward(x, *args, **kwargs)
         finally:
             self._projections = ()
+
+    def _forward_grouped_mm(self, x, token_mask, weights, indices, gate_up, down, *args, **kwargs):
+        self._set_projections(gate_up, down)
+        return super()._forward_grouped_mm(
+            x, token_mask, weights, indices, gate_up, down, *args, **kwargs
+        )
+
+    def _set_projections(self, gate_up, down):
+        """Pair the weights this rank's grouped GEMMs multiply with the quantizers of its experts."""
+        experts = self._local_experts()
+        self._projections = (
+            (
+                gate_up,
+                self.gate_up_proj_input_quantizer,
+                self.gate_up_proj_weight_quantizers[experts],
+            ),
+            (down, self.down_proj_input_quantizer, self.down_proj_weight_quantizers[experts]),
+        )
+
+    def _local_experts(self) -> slice:
+        """The experts this rank holds: all of them, or its shard under expert parallelism."""
+        n = self.config.n_routed_experts
+        weight = self.gate_and_up_projs
+        if not isinstance(weight, DTensor):
+            return slice(0, n)
+        # FSDP2 shards another dimension; expert parallelism shards dimension 0 over one mesh dim.
+        dims = [i for i, p in enumerate(weight.placements) if p.is_shard(0)]
+        if not dims:
+            return slice(0, n)
+        if len(dims) > 1:
+            raise NotImplementedError(
+                f"{type(self).__name__} supports experts sharded over one mesh dimension, got "
+                f"{weight.placements}."
+            )
+        size = weight.device_mesh.size(dims[0])
+        start = weight.device_mesh.get_local_rank(dims[0]) * (n // size)
+        return slice(start, start + n // size)
 
     def _quantized_grouped_mm(self, input, weight, offs, *, grouped_mm):
         """``grouped_mm`` on the fake-quantized input and weight of one projection."""
@@ -153,8 +189,7 @@ class _QuantGroupedExperts(_QuantFunctionalMixin):
                 f"{type(self).__name__} quantizes the experts' torch._grouped_mm GEMMs only: "
                 "build the model with BackendConfig(experts='torch_mm')."
             )
-        if isinstance(self.gate_and_up_projs, DTensor):
-            raise NotImplementedError(f"{type(self).__name__} does not support expert parallelism.")
+        self._local_experts()
         if (
             self.down_proj_input_quantizer.is_enabled
             and not self.config.apply_router_weight_after_down
@@ -165,19 +200,125 @@ class _QuantGroupedExperts(_QuantFunctionalMixin):
                 "set apply_router_weight_after_down=True in the MoE config."
             )
 
+    def layer_sync_moe_local_experts_amax(self, sync_weight_amax=False):
+        """Give every rank each expert's weight amax, one shared by all of them with ``sync_weight_amax``.
+
+        Max calibration calls this on every rank before it syncs the ranks' amaxes, which it does
+        for direct quantizer children only. Under expert parallelism each rank calibrated the
+        weights of its own experts: they are max-reduced over the data-parallel group, whose ranks
+        hold the same layers.
+        """
+        experts = self._local_experts()
+        sharded = experts.stop - experts.start < self.config.n_routed_experts
+        for quantizers in (self.gate_up_proj_weight_quantizers, self.down_proj_weight_quantizers):
+            if not quantizers[0].is_enabled or not (sharded or sync_weight_amax):
+                continue
+            local = [q.amax for q in quantizers[experts]]
+            if sharded:
+                device = self.gate_and_up_projs.device
+                assert self.parallel_state is not None  # set when the module was converted
+                group = self.parallel_state.data_parallel_group.group
+                # Agreed on before raising, so that no rank is left waiting in the reduce below.
+                missing = torch.tensor(float(any(a is None for a in local)), device=device)
+                torch.distributed.all_reduce(missing, torch.distributed.ReduceOp.MAX, group)
+                if missing:
+                    raise RuntimeError(
+                        "Some expert-parallel rank ran no grouped GEMM during calibration, so its "
+                        "experts' weights have no amax: calibrate on more tokens."
+                    )
+                amax = local[0].new_zeros(self.config.n_routed_experts, *local[0].shape)
+                amax[experts] = torch.stack(local)
+                torch.distributed.all_reduce(amax, torch.distributed.ReduceOp.MAX, group)
+            else:
+                amax = torch.stack(local)
+            if sync_weight_amax:
+                amax = amax.amax(0, keepdim=True).expand_as(amax)
+            for quantizer, expert_amax in zip(quantizers, amax, strict=True):
+                quantizer.amax = expert_amax.clone()
+
     def iter_weights_for_calibration(self):
-        """Yield each expert's ``[out, in]`` weight with its quantizer, for weight-only calibration."""
+        """Yield each local expert's ``[out, in]`` weight with its quantizer, for weight-only calibration."""
+        experts = self._local_experts()
         for weight, quantizers in (
             (self.gate_and_up_projs, self.gate_up_proj_weight_quantizers),
             (self.down_projs, self.down_proj_weight_quantizers),
         ):
-            for expert_weight, quantizer in zip(weight, quantizers, strict=True):
+            local = weight.to_local() if isinstance(weight, DTensor) else weight
+            for expert_weight, quantizer in zip(local, quantizers[experts], strict=True):
                 yield expert_weight.transpose(-1, -2), quantizer
 
     def iter_weight_quantizers_for_calibration(self):
-        """Yield the weight quantizers without slicing the weights, which collectives under FSDP2."""
-        yield from self.gate_up_proj_weight_quantizers
-        yield from self.down_proj_weight_quantizers
+        """Yield the local weight quantizers without slicing the weights, which collectives under FSDP2."""
+        experts = self._local_experts()
+        yield from self.gate_up_proj_weight_quantizers[experts]
+        yield from self.down_proj_weight_quantizers[experts]
+
+
+@QuantModuleRegistry.register({GroupedExpertsDeepEP: "nemo_automodel_GroupedExpertsDeepEP"})
+class _QuantGroupedExpertsDeepEP(_QuantGroupedExperts):
+    """``GroupedExpertsDeepEP``, the experts of the DeepEP and HybridEP dispatchers, quantized."""
+
+    @property
+    def functionals_to_replace(self):
+        torch_mm_experts_fwd = automodel_experts._torch_mm_experts_fwd
+
+        def quantized_torch_mm_experts_fwd(hidden_states, gate_up, down, *args, **kwargs):
+            self._set_projections(gate_up, down)
+            return torch_mm_experts_fwd(hidden_states, gate_up, down, *args, **kwargs)
+
+        return [
+            *super().functionals_to_replace,
+            (automodel_experts, "_torch_mm_experts_fwd", quantized_torch_mm_experts_fwd),
+        ]
+
+    def _check_quantizable(self):
+        if self.use_mxfp8:
+            raise NotImplementedError(
+                f"{type(self).__name__} quantizes the experts' torch._grouped_mm GEMMs only, not MXFP8."
+            )
+        if self.expert_bias:
+            # Its biased path runs the GEMMs outside _torch_mm_experts_fwd, in recomputed chunks.
+            raise NotImplementedError(
+                f"{type(self).__name__} does not quantize experts with biases."
+            )
+        if self.dispatcher_recompute_cache == "moe_tail":
+            # Its recompute skips the down projection's GEMM, through torch._grouped_mm directly.
+            raise NotImplementedError(
+                f"{type(self).__name__} cannot quantize with dispatcher_recompute_cache='moe_tail'."
+            )
+        self._local_experts()
+        if (
+            self.down_proj_input_quantizer.is_enabled
+            and not self.config.apply_router_weight_after_down
+        ):
+            raise ValueError(
+                "Quantizing the down projection's input needs the routing weights applied after it: "
+                "set apply_router_weight_after_down=True in the MoE config."
+            )
+
+
+def set_data_parallel_group(model: nn.Module, device_mesh: DeviceMesh) -> None:
+    """Sync calibration only over the ranks that hold the same layers as this one.
+
+    Calibration max-reduces each quantizer's statistics, quantizer by quantizer, over its module's
+    data-parallel group, every rank by default. Under pipeline parallelism the ranks of other stages
+    hold other layers, so that would merge the statistics of different layers, or hang. This sets the
+    group to the ranks of this rank's pipeline stage in ``device_mesh``, AutoModel's device mesh, on
+    every module of ``model`` that keeps the default. Call it on each stage's model before
+    :func:`mtq.quantize <modelopt.torch.quantization.quantize>`; every rank of the mesh must call it.
+    """
+    ranks = device_mesh.mesh
+    names = device_mesh.mesh_dim_names or ()
+    if "pp" in names:
+        ranks = ranks.movedim(names.index("pp"), 0)[device_mesh.get_local_rank("pp")]
+    group = torch.distributed.new_group(ranks.flatten().tolist(), use_local_synchronization=True)
+    for module in model.modules():
+        # A module not quantized yet keeps it through its conversion.
+        state = getattr(module, "_parallel_state", None)
+        if state is None:
+            module._parallel_state = ParallelState(data_parallel_group=group)
+        elif state.data_parallel_group.group is None:
+            state.data_parallel_group = DistributedProcessGroup(group)
 
 
 def load_nvfp4_expert_scales(
@@ -206,7 +347,7 @@ def load_nvfp4_expert_scales(
         return torch.tensor(
             [
                 [_global_scale(state_dict, f"{stem}{e}.{p}.{name}") for p in projections]
-                for e in range(experts.n_routed_experts)
+                for e in range(experts.config.n_routed_experts)
             ]
         )
 
@@ -259,7 +400,7 @@ def export_hf_experts(
     down = _full_tensor(experts.down_projs).detach().to(dtype)
     stem = f"{prefix}." if prefix else ""
     exported = {}
-    for e in range(experts.n_routed_experts):
+    for e in range(experts.config.n_routed_experts):
         projections = [
             (
                 name,
