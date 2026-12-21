@@ -392,3 +392,16 @@ def test_nemotron_dory(command):
 def test_deepseek_v41_flash(command):
     _skip_if_engine_older(command, {"vllm": "0.35.0", "sglang": "1.0.0", "trtllm": "1.4.0rc1"})
     command.run()
+
+
+def test_qwen4(command):
+    _skip_if_engine_older(command, {"vllm": "0.36.0rc1", "sglang": "1.0.1"})
+    command.run()
+
+
+def test_step3_7_flash(command):
+    command.run()
+
+
+def test_k_exaone(command):
+    command.run()
