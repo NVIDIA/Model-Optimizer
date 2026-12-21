@@ -412,11 +412,10 @@ class DFlashConfig(ModeloptBaseConfig):
         ge=0.0,
         allow_inf_nan=False,
         description=(
-            "LiLiCorr only: weight of the acceptance term, minus the expected number of accepted "
-            "draft tokens, sum_s prod_{j <= s} (1 - TV(p_j, q_j)) per block, with q_j the "
-            "reranker's distribution over slot j's candidates and p_j the target's; summed over "
-            "blocks and divided by the supervised-slot count, like the other terms. 0.0 "
-            "(default) disables it."
+            "LiLiCorr only: weight of the negative mean teacher-forced acceptance probability "
+            "over reached slots in valid blocks, including the first uncovered slot. "
+            "This training surrogate does not measure serving acceptance length. "
+            "0.0 (default) disables it."
         ),
     )
 
