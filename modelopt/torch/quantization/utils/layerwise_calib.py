@@ -39,6 +39,7 @@ from typing import Any, Self
 
 import torch
 import torch.nn as nn
+from torch.utils._pytree import tree_leaves
 
 from modelopt.torch.opt.searcher import ForwardLoop
 from modelopt.torch.utils import (
@@ -91,6 +92,8 @@ class _LayerCalibState:
     cached_inputs: deque = field(default_factory=deque)
     collected_inputs: list = field(default_factory=list)
     output_meta: tuple | None = None
+    # Where the inputs arrived before capture moved them to the CPU; replays move them back.
+    input_device: torch.device | None = None
 
 
 class _SkipLayer(nn.Module):
@@ -229,9 +232,10 @@ class LayerActivationCollector:
     * **run** — replay previously captured inputs through the original forward,
       ignoring whatever the parent passes in.  Only the just-calibrated layer
       uses this mode, so its output reflects updated weights.
-    * **capture** — record ``(args, kwargs)`` and raise
+    * **capture** — record ``(args, kwargs)`` on the CPU and raise
       ``_EarlyStopForwardError`` to halt the forward pass early.
-    * **original** — call the original forward unchanged.
+    * **original** — call the original forward, with the inputs on the device the
+      layer's captured inputs arrived on.
 
     Because the *run* layer discards upstream values, skip-layer outputs are
     never consumed for real computation.
@@ -345,15 +349,26 @@ class LayerActivationCollector:
                 assert info.cached_inputs, (
                     f"Layer {info.name} is in 'run' mode but has no cached inputs to replay."
                 )
-                real_args, real_kwargs = info.cached_inputs.popleft()
+                real_args, real_kwargs = _move_to_device(
+                    info.cached_inputs.popleft(), info.input_device
+                )
                 output = self._original_forward(*real_args, **real_kwargs)
                 info.output_meta = LayerActivationCollector._extract_output_meta(output)
                 return output
 
             if info.mode == "capture":
-                info.collected_inputs.append((args, kwargs))
+                # Held on the CPU: every sample is kept until the next layer is done, so on the
+                # GPU the cache would grow with the calibration set however small the batch.
+                info.input_device = next(
+                    (t.device for t in tree_leaves((args, kwargs)) if isinstance(t, torch.Tensor)),
+                    None,
+                )
+                info.collected_inputs.append(_move_to_device((args, kwargs), torch.device("cpu")))
                 raise _EarlyStopForwardError()
 
+            if info.input_device is not None:
+                # Replays pass CPU-held inputs in; an input already on the device stays put.
+                args, kwargs = _move_to_device((args, kwargs), info.input_device)
             return self._original_forward(*args, **kwargs)
 
         if decoder_layers is not None:
@@ -584,6 +599,7 @@ class LayerActivationCollector:
                 self._swap_to_dummy(i)
             layer = self._decoder_layers[start_layer]
             layer._layerwise_calib.collected_inputs = resumed_inputs
+            layer._layerwise_calib.input_device = get_module_device(layer)
             layer._layerwise_calib.mode = "original"
             return resumed_inputs
 
@@ -713,7 +729,8 @@ def _layer_batch_fit(
             costs.setdefault(gpu, costs[home])
     fits = []
     for gpu, (per_sample, fixed, cached) in costs.items():
-        # Layerwise calibration caches every sample's inputs for this layer and the next.
+        # Charges any captured inputs left on a GPU, for this layer and the next. The collector
+        # holds them on the CPU, so this is zero unless that changes.
         available = get_available_gpu_memory(gpu) - 2 * num_samples * cached
         fits.append(int((memory_fraction * available - fixed) // per_sample))
     return min(fits, default=None)
@@ -737,11 +754,11 @@ def get_max_layerwise_batch_size(
     and per-layer widths such as Nemotron-NAS's) runs on one and two samples of *seq_len* tokens,
     and the growth of its peak memory on each GPU is that GPU's cost per sample; every other GPU
     that runs a layer of that kind is charged the same. A batch fits
-    when the layer's forward stays within *memory_fraction* of the GPU's available memory, after
-    the inputs layerwise calibration caches for all *num_samples*; the rest is left for
-    quantizers and Hessians. A layer that fits one sample but not two gives a batch of one. The
-    dummy token ids go to *device*, by default the model's. All ranks return the same, smallest
-    batch.
+    when the layer's forward stays within *memory_fraction* of the GPU's available memory; the
+    rest is left for quantizers and Hessians. Calibration holds the cached inputs of all
+    *num_samples* on the CPU, so they take no GPU memory. A layer that fits one sample but not
+    two gives a batch of one. The dummy token ids go to *device*, by default the model's. All
+    ranks return the same, smallest batch.
     """
     batch_size = max_batch_size
     layers = LayerActivationCollector.get_decoder_layers(model)
@@ -1062,10 +1079,8 @@ class _CheckpointState:
         next_inputs_path = os.path.join(d, "next_inputs.pt")
         if not os.path.isfile(next_inputs_path):
             raise FileNotFoundError(f"Cannot resume: next_inputs.pt missing for layer {last_ckpt}")
-        next_inputs = _load_checkpoint_file(next_inputs_path, "cpu", allow_caches=True)
-        resume_device = get_module_device(layers[self.start_layer])
-        next_inputs = _move_to_device(next_inputs, resume_device)
-        return next_inputs
+        # Kept on the CPU, like captured inputs; replay moves them to the layer.
+        return _load_checkpoint_file(next_inputs_path, "cpu", allow_caches=True)
 
     def full_restore(self, layers: nn.ModuleList, model: nn.Module) -> None:
         """Restore weights and quantizer state for layers 0..K-1 after the calibration loop."""

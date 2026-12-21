@@ -50,6 +50,7 @@ from modelopt.torch.quantization.utils import (
 )
 from modelopt.torch.quantization.utils.layerwise_calib import (
     LayerActivationCollector,
+    _cuda_bytes_per_gpu,
     _layer_dir,
     _SkipLayer,
 )
@@ -249,6 +250,63 @@ def test_layerwise_calibrate_cpu_offloaded(tmp_path, use_checkpoint):
             manifest = json.load(f)
         assert manifest["last_completed_layer"] == num_layers - 1
         assert manifest["num_layers"] == num_layers
+
+
+@pytest.mark.parametrize("offloaded", [False, True], ids=["resident", "offloaded"])
+def test_layerwise_holds_captured_inputs_on_cpu(tmp_path, monkeypatch, offloaded):
+    """Captured layer inputs stay off the GPU, and replaying them gives the usual amax.
+
+    On the GPU they would grow with the calibration set, which no batch size bounds.
+    """
+    tiny_llama_dir, config, inputs = make_tiny_llama_and_inputs(tmp_path)
+    batches = [inputs, inputs.flip(-1)]
+
+    def forward_loop(model):
+        for batch in batches:
+            model(batch)
+
+    model_ref = AutoModelForCausalLM.from_pretrained(
+        tiny_llama_dir, torch_dtype=config.torch_dtype
+    ).cuda()
+    mtq.quantize(model_ref, mtq.INT8_DEFAULT_CFG, forward_loop)
+
+    if offloaded:
+        model, _, _, _ = make_cpu_offloaded_model(tmp_path)
+    else:
+        model = AutoModelForCausalLM.from_pretrained(
+            tiny_llama_dir, torch_dtype=config.torch_dtype
+        ).cuda()
+
+    captured = []
+    get_input_activations = LayerActivationCollector.get_input_activations
+
+    def recording_get_input_activations(self, layer, forward_loop):
+        layer_inputs = get_input_activations(self, layer, forward_loop)
+        captured.append(_cuda_bytes_per_gpu(layer_inputs))
+        return layer_inputs
+
+    monkeypatch.setattr(
+        LayerActivationCollector, "get_input_activations", recording_get_input_activations
+    )
+    # Without QDQ propagation, layerwise max calibration sees the same activations as one pass.
+    cfg = copy.deepcopy(mtq.INT8_DEFAULT_CFG)
+    cfg["algorithm"] = {
+        "method": "max",
+        "layerwise": {"enable": True, "get_qdq_activations_from_prev_layer": False},
+    }
+    mtq.quantize(model, cfg, forward_loop)
+
+    assert len(captured) == config.num_hidden_layers
+    assert captured == [{}] * config.num_hidden_layers, "captured inputs left on the GPU"
+
+    ref_amax = {
+        name: module._amax
+        for name, module in model_ref.named_modules()
+        if isinstance(module, TensorQuantizer) and getattr(module, "_amax", None) is not None
+    }
+    assert ref_amax
+    for name, amax in ref_amax.items():
+        assert torch.allclose(model.get_submodule(name)._amax.cuda(), amax), name
 
 
 def test_layerwise_calibrates_lm_head_with_accelerate_offload(tmp_path):
