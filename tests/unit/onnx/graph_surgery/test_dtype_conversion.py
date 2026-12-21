@@ -141,7 +141,7 @@ def test_convert_fp16_to_bf16_end_to_end(tmp_path, external_data):
     }
 
 
-def _fp16_model_with_constant_of_shape() -> onnx.ModelProto:
+def _fp16_model_with_constant_of_shape(opset) -> onnx.ModelProto:
     # TorchScript exports torch.full(..., dtype=torch.float16) with a dynamic shape this way.
     fill = numpy_helper.from_array(np.array([-65504.0], dtype=np.float16), "fill")
     nodes = [
@@ -155,7 +155,7 @@ def _fp16_model_with_constant_of_shape() -> onnx.ModelProto:
         [helper.make_tensor_value_info("x", TensorProto.FLOAT16, ["s", "s"])],
         [helper.make_tensor_value_info("y", TensorProto.FLOAT16, ["s", "s"])],
     )
-    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)])
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
 
 
 def _convert_file(model, tmp_path):
@@ -171,11 +171,13 @@ def _convert_graph(model, tmp_path):
     return model
 
 
+# ConstantOfShape itself only supports BF16 from opset 20.
+@pytest.mark.parametrize("opset", [17, 21])
 @pytest.mark.parametrize("convert", [_convert_file, _convert_graph])
-def test_constant_of_shape_value_is_converted_to_bf16(convert, tmp_path):
-    model = convert(_fp16_model_with_constant_of_shape(), tmp_path)
+def test_constant_of_shape_value_is_converted_to_bf16(convert, opset, tmp_path):
+    model = convert(_fp16_model_with_constant_of_shape(opset), tmp_path)
 
     onnx.checker.check_model(model, full_check=True)
-    (fill,) = next(n for n in model.graph.node if n.op_type == "ConstantOfShape").attribute
-    assert fill.t.data_type == TensorProto.BFLOAT16
-    assert fill.t.raw_data == np.array([0xC780], dtype=np.uint16).tobytes()
+    fill, cast = model.graph.node[1:3]
+    assert numpy_helper.to_array(fill.attribute[0].t).tolist() == [-65504.0]
+    assert (cast.op_type, cast.attribute[0].i) == ("Cast", TensorProto.BFLOAT16)
