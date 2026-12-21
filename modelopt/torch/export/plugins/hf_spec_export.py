@@ -345,7 +345,7 @@ class EagleExporter(SpeculativeDecodingExporter):
 
     @staticmethod
     @torch.no_grad()
-    def _fold_input_adapter(embedding, adapter):
+    def _fold_input_adapter(embedding, adapter, chunk_rows=16384):
         """``embedding @ W^T`` on the embedding's device, which may differ from the draft's.
 
         ``adapter`` is the weight or the adapter module. For a module, what calibration moved out
@@ -371,7 +371,12 @@ class EagleExporter(SpeculativeDecodingExporter):
                 weight = weight * input_scale.reshape(1, -1)
             adapter = weight
         adapter = adapter.to(embedding.device).float()
-        return (embedding.float() @ adapter.T).to(embedding.dtype)
+        # Project in chunks of rows, so FP32 copies stay small next to a large vocabulary.
+        out = embedding.new_empty(embedding.shape[0], adapter.shape[0])
+        for start in range(0, embedding.shape[0], chunk_rows):
+            rows = embedding[start : start + chunk_rows].float()
+            out[start : start + chunk_rows] = (rows @ adapter.T).to(embedding.dtype)
+        return out
 
     def _target_hidden_size(self):
         """The base model's width if the draft runs at another, else None."""
@@ -437,9 +442,26 @@ class EagleExporter(SpeculativeDecodingExporter):
 
         # Export quantized modules
         if has_quant_opt(self.model):
+            from modelopt.torch.quantization import set_quantizer_by_cfg_context
+
             from ..unified_export_hf import _export_transformers_checkpoint
 
-            full_sd, hf_quant_config = _export_transformers_checkpoint(self.model, dtype)
+            with ExitStack() as stack:
+                if self._embed_tokens is not None:
+                    # The adapter isn't exported, so keep it out of the quantization config.
+                    stack.enter_context(
+                        set_quantizer_by_cfg_context(
+                            self.model.eagle_module.input_adapter,
+                            [{"quantizer_name": "*", "enable": False}],
+                        )
+                    )
+                full_sd, hf_quant_config = _export_transformers_checkpoint(self.model, dtype)
+            if self._embed_tokens is not None:
+                quantization = hf_quant_config["quantization"]
+                exclude_modules = set(quantization.get("exclude_modules", []))
+                exclude_modules.discard("eagle_module.input_adapter")
+                exclude_modules.add("eagle_module.embed_tokens")
+                quantization["exclude_modules"] = sorted(exclude_modules)
         else:
             full_sd, hf_quant_config = self.model.state_dict(), None
 

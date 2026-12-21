@@ -30,6 +30,7 @@ from transformers import AutoModelForCausalLM
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 import modelopt.torch.speculative as mtsp
+from modelopt.torch.export.plugins.hf_spec_export import EagleExporter
 from modelopt.torch.speculative.config import EAGLE3_DEFAULT_CFG
 from modelopt.torch.speculative.plugins.hf_eagle import HFEagleModel
 
@@ -148,6 +149,7 @@ def test_eagle_uniform_layer_sample_matches_stacked_history(shape, dtype, num_ca
 
 
 BASE_HIDDEN = 32  # get_tiny_llama's hidden_size
+BASE_VOCAB = 32  # get_tiny_llama's vocab_size
 
 
 def _eagle_with_width(width, **arch_config):
@@ -202,6 +204,46 @@ class TestEagleDraftWidth:
         assert not any(key.startswith("input_adapter.") for key in sd)
         assert torch.equal(sd["embed_tokens.weight"], expected.cpu())
 
+    def test_quantization_config_omits_the_folded_adapter(self, tmp_path):
+        # An adapter quantized in another format would make the config mixed-precision.
+        quant_cfg = deepcopy(mtq.FP8_DEFAULT_CFG)
+        quant_cfg["quant_cfg"] += [
+            {
+                "quantizer_name": "*input_adapter.weight_quantizer",
+                "cfg": {"num_bits": 8, "axis": 0},
+            },
+            {"quantizer_name": "*input_adapter.input_quantizer", "enable": False},
+        ]
+        model = _eagle_with_width(BASE_HIDDEN // 2)
+        mtq.quantize(model, quant_cfg, forward_loop=None)
+        model.get_exporter().export(tmp_path)
+        for name in ("config.json", "hf_quant_config.json"):
+            with open(tmp_path / name) as f:
+                text = f.read()
+            assert "input_adapter" not in text, name
+        with open(tmp_path / "hf_quant_config.json") as f:
+            quantization = json.load(f)["quantization"]
+        assert quantization["quant_algo"] == "FP8"
+        assert "eagle_module.embed_tokens" in quantization["exclude_modules"]
+
+    def test_fold_in_chunks_matches_the_full_product(self):
+        embedding = torch.randn(10, BASE_HIDDEN, dtype=torch.bfloat16)
+        adapter = torch.randn(BASE_HIDDEN // 2, BASE_HIDDEN)
+        expected = (embedding.float() @ adapter.T).to(embedding.dtype)
+        folded = EagleExporter._fold_input_adapter(embedding, adapter, chunk_rows=3)
+        assert folded.dtype == embedding.dtype
+        assert torch.equal(folded, expected)
+
+    def test_adapter_trains_with_a_compressed_vocabulary(self):
+        model = _eagle_with_width(
+            BASE_HIDDEN // 2, has_lm_head=False, draft_vocab_size=BASE_VOCAB // 2
+        )
+        model.train()
+        input_ids = torch.randint(0, BASE_VOCAB, (2, 16))
+        model(input_ids=input_ids, labels=input_ids).loss.backward()
+        grad = model.eagle_module.input_adapter.weight.grad
+        assert grad is not None and grad.abs().sum() > 0
+
     @pytest.mark.parametrize("method", ["smoothquant", "svdquant"])
     def test_calibrated_export_folds_the_dense_adapter(self, tmp_path, method):
         # SmoothQuant moves a per-channel scale from the adapter's weight to its input; SVDQuant
@@ -238,11 +280,21 @@ class TestEagleDraftWidth:
             (-1, {}),
             (16.5, {}),
             (float(BASE_HIDDEN), {}),
+            (0, {}),
+            (True, {}),
+            (False, {}),
         ],
     )
     def test_rejects_an_unsupported_width(self, width, arch_config):
-        with pytest.raises(ValueError, match=r"differs from the base|must be an integer"):
-            _eagle_with_width(width, **arch_config)
+        model = get_tiny_llama(num_hidden_layers=8)
+        config = deepcopy(EAGLE3_DEFAULT_CFG["config"])
+        config["eagle_architecture_config"].update(hidden_size=width, has_lm_head=True)
+        config["eagle_architecture_config"].update(arch_config)
+        with pytest.raises(ValueError, match=r"differs from the base|must be a positive integer"):
+            mtsp.convert(model, mode=[("eagle", config)])
+        # Rejected before conversion, so the model is unchanged.
+        assert not hasattr(model, "eagle_module")
+        assert all(p.requires_grad for p in model.parameters())
 
     def test_save_and_restore(self, tmp_path):
         mto.enable_huggingface_checkpointing()
@@ -255,3 +307,21 @@ class TestEagleDraftWidth:
         for name, tensor in ref_sd.items():
             assert torch.equal(tensor, test_sd[name]), name
         tf_modelopt_state_and_output_tester(model_ref, model_test)
+
+    def test_restore_ignores_a_stale_width_in_older_checkpoints(self, tmp_path):
+        # Before this change, hidden_size was ignored and the draft ran at the base width.
+        mto.enable_huggingface_checkpointing()
+        model_ref = _eagle_with_width(None)
+        model_ref.save_pretrained(tmp_path)
+        state_path = tmp_path / "modelopt_state.pth"
+        state = torch.load(state_path, weights_only=False)
+        mode_state = state["modelopt_state_dict"][-1][1]
+        assert mode_state["metadata"] == {}
+        mode_state["config"]["eagle_architecture_config"]["hidden_size"] = BASE_HIDDEN // 2
+        torch.save(state, state_path)
+        model_test = AutoModelForCausalLM.from_pretrained(tmp_path)
+        assert model_test.eagle_config.hidden_size == BASE_HIDDEN
+        assert isinstance(model_test.eagle_module.input_adapter, torch.nn.Identity)
+        test_sd = model_test.eagle_module.state_dict()
+        for name, tensor in model_ref.eagle_module.state_dict().items():
+            assert torch.equal(tensor, test_sd[name]), name
