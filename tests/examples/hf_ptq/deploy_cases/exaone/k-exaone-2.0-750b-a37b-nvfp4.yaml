@@ -15,7 +15,8 @@
 
 # Source: https://huggingface.co/LGAI-EXAONE/K-EXAONE-2.0-750B-A37B-NVFP4
 # 750B MoE (ExaoneMoeForCausalLM); NVFP4 with FP8 KV cache and SWA.
-# vLLM omitted until upstream exaone_moe.py passes prefix to ParallelLMHead.
+# vLLM omitted until upstream exaone_moe.py passes prefix to ParallelLMHead;
+# SGLang omitted until upstream exaone_moe.py supports K-EXAONE 2.0 mlp_layer_types.
 test_k_exaone:
   - model_id: LGAI-EXAONE/K-EXAONE-2.0-750B-A37B-NVFP4
     tensor_parallel_size: 8
@@ -23,9 +24,3 @@ test_k_exaone:
     backends:
       trtllm:
         template: pytorch
-      sglang:
-        engine_kwargs:
-          trust_remote_code: true
-          context_length: 4096
-          kv_cache_dtype: fp8_e4m3
-          swa_full_tokens_ratio: 0.3
