@@ -38,7 +38,7 @@ from safetensors.torch import save_file
 from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
 from torch.distributed.tensor import DTensor
 
-from modelopt.torch.utils.distributed import all_reduce, distribution_plan, expert_parallel_state
+from modelopt.torch.utils.distributed import DistributionPlan, ParallelState, all_reduce
 from modelopt.torch.utils.moe import EP_REPLICAS_ATTR, _num_experts_from_config
 
 from .model_utils import TiedWeightMap
@@ -64,8 +64,14 @@ def distributed_save_hf_checkpoint(
     max_shard_size: "str | int" = "10GB",
     is_modelopt_qlora: bool = False,
     extra_state_dict: "dict[str, torch.Tensor] | None" = None,
+    *,
+    plan: DistributionPlan,
+    experts_parallel_state: ParallelState | None,
 ) -> bool:
-    """No-gather distributed HF export.
+    """No-gather distributed HF export of ``model``, distributed by ``plan``.
+
+    ``experts_parallel_state`` is the routed experts' :class:`ParallelState` under expert
+    parallelism, whose groups say which experts this rank writes; ``None`` otherwise.
 
     Thin wrapper: a caller may be in ``torch.inference_mode()``, so run the entire write with inference mode DISABLED
     via a nested ``inference_mode(False)`` context -- the ``.detach()`` in ``get_model_state_dict`` and the version-
@@ -88,6 +94,8 @@ def distributed_save_hf_checkpoint(
             max_shard_size,
             is_modelopt_qlora,
             extra_state_dict,
+            plan=plan,
+            experts_parallel_state=experts_parallel_state,
         )
 
 
@@ -767,6 +775,9 @@ def _distributed_save_hf_checkpoint_impl(
     max_shard_size: "str | int" = "10GB",
     is_modelopt_qlora: bool = False,
     extra_state_dict: "dict[str, torch.Tensor] | None" = None,
+    *,
+    plan: DistributionPlan,
+    experts_parallel_state: ParallelState | None,
 ) -> bool:
     """Distributed HF safetensors export -- no rank-0 full-model host-RAM gather.
 
@@ -814,17 +825,15 @@ def _distributed_save_hf_checkpoint_impl(
     # the routed experts' ParallelState -- the same source calibration reads, not transformers'
     # internal ``model._device_mesh``. An expert's data-parallel group is its expert-data-parallel one.
     ep_rank, dp_idx = 0, 0
-    plan = distribution_plan(model)
     if plan.is_expert_parallel:
-        parallel_state = expert_parallel_state(model)
-        if parallel_state is None:
+        if experts_parallel_state is None:
             raise RuntimeError(
                 "The model's plan is expert-parallel, but no routed expert carries its expert-parallel "
                 "group: load it with an expert-parallel loader, which seeds each routed expert's "
                 "ParallelState."
             )
-        ep_group = parallel_state.expert_model_parallel_group
-        edp_group = parallel_state.data_parallel_group
+        ep_group = experts_parallel_state.expert_model_parallel_group
+        edp_group = experts_parallel_state.data_parallel_group
         # The coordinates index the plan's own groups. A ParallelState left with its default
         # data-parallel group holds the whole world there: taken as the replica index, it would leave
         # every rank but global rank 0 out of the expert write, with no error. The groups have the

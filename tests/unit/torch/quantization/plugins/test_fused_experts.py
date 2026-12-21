@@ -83,6 +83,7 @@ from modelopt.torch.quantization.plugins.huggingface import (
 from modelopt.torch.quantization.prq import decode_weight
 from modelopt.torch.quantization.utils.calib_utils import GPTQHelper
 from modelopt.torch.quantization.utils.core_utils import module_name_maps, weight_attr_names
+from modelopt.torch.utils.distributed import DistributionPlan
 from modelopt.torch.utils.moe import torch_a2a_experts_forward
 
 
@@ -882,13 +883,11 @@ class TestExportFusedExperts:
         self._cleanup_registry(expert_type)
 
     @pytest.mark.parametrize(
-        ("down_block_size", "keep_fused_experts", "match"),
-        [(8, False, "one format and block size"), (16, True, "no-gather export")],
+        ("down_block_size", "sharded_by", "match"),
+        [(8, None, "one format and block size"), (16, DistributionPlan(), "no-gather export")],
         ids=["different-recipes", "kept-fused"],
     )
-    def test_prq_export_refuses_experts_it_cannot_write(
-        self, down_block_size, keep_fused_experts, match
-    ):
+    def test_prq_export_refuses_experts_it_cannot_write(self, down_block_size, sharded_by, match):
         """The quant config lists one recipe per experts module, and PRQ packs each expert."""
         model, quant_cfg = self._prq_experts(down_block_size)
         expert_type = type(model.moe.experts)
@@ -896,7 +895,7 @@ class TestExportFusedExperts:
         mtq.quantize(model, quant_cfg)
 
         with pytest.raises(NotImplementedError, match=match):
-            assert_prq_exportable(model, keep_fused_experts)
+            assert_prq_exportable(model, sharded_by)
         self._cleanup_registry(expert_type)
 
     def test_uncalibrated_expert_gate_up_share_amax(self, monkeypatch):

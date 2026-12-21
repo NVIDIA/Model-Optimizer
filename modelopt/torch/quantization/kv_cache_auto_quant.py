@@ -897,7 +897,7 @@ class AutoQuantizeKVSearcher(BaseSearcher):
         }
 
     def _calibrate_candidates(self) -> None:
-        from .model_quant import calibrate
+        from .model_quant import _calibrate
 
         forward_step = self.config["forward_step"]
         num_calib_steps = self.config["num_calib_steps"]
@@ -927,7 +927,7 @@ class AutoQuantizeKVSearcher(BaseSearcher):
                 calibration_proxy = nn.Module()
                 calibration_proxy.quantizers = nn.ModuleList(active_quantizers)
                 with _freeze_existing_quantizers(self.model, active_quantizers):
-                    calibrate(
+                    _calibrate(
                         calibration_proxy,
                         algorithm=config.algorithm,
                         forward_loop=lambda _: calibration_loop(self.model),

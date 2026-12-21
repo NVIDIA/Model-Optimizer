@@ -624,8 +624,7 @@ def test_every_calibrate_mode_declares_whether_it_calibrates_distributed():
 def test_a_calibration_that_syncs_across_ranks_is_accepted_on_several_ranks(algorithm):
     """The modes that declare they calibrate correctly on several ranks pass the guard."""
     model = nn.Sequential(nn.Linear(16, 16))
-    set_distribution_plan(model, DistributionPlan(world_size=2))
-    _refuse_unsupported_distributed_calibration(model, algorithm)
+    _refuse_unsupported_distributed_calibration(model, algorithm, DistributionPlan(world_size=2))
 
 
 def test_an_undeclared_calibration_is_refused_on_several_ranks():
@@ -823,13 +822,13 @@ def test_the_experts_groups_are_checked_by_their_ranks(monkeypatch, ep, dp, seed
     model.experts._parallel_state = ParallelState(
         data_parallel_group=dp, expert_model_parallel_group=ep
     )
-    set_distribution_plan(model, DistributionPlan(world_size=4, ep_size=2))
+    plan = DistributionPlan(world_size=4, ep_size=2)
 
     if seeded:
-        _refuse_unsupported_distributed_calibration(model, "max")
+        _refuse_unsupported_distributed_calibration(model, "max", plan)
     else:
         with pytest.raises(NotImplementedError, match=r"row of the \(2, 2\) expert-parallel mesh"):
-            _refuse_unsupported_distributed_calibration(model, "max")
+            _refuse_unsupported_distributed_calibration(model, "max", plan)
 
 
 @pytest.mark.parametrize(

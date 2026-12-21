@@ -69,15 +69,30 @@ from modelopt.torch.export.unified_export_hf import (
     _process_quantized_modules,
     export_hf_checkpoint,
 )
-from modelopt.torch.utils.distributed import DistributionPlan, ParallelState, set_distribution_plan
+from modelopt.torch.utils.distributed import (
+    DistributionPlan,
+    ParallelState,
+    distribution_plan,
+    experts_parallel_state,
+    set_distribution_plan,
+)
 from modelopt.torch.utils.plugins.model_load_utils import _record_ep_replicas
 
 _WRITER = "modelopt.torch.export.distributed_writer"
 
 
-def _write(model, export_dir, **kwargs):
+def _write(model, export_dir, plan=None, **kwargs):
+    """Hand the writer the model's plan, or ``plan``, and its experts' state, as the export does."""
+    plan = distribution_plan(model) if plan is None else plan
     distributed_save_hf_checkpoint(
-        model, export_dir, maxbound=448, kv_cache_format=None, max_shard_size="8KB", **kwargs
+        model,
+        export_dir,
+        maxbound=448,
+        kv_cache_format=None,
+        max_shard_size="8KB",
+        plan=plan,
+        experts_parallel_state=experts_parallel_state(model) if plan.is_expert_parallel else None,
+        **kwargs,
     )
 
 
@@ -238,14 +253,13 @@ def _coordinate(rank, size):
 def _expert_replicas_job(rank, world_size, tmp_dir):
     # The four ranks of an (edp=2, ep=2) plan, two per export: each rank keeps its own EP
     # coordinate, first in the replica that writes the experts, then in the one that skips them.
-    # The run has two ranks, so the writer is handed the four-rank plan rather than reading the one
-    # recorded on the model, which must match the run.
+    # The run has two ranks, so the writer is handed the four-rank plan, which no model of the run
+    # could record.
     plan = DistributionPlan(4, ep_size=2)
     written = {}
     for replica in (0, 1):
         model = _load(tmp_dir / "src")  # this EP rank's 2 of the 4 experts
         model.config.num_local_experts = 4
-        set_distribution_plan(model, DistributionPlan(world_size, ep_size=world_size))
         state = ParallelState()
         state.expert_model_parallel_group = _coordinate(rank, 2)
         state.data_parallel_group = _coordinate(replica, 2)
@@ -258,11 +272,10 @@ def _expert_replicas_job(rank, world_size, tmp_dir):
             return original(local_sd, *args, **kwargs)
 
         with (
-            mock.patch.object(distributed_writer, "distribution_plan", return_value=plan),
             mock.patch.object(distributed_writer, "_write_even_shards", record),
             bounded_collectives(),
         ):
-            _write(model, tmp_dir / f"replica{replica}")
+            _write(model, tmp_dir / f"replica{replica}", plan=plan)
         written[replica] = [None] * world_size
         dist.all_gather_object(written[replica], keys[0])
 
@@ -356,11 +369,6 @@ def _expert_numbers_job(rank, world_size, tmp_dir, count_known):
     with (
         mock.patch.object(
             distributed_writer,
-            "distribution_plan",
-            return_value=DistributionPlan(world_size, ep_size=world_size),
-        ),
-        mock.patch.object(
-            distributed_writer,
             "_num_experts_from_config",
             return_value=model.config.num_local_experts if count_known else 0,
         ),
@@ -369,7 +377,7 @@ def _expert_numbers_job(rank, world_size, tmp_dir, count_known):
         # Not pytest.raises: when nothing is raised it fails with a BaseException, which would take
         # the shared worker down instead of failing this test alone.
         try:
-            _write(model, export)
+            _write(model, export, plan=DistributionPlan(world_size, ep_size=world_size))
         except RuntimeError as e:
             refused = str(e)
     if count_known:

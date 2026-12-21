@@ -33,6 +33,8 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn as nn
 
+from modelopt.torch.utils.distributed import DistributionPlan
+
 if TYPE_CHECKING:
     from modelopt.torch.export.hf_export_handlers import _HeldWindow
     from modelopt.torch.quantization.utils.core_utils import ModuleNames
@@ -64,11 +66,13 @@ class ExportContext:
     model's spec in ``modelopt.torch.models``. ``None`` means unknown: spec lookups then
     fail loudly instead of guessing."""
 
-    keep_fused_experts: bool = False
-    """Marks the distributed no-gather export, whose handlers pack while the model is still sharded:
-    an FSDP2-owned weight is packed inside its unit's weight-update window, and fused MoE experts are
+    sharded_by: DistributionPlan | None = None
+    """The plan of the distributed no-gather export, whose handlers pack while the model is still
+    sharded; ``None`` for an export that packs whole weights. Under a plan, fused MoE experts are
     folded in place and kept fused and sharded rather than split into whole per-expert tensors,
-    which :func:`~modelopt.torch.export.moe_utils.split_fused_experts_state_dict` does later."""
+    which :func:`~modelopt.torch.export.moe_utils.split_fused_experts_state_dict` does later, and
+    under one that FSDP2-shards the dense part, an FSDP2-owned weight is packed inside its unit's
+    weight-update window."""
 
     module_names: "ModuleNames | None" = None
     """``model``'s name maps, built once per export by the first handler that looks a module up
@@ -81,6 +85,11 @@ class ExportContext:
 
     fsdp2_window: "_HeldWindow | None" = None
     """The FSDP2 unit's weight-update window the handlers hold open across its modules."""
+
+    @property
+    def keep_fused_experts(self) -> bool:
+        """Whether :attr:`sharded_by` is set, for handlers written before it replaced this flag."""
+        return self.sharded_by is not None
 
 
 ExportHandler = Callable[[str, nn.Module, ExportContext], None]

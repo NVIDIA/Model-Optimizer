@@ -28,7 +28,7 @@ import modelopt.torch.export.hf_export_handlers as handlers
 import modelopt.torch.quantization as mtq
 from modelopt.torch.export.registry import ExportContext, ExportModuleRegistry
 from modelopt.torch.quantization.qtensor import NVFP4QTensor
-from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
+from modelopt.torch.utils.distributed import DistributionPlan
 
 
 def _raw_bytes(tensor):
@@ -89,8 +89,11 @@ def _packing_job(rank, world_size):
     for unit in model.units:
         fully_shard(unit, mesh=mesh)
     fully_shard(model, mesh=mesh)
-    set_distribution_plan(model, DistributionPlan(world_size, dense="fsdp"))
-    ctx = ExportContext(model=model, dtype=torch.bfloat16, keep_fused_experts=True)
+    ctx = ExportContext(
+        model=model,
+        dtype=torch.bfloat16,
+        sharded_by=DistributionPlan(world_size, dense="fsdp"),
+    )
 
     # A rank left waiting in a window's unshard fails the test at pytest's per-test timeout, after
     # which the worker pool kills its ranks.

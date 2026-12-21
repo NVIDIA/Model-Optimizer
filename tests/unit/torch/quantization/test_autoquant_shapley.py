@@ -1159,14 +1159,14 @@ def test_vocab_sharded_loss_is_rejected_before_calibration(monkeypatch):
 
     calibrated = []
 
-    real_calibrate = _model_quant.calibrate
+    real_calibrate = _model_quant._calibrate
 
     def _spy(*args, **kwargs):
         """Record that calibration ran."""
         calibrated.append(True)
         return real_calibrate(*args, **kwargs)
 
-    monkeypatch.setattr(_model_quant, "calibrate", _spy)
+    monkeypatch.setattr(_model_quant, "_calibrate", _spy)
 
     with pytest.raises(NotImplementedError, match="vocab-sharded"):
         _search(_OneLinear(), effective_bits=6.0)
