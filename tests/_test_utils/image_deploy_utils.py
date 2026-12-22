@@ -502,7 +502,10 @@ def _deploy(config, directory, evidence):
                     assert torch.isfinite(result.audio).all(), (
                         "Generated audio contains non-finite values"
                     )
-                output_path = result.save(directory / "output.mp4")
+                from tensorrt_llm.media.encoding import resolve_video_format
+
+                _, video_ext = resolve_video_format("auto")
+                output_path = result.save(directory / f"output{video_ext}")
                 assert output_path.is_file() and output_path.stat().st_size > 0, (
                     f"{backend} did not produce a nonempty {output_path}"
                 )
