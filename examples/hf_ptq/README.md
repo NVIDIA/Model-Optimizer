@@ -853,6 +853,71 @@ python hf_ptq.py --pyt_ckpt_path <huggingface_model_card> --qformat fp8 --export
 
 > *For exporting fake-quantized models for vLLM serving (e.g., for research or kernels not yet supported in real-quant), use the `--vllm_fakequant_export` flag. See [vllm_serve/README.md](../vllm_serve/README.md) for details. When every quantizer is a weight quantizer, as in the GGML recipes (IQ, Q8_0), the export is a plain BF16 checkpoint that a stock vLLM image serves directly.*
 
+### Save the calibrated model before export
+
+Use `--save_pretrained_path DIR` to keep a copy of the calibrated model for training or
+evaluation. HF PTQ saves the checkpoint before deployment export packs the weights in place.
+If you used AutoQuantize, the checkpoint preserves the selected formats so you can reuse
+them without repeating the search.
+
+| What you want | Flags to add to `hf_ptq.py` |
+| --- | --- |
+| Save only the calibrated checkpoint | `--save_pretrained_path ./calibrated --skip_export` |
+| Save both checkpoints | `--save_pretrained_path ./calibrated --export_path ./deployed` |
+| Export for deployment only | `--export_path ./deployed` |
+| Skip generation previews with any of the above | `--skip_generate` |
+
+Choose a new or empty directory for `--save_pretrained_path`, separate from the source and export directories.
+Keep the source checkpoint unchanged until the command finishes because HF PTQ copies tokenizer
+files after calibration. These files must be readable within the checkpoint or its Hugging Face
+cache. For a local folder, replace links to external tokenizer files with local copies.
+
+For example, this command saves only the calibrated checkpoint.
+
+```bash
+python hf_ptq.py --pyt_ckpt_path Qwen/Qwen3-0.6B \
+    --recipe general/ptq/nvfp4_default-kv_fp8_cast \
+    --save_pretrained_path ./calibrated --skip_export
+```
+
+To reuse the checkpoint, replace `DIR` with the absolute path to `./calibrated` in the flags below.
+
+| What you want | Script | Flags to use |
+| --- | --- | --- |
+| Start [QAT](../llm_qat/README.md#qat) from a supported causal LM | `train.py` | `--model_name_or_path DIR` |
+| [Evaluate](../llm_qat/README.md#native-fake-quantized-evaluation) without deployment export | `lm_eval_hf.py` | `--model hf --model_args pretrained=DIR` |
+| Use the checkpoint as the [QAD](../llm_qat/README.md#qad) student | `train.py` | `--model_name_or_path DIR --teacher_model TEACHER` |
+| Export later without the calibration dataset | `hf_ptq.py` | `--pyt_ckpt_path DIR --recipe PTQ_RECIPE --skip_generate --export_path ./deployed` |
+
+For QAT and QAD, start at the training step in the linked example and keep its `--config`.
+Only the QAT training path has been validated end to end with a checkpoint from `hf_ptq.py`.
+
+For later export, use a PTQ recipe even if you used AutoQuantize to produce the checkpoint.
+Repeat the flags that selected the original export format. For example, keep
+`--qformat int8_smoothquant` for TensorRT-LLM SmoothQuant or `--vllm_fakequant_export` for
+vLLM fake quantization. The recipe alone does not select these formats.
+
+```bash
+python hf_ptq.py --pyt_ckpt_path ./calibrated \
+    --recipe general/ptq/nvfp4_default-kv_fp8_cast --skip_generate --export_path ./deployed
+```
+
+The folder holds the calibrated floating-point weights and quantizer buffers in safetensors,
+ModelOpt settings in `modelopt_state.pth`, the model configuration and tokenizer files.
+Allow space for a full copy of the model. Algorithms such as GPTQ can change the weights
+during calibration.
+
+Both intermediate saves and deployment exports copy the original tokenizer files and
+chat templates, omitting unrelated files such as calibration data and logs. Deployment
+exports also include standard processor metadata, code declared in `auto_map`, and
+reasoning and tool parser plugins. If you export later from an intermediate checkpoint,
+bring any required parser or other nonstandard assets from the original checkpoint.
+
+Saving supports single-process text models, including models spread over multiple GPUs.
+It excludes offload, low-memory mode, layerwise export, sparsity, speculative decoding,
+pre-quantized sources and checkpoints with MTP or other weights the model did not load.
+AutoQuantize runs that only save scores or a format shard cannot write this checkpoint.
+
 ### Hugging Face framework [Script](./scripts/huggingface_example.sh)
 
 Alternatively, the framework script `huggingface_example.sh` also supports quantize and export:
@@ -985,7 +1050,7 @@ seconds rather than after a full calibration.
 | --- | --- |
 | `command.txt` | The full invocation, copy-pasteable, with credentials masked |
 | `version.txt` | The ModelOpt version that ran |
-| `experiment.json` | The experiment name, run id and run URL — the same file written into `--export_path` |
+| `experiment.json` | The experiment name, run id and run URL — the same file written into the output directory |
 | `recipe/resolved_recipe.yaml` | The `--recipe` with its `$import`s expanded, so it stands alone |
 | `logs/hf_ptq.log` | The run's Python stdout/stderr, including the traceback if it crashed |
 | `summary/quant_summary.txt` | The per-quantizer summary (unless `--no-verbose`) |
@@ -997,8 +1062,8 @@ Every command-line argument is also logged as a searchable param, alongside
 `user` / `hostname` / `modelopt_version` / `git_sha` tags. A run that fails is
 still recorded, with status `FAILED` and its log attached.
 
-A tracked run also drops `.experiment.json` into `--export_path`, so a checkpoint found on
-disk names the run that produced it:
+A tracked run writes `.experiment.json` and the summaries to `--export_path`, or to
+`--save_pretrained_path` with `--skip_export`. This lets you identify the run from the checkpoint.
 
 ```bash
 cat <quantized_ckpt_path>/.experiment.json
@@ -1006,9 +1071,8 @@ cat <quantized_ckpt_path>/.experiment.json
 #  "run_name": ..., "run_url": ...}
 ```
 
-The local file is written only once the export itself completes, so a run that fails
-earlier leaves whatever checkpoint is already in `--export_path` — and its pointer —
-untouched. The `experiment.json` artifact is uploaded for every run that opened, so a
+The local pointer is written only once the output checkpoint is complete.
+The `experiment.json` artifact is uploaded for every run that opened, so a
 failed run stays traceable from the server. An export that is *not* tracked removes any
 pointer it would otherwise inherit, from a reused `--export_path` or from a tracked source
 checkpoint.

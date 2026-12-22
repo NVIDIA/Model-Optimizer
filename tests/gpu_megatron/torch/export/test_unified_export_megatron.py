@@ -880,7 +880,8 @@ def _verify_exported_metadata(export_dir: Path, model_type, quant_config, extra_
     if model_type == "llama" and quant_config is None and extra_module is None:
         # The source generation config (top_p without do_sample) is copied through as-is.
         generation_config = json.loads((export_dir / "generation_config.json").read_text())
-        assert generation_config["top_p"] == 0.5
+        assert generation_config == {"top_p": 0.5, "do_sample": False}
+        assert not (export_dir / "calibration.jsonl").exists()
 
 
 def _verify_functional_kv_cache_export(model, export_dir: Path):
@@ -1210,6 +1211,7 @@ def test_unified_export_megatron(
         (model_dir / "generation_config.json").write_text(
             json.dumps({"top_p": 0.5, "do_sample": False})
         )
+        (model_dir / "calibration.jsonl").write_text('{"text": "private sample"}\n')
     elif model_type == "qwen3vl":
         model_dir = create_tiny_qwen3vl_dir(tmp_path)
     elif model_type == "nemotron":

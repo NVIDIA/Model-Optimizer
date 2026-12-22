@@ -154,21 +154,21 @@ def test_load_multimodal_components_refuses_shards_outside_the_checkpoint(tmp_pa
 def test_copy_non_model_files_continues_after_copy_failure(tmp_path, monkeypatch):
     src_dir = tmp_path / "src"
     src_dir.mkdir()
-    (src_dir / "bad.py").write_text("bad")
-    (src_dir / "good.py").write_text("good")
+    (src_dir / "merges.txt").write_text("bad")
+    (src_dir / "vocab.json").write_text("good")
 
     original_copyfile = hf_checkpoint_utils.shutil.copyfile
 
     def copyfile(source, *args, **kwargs):
-        if str(source).endswith("bad.py"):
+        if str(source).endswith("merges.txt"):
             raise PermissionError("unreadable")
         return original_copyfile(source, *args, **kwargs)
 
     monkeypatch.setattr(hf_checkpoint_utils.shutil, "copyfile", copyfile)
-    with pytest.warns(UserWarning, match="bad.py"):
+    with pytest.warns(UserWarning, match="merges.txt"):
         copied_files = hf_checkpoint_utils.copy_non_model_files(src_dir, tmp_path / "dst")
 
-    assert copied_files == ["good.py"]
+    assert copied_files == ["vocab.json"]
 
 
 def test_copy_hf_ckpt_remote_code_local_dir(tmp_path):
@@ -889,7 +889,7 @@ def test_read_safetensors_subset(tmp_path):
     assert torch.equal(result["a.bias"], torch.tensor([3.0]))
 
 
-def test_copy_non_model_files_copies_everything_the_export_does_not_own(tmp_path):
+def test_copy_non_model_files_copies_only_checkpoint_files(tmp_path):
     source_dir = tmp_path / "source"
     export_dir = tmp_path / "export"
     source_dir.mkdir()
@@ -897,15 +897,29 @@ def test_copy_non_model_files_copies_everything_the_export_does_not_own(tmp_path
 
     source_files = {
         "super_v3_reasoning_parser.py": "class Parser: pass\n",
-        "modeling_custom.py": "class Model: pass\n",
+        "modeling_custom.py": "from .helper import Model\n",
+        "helper.py": "from . import dependency\nclass Model: pass\n",
+        "dependency.py": "from . import helper\n",
         "README.md": "# Source model\n",
         "LICENSE": "license text\n",
         ".gitattributes": "*.safetensors filter=lfs\n",
         "chat_template.jinja": "{{ messages }}\n",
-        "tokenizer_config.json": '{"chat_template": "source"}\n',
+        "tokenizer_config.json": '{"fast_tokenizer_files": ["tokenizer.5.0.json", "private.json"]}\n',
+        "tokenizer.5.0.json": "{}",
+        "tokenizer.2026.json": "private notes",
+        "tokenizer.model.v3": "vocab",
+        "tokenizer.model.v7m1": "multimodal vocab",
+        "tokenizer.model.vprivate.v1": "private notes",
         "assets/audio/config.json": '{"nested": "config"}\n',
+        "calibration.jsonl": '{"text": "private sample"}\n',
+        "private.json": "{}",
+        "tokenizer.log": "private notes",
+        "extras.py": "private code",
+        "calibration_parser.py": "private code",
+        "assets/private.json": "private data",
+        "data/notes.txt": "private notes",
         "generation_config.json": '{"source": "generation"}\n',
-        "config.json": '{"source": "config"}\n',
+        "config.json": '{"auto_map": {"AutoModel": "org/repo--modeling_custom.Model"}}\n',
         "hf_quant_config.json": '{"source": "quant"}\n',
         "quant_config.json": '{"source": "stale quant"}\n',
         "quantize_config.json": '{"source": "stale quant"}\n',
@@ -940,8 +954,13 @@ def test_copy_non_model_files_copies_everything_the_export_does_not_own(tmp_path
         "README.md",
         "assets/audio/config.json",
         "chat_template.jinja",
+        "dependency.py",
+        "helper.py",
         "modeling_custom.py",
         "super_v3_reasoning_parser.py",
+        "tokenizer.5.0.json",
+        "tokenizer.model.v3",
+        "tokenizer.model.v7m1",
         "tokenizer_config.json",
     ]
     assert sorted(copied) == expected
@@ -951,6 +970,9 @@ def test_copy_non_model_files_copies_everything_the_export_does_not_own(tmp_path
         assert (export_dir / file_name).read_text() == contents
     exported = {p.relative_to(export_dir).as_posix() for p in export_dir.rglob("*") if p.is_file()}
     assert exported == {*expected, *export_files}
+    assert hf_checkpoint_utils.copy_non_model_files(
+        source_dir, export_dir, include_files={"assets/private.json", "config.json"}
+    ) == ["assets/private.json"]
     assert os.access(export_dir / "super_v3_reasoning_parser.py", os.X_OK)  # a helper still runs
     if sys.platform != "win32":  # Windows keeps only a read-only flag, not POSIX modes
         # A copy is a new file of the export's, so an owner-only source takes the export's mode.
@@ -1156,8 +1178,7 @@ def test_copy_non_model_files_never_fetches_from_the_hub(monkeypatch, tmp_path):
 
 
 def test_experiment_json_is_export_owned():
-    """copy_non_model_files copies dotfiles, so without this the source checkpoint's MLflow pointer
-    would follow it into every derived checkpoint."""
+    """An explicit file selection must never carry over the source checkpoint's MLflow pointer."""
     assert EXPERIMENT_JSON in hf_checkpoint_utils._EXPORT_OWNED_FILES
 
 
@@ -1168,18 +1189,18 @@ def test_copy_non_model_files_follows_links_only_within_the_checkpoint(tmp_path)
     outside.write_text("host file")
     (src_dir / "README.md").write_text("readme")
     (src_dir / "LICENSE").symlink_to(src_dir / "README.md")
-    (src_dir / "notes.txt").symlink_to(outside)
-    (src_dir / "gone.txt").symlink_to(tmp_path / "missing.txt")
+    (src_dir / "merges.txt").symlink_to(outside)
+    (src_dir / "vocab.txt").symlink_to(tmp_path / "missing.txt")
 
     with pytest.warns(UserWarning) as record:
         copied = hf_checkpoint_utils.copy_non_model_files(src_dir, export)
 
     assert sorted(copied) == ["LICENSE", "README.md"]
     assert (export / "LICENSE").read_text() == "readme"
-    assert not (export / "notes.txt").exists()
-    assert not (export / "gone.txt").exists()
+    assert not (export / "merges.txt").exists()
+    assert not (export / "vocab.txt").exists()
     warned = " ".join(str(w.message) for w in record)
-    assert "notes.txt" in warned and "gone.txt" in warned
+    assert "merges.txt" in warned and "vocab.txt" in warned
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlink support")
