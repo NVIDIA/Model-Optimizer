@@ -26,6 +26,7 @@ __all__ = [
     "BACKENDS",
     "IMAGE_PIPELINE_CLASSES",
     "RESERVED_ENGINE_FIELDS",
+    "VIDEO_PIPELINE_CLASSES",
     "engine_tp_kwargs",
     "load_deploy_cases",
     "load_deploy_config",
@@ -35,6 +36,8 @@ __all__ = [
 
 BACKENDS = ("vllm", "sglang", "trtllm")
 IMAGE_PIPELINE_CLASSES = frozenset({"QwenImagePipeline"})
+VIDEO_PIPELINE_CLASSES = frozenset({"MiniMaxH3ModularPipeline"})
+_VISUAL_TASKS = frozenset({"image-generation", "video-generation"})
 _PARAMETER_MAPS = {"engine_kwargs", "sampling_kwargs", "chat_kwargs"}
 _BACKEND_FIELDS = _PARAMETER_MAPS | {"mini_sm", "sm_family", "sm_versions", "engine_version"}
 _CASE_FIELDS = {
@@ -257,8 +260,8 @@ def _validate_case(case, group, path):
             r"[0-9a-f]{40}", case["draft_revision"]
         ):
             raise ValueError(f"{model}: draft_revision must be a complete 40-char HF revision")
-    if "task" in case and case["task"] != "image-generation":
-        raise ValueError(f"{model}: task must be image-generation when specified")
+    if "task" in case and case["task"] not in _VISUAL_TASKS:
+        raise ValueError(f"{model}: task must be one of {sorted(_VISUAL_TASKS)} when specified")
     _validate_speculation(case, model)
     _validate_input_config(case, model, path)
     backends = _mapping(case.get("backends"), f"{model}.backends", set(BACKENDS))
@@ -268,32 +271,41 @@ def _validate_case(case, group, path):
 
 
 def _validate_image_case(case, model):
+    task = case["task"]
+    allowed_pipelines = (
+        IMAGE_PIPELINE_CLASSES if task == "image-generation" else VIDEO_PIPELINE_CLASSES
+    )
+    allowed_backends = {"trtllm", "sglang"} if task == "image-generation" else {"trtllm"}
     if not isinstance(case.get("revision"), str) or not re.fullmatch(
         r"[0-9a-f]{40}", case["revision"]
     ):
-        raise ValueError(f"{model}: image deployment requires a complete HF revision")
+        raise ValueError(f"{model}: {task} deployment requires a complete HF revision")
     pipeline = case.get("pipeline_class")
-    if not isinstance(pipeline, str) or pipeline not in IMAGE_PIPELINE_CLASSES:
+    if not isinstance(pipeline, str) or pipeline not in allowed_pipelines:
         raise ValueError(
-            f"{model}: image deployment requires pipeline_class in {sorted(IMAGE_PIPELINE_CLASSES)}"
+            f"{model}: {task} deployment requires pipeline_class in {sorted(allowed_pipelines)}"
         )
     if {"base_model", "draft_revision", "require_speculation"} & case.keys():
-        raise ValueError(f"{model}: image deployment does not accept a draft model")
-    if set(case["backends"]) - {"trtllm", "sglang"}:
-        raise ValueError(f"{model}: image deployment requires trtllm or sglang")
+        raise ValueError(f"{model}: {task} deployment does not accept a draft model")
+    if set(case["backends"]) - allowed_backends:
+        raise ValueError(
+            f"{model}: {task} deployment requires backend in {sorted(allowed_backends)}"
+        )
     if not case.get("input_config", {}).get("prompt") or "image" in case["input_config"]:
-        raise ValueError(f"{model}: image generation requires a text prompt")
+        raise ValueError(f"{model}: {task} requires a text prompt")
 
 
 def _reject_image_only_fields(case, model):
     if {"revision", "pipeline_class"} & case.keys():
-        raise ValueError(f"{model}: revision/pipeline_class require task=image-generation")
+        raise ValueError(
+            f"{model}: revision/pipeline_class require task in {sorted(_VISUAL_TASKS)}"
+        )
 
 
 def _validate_backend(values, model, backend, *, is_image):
     if is_image and (not values.get("engine_version") or "sm_family" in values):
         raise ValueError(
-            f"{model}.{backend}: image deployment requires engine_version; "
+            f"{model}.{backend}: image/video deployment requires engine_version; "
             "use sm_versions for candidate GPUs"
         )
     if "engine_version" in values and (
@@ -301,7 +313,7 @@ def _validate_backend(values, model, backend, *, is_image):
         or not isinstance(values["engine_version"], str)
         or not values["engine_version"]
     ):
-        raise ValueError(f"{model}.{backend}: engine_version requires an image case")
+        raise ValueError(f"{model}.{backend}: engine_version requires an image/video case")
     for field in ("mini_sm", "sm_family"):
         if field in values:
             _positive_int(values[field], f"{model}.{backend}.{field}")
@@ -336,12 +348,12 @@ def _expand_backends(case, model, templates, *, is_image):
 
 def _load_case(case, group, path, templates):
     model = _validate_case(case, group, path)
-    is_image = case.get("task") == "image-generation"
-    if is_image:
+    is_visual = case.get("task") in _VISUAL_TASKS
+    if is_visual:
         _validate_image_case(case, model)
     else:
         _reject_image_only_fields(case, model)
-    _expand_backends(case, model, templates, is_image=is_image)
+    _expand_backends(case, model, templates, is_image=is_visual)
 
 
 def _load_case_file(path, templates):

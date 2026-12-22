@@ -218,7 +218,11 @@ def command(request, _deployment_cache, monkeypatch):
     params = resolve_deploy_config(
         case, backend, overrides, tensor_parallel_size=request.config.getoption("--deploy-tp")
     )
-    deployer = ImageModelDeployer if case.get("task") == "image-generation" else ModelDeployer
+    deployer = (
+        ImageModelDeployer
+        if case.get("task") in {"image-generation", "video-generation"}
+        else ModelDeployer
+    )
     instance = deployer(**params)
     # Workers start from tests/: resolve every inherited path variable to absolute so
     # cache and credential locations (including the HF_TOKEN_PATH token override)
@@ -410,3 +414,8 @@ def test_step3_7_flash(command):
 
 def test_k_exaone(command):
     command.run()
+
+
+def test_minimax_h3(command, tmp_path):
+    _skip_if_engine_older(command, {"trtllm": "1.4.0rc7"})
+    command.run(tmp_path)
