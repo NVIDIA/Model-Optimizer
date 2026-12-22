@@ -140,6 +140,7 @@ Changelog
 - Fix ``examples/vllm_serve/vllm_serve_fakequant.py`` calibration failing with a CUDA illegal memory access on vLLM 0.34.0 and later by committing extensible KV-cache blocks before executing calibration steps.
 - Quantized Hugging Face exports (including Megatron-Bridge's and ``export_mcore_gpt_to_hf``) now warn when a MoE layer's routed experts aren't all quantized in one format, e.g. NVFP4 ``gate_proj`` with FP8 ``down_proj`` or some experts left unquantized: vLLM, TensorRT-LLM and SGLang apply one format to a layer's whole experts module, so such a checkpoint does not load correctly in them. Experts quantized with a GGML format are exempt. An expert-parallel export of fused experts now refuses, on every rank, a projection whose experts differ in format, which it cannot pack.
 - Static NVFP4 weight calibration with the FP8 scale sweep (``mse`` with ``fp8_scale_sweep`` since 0.45.0, ``local_hessian`` since 0.46.0) now finds the right block scales for a weight of more than ``2**31`` elements, such as a large embedding table; the blocks past the first ``2**31`` elements of such a weight were calibrated on the wrong values. Re-quantize affected checkpoints.
+- Layerwise calibration now holds the decoder-layer inputs it captures on the CPU. On the GPU they grew with the number of calibration samples and could run out of memory on large models even at a calibration batch size of 1.
 
 
 *ONNX*
