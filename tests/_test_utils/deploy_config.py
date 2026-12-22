@@ -21,6 +21,7 @@ import re
 from pathlib import Path
 
 import yaml
+from packaging.version import InvalidVersion, Version
 
 __all__ = [
     "BACKENDS",
@@ -405,8 +406,6 @@ def engine_version_meets_minimum(
     installed_raw: str, minimum_raw: str, *, allow_unparseable: bool = False
 ) -> bool:
     """Return whether ``installed_raw`` satisfies ``>= minimum_raw``, allowing matching dev builds."""
-    from packaging.version import InvalidVersion, Version
-
     try:
         installed = Version(installed_raw)
     except (InvalidVersion, TypeError):
