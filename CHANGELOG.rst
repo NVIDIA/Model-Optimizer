@@ -20,7 +20,7 @@ Changelog
 
 *Quantization - QAT / QAD*
 
-- ``mtq.quantize`` now quantizes the routed experts of NeMo AutoModel MoE models (``GroupedExperts`` and ``GroupedExpertsDeepEP`` built with ``BackendConfig(experts="torch_mm")``, with or without expert parallelism), with a weight quantizer per expert and an input quantizer per projection named as for Hugging Face fused experts, so the same configs apply. ``load_nvfp4_expert_scales`` and ``export_hf_experts`` in ``modelopt.torch.quantization.plugins.nemo_automodel`` load a Hugging Face NVFP4 checkpoint's scales into them and export them as its per-expert tensors. With pipeline parallelism, call its ``set_data_parallel_group`` with AutoModel's device mesh before quantizing.
+- ``mtq.quantize`` now quantizes the routed experts of NeMo AutoModel MoE models (``GroupedExperts`` and ``GroupedExpertsDeepEP`` built with ``BackendConfig(experts="torch_mm")``, with or without expert parallelism), with a weight quantizer per expert and an input quantizer per projection named as for Hugging Face fused experts, so the same configs apply. ``load_nvfp4_expert_scales`` and ``export_hf_experts`` in ``modelopt.torch.quantization.plugins.nemo_automodel`` load a Hugging Face NVFP4 checkpoint's scales into them, keeping its per-block weight scales fixed in training, and export them as its per-expert tensors. With pipeline parallelism, call its ``set_data_parallel_group`` with AutoModel's device mesh before quantizing.
 
 *Quantization - Export & Deployment*
 

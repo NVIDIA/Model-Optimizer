@@ -21,6 +21,8 @@ from nemo_automodel.components.models.common.utils import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
 
+from modelopt.torch.quantization.qtensor import NVFP4QTensor
+
 
 def get_tiny_grouped_experts(
     num_experts=4,
@@ -73,6 +75,27 @@ def get_routed_inputs(experts, num_tokens=24):
     ).to(device)
     weights = torch.rand(num_tokens, config.n_activated_experts, device=device)
     return x, token_mask, weights, indices
+
+
+@torch.no_grad()
+def repack_with_halved_block_scales(experts, checkpoint, prefix):
+    """Make a non-max NVFP4 checkpoint by repacking the masters with smaller block scales."""
+    result = checkpoint.copy()
+    for e, (gate_up, down) in enumerate(
+        zip(experts.gate_and_up_projs, experts.down_projs, strict=True)
+    ):
+        for name, weight in zip(
+            ("gate_proj", "up_proj", "down_proj"), (*gate_up.T.chunk(2), down.T), strict=True
+        ):
+            key = f"{prefix}.{e}.{name}."
+            scale = checkpoint[key + "weight_scale"]
+            scale = (scale.float() / 2).to(scale.dtype)
+            packed, _, _ = NVFP4QTensor.quantize(
+                weight.contiguous(), 16, scale, checkpoint[key + "weight_scale_2"]
+            )
+            result[key + "weight_scale"] = scale
+            result[key + "weight"] = packed._quantized_data
+    return result
 
 
 def reference_quantized_forward(experts, x, weights, indices, qdq):

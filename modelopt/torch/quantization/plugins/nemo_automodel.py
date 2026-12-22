@@ -25,10 +25,11 @@ sharded over expert-parallel ranks or not: ``GroupedExperts`` and the DeepEP/Hyb
 checkpoint, and calibrates those of its own.
 
 :func:`load_nvfp4_expert_scales` and :func:`export_hf_experts` map its quantizers from and to the
-per-expert tensors of a Hugging Face NVFP4 checkpoint. Under pipeline parallelism, call
-:func:`set_data_parallel_group` before quantizing.
+per-expert tensors of a Hugging Face NVFP4 checkpoint, whose weight block scales training then
+keeps. Under pipeline parallelism, call :func:`set_data_parallel_group` before quantizing.
 """
 
+import copy
 from collections.abc import Mapping
 from functools import partial
 
@@ -38,11 +39,13 @@ import torch.nn as nn
 from nemo_automodel.components.moe import experts as automodel_experts
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Replicate
 
 from ...utils.distributed import DistributedProcessGroup, ParallelState
-from ..nn import QuantModuleRegistry, TensorQuantizer
+from ..nn import QuantModuleRegistry, StaticBlockScaleQuantizer, TensorQuantizer
 from ..nn.modules.tensor_quantizer import _is_plain_fake_quant, _try_stacked_fake_quant
+from ..tensor_quant import static_blockwise_fp4_fake_quant
+from ..utils.numeric_utils import E4M3_MAX
 from .custom import _QuantFunctionalMixin
 
 __all__ = ["export_hf_experts", "load_nvfp4_expert_scales", "set_data_parallel_group"]
@@ -57,8 +60,34 @@ def _quantize_expert_weights(weight: torch.Tensor, quantizers: nn.ModuleList) ->
     # One kernel launch for every expert where the format has one.
     quantized = _try_stacked_fake_quant(transposed, quantizers)
     if quantized is None:
+        quantized = _try_stacked_fixed_nvfp4(transposed, quantizers)
+    if quantized is None:
         quantized = torch.stack([q(w) for q, w in zip(quantizers, transposed, strict=True)])
     return quantized.transpose(-1, -2)
+
+
+def _try_stacked_fixed_nvfp4(
+    weight: torch.Tensor, quantizers: nn.ModuleList
+) -> torch.Tensor | None:
+    """What each quantizer gives on its slice of ``weight``, when all hold fixed NVFP4 block scales."""
+    if not weight.is_cuda or not all(
+        _is_plain_fake_quant(q, static_block=True) and _has_fixed_nvfp4_scales(q)
+        for q in quantizers
+    ):
+        return None
+    pass_through_bwd = {q._pass_through_bwd for q in quantizers}
+    if len(pass_through_bwd) > 1:
+        return None
+    amax = torch.cat([q.amax.reshape(-1, 1) for q in quantizers])
+    # Each block's scale is quantized to FP8 relative to its own expert's global amax.
+    global_amax = torch.cat(
+        [q.global_amax.float().reshape(1, 1).expand(q.amax.numel(), 1) for q in quantizers]
+    )
+    blocks = weight.reshape(len(amax), -1)
+    quantized = static_blockwise_fp4_fake_quant(
+        blocks, amax, global_amax, True, E4M3_MAX, weight.dtype, pass_through_bwd.pop()
+    )
+    return quantized.view_as(weight)
 
 
 class _FakeQuantWeightGroupedMM(torch.autograd.Function):
@@ -171,7 +200,9 @@ class _QuantGroupedExperts(_QuantFunctionalMixin):
         if not any(q.is_enabled for q in weight_quantizers):
             return grouped_mm(input, weight, offs)
         # Quantizers that calibrate or run hooks must run once per forward, as they would unfused.
-        if torch.is_grad_enabled() and all(_is_plain_fake_quant(q) for q in weight_quantizers):
+        if torch.is_grad_enabled() and all(
+            _is_plain_fake_quant(q, static_block=True) for q in weight_quantizers
+        ):
             return _FakeQuantWeightGroupedMM.apply(
                 input, weight, offs, weight_quantizers, grouped_mm
             )
@@ -324,12 +355,14 @@ def set_data_parallel_group(model: nn.Module, device_mesh: DeviceMesh) -> None:
 def load_nvfp4_expert_scales(
     experts: nn.Module, state_dict: Mapping[str, torch.Tensor], prefix: str = ""
 ) -> None:
-    """Load the global scales of a Hugging Face NVFP4 checkpoint into quantized AutoModel experts.
+    """Load the scales of a Hugging Face NVFP4 checkpoint into quantized AutoModel experts.
 
-    Reads ``{prefix}.{expert}.{projection}.weight_scale_2`` and ``.input_scale``, as
-    :func:`export_hf_experts` writes them. Gate and up share their expert's weight quantizer, and
-    the experts share each projection's input quantizer, as in serving, so each quantizer takes the
-    largest scale it covers. Per-block weight scales are computed from the weights, as in QAT.
+    Reads ``{prefix}.{expert}.{projection}.weight_scale``, ``.weight_scale_2`` and ``.input_scale``,
+    as :func:`export_hf_experts` writes them. The experts this rank holds then quantize their weights
+    with the checkpoint's per-block scales, which training leaves fixed and export writes back. Gate
+    and up share their expert's weight quantizer, and the experts share each projection's input
+    quantizer, as in serving, so each quantizer takes the largest global scale it covers. Gate's and
+    up's block scales are kept exactly when their global scales are equal, as ModelOpt exports them.
     """
     if not isinstance(experts, _QuantGroupedExperts):
         raise TypeError(
@@ -337,10 +370,12 @@ def load_nvfp4_expert_scales(
         )
     if not all(_is_nvfp4(q) for q in experts._quantizers()):
         raise ValueError(
-            f"{prefix}: every expert quantizer must be enabled NVFP4 with dynamic 16-element blocks."
+            f"{prefix}: every expert quantizer must be enabled NVFP4 with 16-element blocks."
         )
     first = ("gate_proj", "up_proj") if experts.is_gated else ("up_proj",)
     stem = f"{prefix}." if prefix else ""
+    local = experts._local_experts()
+    device = experts.gate_and_up_projs.device
 
     def scales(projections, name):
         """The ``[experts, projections]`` scales called ``name``."""
@@ -348,7 +383,8 @@ def load_nvfp4_expert_scales(
             [
                 [_global_scale(state_dict, f"{stem}{e}.{p}.{name}") for p in projections]
                 for e in range(experts.config.n_routed_experts)
-            ]
+            ],
+            dtype=torch.float32,
         )
 
     # Read every scale before setting any.
@@ -356,16 +392,33 @@ def load_nvfp4_expert_scales(
         experts.gate_up_proj_input_quantizer: scales(first, "input_scale").amax(),
         experts.down_proj_input_quantizer: scales(("down_proj",), "input_scale").amax(),
     }
-    for quantizers, projections in (
-        (experts.gate_up_proj_weight_quantizers, first),
-        (experts.down_proj_weight_quantizers, ("down_proj",)),
+    block_amaxes = {}
+    for quantizers, projections, weight in (
+        (experts.gate_up_proj_weight_quantizers, first, experts.gate_and_up_projs),
+        (experts.down_proj_weight_quantizers, ("down_proj",), experts.down_projs),
     ):
-        amaxes.update(zip(quantizers, scales(projections, "weight_scale_2").amax(1)))
-    device = experts.gate_and_up_projs.device
+        global_scales = scales(projections, "weight_scale_2")
+        amaxes.update(zip(quantizers, global_scales.amax(1)))
+        out_features, in_features = weight.shape[-1] // len(projections), weight.shape[-2]
+        for e in range(local.start, local.stop):
+            block_amaxes[quantizers[e]] = torch.cat(
+                [
+                    _block_scales(
+                        state_dict, f"{stem}{e}.{p}.weight_scale", out_features, in_features
+                    )
+                    * global_scale
+                    for p, global_scale in zip(projections, global_scales[e].tolist(), strict=True)
+                ]
+            )
     for quantizer, scale in amaxes.items():
         # Replaced rather than copied into, which would round it to the dtype it was calibrated in.
         quantizer.reset_amax()
         quantizer.amax = (scale * _NVFP4_AMAX_PER_SCALE).to(device)
+    for quantizer, block_scales in block_amaxes.items():
+        quantizer.block_sizes = {**quantizer.block_sizes, "type": "static"}
+        StaticBlockScaleQuantizer.from_tensor_quantizer(quantizer, global_amax=quantizer.amax)
+        quantizer.reset_amax()
+        quantizer.amax = (block_scales * 6.0).reshape(-1, 1).to(device)
 
 
 def export_hf_experts(
@@ -376,7 +429,9 @@ def export_hf_experts(
     Returns ``{prefix}.{expert}.{projection}.{weight,weight_scale,weight_scale_2,input_scale}``, as
     the quantizers' format has them, for ``gate_proj``, ``up_proj`` and ``down_proj`` (``up_proj``
     and ``down_proj`` without gating). The weights are packed from ``dtype``, the dtype the forward
-    quantizes them in. Weights held as DTensors are gathered: every rank must call this in turn.
+    quantizes them in. Under expert parallelism it returns the experts this rank holds, numbered as
+    in the checkpoint. Weights sharded otherwise, as by FSDP2, are gathered: every rank must call this
+    in turn.
     """
     # Deferred: modelopt.torch.export imports modelopt.torch.quantization.
     from modelopt.torch.export.unified_export_hf import _export_quantized_weight
@@ -392,28 +447,33 @@ def export_hf_experts(
                 "quick_geglu experts interleave gate and up; cannot split them."
             )
         if any(
-            q.amax is not None and q.amax.numel() > 1
+            not isinstance(q, StaticBlockScaleQuantizer)
+            and q.amax is not None
+            and q.amax.numel() > 1
             for q in experts.gate_up_proj_weight_quantizers
         ):
             raise NotImplementedError("Splitting gate from up needs per-tensor weight scales.")
-    gate_up = _full_tensor(experts.gate_and_up_projs).detach().to(dtype)
-    down = _full_tensor(experts.down_projs).detach().to(dtype)
+    local = experts._local_experts()
+    gate_up = _local_experts_tensor(experts.gate_and_up_projs).detach().to(dtype)
+    down = _local_experts_tensor(experts.down_projs).detach().to(dtype)
     stem = f"{prefix}." if prefix else ""
     exported = {}
-    for e in range(experts.config.n_routed_experts):
+    for i, e in enumerate(range(local.start, local.stop)):
         projections = [
             (
                 name,
                 weight,
-                experts.gate_up_proj_weight_quantizers[e],
+                _rows_quantizer(experts.gate_up_proj_weight_quantizers[e], j, len(first)),
                 experts.gate_up_proj_input_quantizer,
             )
-            for name, weight in zip(first, gate_up[e].T.chunk(len(first)), strict=True)
+            for j, (name, weight) in enumerate(
+                zip(first, gate_up[i].T.chunk(len(first)), strict=True)
+            )
         ]
         projections.append(
             (
                 "down_proj",
-                down[e].T,
+                down[i].T,
                 experts.down_proj_weight_quantizers[e],
                 experts.down_proj_input_quantizer,
             )
@@ -431,10 +491,20 @@ def export_hf_experts(
     return exported
 
 
+def _rows_quantizer(quantizer: TensorQuantizer, part: int, parts: int) -> TensorQuantizer:
+    """The quantizer of one of ``parts`` equal row ranges of its weight, such as gate or up."""
+    if parts == 1 or not isinstance(quantizer, StaticBlockScaleQuantizer):
+        return quantizer
+    rows = copy.deepcopy(quantizer)
+    rows.reset_amax()
+    rows.amax = quantizer.amax.reshape(parts, -1)[part].reshape(-1, 1)
+    return rows
+
+
 def _is_nvfp4(quantizer: TensorQuantizer) -> bool:
     return (
         quantizer.is_enabled
-        and quantizer.is_nvfp4_dynamic
+        and (quantizer.is_nvfp4_dynamic or quantizer.is_nvfp4_static)
         and quantizer.block_sizes.get(-1) == 16
         and not quantizer.block_sizes.get("four_over_six")
     )
@@ -449,5 +519,28 @@ def _global_scale(state_dict: Mapping[str, torch.Tensor], key: str) -> float:
     return scale.item()
 
 
-def _full_tensor(tensor: torch.Tensor) -> torch.Tensor:
-    return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
+def _block_scales(
+    state_dict: Mapping[str, torch.Tensor], key: str, out_features: int, in_features: int
+) -> torch.Tensor:
+    if key not in state_dict:
+        raise KeyError(f"{key} is missing from the checkpoint.")
+    scales = state_dict[key].float()
+    if scales.shape != (out_features, in_features // 16):
+        raise ValueError(
+            f"{key} must have shape {(out_features, in_features // 16)}, got {tuple(scales.shape)}."
+        )
+    if not torch.isfinite(scales).all() or (scales <= 0).any():
+        raise ValueError(f"{key} must hold finite positive scales.")
+    return scales
+
+
+def _has_fixed_nvfp4_scales(quantizer: TensorQuantizer) -> bool:
+    return quantizer.is_nvfp4_static and quantizer.global_amax is not None and _is_nvfp4(quantizer)
+
+
+def _local_experts_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """This rank's experts of an expert weight, gathered over any sharding of its other dimensions."""
+    if not isinstance(tensor, DTensor):
+        return tensor
+    placements = [p if p.is_shard(0) else Replicate() for p in tensor.placements]
+    return tensor.redistribute(placements=placements).to_local()

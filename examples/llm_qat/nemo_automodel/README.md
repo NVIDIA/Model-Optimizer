@@ -33,7 +33,40 @@ This is an expert-module integration, not a complete model-training or export
 pipeline. It does not convert attention, shared experts, vision, PLE, or MTP;
 it does not establish full-model accuracy improvement or serving compatibility.
 
-## Attach to native experts
+## Use the ModelOpt plugin with grouped experts
+
+For an AutoModel KD student built with `BackendConfig(experts="torch_mm")` and
+`apply_router_weight_after_down=True`, use the registered plugin in place of the
+torch loop adapter below. This example assumes one unsharded, materialized
+student and a mapping of HF scales from its matching NVFP4 checkpoint.
+Finish any model dtype casts before loading scales so the input ranges stay
+in FP32.
+
+```python
+import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization.plugins.nemo_automodel import (
+    export_hf_experts,
+    load_nvfp4_expert_scales,
+)
+
+# Repeat for each routed expert module in the student, using its HF key prefix.
+experts = layer.mlp.experts
+prefix = "model.language_model.layers.0.mlp.experts"
+mtq.quantize(experts, mtq.NVFP4_DEFAULT_CFG)
+load_nvfp4_expert_scales(experts, hf_scales, prefix)
+
+# Run the existing AutoModel KD loop with the prepared student and unchanged teacher.
+# After training, export this module using the forward compute dtype (BF16 by default).
+expert_tensors = export_hf_experts(experts, prefix)
+```
+
+The optimizer updates the floating-point weights. Gate and up share one global
+weight scale per expert and retain separate rows of block scales. Each grouped
+projection shares an input scale across experts. The loader takes the maximum
+of each shared group, so use matching scales within a group for checkpoint parity.
+Weight block scales must be finite and strictly positive.
+
+## Attach the reference adapter to native torch loop experts
 
 Configure AutoModel with its torch experts and dispatcher, and
 `moe_overrides={"apply_router_weight_after_down": True}`. Load the floating-point

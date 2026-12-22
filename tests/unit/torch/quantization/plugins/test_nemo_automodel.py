@@ -32,6 +32,7 @@ from _test_utils.torch.automodel_models import (
     get_routed_inputs,
     get_tiny_grouped_experts,
     reference_quantized_forward,
+    repack_with_halved_block_scales,
 )
 
 import modelopt.torch.quantization as mtq
@@ -100,7 +101,7 @@ def test_backward_recomputes_fake_quantized_weights(monkeypatch):
     # The weights are kept for backward, not a fake-quantized copy of them.
     assert {t.data_ptr() for t in saved} <= {w.data_ptr() for w in experts.parameters()}
 
-    monkeypatch.setattr(automodel_plugin, "_is_plain_fake_quant", lambda q: False)
+    monkeypatch.setattr(automodel_plugin, "_is_plain_fake_quant", lambda q, **_: False)
     _, expected = saved_and_grads()
     for grad, ref in zip(grads, expected, strict=True):
         torch.testing.assert_close(grad, ref)
@@ -146,6 +147,11 @@ def test_nvfp4_export_and_scale_load_round_trip():
     missing = {k: v for k, v in exported.items() if k != f"{prefix}.3.down_proj.input_scale"}
     with pytest.raises(KeyError):
         load_nvfp4_expert_scales(unquantized, missing, prefix)
+    key = f"{prefix}.3.down_proj.weight_scale"
+    invalid = exported[key].clone()
+    invalid[0, 0].zero_()
+    with pytest.raises(ValueError):
+        load_nvfp4_expert_scales(unquantized, {**exported, key: invalid}, prefix)
     assert all(
         a is None if b is None else torch.equal(a, b)
         for a, b in zip(amaxes, (q.amax for q in unquantized._quantizers()))
@@ -163,7 +169,16 @@ def test_nvfp4_export_and_scale_load_round_trip():
     }
     load_nvfp4_expert_scales(unquantized, published, prefix)
     scale = published[f"{prefix}.0.down_proj.weight_scale_2"]
-    assert unquantized.down_proj_weight_quantizers[0].amax == scale * (6 * 448)
+    assert unquantized.down_proj_weight_quantizers[0].global_amax == scale * (6 * 448)
+    assert unquantized.gate_up_proj_input_quantizer.amax.dtype == torch.float32
+    assert unquantized.down_proj_input_quantizer.amax.dtype == torch.float32
+
+    # Block scales the weights would not give, as from MSE calibration, are kept, not recomputed.
+    halved = repack_with_halved_block_scales(experts, exported, prefix)
+    load_nvfp4_expert_scales(unquantized, halved, prefix)
+    reexported = export_hf_experts(unquantized, prefix)
+    for key, tensor in halved.items():
+        assert torch.equal(reexported[key], tensor), key
 
 
 @pytest.mark.parametrize(
