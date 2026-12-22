@@ -55,7 +55,9 @@ from modelopt.torch.export.unified_export_hf import (
     export_hf_checkpoint,
     read_unplaced_weights,
 )
+from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import TensorQuantizer
+from modelopt.torch.quantization.qtensor import MXFP4QTensor
 from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
 
 
@@ -1460,3 +1462,25 @@ def test_an_expert_parallel_export_it_cannot_write_is_refused_before_folding(
     assert after.keys() == before.keys()
     assert all(torch.equal(after[k], v) for k, v in before.items())
     assert not (tmp_path / "export").exists()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_mxfp4_export_reuses_matching_weight_and_scale(dtype):
+    layer = torch.nn.Linear(32, 2, bias=False, dtype=torch.float32)
+    layer.weight_quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(
+            num_bits=(2, 1), block_sizes={-1: 32, "type": "dynamic", "scale_bits": (8, 0)}
+        )
+    )
+    layer.input_quantizer = TensorQuantizer()
+    layer.input_quantizer.disable()
+    with torch.no_grad():
+        layer.weight[:, 0] = 6.001  # Rounds to 6 in BF16, changing the block exponent.
+    packed, _ = MXFP4QTensor.quantize(layer.weight.to(dtype), 32)
+    _, scales = MXFP4QTensor.quantize(layer.weight, 32)
+    with mock.patch.object(MXFP4QTensor, "quantize", wraps=MXFP4QTensor.quantize) as quantize:
+        unified_export_hf._export_quantized_weight(layer, dtype)
+    assert torch.equal(layer.weight, packed._quantized_data)
+    assert torch.equal(layer.weight_scale, scales.view(2, 1))
+    if dtype == torch.float32:
+        assert quantize.call_count == 1
