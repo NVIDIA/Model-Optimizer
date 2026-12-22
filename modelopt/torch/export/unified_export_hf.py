@@ -578,23 +578,40 @@ def _llm_dummy_forward(model: torch.nn.Module) -> None:
         model(fake_input)
 
 
-def _mtp_nvfp4_qkv(parent: nn.Module) -> list[nn.Module] | None:
-    """Return a compatible NVFP4 triplet, excluding indexers with only Q and K."""
+# Only formats that export a global weight_scale_2 need a shared weight range.
+_WEIGHT_SCALE_2_FORMATS = PRQ_FORMATS | {
+    QUANTIZATION_NVFP4_AWQ,
+    QUANTIZATION_NVFP4_SVDQUANT,
+    QUANTIZATION_NVFP4,
+    QUANTIZATION_W4A16_NVFP4,
+    QUANTIZATION_W4A8_AWQ,
+    QUANTIZATION_W4A8_NVFP4_FP8,
+}
+
+
+def _mtp_qkv(parent: nn.Module) -> list[nn.Module] | None:
+    """Return a compatible QKV triplet, excluding indexers with only Q and K."""
     group = []
+    layout = None
     for name in ("q_proj", "k_proj", "v_proj"):
         proj = parent._modules.get(name)
         if proj is None or not is_quantlinear(proj):
             return None
+        fmt = get_quantization_format(proj)
+        if fmt not in _WEIGHT_SCALE_2_FORMATS:
+            return None
+        quantizer = proj.weight_quantizer
+        if isinstance(quantizer, SequentialQuantizer):
+            # W4A8 stores INT4 block scales on the first stage and a global FP8 range on the last.
+            fp8 = quantizer[-1]
+            if not fp8.is_enabled or fp8.amax is None or fp8.amax.ndim != 0:
+                return None
+            quantizer = quantizer[0]
+        current = (fmt, type(quantizer), quantizer.block_sizes)
+        if layout is not None and current != layout:
+            return None
+        layout = current
         group.append(proj)
-    fmt = get_quantization_format(group[0])
-    if fmt not in (QUANTIZATION_NVFP4, QUANTIZATION_W4A16_NVFP4, QUANTIZATION_W4A8_NVFP4_FP8):
-        return None
-    if any(
-        get_quantization_format(m) != fmt
-        or m.weight_quantizer.block_sizes != group[0].weight_quantizer.block_sizes
-        for m in group[1:]
-    ):
-        return None
     return group
 
 
@@ -617,7 +634,7 @@ def requantize_resmooth_fused_llm_layers(model: torch.nn.Module):
     mtp_groups = []
     for name, module in module_names.items():
         if "q_proj" in module._modules and "mtp" in name.split("."):
-            if (group := _mtp_nvfp4_qkv(module)) is not None:
+            if (group := _mtp_qkv(module)) is not None:
                 mtp_groups.append(group)
 
         # For MoE models update pre_quant_scale to average pre_quant_scale amongst experts
@@ -855,14 +872,7 @@ def _export_quantized_weight(
                 ).squeeze(),
             )
 
-    if quantization_format in [
-        QUANTIZATION_NVFP4_AWQ,
-        QUANTIZATION_NVFP4_SVDQUANT,
-        QUANTIZATION_NVFP4,
-        QUANTIZATION_W4A16_NVFP4,
-        QUANTIZATION_W4A8_AWQ,
-        QUANTIZATION_W4A8_NVFP4_FP8,
-    ]:
+    if quantization_format in _WEIGHT_SCALE_2_FORMATS:
         # Register weight_scale_2
         sub_module.register_buffer(
             quantizer_attrs.weight_scale_2,

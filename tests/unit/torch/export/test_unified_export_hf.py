@@ -578,29 +578,33 @@ def _linear_with_input_quantizer():
     return linear
 
 
-def test_export_shares_nvfp4_qkv_scale_in_skipped_mtp_head():
+def _export_skipped_mtp(config, dim):
     """The calibration loop visits MTP, but the normal export forward only visits the backbone."""
-    model = SmallQKVModel(dim=32, device="cpu", apply_embed=True)
-    model.mtp = SmallQKVModel(dim=32, device="cpu")
+    model = SmallQKVModel(dim=dim, device="cpu", apply_embed=True)
+    model.mtp = SmallQKVModel(dim=dim, device="cpu")
     values = {"q_proj": 1.0, "k_proj": 4.0, "v_proj": 2.0}
     with torch.no_grad():
         for name, value in values.items():
             getattr(model.mtp, name).weight.fill_(value)
 
-    config = deepcopy(mtq.NVFP4_DEFAULT_CFG)
-    quant_cfg = config["quant_cfg"]
-    quant_cfg.extend(
+    config["quant_cfg"].extend(
         {"quantizer_name": f"*mtp.*{kind}_quantizer", "enable": True}
         for kind in ("input", "weight")
     )
+    mtq.quantize(model, config, lambda m: m.mtp(m(torch.ones(1, 2, dtype=torch.long))))
+    state, _ = unified_export_hf._export_transformers_checkpoint(model)
+    return state, values
+
+
+def test_export_shares_nvfp4_qkv_scale_in_skipped_mtp_head():
+    config = deepcopy(mtq.NVFP4_DEFAULT_CFG)
+    quant_cfg = config["quant_cfg"]
     # Pin K below the calibrated range of the layer-normalized Q and V inputs.
     input_cfg = mtq.config.find_quant_cfg_entry_by_path(quant_cfg, "*input_quantizer")["cfg"]
     quant_cfg.append(
         {"quantizer_name": "mtp.k_proj.input_quantizer", "cfg": {**input_cfg, "constant_amax": 0.5}}
     )
-    mtq.quantize(model, config, lambda m: m.mtp(m(torch.ones(1, 2, dtype=torch.long))))
-
-    state, _ = unified_export_hf._export_transformers_checkpoint(model)
+    state, values = _export_skipped_mtp(config, dim=32)
     assert state["mtp.k_proj.input_scale"].item() == pytest.approx(0.5 / (6 * 448))
     shared_scale = state["mtp.k_proj.weight_scale_2"]
     for name, value in values.items():
@@ -612,6 +616,27 @@ def test_export_shares_nvfp4_qkv_scale_in_skipped_mtp_head():
             scale=state[f"mtp.{name}.weight_scale"], double_scale=shared_scale, block_sizes={-1: 16}
         )
         torch.testing.assert_close(restored, expected)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_skipped_mtp_w4a8_shares_only_the_global_weight_scale(mixed):
+    config = deepcopy(mtq.W4A8_AWQ_BETA_CFG)
+    config["algorithm"] = "max"
+    if mixed:
+        config["quant_cfg"].append(
+            {"quantizer_name": "mtp.v_proj.weight_quantizer", "cfg": {"num_bits": (4, 3)}}
+        )
+
+    state, values = _export_skipped_mtp(config, dim=128)
+    for name, value in values.items():
+        if mixed and name == "v_proj":
+            assert state["mtp.v_proj.weight_scale"].item() == pytest.approx(value / 448)
+            continue
+        # INT4 block scales stay local. The final FP8 stage can share a compatible QKV range.
+        scale = state[f"mtp.{name}.weight_scale"]
+        torch.testing.assert_close(scale, torch.full_like(scale, value / 7))
+        expected = value if mixed else max(values.values())
+        assert state[f"mtp.{name}.weight_scale_2"].item() == pytest.approx(expected / 448)
 
 
 class _LinearAttention(torch.nn.Module):
