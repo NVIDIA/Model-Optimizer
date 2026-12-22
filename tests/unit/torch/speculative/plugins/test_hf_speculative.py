@@ -192,27 +192,12 @@ class TestEagleDraftWidth:
         embedding = model.get_input_embeddings().weight
         expected = (embedding.float() @ adapter.float().T).to(embedding.dtype)
         assert torch.equal(sd["embed_tokens.weight"], expected.cpu())
+        # A large vocabulary is folded in chunks of rows.
+        chunked = EagleExporter._fold_input_adapter(embedding, adapter, chunk_rows=3)
+        assert torch.equal(chunked, expected)
 
     def test_quantized_export_folds_the_unquantized_adapter(self, tmp_path):
-        model = _eagle_with_width(BASE_HIDDEN // 2)
-        embedding = model.get_input_embeddings().weight
-        adapter = model.eagle_module.input_adapter.weight
-        expected = (embedding.float() @ adapter.float().T).to(embedding.dtype)
-        mtq.quantize(model, mtq.FP8_DEFAULT_CFG, forward_loop=None)
-        model.get_exporter().export(tmp_path)
-        sd = load_file(str(tmp_path / "model.safetensors"))
-        assert not any(key.startswith("input_adapter.") for key in sd)
-        assert torch.equal(sd["embed_tokens.weight"], expected.cpu())
-
-    def test_quantized_export_casts_the_folded_embedding_to_dtype(self, tmp_path):
-        model = _eagle_with_width(BASE_HIDDEN // 2).float()
-        mtq.quantize(model, mtq.FP8_DEFAULT_CFG, forward_loop=None)
-        model.get_exporter().export(tmp_path, dtype=torch.float16)
-        sd = load_file(str(tmp_path / "model.safetensors"))
-        assert sd["embed_tokens.weight"].dtype == torch.float16
-
-    def test_quantization_config_omits_the_folded_adapter(self, tmp_path):
-        # An adapter quantized in another format would make the config mixed-precision.
+        # The adapter in another format than the rest would make the config mixed-precision.
         quant_cfg = deepcopy(mtq.FP8_DEFAULT_CFG)
         quant_cfg["quant_cfg"] += [
             {
@@ -221,13 +206,18 @@ class TestEagleDraftWidth:
             },
             {"quantizer_name": "*input_adapter.input_quantizer", "enable": False},
         ]
-        model = _eagle_with_width(BASE_HIDDEN // 2)
+        model = _eagle_with_width(BASE_HIDDEN // 2).float()
+        embedding = model.get_input_embeddings().weight
+        adapter = model.eagle_module.input_adapter.weight
+        expected = (embedding @ adapter.T).to(torch.float16)
         mtq.quantize(model, quant_cfg, forward_loop=None)
-        model.get_exporter().export(tmp_path)
+        model.get_exporter().export(tmp_path, dtype=torch.float16)
+        sd = load_file(str(tmp_path / "model.safetensors"))
+        assert not any(key.startswith("input_adapter.") for key in sd)
+        assert torch.equal(sd["embed_tokens.weight"], expected.cpu())
         for name in ("config.json", "hf_quant_config.json"):
             with open(tmp_path / name) as f:
-                text = f.read()
-            assert "input_adapter" not in text, name
+                assert "input_adapter" not in f.read(), name
         with open(tmp_path / "hf_quant_config.json") as f:
             quantization = json.load(f)["quantization"]
         assert quantization["quant_algo"] == "FP8"
@@ -239,14 +229,6 @@ class TestEagleDraftWidth:
         mtq.compress(model)
         with pytest.raises(ValueError, match="compressed"):
             model.get_exporter().export(tmp_path)
-
-    def test_fold_in_chunks_matches_the_full_product(self):
-        embedding = torch.randn(10, BASE_HIDDEN, dtype=torch.bfloat16)
-        adapter = torch.randn(BASE_HIDDEN // 2, BASE_HIDDEN)
-        expected = (embedding.float() @ adapter.T).to(embedding.dtype)
-        folded = EagleExporter._fold_input_adapter(embedding, adapter, chunk_rows=3)
-        assert folded.dtype == embedding.dtype
-        assert torch.equal(folded, expected)
 
     def test_adapter_trains_with_a_compressed_vocabulary(self):
         model = _eagle_with_width(
