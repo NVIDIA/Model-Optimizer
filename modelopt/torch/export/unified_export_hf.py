@@ -93,7 +93,7 @@ from modelopt.torch.quantization.algorithms import (
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
 from modelopt.torch.quantization.nn.modules.tensor_quantizer import _QUANT_BACKEND_EXPORT_CONVERTERS
-from modelopt.torch.quantization.qtensor import MXFP8QTensor, NVFP4QTensor
+from modelopt.torch.quantization.qtensor import MXFP4QTensor, MXFP8QTensor, NVFP4QTensor
 from modelopt.torch.quantization.qtensor.base_qtensor import QTensorWrapper
 from modelopt.torch.quantization.qtensor.nvfp4_tensor import (
     _cast_per_block_scale_to_fp8,
@@ -149,13 +149,16 @@ from .quant_format import (
     QUANTIZATION_FP8,
     QUANTIZATION_FP8_PB_REAL,
     QUANTIZATION_FP8_PC_PT,
+    QUANTIZATION_MXFP4,
     QUANTIZATION_MXFP8,
     QUANTIZATION_NONE,
     QUANTIZATION_NVFP4,
     QUANTIZATION_NVFP4_AWQ,
     QUANTIZATION_NVFP4_SVDQUANT,
     QUANTIZATION_W4A8_AWQ,
+    QUANTIZATION_W4A8_MXFP4_FP8,
     QUANTIZATION_W4A8_NVFP4_FP8,
+    QUANTIZATION_W4A16_MXFP4,
     QUANTIZATION_W4A16_NVFP4,
 )
 from .quant_utils import (
@@ -757,6 +760,7 @@ def _export_quantized_weight(
         compressed_weight_scale is not None and compressed_weight_scale_2 is not None
     )
 
+    packed_mxfp4 = None
     if quantization_format == QUANTIZATION_FP8:
         # Convert amax to float32
         weight_quantizer._amax = weight_quantizer._amax.to(torch.float32)
@@ -806,6 +810,19 @@ def _export_quantized_weight(
             sub_module.register_buffer(quantizer_attrs.weight_scale, e8m0_scale)
             if hasattr(weight_quantizer, "_scale") and weight_quantizer._scale is not None:
                 del weight_quantizer._scale
+        elif (
+            quantization_format
+            in {QUANTIZATION_MXFP4, QUANTIZATION_W4A16_MXFP4, QUANTIZATION_W4A8_MXFP4_FP8}
+            and weight.dtype == dtype
+            and not isinstance(weight, QTensorWrapper)
+            and isinstance(weight_quantizer, TensorQuantizer)
+            and block_size == weight_quantizer.block_sizes[-1]
+        ):
+            # A dtype conversion can change the packed codes while scales use the source weight.
+            packed_mxfp4, scales = MXFP4QTensor.quantize(weight, block_size)
+            sub_module.register_buffer(
+                quantizer_attrs.weight_scale, scales.reshape(*weight.shape[:-1], -1)
+            )
         elif not use_compressed_scale:
             sub_module.register_buffer(
                 quantizer_attrs.weight_scale, get_weight_scaling_factor(sub_module, weight_name)
@@ -903,6 +920,8 @@ def _export_quantized_weight(
         quantized_weight, weight_scale = maybe_transpose_expert_weight_dimensions(
             quantized_weight, weight_scale, is_bmm_expert_weight=is_bmm_expert_weight
         )
+    elif packed_mxfp4 is not None:
+        quantized_weight = packed_mxfp4._quantized_data
     elif quantization_format == QUANTIZATION_FP8_PC_PT and is_bmm_expert_weight:
         # For FP8_PC_PT with BMM-style experts, transpose only the weight (not weight_scale)
         weight, _ = maybe_transpose_expert_weight_dimensions(
