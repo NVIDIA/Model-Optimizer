@@ -24,6 +24,7 @@ from unittest import mock
 import pytest
 import torch
 from _test_utils.torch.distributed.utils import bounded_collectives
+from _test_utils.torch.export.utils import SmallQKVModel
 from _test_utils.torch.quantization.tied_modules import (
     make_tied_linear_pair,
     wrap_in_parent_with_tied_keys,
@@ -56,6 +57,7 @@ from modelopt.torch.export.unified_export_hf import (
     read_unplaced_weights,
 )
 from modelopt.torch.quantization.nn import TensorQuantizer
+from modelopt.torch.quantization.qtensor import NVFP4QTensor
 from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
 
 
@@ -574,6 +576,35 @@ def _linear_with_input_quantizer():
     linear = torch.nn.Linear(4, 4, bias=False)
     linear.input_quantizer = TensorQuantizer()
     return linear
+
+
+def test_export_shares_nvfp4_qkv_scale_in_skipped_mtp_head():
+    """The calibration loop visits MTP, but the normal export forward only visits the backbone."""
+    model = SmallQKVModel(dim=32, device="cpu", apply_embed=True)
+    model.mtp = SmallQKVModel(dim=32, device="cpu")
+    values = {"q_proj": 1.0, "k_proj": 4.0, "v_proj": 2.0}
+    with torch.no_grad():
+        for name, value in values.items():
+            getattr(model.mtp, name).weight.fill_(value)
+
+    config = deepcopy(mtq.NVFP4_DEFAULT_CFG)
+    config["quant_cfg"].extend(
+        {"quantizer_name": f"*mtp.*{kind}_quantizer", "enable": True}
+        for kind in ("input", "weight")
+    )
+    mtq.quantize(model, config, lambda m: m.mtp(m(torch.ones(1, 2, dtype=torch.long))))
+
+    state, _ = unified_export_hf._export_transformers_checkpoint(model)
+    shared_scale = state["mtp.k_proj.weight_scale_2"]
+    for name, value in values.items():
+        assert torch.equal(state[f"mtp.{name}.weight_scale_2"], shared_scale)
+        # A fused GEMM has one global scale. Each projection must still recover its own weights.
+        expected = torch.full((32, 32), value)
+        packed = NVFP4QTensor(expected.shape, expected.dtype, state[f"mtp.{name}.weight"])
+        restored = packed.dequantize(
+            scale=state[f"mtp.{name}.weight_scale"], double_scale=shared_scale, block_sizes={-1: 16}
+        )
+        torch.testing.assert_close(restored, expected)
 
 
 class _LinearAttention(torch.nn.Module):

@@ -577,13 +577,33 @@ def _llm_dummy_forward(model: torch.nn.Module) -> None:
         model(fake_input)
 
 
+def _mtp_nvfp4_qkv(parent: nn.Module) -> list[nn.Module] | None:
+    """Return a compatible NVFP4 triplet, excluding indexers with only Q and K."""
+    group = []
+    for name in ("q_proj", "k_proj", "v_proj"):
+        proj = parent._modules.get(name)
+        if proj is None or not is_quantlinear(proj):
+            return None
+        group.append(proj)
+    fmt = get_quantization_format(group[0])
+    if fmt not in (QUANTIZATION_NVFP4, QUANTIZATION_W4A16_NVFP4, QUANTIZATION_W4A8_NVFP4_FP8):
+        return None
+    if any(
+        get_quantization_format(m) != fmt
+        or m.weight_quantizer.block_sizes != group[0].weight_quantizer.block_sizes
+        for m in group[1:]
+    ):
+        return None
+    return group
+
+
 def requantize_resmooth_fused_llm_layers(model: torch.nn.Module):
     """Group modules that take the same input and register shared parameters in module."""
     quantization_format = get_quantization_format(model)
     model_hf_type = hf_model_type(model)
-    module_names = set()
     # Built once: every fusion below resolves module names through it.
     names = module_name_maps(model)
+    module_names = names.name_to_module
 
     # NVFP4 SVDQuant does not need pre-quant scale fusion (either into previous linear or layernorm) because
     # 1) its kernel handles pre-quant scale.
@@ -593,9 +613,11 @@ def requantize_resmooth_fused_llm_layers(model: torch.nn.Module):
     if quantization_format is not None and "nvfp4_awq" in quantization_format.lower():
         fuse_prequant_to_linear(model, model_type=model_hf_type)
 
-    # Pre-process MoE experts
-    for name, module in model.named_modules():
-        module_names.add(name)
+    mtp_groups = []
+    for name, module in module_names.items():
+        if "q_proj" in module._modules and "mtp" in name.split("."):
+            if (group := _mtp_nvfp4_qkv(module)) is not None:
+                mtp_groups.append(group)
 
         # For MoE models update pre_quant_scale to average pre_quant_scale amongst experts
         if is_moe(module, model_hf_type) and (
@@ -621,6 +643,15 @@ def requantize_resmooth_fused_llm_layers(model: torch.nn.Module):
         quantization_format=quantization_format,
         names=names,
     )
+
+    # Calibration can run an optional MTP head that the export forward skips. Prefer the
+    # actual input groups whenever the forward visited any projection in a triplet.
+    if mtp_groups:
+        observed = {m for modules in input_to_linear.values() for m in modules}
+        for group in mtp_groups:
+            if observed.isdisjoint(group):
+                with _fusion_update_context(model, group, names):
+                    preprocess_linear_fusion(group)
 
     # The dummy forward may not be able to activate all the experts.
     # Process experts by naming rules like experts.0, experts.1, etc.
