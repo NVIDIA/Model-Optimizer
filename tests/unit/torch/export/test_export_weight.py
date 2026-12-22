@@ -168,6 +168,11 @@ def test_prq_export_shares_weight_scale_2_across_fused_weights():
             "algorithm": "max",
         },
     )
+    # A restored per-tensor range can have shape [1] alongside scalar K and V ranges.
+    q = layer.mtp.q_proj.weight_quantizer
+    q_amax = q.amax.reshape(1)
+    q.reset_amax()
+    q.amax = q_amax
     groups = {
         "self_attn": ["q_proj", "k_proj", "v_proj"],
         "mtp": ["q_proj", "k_proj", "v_proj"],

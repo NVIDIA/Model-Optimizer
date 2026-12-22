@@ -154,8 +154,6 @@ from .quant_format import (
     QUANTIZATION_NVFP4,
     QUANTIZATION_NVFP4_AWQ,
     QUANTIZATION_NVFP4_SVDQUANT,
-    QUANTIZATION_W4A8_AWQ,
-    QUANTIZATION_W4A8_NVFP4_FP8,
     QUANTIZATION_W4A16_NVFP4,
 )
 from .quant_utils import (
@@ -578,17 +576,6 @@ def _llm_dummy_forward(model: torch.nn.Module) -> None:
         model(fake_input)
 
 
-# Only formats that export a global weight_scale_2 need a shared weight range.
-_WEIGHT_SCALE_2_FORMATS = PRQ_FORMATS | {
-    QUANTIZATION_NVFP4_AWQ,
-    QUANTIZATION_NVFP4_SVDQUANT,
-    QUANTIZATION_NVFP4,
-    QUANTIZATION_W4A16_NVFP4,
-    QUANTIZATION_W4A8_AWQ,
-    QUANTIZATION_W4A8_NVFP4_FP8,
-}
-
-
 def _mtp_qkv(parent: nn.Module) -> list[nn.Module] | None:
     """Return a compatible QKV triplet, excluding indexers with only Q and K."""
     group = []
@@ -598,15 +585,14 @@ def _mtp_qkv(parent: nn.Module) -> list[nn.Module] | None:
         if proj is None or not is_quantlinear(proj):
             return None
         fmt = get_quantization_format(proj)
-        if fmt not in _WEIGHT_SCALE_2_FORMATS:
+        if fmt in FUSION_FREE_FORMATS:
             return None
         quantizer = proj.weight_quantizer
         if isinstance(quantizer, SequentialQuantizer):
-            # W4A8 stores INT4 block scales on the first stage and a global FP8 range on the last.
-            fp8 = quantizer[-1]
-            if not fp8.is_enabled or fp8.amax is None or fp8.amax.ndim != 0:
-                return None
+            # The first stage defines the block layout. The last supplies the global range.
             quantizer = quantizer[0]
+        if not isinstance(quantizer, TensorQuantizer) or not quantizer.block_sizes:
+            return None
         current = (fmt, type(quantizer), quantizer.block_sizes)
         if layout is not None and current != layout:
             return None
@@ -872,15 +858,16 @@ def _export_quantized_weight(
                 ).squeeze(),
             )
 
-    if quantization_format in _WEIGHT_SCALE_2_FORMATS:
-        # Register weight_scale_2
-        sub_module.register_buffer(
-            quantizer_attrs.weight_scale_2,
-            get_weight_scaling_factor_2(sub_module, weight_name).squeeze(),
+    weight_scale_2 = get_weight_scaling_factor_2(sub_module, weight_name) if block_size else None
+    if weight_scale_2 is not None:
+        weight_scale_2 = weight_scale_2.squeeze()
+        sub_module.register_buffer(quantizer_attrs.weight_scale_2, weight_scale_2)
+    elif isinstance(weight_quantizer, SequentialQuantizer):
+        raise ValueError(
+            f"Missing secondary weight scale for {weight_name}. Calibrate both stages."
         )
 
     weight_scale: torch.Tensor | None = getattr(sub_module, quantizer_attrs.weight_scale, None)
-    weight_scale_2: torch.Tensor | None = getattr(sub_module, quantizer_attrs.weight_scale_2, None)
 
     # Transpose weight for bmm-style expert quantization (llama4, gpt-oss)
     # Check if this is a BMM-style expert weight that needs transposition

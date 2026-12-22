@@ -251,8 +251,10 @@ def get_weight_scaling_factor(module: nn.Module, weight_name: str = "weight") ->
     return get_scaling_factor(weight_quantizer)
 
 
-def get_weight_scaling_factor_2(module: nn.Module, weight_name: str = "weight") -> torch.Tensor:
-    """Returns the secondary weight scaling factor."""
+def get_weight_scaling_factor_2(
+    module: nn.Module, weight_name: str = "weight"
+) -> torch.Tensor | None:
+    """Return the secondary weight scaling factor when the weight uses one."""
     weight_quantizer = getattr(module, quantizer_attr_names(weight_name).weight_quantizer, None)
 
     if weight_quantizer is None:
@@ -1831,40 +1833,28 @@ def preprocess_linear_fusion(modules: list[torch.nn.Module], resmooth_only=False
 
 def _unify_weight_amax(modules: list[torch.nn.Module]):
     """Share the global weight range across compatible linears without changing activations."""
-    if hasattr(modules[0], "weight_quantizer"):
-        is_seq_quant = isinstance(modules[0].weight_quantizer, SequentialQuantizer)
+    ranges = []
+    for module in modules:
+        quantizer = getattr(module, "weight_quantizer", None)
+        if isinstance(quantizer, SequentialQuantizer):
+            quantizer = quantizer[-1]
+        if not isinstance(quantizer, TensorQuantizer) or not quantizer.is_enabled:
+            return
+        # Static block quantizers store local ranges in amax, even for a single block.
+        if hasattr(quantizer, "global_amax"):
+            attr = "global_amax"
+        elif quantizer.axis is None and not quantizer.is_static_block_quant:
+            attr = "amax"
+        else:
+            return
+        amax = getattr(quantizer, attr)
+        if amax is None or amax.is_meta or amax.numel() != 1:
+            return
+        ranges.append((quantizer, attr, amax))
 
-        if is_seq_quant:
-            if modules[0].weight_quantizer[-1].is_enabled:
-                assert len(modules[0].weight_quantizer) == 2
-                weight_amax = torch.max(
-                    torch.stack([module.weight_quantizer[-1].amax for module in modules])
-                )
-                for module in modules:
-                    module.weight_quantizer[-1].amax = weight_amax
-
-        # Handle NVFP4StaticQuantizer: unify global_amax for fused layers
-        elif isinstance(modules[0].weight_quantizer, NVFP4StaticQuantizer):
-            global_amax_list = [
-                m.weight_quantizer.global_amax
-                for m in modules
-                if m.weight_quantizer.global_amax is not None
-            ]
-            if global_amax_list:
-                unified_global_amax = torch.max(torch.stack(global_amax_list))
-                for module in modules:
-                    module.weight_quantizer.global_amax = unified_global_amax
-
-        elif (
-            modules[0].weight_quantizer.is_enabled
-            and modules[0].weight_quantizer.amax is not None
-            and modules[0].weight_quantizer.amax.numel() == 1
-        ):
-            weight_amax = torch.max(
-                torch.stack([module.weight_quantizer.amax for module in modules])
-            )
-            for module in modules:
-                module.weight_quantizer.amax = weight_amax
+    shared = torch.stack([amax.reshape(()) for _, _, amax in ranges]).max()
+    for quantizer, attr, amax in ranges:
+        setattr(quantizer, attr, shared.reshape_as(amax))
 
 
 def seed_carried_over_exclusions(model: nn.Module, quant_config: dict) -> list[str]:
