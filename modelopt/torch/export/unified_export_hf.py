@@ -163,6 +163,7 @@ from .quant_utils import (
     _fused_experts_formats,
     _get_kv_cache_postprocess_config,
     _get_uncalibrated_static_input_module_names,
+    _unify_weight_amax,
     assert_prq_exportable,
     fuse_prequant_layernorm,
     fuse_prequant_to_linear,
@@ -650,8 +651,8 @@ def requantize_resmooth_fused_llm_layers(model: torch.nn.Module):
         observed = {m for modules in input_to_linear.values() for m in modules}
         for group in mtp_groups:
             if observed.isdisjoint(group):
-                with _fusion_update_context(model, group, names):
-                    preprocess_linear_fusion(group)
+                # A skipped head can have distinct, recipe-pinned activation ranges.
+                _unify_weight_amax(group)
 
     # The dummy forward may not be able to activate all the experts.
     # Process experts by naming rules like experts.0, experts.1, etc.

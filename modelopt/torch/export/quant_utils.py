@@ -1826,7 +1826,11 @@ def preprocess_linear_fusion(modules: list[torch.nn.Module], resmooth_only=False
             for module in modules:
                 module.input_quantizer.amax = input_amax
 
-    # Weight
+    _unify_weight_amax(modules)
+
+
+def _unify_weight_amax(modules: list[torch.nn.Module]):
+    """Share the global weight range across compatible linears without changing activations."""
     if hasattr(modules[0], "weight_quantizer"):
         is_seq_quant = isinstance(modules[0].weight_quantizer, SequentialQuantizer)
 

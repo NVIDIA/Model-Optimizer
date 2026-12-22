@@ -588,13 +588,20 @@ def test_export_shares_nvfp4_qkv_scale_in_skipped_mtp_head():
             getattr(model.mtp, name).weight.fill_(value)
 
     config = deepcopy(mtq.NVFP4_DEFAULT_CFG)
-    config["quant_cfg"].extend(
+    quant_cfg = config["quant_cfg"]
+    quant_cfg.extend(
         {"quantizer_name": f"*mtp.*{kind}_quantizer", "enable": True}
         for kind in ("input", "weight")
+    )
+    # Pin K below the calibrated range of the layer-normalized Q and V inputs.
+    input_cfg = mtq.config.find_quant_cfg_entry_by_path(quant_cfg, "*input_quantizer")["cfg"]
+    quant_cfg.append(
+        {"quantizer_name": "mtp.k_proj.input_quantizer", "cfg": {**input_cfg, "constant_amax": 0.5}}
     )
     mtq.quantize(model, config, lambda m: m.mtp(m(torch.ones(1, 2, dtype=torch.long))))
 
     state, _ = unified_export_hf._export_transformers_checkpoint(model)
+    assert state["mtp.k_proj.input_scale"].item() == pytest.approx(0.5 / (6 * 448))
     shared_scale = state["mtp.k_proj.weight_scale_2"]
     for name, value in values.items():
         assert torch.equal(state[f"mtp.{name}.weight_scale_2"], shared_scale)
