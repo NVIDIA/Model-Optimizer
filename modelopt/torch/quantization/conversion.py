@@ -327,11 +327,11 @@ def _validate_quantizer_calibration(
         _set_quantizer_by_cfg(preview, entries, parent_types=parent_types)
 
     # The mode registry uses this module's restore functions.
-    from .mode import CalibrateModeRegistry, get_modelike_from_algo_cfg
+    from .mode import _iter_calibration_configs
 
     rank_local = []
-    for mode, options in get_modelike_from_algo_cfg(algorithm):
-        config = CalibrateModeRegistry[mode].config_class.model_validate(options)
+    for _, config in _iter_calibration_configs(algorithm):
+        # A later rank-local weight refinement can still start with a synced activation pass.
         distributed_sync = getattr(config, "distributed_sync", True)
         if not distributed_sync:
             rank_local.append(f"{config.method} with distributed_sync={distributed_sync}")

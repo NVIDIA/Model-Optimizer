@@ -4413,7 +4413,7 @@ def test_sparse_attention_operand_checkpoint(distributed_setup_size_1, tmp_path,
             QuantModuleRegistry.unregister(SparseAttentionCore)
 
 
-def _test_sparse_attention_replicated_calibration(tmp_path, replica_layout, rank, size):
+def _test_sparse_attention_replicated_calibration(tmp_path, replica_layout, wrapper, rank, size):
     initialize_for_megatron(
         context_parallel_size=2 if replica_layout == "cp" else 1,
         expert_model_parallel_size=2 if replica_layout == "ep" else 1,
@@ -4443,6 +4443,13 @@ def _test_sparse_attention_replicated_calibration(tmp_path, replica_layout, rank
         def unexpected_forward(module):
             pytest.fail("Unsafe replica-local calibration started")
 
+        def calibration_config(distributed_sync):
+            max_config = {"method": "max", "distributed_sync": distributed_sync}
+            if wrapper is None:
+                return max_config
+            method, field = wrapper
+            return {"method": method, field: max_config}
+
         fp8 = {"num_bits": (4, 3), "axis": None}
         quantize_config = {
             "quant_cfg": [
@@ -4451,7 +4458,7 @@ def _test_sparse_attention_replicated_calibration(tmp_path, replica_layout, rank
                 {"quantizer_name": "*k_bmm_quantizer", "cfg": fp8},
                 {"quantizer_name": "*v_bmm_quantizer", "cfg": [fp8]},
             ],
-            "algorithm": {"method": "max", "distributed_sync": False},
+            "algorithm": calibration_config(False),
         }
         with pytest.raises((NotImplementedError, RuntimeError), match="requires shared amax"):
             mtq.quantize(model, quantize_config, unexpected_forward)
@@ -4462,7 +4469,9 @@ def _test_sparse_attention_replicated_calibration(tmp_path, replica_layout, rank
             model, {**quantize_config, "quant_cfg": quantize_config["quant_cfg"][:2]}, forward
         )
         quantized = mtq.quantize(
-            SparseAttentionCore(), {**quantize_config, "algorithm": "max"}, forward
+            SparseAttentionCore(),
+            {**quantize_config, "algorithm": calibration_config(True)},
+            forward,
         )
         with pytest.raises((NotImplementedError, RuntimeError), match="requires shared amax"):
             mtq.calibrate(quantized, quantize_config["algorithm"], unexpected_forward)
@@ -4485,10 +4494,21 @@ def _test_sparse_attention_replicated_calibration(tmp_path, replica_layout, rank
         QuantModuleRegistry.unregister(SparseAttentionCore)
 
 
-@pytest.mark.parametrize("replica_layout", ["dp", "cp", "ep"])
-def test_sparse_attention_replicated_calibration(dist_workers_size_2, tmp_path, replica_layout):
+@pytest.mark.parametrize(
+    ("replica_layout", "wrapper"),
+    [
+        pytest.param("dp", None, id="dp"),
+        pytest.param("cp", None, id="cp"),
+        pytest.param("ep", None, id="ep"),
+        pytest.param("dp", ("nvfp4_act_headroom", "weight_scale_algorithm"), id="dp-headroom"),
+        pytest.param("dp", ("lsq", "scale_algorithm"), id="dp-lsq"),
+    ],
+)
+def test_sparse_attention_replicated_calibration(
+    dist_workers_size_2, tmp_path, replica_layout, wrapper
+):
     dist_workers_size_2.run(
-        partial(_test_sparse_attention_replicated_calibration, tmp_path, replica_layout)
+        partial(_test_sparse_attention_replicated_calibration, tmp_path, replica_layout, wrapper)
     )
 
 

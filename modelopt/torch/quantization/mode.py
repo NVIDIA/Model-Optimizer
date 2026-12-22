@@ -16,7 +16,7 @@
 """This module contains the mode descriptor for the quantization mode."""
 
 from abc import abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 from modelopt.torch.opt.config import ModeloptBaseConfig
 from modelopt.torch.opt.conversion import ModelLikeModule
@@ -346,20 +346,14 @@ class BaseCalibrateModeDescriptor(ModeDescriptor):
         return self._get_mode_name(self.config_class().method)
 
     def _rank_local_parts(self, config: QuantizeAlgorithmConfig) -> list[str]:
-        """What of this mode, with ``config`` and its nested algorithms, stays on the rank."""
+        """What of this mode stays on the rank."""
         method = self.name.removesuffix("_calibrate")
         if self._distributed_calibration is None:
-            found = [f"{method} (no declared distributed support)"]
-        elif not self._distributed_calibration:
-            found = [method]
-        elif not getattr(config, "distributed_sync", True):  # None skips the sync too
-            found = [f"{method} with distributed_sync={config.distributed_sync}"]
-        else:
-            found = []
-        for key in ("weight_scale_algorithm", "scale_algorithm"):
-            if getattr(config, key, None) is not None:
-                found += _rank_local_calibrations(getattr(config, key))
-        return found
+            return [f"{method} (no declared distributed support)"]
+        if not self._distributed_calibration:
+            return [method]
+        distributed_sync = getattr(config, "distributed_sync", True)
+        return [] if distributed_sync else [f"{method} with distributed_sync={distributed_sync}"]
 
     @property
     @abstractmethod
@@ -441,16 +435,28 @@ class _CalibrateModeRegistryCls(_ModeRegistryCls):
 CalibrateModeRegistry = _CalibrateModeRegistryCls("calibrate_algos")
 
 
-def _rank_local_calibrations(algorithm: QuantizeAlgoCfgType) -> list[str]:
-    """The calibrations ``algorithm`` runs, nested ones too, that keep statistics on the rank."""
-    found = []
+def _iter_calibration_configs(
+    algorithm: QuantizeAlgoCfgType,
+) -> Iterator[tuple[BaseCalibrateModeDescriptor, QuantizeAlgorithmConfig]]:
+    """Yield validated calibration configs, including the nested scale algorithms."""
     for mode, options in get_modelike_from_algo_cfg(algorithm):
         descriptor = CalibrateModeRegistry[mode]
         assert isinstance(descriptor, BaseCalibrateModeDescriptor)
-        # The options as the calibration reads them, through its mode's schema: a string such as
-        # "false" is coerced, and a default counts as if spelled out.
-        found += descriptor._rank_local_parts(descriptor.config_class.model_validate(options))
-    return found
+        config = descriptor.config_class.model_validate(options)
+        yield descriptor, config
+        for key in ("weight_scale_algorithm", "scale_algorithm"):
+            nested = getattr(config, key, None)
+            if nested is not None:
+                yield from _iter_calibration_configs(nested)
+
+
+def _rank_local_calibrations(algorithm: QuantizeAlgoCfgType) -> list[str]:
+    """The calibrations ``algorithm`` runs, nested ones too, that keep statistics on the rank."""
+    return [
+        part
+        for descriptor, config in _iter_calibration_configs(algorithm)
+        for part in descriptor._rank_local_parts(config)
+    ]
 
 
 @CalibrateModeRegistry.register_mode
