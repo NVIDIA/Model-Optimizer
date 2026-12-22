@@ -204,6 +204,13 @@ class TestEagleDraftWidth:
         assert not any(key.startswith("input_adapter.") for key in sd)
         assert torch.equal(sd["embed_tokens.weight"], expected.cpu())
 
+    def test_quantized_export_casts_the_folded_embedding_to_dtype(self, tmp_path):
+        model = _eagle_with_width(BASE_HIDDEN // 2).float()
+        mtq.quantize(model, mtq.FP8_DEFAULT_CFG, forward_loop=None)
+        model.get_exporter().export(tmp_path, dtype=torch.float16)
+        sd = load_file(str(tmp_path / "model.safetensors"))
+        assert sd["embed_tokens.weight"].dtype == torch.float16
+
     def test_quantization_config_omits_the_folded_adapter(self, tmp_path):
         # An adapter quantized in another format would make the config mixed-precision.
         quant_cfg = deepcopy(mtq.FP8_DEFAULT_CFG)

@@ -30,6 +30,8 @@ import torch.nn as nn
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from modelopt.torch.quantization import set_quantizer_by_cfg_context
+from modelopt.torch.quantization.qtensor.base_qtensor import QTensorWrapper
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     indexed_weight_map,
     resolve_checkpoint_file,
@@ -353,8 +355,6 @@ class EagleExporter(SpeculativeDecodingExporter):
         SmoothQuant and AWQ, and the low-rank part of SVDQuant. This gives the dense product.
         """
         if isinstance(adapter, nn.Module):
-            from modelopt.torch.quantization.qtensor.base_qtensor import QTensorWrapper
-
             if isinstance(adapter.weight, QTensorWrapper):
                 raise ValueError(
                     "The input_adapter weight is compressed (mtq.compress), so it can't be folded "
@@ -449,8 +449,6 @@ class EagleExporter(SpeculativeDecodingExporter):
 
         # Export quantized modules
         if has_quant_opt(self.model):
-            from modelopt.torch.quantization import set_quantizer_by_cfg_context
-
             from ..unified_export_hf import _export_transformers_checkpoint
 
             with ExitStack() as stack:
@@ -464,6 +462,9 @@ class EagleExporter(SpeculativeDecodingExporter):
                     )
                 full_sd, hf_quant_config = _export_transformers_checkpoint(self.model, dtype)
             if self._embed_tokens is not None:
+                # Unquantized layers are exported in dtype; the folded table is one of them.
+                if dtype is not None:
+                    self._embed_tokens = self._embed_tokens.to(dtype)
                 quantization = hf_quant_config["quantization"]
                 exclude_modules = set(quantization.get("exclude_modules", []))
                 exclude_modules.discard("eagle_module.input_adapter")
