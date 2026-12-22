@@ -664,6 +664,62 @@ def test_build_reverse_rules_from_mixtral_conversion_mapping_cpu():
     assert not any(".mlp.experts." in k for k in out)
 
 
+def test_expert_bias_converters_map_per_expert_biases_and_reject_unexpanded():
+    """Expert bias WeightConverters reverse alongside expert weight converters and reject fused biases."""
+    pytest.importorskip("transformers.core_model_loading")
+    from transformers.core_model_loading import Concatenate, MergeModulelist, WeightConverter
+
+    conversions = [
+        WeightConverter(
+            [r"\.experts\.\*\.w1\.weight", r"\.experts\.\*\.w3\.weight"],
+            r"\.experts\.gate_up_proj",
+            [MergeModulelist(dim=0), Concatenate(dim=1)],
+        ),
+        WeightConverter(
+            [r"\.experts\.\*\.w1\.bias", r"\.experts\.\*\.w3\.bias"],
+            r"\.experts\.gate_up_proj_bias",
+            [MergeModulelist(dim=0), Concatenate(dim=1)],
+        ),
+        WeightConverter(
+            r"\.experts\.\*\.w2\.weight",
+            r"\.experts\.down_proj",
+            [MergeModulelist(dim=0)],
+        ),
+        WeightConverter(
+            r"\.experts\.\*\.w2\.bias",
+            r"\.experts\.down_proj_bias",
+            [MergeModulelist(dim=0)],
+        ),
+    ]
+    model = types.SimpleNamespace(_weight_conversions=conversions)
+    _, _, rename_rules, fused_leaves, _ = _build_reverse_rules(model)
+    assert len(rename_rules) == 3
+    assert {"gate_up_proj_bias", "down_proj_bias"} <= set(fused_leaves)
+
+    p = "model.layers.0.mlp.experts.0"
+    sd = {
+        **_nvfp4_linear(f"{p}.gate_proj", 8, 16),
+        f"{p}.gate_proj.bias": torch.ones(8),
+        **_nvfp4_linear(f"{p}.up_proj", 8, 16),
+        f"{p}.up_proj.bias": torch.full((8,), 2.0),
+        **_nvfp4_linear(f"{p}.down_proj", 16, 8),
+        f"{p}.down_proj.bias": torch.full((16,), 3.0),
+    }
+    out = revert_weight_conversion_quant_aware(model, sd)
+    assert torch.equal(out["model.layers.0.mlp.experts.0.w1.bias"], torch.ones(8))
+    assert torch.equal(out["model.layers.0.mlp.experts.0.w3.bias"], torch.full((8,), 2.0))
+    assert torch.equal(out["model.layers.0.mlp.experts.0.w2.bias"], torch.full((16,), 3.0))
+
+    mapper = build_reverse_name_mapper(model, tensor_keys=True)
+    assert mapper is not None
+    assert mapper(f"{p}.gate_proj.bias") == "model.layers.0.mlp.experts.0.w1.bias"
+
+    with pytest.raises(QuantConversionUnsupportedError, match="gate_up_proj_bias"):
+        revert_weight_conversion_quant_aware(
+            model, {**sd, "model.layers.0.mlp.experts.gate_up_proj_bias": torch.zeros(2, 16)}
+        )
+
+
 def test_build_reverse_rules_orders_prefix_reorder_after_container():
     """WeightRenamings must reverse in reverse list order (M3 prefix-reorder bug).
 

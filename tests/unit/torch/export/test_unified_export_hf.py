@@ -465,25 +465,33 @@ def test_postprocess_keeps_independent_bias_under_tied_weight():
     assert "B.weight" in out and "B.bias" in out
 
 
-def test_postprocess_partially_tied_container_dedups_only_tied_projections():
-    """Only the tied projection's per-expert keys are deduped; an untied down_proj and a router child survive."""
+@pytest.mark.parametrize("tie_bias", [False, True], ids=["untied-bias", "tied-bias"])
+def test_postprocess_partially_tied_container_dedups_only_tied_projections(tie_bias):
+    """Only the tied projection's per-expert keys are deduped; untied biases, down_proj, and router survive."""
 
     class _Parent(torch.nn.Module):
-        all_tied_weights_keys = {"encoder.experts.gate_up_proj": "decoder.experts.gate_up_proj"}
+        all_tied_weights_keys = {
+            "encoder.experts.gate_up_proj": "decoder.experts.gate_up_proj",
+            **(
+                {"encoder.experts.gate_up_proj_bias": "decoder.experts.gate_up_proj_bias"}
+                if tie_bias
+                else {}
+            ),
+        }
 
     tied_map = TiedWeightMap(_Parent())
-    assert tied_map.alias_to_canonical == {
-        "encoder.experts.gate_up_proj": "decoder.experts.gate_up_proj"
-    }
 
     # Tied projections (gate_proj/up_proj, from gate_up_proj) carry identical bytes across sides;
-    # untied down_proj and router differ.
+    # untied down_proj, router, and (when tie_bias is False) per-expert biases differ.
     sd = {}
     for e in range(2):
         for proj in ("gate_proj", "up_proj"):
             w = torch.randn(4, 4)
+            b = torch.randn(4)
             sd[f"encoder.experts.{e}.{proj}.weight"] = w.clone()
             sd[f"decoder.experts.{e}.{proj}.weight"] = w.clone()
+            sd[f"encoder.experts.{e}.{proj}.bias"] = b.clone() if tie_bias else torch.randn(4)
+            sd[f"decoder.experts.{e}.{proj}.bias"] = b.clone()
         for side in ("encoder", "decoder"):
             sd[f"{side}.experts.{e}.down_proj.weight"] = torch.randn(4, 4)  # untied
     for side in ("encoder", "decoder"):
@@ -491,8 +499,16 @@ def test_postprocess_partially_tied_container_dedups_only_tied_projections():
 
     out = postprocess_state_dict(sd, maxbound=448, quantization=None, tied_map=tied_map)
 
-    # Tied gate_up_proj (splits to gate_proj/up_proj) is deduped on the encoder (alias) side.
-    assert not any(".gate_proj." in k or ".up_proj." in k for k in out if k.startswith("encoder."))
+    # Tied gate_up_proj weight is deduped on the encoder (alias) side; untied bias survives.
+    assert not any(
+        k.endswith(".weight") and (".gate_proj." in k or ".up_proj." in k)
+        for k in out
+        if k.startswith("encoder.")
+    )
+    for e in range(2):
+        for proj in ("gate_proj", "up_proj"):
+            assert (f"encoder.experts.{e}.{proj}.bias" in out) is (not tie_bias)
+            assert f"decoder.experts.{e}.{proj}.bias" in out
     # Untied down_proj and the router survive on both sides.
     assert all(f"encoder.experts.{e}.down_proj.weight" in out for e in range(2))
     assert "encoder.experts.router.weight" in out and "decoder.experts.router.weight" in out

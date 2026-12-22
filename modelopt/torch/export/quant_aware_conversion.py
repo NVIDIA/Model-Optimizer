@@ -931,7 +931,7 @@ def _build_reverse_rules(
     # renames rely on. Expert leaf renames act on disjoint ``.experts.<i>.<leaf>``
     # substrings and are applied first.
     weight_renamings = _drop_shadowed_prefix_renames(model, weight_renamings)
-    rename_rules = leaf_renamings + list(reversed(weight_renamings))
+    rename_rules = list(dict.fromkeys(leaf_renamings)) + list(reversed(weight_renamings))
     return (
         split_rules,
         merge_rules,
@@ -941,9 +941,14 @@ def _build_reverse_rules(
     )
 
 
-# ModelOpt's export splits a fused ``gate_up_proj`` into these per-expert linears,
-# in this order (see modelopt.torch.export.layer_utils.get_expert_linear_names).
-_FUSED_EXPERT_PART_NAMES = {"gate_up_proj": ["gate_proj", "up_proj"]}
+# ModelOpt's export splits fused ``gate_up_proj`` (and per-expert ``*_proj_bias``) into
+# these per-expert linears, in this order (see modelopt.torch.export.layer_utils.get_expert_linear_names).
+_FUSED_EXPERT_PART_NAMES = {
+    "gate_up_proj": ["gate_proj", "up_proj"],
+    "gate_up_proj_bias": ["gate_proj", "up_proj"],
+    "up_proj_bias": ["up_proj"],
+    "down_proj_bias": ["down_proj"],
+}
 
 
 def _expert_leaf_renames(rev) -> list[RenameRule]:

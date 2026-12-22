@@ -1436,19 +1436,20 @@ def postprocess_state_dict(
             "input_scale",
             "pre_quant_scale",
         )
-        # A tied 3-D fused projection splits into these per-expert 2-D projection names.
+        # A tied 3-D fused projection (or 2-D per-expert bias) splits into these per-expert names.
         proj_splits = {
             "gate_up_proj": ("gate_proj", "up_proj"),
             "up_proj": ("up_proj",),
             "down_proj": ("down_proj",),
         }
+        bias_splits = {f"{proj}_bias": parts for proj, parts in proj_splits.items()}
 
         # group name -> [(alias_key, canonical_key), ...], dropped all-or-none.
         alias_groups: dict[str, list[tuple[str, str]]] = {}
         # dense group name -> module prefix, for the leftover-companion check below.
         dense_prefixes: dict[str, str] = {}
-        # fused-MoE container (alias_prefix, canonical_prefix) -> its tied per-expert projection names.
-        moe_containers: dict[tuple[str, str], set[str]] = {}
+        # fused-MoE container (alias_prefix, canonical_prefix) -> tied (proj_name, leaf_suffix) pairs.
+        moe_containers: dict[tuple[str, str], set[tuple[str, str]]] = {}
 
         for alias, canonical in tied_map.alias_to_canonical.items():
             a_pre, _, a_name = alias.rpartition(".")
@@ -1464,21 +1465,33 @@ def postprocess_state_dict(
                     alias_groups[alias] = members
                     dense_prefixes[alias] = a_pre
             elif a_name in proj_splits and a_name == c_name:
-                # Fused-MoE: export splits the 3-D container into per-expert keys; record those names.
-                moe_containers.setdefault((a_pre, c_pre), set()).update(proj_splits[a_name])
+                # Fused-MoE weight: export splits the 3-D container into per-expert weight/scale keys.
+                moe_containers.setdefault((a_pre, c_pre), set()).update(
+                    (part, suffix) for part in proj_splits[a_name] for suffix in weight_suffixes
+                )
+            elif a_name in bias_splits and a_name == c_name:
+                # Fused-MoE bias: export splits the 2-D bias into per-expert ``.bias`` keys.
+                moe_containers.setdefault((a_pre, c_pre), set()).update(
+                    (part, "bias") for part in bias_splits[a_name]
+                )
             elif alias in post_state_dict:
                 alias_groups[alias] = [(alias, canonical)]
 
-        for (a_pre, c_pre), tied_proj_names in moe_containers.items():
+        for (a_pre, c_pre), tied_proj_leaves in moe_containers.items():
             # Rewrite only the tied projections' per-expert keys, so an untied projection (e.g.
-            # down_proj when only gate_up_proj is tied) or a router/bias child is left alone.
+            # down_proj when only gate_up_proj is tied) or an untied router/bias child is left alone.
             prefix = f"{a_pre}." if a_pre else ""
-            members = [
-                (key, c_pre + key[len(a_pre) :])
-                for key in post_state_dict
-                if key.startswith(prefix)
-                and any(part in tied_proj_names for part in key[len(prefix) :].split("."))
-            ]
+            members = []
+            for key in post_state_dict:
+                if not key.startswith(prefix):
+                    continue
+                parts = key[len(prefix) :].split(".")
+                if (
+                    len(parts) == 3
+                    and parts[0].isdigit()
+                    and (parts[1], parts[2]) in tied_proj_leaves
+                ):
+                    members.append((key, c_pre + key[len(a_pre) :]))
             if members:
                 # Key by the full (alias, canonical) pair: one alias container's projections may
                 # tie to different canonical containers, and keying by a_pre alone would overwrite.
