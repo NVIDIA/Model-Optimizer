@@ -1956,6 +1956,14 @@ class _MegatronTEGroupedMLP(_PostFC2RouterWeightingMixin, _MegatronMLP):
         self.linear_fc2._parallel_state = self.parallel_state
 
 
+def _core_attention_data_parallel_group():
+    """Use the group sharing an attention layer's checkpoint tensors."""
+    try:
+        return get_data_parallel_group(with_context_parallel=True)
+    except AssertionError:
+        return get_data_parallel_group()
+
+
 @QuantModuleRegistry.register({TEDotProductAttention: "TEDotProductAttention"})
 class _QuantCoreAttention(QuantModule):
     """Core attention (TEDotProductAttention, DSAttention) with KV cache quantization.
@@ -1970,12 +1978,8 @@ class _QuantCoreAttention(QuantModule):
         self.v_bmm_quantizer = TensorQuantizer()
 
         # Set parallel_state for distributed sync of BMM quantizers
-        try:
-            data_parallel_group = get_data_parallel_group(with_context_parallel=True)
-        except AssertionError:
-            data_parallel_group = get_data_parallel_group()
         self.parallel_state = ParallelState(
-            data_parallel_group,
+            _core_attention_data_parallel_group(),
             mcore_parallel.get_tensor_model_parallel_group(),
         )
 
@@ -2036,19 +2040,30 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
         return tuple(getattr(self, name) for name in self.modelopt_calibration_quantizer_names)
 
     @classmethod
-    def modelopt_validate_calibration(cls, preview):
-        """Reject static affine bias with unreduced axes before collecting statistics."""
+    def modelopt_validate_calibration(cls, preview, *, rank_local):
+        """Reject operand statistics that the checkpoint cannot preserve."""
+        replicas = get_pg_size(_core_attention_data_parallel_group()) if rank_local else 1
         for name in cls.modelopt_calibration_quantizer_names:
             for quantizer in getattr(preview, name).modules():
-                if (
-                    isinstance(quantizer, TensorQuantizer)
-                    and quantizer.is_enabled
-                    and quantizer.bias_type == "static"
-                    and any(isinstance(axis, int) for axis in quantizer.bias)
-                ):
+                if not isinstance(quantizer, TensorQuantizer) or not quantizer.is_enabled:
+                    continue
+                static_bias = quantizer.bias_type == "static"
+                if static_bias and any(isinstance(axis, int) for axis in quantizer.bias):
                     raise NotImplementedError(
                         f"Sparse attention {name} does not support axis-based static affine bias. "
                         "Use a scalar KV-cache recipe such as nvfp4."
+                    )
+                if (
+                    replicas <= 1
+                    or quantizer._use_constant_amax
+                    or quantizer._constant_amax is not None
+                ):
+                    continue
+                if not quantizer._dynamic and not quantizer.is_mx_format:
+                    raise NotImplementedError(
+                        f"Sparse attention {name} requires shared amax across its {replicas} DP/CP "
+                        f"replicas, but {', '.join(rank_local)} keeps local statistics. "
+                        "Calibrate with distributed_sync=True."
                     )
 
     def modelopt_check_saved_tensors(self, saved, layout=None):

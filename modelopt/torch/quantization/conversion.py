@@ -31,6 +31,7 @@ from modelopt.torch.opt.mode import ConvertReturnType, MetadataDict
 from modelopt.torch.utils import get_unwrapped_name
 
 from .config import (
+    QuantizeAlgoCfgType,
     QuantizeConfig,
     QuantizerAttributeConfig,
     RawQuantizeQuantCfgType,
@@ -262,8 +263,10 @@ def _validate_linear_attention_quantizers(model):
         module.validate_linear_attention()
 
 
-def _validate_quantizer_calibration(model: nn.Module, quant_cfg: RawQuantizeQuantCfgType):
-    """Apply recipe selectors to detached quantizer configs before changing the model."""
+def _validate_quantizer_calibration(
+    model: nn.Module, quant_cfg: RawQuantizeQuantCfgType | None, algorithm: QuantizeAlgoCfgType
+):
+    """Check effective operand settings before conversion or recalibration."""
     preview = nn.Module()
     parent_types = {}
     validators = []
@@ -273,8 +276,20 @@ def _validate_quantizer_calibration(model: nn.Module, quant_cfg: RawQuantizeQuan
             return SequentialQuantizer(*(preview_quantizer(leaf) for leaf in quantizer))
         if quantizer is None:
             return TensorQuantizer()
-        return TensorQuantizer(
-            QuantizerAttributeConfig(enable=quantizer.is_enabled, bias=quantizer.bias)
+        preview_leaf = TensorQuantizer()
+        preview_leaf.set_from_modelopt_state(
+            quantizer.get_modelopt_state(properties_only=True), properties_only=True
+        )
+        return preview_leaf
+
+    def preview_config(cfg: QuantizerAttributeConfig) -> QuantizerAttributeConfig:
+        # Avoid instantiating user calibrators or allocating constant amax buffers.
+        return cfg.model_copy(
+            update={
+                "calibrator": "max",
+                "use_constant_amax": cfg.use_constant_amax or cfg.constant_amax is not None,
+                "constant_amax": None,
+            }
         )
 
     for name, module in model.named_modules():
@@ -283,6 +298,10 @@ def _validate_quantizer_calibration(model: nn.Module, quant_cfg: RawQuantizeQuan
             quantized_type = QuantModuleRegistry.get(quantized_type, quantized_type)
         names = getattr(quantized_type, "modelopt_calibration_quantizer_names", ())
         if not names:
+            continue
+        if quant_cfg is None:
+            if isinstance(module, QuantModule):
+                validators.append((quantized_type.modelopt_validate_calibration, module))
             continue
         parent = preview
         for part in name.split(".") if name else ():
@@ -296,22 +315,28 @@ def _validate_quantizer_calibration(model: nn.Module, quant_cfg: RawQuantizeQuan
     if not validators:
         return
 
-    # The preflight only needs bias and enable state. Keep the rule order, selectors and list
-    # lengths, and avoid constructing recipe-specific calibrators or buffers during the preview.
-    entries = []
-    for entry in normalize_quant_cfg_list(quant_cfg):
-        cfg = entry.cfg
-        if isinstance(cfg, list):
-            cfg = [
-                QuantizerAttributeConfig(bias=leaf.bias)
-                for leaf in cast("list[QuantizerAttributeConfig]", cfg)
-            ]
-        elif cfg is not None:
-            cfg = QuantizerAttributeConfig(bias=cfg.bias)
-        entries.append(entry.model_copy(update={"cfg": cfg}))
-    _set_quantizer_by_cfg(preview, entries, parent_types=parent_types)
+    if quant_cfg is not None:
+        entries = []
+        for entry in normalize_quant_cfg_list(quant_cfg):
+            cfg = entry.cfg
+            if isinstance(cfg, list):
+                cfg = [preview_config(leaf) for leaf in cast("list[QuantizerAttributeConfig]", cfg)]
+            elif cfg is not None:
+                cfg = preview_config(cfg)
+            entries.append(entry.model_copy(update={"cfg": cfg}))
+        _set_quantizer_by_cfg(preview, entries, parent_types=parent_types)
+
+    # The mode registry uses this module's restore functions.
+    from .mode import CalibrateModeRegistry, get_modelike_from_algo_cfg
+
+    rank_local = []
+    for mode, options in get_modelike_from_algo_cfg(algorithm):
+        config = CalibrateModeRegistry[mode].config_class.model_validate(options)
+        distributed_sync = getattr(config, "distributed_sync", True)
+        if not distributed_sync:
+            rank_local.append(f"{config.method} with distributed_sync={distributed_sync}")
     for validate, parent in validators:
-        validate(parent)
+        validate(parent, rank_local=rank_local)
 
 
 def quantizer_state(model: nn.Module) -> dict[str, Any]:

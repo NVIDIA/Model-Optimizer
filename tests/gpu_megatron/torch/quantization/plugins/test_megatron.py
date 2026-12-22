@@ -4413,6 +4413,85 @@ def test_sparse_attention_operand_checkpoint(distributed_setup_size_1, tmp_path,
             QuantModuleRegistry.unregister(SparseAttentionCore)
 
 
+def _test_sparse_attention_replicated_calibration(tmp_path, replica_layout, rank, size):
+    initialize_for_megatron(
+        context_parallel_size=2 if replica_layout == "cp" else 1,
+        expert_model_parallel_size=2 if replica_layout == "ep" else 1,
+    )
+    config = TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=1)
+
+    class SparseAttentionCore(MegatronModule):
+        def __init__(self):
+            super().__init__(config)
+            self.device = torch.device("cuda", torch.cuda.current_device())
+            self.dtype = torch.float32
+
+        def forward(self, query, key, value):
+            return query + key + value
+
+    QuantModuleRegistry.register({SparseAttentionCore: "test_sparse_attention_replicas"})(
+        _QuantSimplifiedSparseAttentionCore
+    )
+    try:
+        model = SparseAttentionCore()
+        sample = torch.tensor([3.0 + 3.0 * rank], device=model.device)
+        probe = torch.linspace(0.11, 6.0, 64, device=model.device)
+
+        def forward(module):
+            return module(sample, sample, sample)
+
+        def unexpected_forward(module):
+            pytest.fail("Unsafe replica-local calibration started")
+
+        fp8 = {"num_bits": (4, 3), "axis": None}
+        quantize_config = {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {"quantizer_name": "*q_bmm_quantizer", "cfg": {**fp8, "constant_amax": 1.001}},
+                {"quantizer_name": "*k_bmm_quantizer", "cfg": fp8},
+                {"quantizer_name": "*v_bmm_quantizer", "cfg": [fp8]},
+            ],
+            "algorithm": {"method": "max", "distributed_sync": False},
+        }
+        with pytest.raises((NotImplementedError, RuntimeError), match="requires shared amax"):
+            mtq.quantize(model, quantize_config, unexpected_forward)
+        assert type(model) is SparseAttentionCore
+        assert not mto.ModeloptStateManager.is_converted(model)
+
+        mtq.quantize(
+            model, {**quantize_config, "quant_cfg": quantize_config["quant_cfg"][:2]}, forward
+        )
+        quantized = mtq.quantize(
+            SparseAttentionCore(), {**quantize_config, "algorithm": "max"}, forward
+        )
+        with pytest.raises((NotImplementedError, RuntimeError), match="requires shared amax"):
+            mtq.calibrate(quantized, quantize_config["algorithm"], unexpected_forward)
+        expected = quantized(probe, probe, probe)
+        save_distributed_checkpoint(tmp_path, quantized)
+        save_sharded_modelopt_state_with_hooks(quantized, tmp_path)
+        restored = [SparseAttentionCore()]
+        megatron_hooks.restore_sharded(restored, tmp_path)
+        try:
+            loaded = load_distributed_checkpoint(tmp_path, restored[0])
+        finally:
+            megatron_hooks.forget_checkpoint_layout(restored)
+        for handle in ("k_bmm_quantizer", "v_bmm_quantizer.0"):
+            assert quantized.get_submodule(handle).amax.item() == 6.0
+            torch.testing.assert_close(
+                loaded.get_submodule(handle).amax, quantized.get_submodule(handle).amax
+            )
+        torch.testing.assert_close(loaded(probe, probe, probe), expected, rtol=0, atol=0)
+    finally:
+        QuantModuleRegistry.unregister(SparseAttentionCore)
+
+
+@pytest.mark.parametrize("replica_layout", ["dp", "cp", "ep"])
+def test_sparse_attention_replicated_calibration(dist_workers_size_2, tmp_path, replica_layout):
+    dist_workers_size_2.run(
+        partial(_test_sparse_attention_replicated_calibration, tmp_path, replica_layout)
+    )
+
+
 def _test_kv_cache_amax_sync_helper(config, rank, size, tensor_model_parallel_size=1):
     """Helper function for testing KV cache quantizer amax sync across distributed world."""
     # Use rank in seed to produce different amax values across ranks
