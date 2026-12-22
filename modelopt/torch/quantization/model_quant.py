@@ -41,11 +41,18 @@ from modelopt.torch.opt.utils import forward_with_reshard
 from modelopt.torch.quantization.config import QuantizeConfig
 from modelopt.torch.quantization.conversion import (
     _validate_linear_attention_quantizers,
+    _validate_quantizer_calibration,
     preserve_quantizer_attributes_context,
     set_quantizer_attributes_partial,
     set_quantizer_by_cfg,
 )
-from modelopt.torch.utils import atomic_print, restore_training_modes, safe_load, safe_save
+from modelopt.torch.utils import (
+    atomic_print,
+    restore_training_modes,
+    safe_load,
+    safe_save,
+    unwrap_model,
+)
 from modelopt.torch.utils.moe import expert_parallel_mesh
 
 from . import model_calib
@@ -769,7 +776,11 @@ def quantize(
     _refuse_awq_on_a_sharded_fsdp2_model(model, config.get("algorithm"))
     _refuse_unsupported_distributed_calibration(model, config.get("algorithm"))
     _refuse_a_malformed_variable()
-    if not is_quantized(model):
+    with dist.fail_together("Validate module quantizer calibration"):
+        already_quantized = is_quantized(model)
+        target = model if already_quantized else unwrap_model(model, force_unwrap=True)
+        _validate_quantizer_calibration(target, quantize_config.quant_cfg)
+    if not already_quantized:
         model = apply_mode(model, mode=[("quantize", dict(config))], registry=QuantizeModeRegistry)
     else:
         with dist.fail_together("ModelOpt router weighting placement"):
@@ -780,11 +791,6 @@ def quantize(
     # Fail before calibration rather than after exporting an unquantized checkpoint.
     _check_weight_quantization_took_effect(model, quantize_config)
     _check_plugin_quantization_took_effect(model, quantize_config)
-    with dist.fail_together("Validate module quantizer calibration"):
-        for module in model.modules():
-            validate = getattr(module, "modelopt_validate_calibration", None)
-            if callable(validate):
-                validate()
     return calibrate(model, config.get("algorithm"), forward_loop=forward_loop)
 
 

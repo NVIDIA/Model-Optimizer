@@ -2026,21 +2026,20 @@ class _QuantCoreAttention(QuantModule):
 class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
     """Quantize sparse attention operands and keep the native indexer checkpoint layout."""
 
-    _operand_quantizer_names = ("q_bmm_quantizer", "k_bmm_quantizer", "v_bmm_quantizer")
+    modelopt_calibration_quantizer_names = ("q_bmm_quantizer", "k_bmm_quantizer", "v_bmm_quantizer")
 
     def _setup(self):
         super()._setup()
         self.register_state_dict_pre_hook(self._validate_operand_state_dict)
 
     def _operand_quantizers(self):
-        return tuple(getattr(self, name) for name in self._operand_quantizer_names)
+        return tuple(getattr(self, name) for name in self.modelopt_calibration_quantizer_names)
 
-    def modelopt_validate_calibration(self):
+    @classmethod
+    def modelopt_validate_calibration(cls, preview):
         """Reject static affine bias with unreduced axes before collecting statistics."""
-        for name, operand in zip(
-            self._operand_quantizer_names, self._operand_quantizers(), strict=True
-        ):
-            for quantizer in operand.modules():
+        for name in cls.modelopt_calibration_quantizer_names:
+            for quantizer in getattr(preview, name).modules():
                 if (
                     isinstance(quantizer, TensorQuantizer)
                     and quantizer.is_enabled
@@ -2054,7 +2053,7 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
 
     def modelopt_check_saved_tensors(self, saved, layout=None):
         """Reject saved operand buffers that the checkpoint metadata did not reconstruct."""
-        prefixes = tuple(f"{name}." for name in self._operand_quantizer_names)
+        prefixes = tuple(f"{name}." for name in self.modelopt_calibration_quantizer_names)
         orphaned = {key for key in saved if key.startswith(prefixes)} - dict(
             self.named_buffers()
         ).keys()

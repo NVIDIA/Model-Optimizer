@@ -4332,8 +4332,40 @@ def test_sparse_attention_operand_checkpoint(distributed_setup_size_1, tmp_path,
             def unexpected_calibration(model):
                 pytest.fail("SSA affine quantization must be rejected before calibration")
 
+            model = MegatronModule(config)
+            model.attention = SparseAttentionCore()
             with pytest.raises(NotImplementedError):
-                mtq.quantize(SparseAttentionCore(), quantize_config, unexpected_calibration)
+                mtq.quantize(model, quantize_config, unexpected_calibration)
+            assert type(model.attention) is SparseAttentionCore
+            assert not mto.ModeloptStateManager.is_converted(model)
+
+            # A later SSA-scoped disable overrides the preset. Re-enabling the same
+            # quantizers without a replacement config must leave them disabled on refusal.
+            disabled_cfg = copy.deepcopy(quantize_config)
+            disabled_cfg["algorithm"] = None
+            disabled_cfg["quant_cfg"].append(
+                {
+                    "quantizer_name": "attention.[kv]_bmm_quantizer",
+                    "parent_class": "test_sparse_attention",
+                    "enable": False,
+                }
+            )
+            model = mtq.quantize(model, disabled_cfg)
+            core = model.attention
+            k_quantizer, v_quantizer = core.k_bmm_quantizer, core.v_bmm_quantizer
+            assert not k_quantizer.is_enabled and not v_quantizer.is_enabled
+            with pytest.raises(NotImplementedError):
+                mtq.quantize(
+                    model,
+                    {
+                        "quant_cfg": [
+                            {"quantizer_name": "attention.[kv]_bmm_quantizer", "enable": True}
+                        ]
+                    },
+                    unexpected_calibration,
+                )
+            assert core.k_bmm_quantizer is k_quantizer and not k_quantizer.is_enabled
+            assert core.v_bmm_quantizer is v_quantizer and not v_quantizer.is_enabled
             return
         core = mtq.quantize(SparseAttentionCore(), quantize_config, lambda model: model(*qkv))
         if checkpoint == "non-scalar-save":
