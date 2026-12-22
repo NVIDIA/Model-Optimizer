@@ -20,6 +20,7 @@ test_minimax_h3:
     task: video-generation
     revision: b0f44f37fd76614f31270c0ba40944aab95340c5
     pipeline_class: MiniMaxH3ModularPipeline
+    quant_algo: NVFP4
     tensor_parallel_size: 1
     mini_sm: 100
     input_config:

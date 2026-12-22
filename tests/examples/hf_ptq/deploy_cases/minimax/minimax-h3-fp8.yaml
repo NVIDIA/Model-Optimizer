@@ -20,6 +20,7 @@ test_minimax_h3:
     task: video-generation
     revision: 8868f09fec5a69176243cf09c022a4f0ce2087e0
     pipeline_class: MiniMaxH3ModularPipeline
+    quant_algo: FP8
     tensor_parallel_size: 1
     mini_sm: 100
     input_config:

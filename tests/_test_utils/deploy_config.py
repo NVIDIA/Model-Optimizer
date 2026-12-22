@@ -27,7 +27,9 @@ __all__ = [
     "IMAGE_PIPELINE_CLASSES",
     "RESERVED_ENGINE_FIELDS",
     "VIDEO_PIPELINE_CLASSES",
+    "VISUAL_QUANT_ALGOS",
     "engine_tp_kwargs",
+    "engine_version_meets_minimum",
     "load_deploy_cases",
     "load_deploy_config",
     "reserved_engine_fields",
@@ -37,6 +39,7 @@ __all__ = [
 BACKENDS = ("vllm", "sglang", "trtllm")
 IMAGE_PIPELINE_CLASSES = frozenset({"QwenImagePipeline"})
 VIDEO_PIPELINE_CLASSES = frozenset({"MiniMaxH3ModularPipeline"})
+VISUAL_QUANT_ALGOS = frozenset({"NVFP4", "FP8"})
 _VISUAL_TASKS = frozenset({"image-generation", "video-generation"})
 _PARAMETER_MAPS = {"engine_kwargs", "sampling_kwargs", "chat_kwargs"}
 _BACKEND_FIELDS = _PARAMETER_MAPS | {"mini_sm", "sm_family", "sm_versions", "engine_version"}
@@ -51,6 +54,7 @@ _CASE_FIELDS = {
     "task",
     "revision",
     "pipeline_class",
+    "quant_algo",
     "backends",
 }
 RESERVED_ENGINE_FIELDS = frozenset({"model", "model_path", "tensor_parallel_size", "tp_size"})
@@ -285,6 +289,11 @@ def _validate_image_case(case, model):
         raise ValueError(
             f"{model}: {task} deployment requires pipeline_class in {sorted(allowed_pipelines)}"
         )
+    quant_algo = case.get("quant_algo", "NVFP4")
+    if not isinstance(quant_algo, str) or quant_algo not in VISUAL_QUANT_ALGOS:
+        raise ValueError(
+            f"{model}: {task} deployment requires quant_algo in {sorted(VISUAL_QUANT_ALGOS)}"
+        )
     if {"base_model", "draft_revision", "require_speculation"} & case.keys():
         raise ValueError(f"{model}: {task} deployment does not accept a draft model")
     if set(case["backends"]) - allowed_backends:
@@ -296,9 +305,9 @@ def _validate_image_case(case, model):
 
 
 def _reject_image_only_fields(case, model):
-    if {"revision", "pipeline_class"} & case.keys():
+    if {"revision", "pipeline_class", "quant_algo"} & case.keys():
         raise ValueError(
-            f"{model}: revision/pipeline_class require task in {sorted(_VISUAL_TASKS)}"
+            f"{model}: revision/pipeline_class/quant_algo require task in {sorted(_VISUAL_TASKS)}"
         )
 
 
@@ -390,3 +399,25 @@ def engine_tp_kwargs(backend, tensor_parallel_size):
     if backend not in BACKENDS:
         raise ValueError(f"Unknown deployment backend: {backend}")
     return {"tp_size" if backend == "sglang" else "tensor_parallel_size": tensor_parallel_size}
+
+
+def engine_version_meets_minimum(
+    installed_raw: str, minimum_raw: str, *, allow_unparseable: bool = False
+) -> bool:
+    """Return whether ``installed_raw`` satisfies ``>= minimum_raw``, allowing matching dev builds."""
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        installed = Version(installed_raw)
+    except (InvalidVersion, TypeError):
+        if allow_unparseable:
+            return True
+        raise
+    minimum = Version(minimum_raw)
+    same_or_newer_dev = (
+        installed.is_devrelease
+        and installed.epoch == minimum.epoch
+        and installed.release == minimum.release
+        and (minimum.pre is None or (installed.pre is not None and installed.pre >= minimum.pre))
+    )
+    return installed >= minimum or same_or_newer_dev

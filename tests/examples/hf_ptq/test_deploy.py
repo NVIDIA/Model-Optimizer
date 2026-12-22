@@ -22,10 +22,14 @@ from pathlib import Path
 
 import pytest
 import yaml
-from _test_utils.deploy_config import load_deploy_cases, load_deploy_config, resolve_deploy_config
+from _test_utils.deploy_config import (
+    engine_version_meets_minimum,
+    load_deploy_cases,
+    load_deploy_config,
+    resolve_deploy_config,
+)
 from _test_utils.deploy_utils import ModelDeployer, get_available_backends
 from _test_utils.image_deploy_utils import ImageModelDeployer
-from packaging.version import InvalidVersion, Version
 
 pytestmark = pytest.mark.release
 
@@ -39,17 +43,9 @@ def _skip_if_engine_older(command, min_versions: dict[str, str]) -> None:
         return
     try:
         raw = importlib.metadata.version(_BACKEND_PACKAGES[command.backend])
-        installed = Version(raw)
-    except (importlib.metadata.PackageNotFoundError, InvalidVersion, TypeError):
+    except importlib.metadata.PackageNotFoundError:
         return
-    minimum = Version(required)
-    same_or_newer_dev = (
-        installed.is_devrelease
-        and installed.epoch == minimum.epoch
-        and installed.release == minimum.release
-        and (minimum.pre is None or (installed.pre is not None and installed.pre >= minimum.pre))
-    )
-    if installed < minimum and not same_or_newer_dev:
+    if not engine_version_meets_minimum(raw, required, allow_unparseable=True):
         pytest.skip(f"{command.model_id} requires {command.backend}>={required}, found {raw}")
 
 
@@ -417,5 +413,5 @@ def test_k_exaone(command):
 
 
 def test_minimax_h3(command, tmp_path):
-    _skip_if_engine_older(command, {"trtllm": "1.4.0rc7"})
+    _skip_if_engine_older(command, {command.backend: command.config["engine_version"]})
     command.run(tmp_path)
