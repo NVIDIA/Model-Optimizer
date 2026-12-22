@@ -226,6 +226,13 @@ class TestEagleDraftWidth:
         assert quantization["quant_algo"] == "FP8"
         assert "eagle_module.embed_tokens" in quantization["exclude_modules"]
 
+    def test_export_rejects_a_compressed_adapter(self, tmp_path):
+        model = _eagle_with_width(BASE_HIDDEN // 2)
+        mtq.quantize(model, mtq.FP8_DEFAULT_CFG, forward_loop=None)
+        mtq.compress(model)
+        with pytest.raises(ValueError, match="compressed"):
+            model.get_exporter().export(tmp_path)
+
     def test_fold_in_chunks_matches_the_full_product(self):
         embedding = torch.randn(10, BASE_HIDDEN, dtype=torch.bfloat16)
         adapter = torch.randn(BASE_HIDDEN // 2, BASE_HIDDEN)
@@ -253,6 +260,10 @@ class TestEagleDraftWidth:
         else:
             quant_cfg = get_awq_config(block_size=8)
             quant_cfg["algorithm"] = {"method": "svdquant", "lowrank": 8}
+            # Only the adapter: the export doesn't write SVDQuant's low-rank factors of other layers.
+            for entry in quant_cfg["quant_cfg"]:
+                if entry["quantizer_name"] in ("*weight_quantizer", "*input_quantizer"):
+                    entry["quantizer_name"] = "*input_adapter." + entry["quantizer_name"][1:]
         model = _eagle_with_width(BASE_HIDDEN // 2)
         embedding = model.get_input_embeddings().weight
         adapter = model.eagle_module.input_adapter.weight
@@ -266,6 +277,7 @@ class TestEagleDraftWidth:
         assert quantizers.input_quantizer.pre_quant_scale is not None
         if method == "svdquant":
             assert quantizers.weight_quantizer.svdquant_lora_a is not None
+            assert not model.eagle_module.fc.weight_quantizer.is_enabled
         model.get_exporter().export(tmp_path)
         sd = load_file(str(tmp_path / "model.safetensors"))
         # What calibration moved is stored rounded, so allow rounding error; a fold that drops
@@ -314,7 +326,7 @@ class TestEagleDraftWidth:
         model_ref = _eagle_with_width(None)
         model_ref.save_pretrained(tmp_path)
         state_path = tmp_path / "modelopt_state.pth"
-        state = torch.load(state_path, weights_only=False)
+        state = mto.load_modelopt_state(state_path, weights_only=True)
         mode_state = state["modelopt_state_dict"][-1][1]
         assert mode_state["metadata"] == {}
         mode_state["config"]["eagle_architecture_config"]["hidden_size"] = BASE_HIDDEN // 2

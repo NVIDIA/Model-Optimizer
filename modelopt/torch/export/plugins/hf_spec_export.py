@@ -353,6 +353,13 @@ class EagleExporter(SpeculativeDecodingExporter):
         SmoothQuant and AWQ, and the low-rank part of SVDQuant. This gives the dense product.
         """
         if isinstance(adapter, nn.Module):
+            from modelopt.torch.quantization.qtensor.base_qtensor import QTensorWrapper
+
+            if isinstance(adapter.weight, QTensorWrapper):
+                raise ValueError(
+                    "The input_adapter weight is compressed (mtq.compress), so it can't be folded "
+                    "into embed_tokens; export the narrow EAGLE-3 draft before compressing it."
+                )
             weight = adapter.weight.float()
 
             def tensor(quantizer, name):
