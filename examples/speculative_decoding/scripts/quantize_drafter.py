@@ -65,7 +65,7 @@ SUPPORTED_QFORMATS = [
     "w4a16_nvfp4",
     "nvfp4",
     "fp8",
-    "fp8_pc_pt",
+    "fp8_per_channel_per_token",
 ]
 
 # All 2-D, so the flat view treats them as GEMMs, but none is one: markov_w1/embed_tokens
