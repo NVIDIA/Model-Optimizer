@@ -17,14 +17,17 @@ import sys
 import tempfile
 from pathlib import Path
 
+import numpy as np
 import onnx
 import pytest
 from _test_utils.onnx.quantization.autotune import models as _test_models
+from onnx import TensorProto, helper, numpy_helper
 
 import modelopt.onnx.quantization.autotune.__main__ as autotune_cli
 import modelopt.onnx.quantization.autotune.workflows as workflows
 from modelopt.onnx.quantization.autotune.autotuner import QDQAutotuner
 from modelopt.onnx.quantization.autotune.common import Config
+from modelopt.onnx.quantization.qdq_utils import qdq_to_dq
 
 
 def _save_checkpoint(model, state_path: Path, quant_type: str, baseline_ms: float = 1.0) -> bytes:
@@ -178,3 +181,143 @@ def test_workflow_cleans_temporary_output_dir_when_omitted(monkeypatch, tmp_path
     assert autotuner.config.default_quant_type == "int8"
     assert len(created_dirs) == 1
     assert not created_dirs[0].exists()
+
+
+def _float_and_ort_style_qdq_models():
+    """A Conv-Relu model and the QDQ model ONNX Runtime's quantize_static would make of it.
+
+    ONNX Runtime names each QuantizeLinear output ``<tensor>_QuantizeLinear_Output`` and stores
+    the weight as a quantized initializer ``<weight>_quantized`` with only a DequantizeLinear.
+    """
+    weight = np.zeros((4, 3, 3, 3), dtype=np.float32)
+    scale = numpy_helper.from_array(np.array(0.1, dtype=np.float32), "scale")
+    zero_point = numpy_helper.from_array(np.array(0, dtype=np.int8), "zero_point")
+    io = (
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 3, 8, 8])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4, 8, 8])],
+    )
+    float_model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Conv", ["x", "w"], ["c"], pads=[1, 1, 1, 1]),
+                helper.make_node("Relu", ["c"], ["y"]),
+            ],
+            "float",
+            *io,
+            [numpy_helper.from_array(weight, "w")],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+
+    def qdq(tensor):
+        return [
+            helper.make_node(
+                "QuantizeLinear",
+                [tensor, "scale", "zero_point"],
+                [f"{tensor}_QuantizeLinear_Output"],
+            ),
+            helper.make_node(
+                "DequantizeLinear",
+                [f"{tensor}_QuantizeLinear_Output", "scale", "zero_point"],
+                [f"{tensor}_DequantizeLinear_Output"],
+            ),
+        ]
+
+    qdq_model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "DequantizeLinear",
+                    ["w_quantized", "scale", "zero_point"],
+                    ["w_DequantizeLinear_Output"],
+                ),
+                *qdq("x"),
+                helper.make_node(
+                    "Conv",
+                    ["x_DequantizeLinear_Output", "w_DequantizeLinear_Output"],
+                    ["c"],
+                    pads=[1, 1, 1, 1],
+                ),
+                *qdq("c"),
+                helper.make_node("Relu", ["c_DequantizeLinear_Output"], ["y"]),
+            ],
+            "qdq",
+            *io,
+            [numpy_helper.from_array(weight.astype(np.int8), "w_quantized"), scale, zero_point],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    return float_model, qdq_model
+
+
+def test_baseline_float_tensors_follow_quantize_linear_back_to_float_names():
+    """Renamed Q outputs map to the float tensors they quantize; other DQ inputs keep their name."""
+    _, qdq_model = _float_and_ort_style_qdq_models()
+
+    assert workflows._baseline_float_tensors(qdq_model) == {"x", "c", "w_quantized"}
+
+
+def _modelopt_dq_only_models():
+    """A MatMul model and its ModelOpt DQ-only export, whose weight DQ keeps the float name."""
+    io = (
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 8])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 4])],
+    )
+    weight = numpy_helper.from_array(np.ones((8, 4), dtype=np.float32), "w")
+    float_model = helper.make_model(
+        helper.make_graph([helper.make_node("MatMul", ["x", "w"], ["y"])], "float", *io, [weight]),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    qdq_model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("QuantizeLinear", ["w", "scale", "zero_point"], ["w_q"]),
+                helper.make_node("DequantizeLinear", ["w_q", "scale", "zero_point"], ["w_dq"]),
+                helper.make_node("MatMul", ["x", "w_dq"], ["y"]),
+            ],
+            "qdq",
+            *io,
+            [
+                weight,
+                numpy_helper.from_array(np.array(0.1, dtype=np.float32), "scale"),
+                numpy_helper.from_array(np.array(0, dtype=np.int8), "zero_point"),
+            ],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    return float_model, qdq_to_dq(qdq_model)
+
+
+@pytest.mark.parametrize(
+    "make_models",
+    [_float_and_ort_style_qdq_models, _modelopt_dq_only_models],
+    ids=["ort_qdq", "modelopt_dq_only"],
+)
+def test_workflow_seeds_insertion_points_from_qdq_baseline(make_models, monkeypatch, tmp_path):
+    """ORT baselines with renamed Q/DQ outputs (#3739) and ModelOpt DQ-only exports both seed."""
+    float_model, qdq_model = make_models()
+    baseline_path = tmp_path / "baseline.onnx"
+    onnx.save(qdq_model, str(baseline_path))
+    imported = []
+    real_import = QDQAutotuner.import_insertion_points
+
+    def record_import(self, quantized_tensors):
+        real_import(self, quantized_tensors)
+        imported.extend(
+            len(scheme.node_inputs) + len(scheme.child_region_inputs) + len(scheme.region_outputs)
+            for pattern_schemes in self.pattern_cache.pattern_schemes
+            for scheme in pattern_schemes.schemes
+        )
+
+    monkeypatch.setattr(QDQAutotuner, "import_insertion_points", record_import)
+    monkeypatch.setattr(workflows, "benchmark_onnx_model", lambda *args, **kwargs: 1.0)
+
+    workflows.region_pattern_autotuning_workflow(
+        float_model,
+        output_dir=tmp_path / "out",
+        num_schemes_per_region=1,
+        qdq_baseline_model=str(baseline_path),
+    )
+
+    assert imported
+    assert all(points > 0 for points in imported)
