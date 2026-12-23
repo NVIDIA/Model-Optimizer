@@ -18,6 +18,7 @@
 
 # Importing the backend installs the TensorQuantizer dispatch entry.
 from . import backend as _backend
+from . import gptq as _gptq
 from .backend import is_prq_quantizer
 from .codebook import PRQ_FORMATS, PRQFormat, codebook
 from .packing import (
