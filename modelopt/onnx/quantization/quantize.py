@@ -1002,11 +1002,12 @@ def quantize(
     # Check if intermediate files should be deleted
     if not keep_intermediate_files:
         logger.info("Cleaning up intermediate files")
+        output_files = {os.path.realpath(output_path), os.path.realpath(output_path + "_data")}
         for file in intermediate_generated_files:
-            if os.path.exists(file):
-                os.remove(file)
-            if use_external_data_format and os.path.exists(file + "_data"):
-                os.remove(file + "_data")
+            candidates = (file, file + "_data") if use_external_data_format else (file,)
+            for candidate in candidates:
+                if os.path.realpath(candidate) not in output_files and os.path.exists(candidate):
+                    os.remove(candidate)
 
     # Check if the quantized model is valid
     try:
