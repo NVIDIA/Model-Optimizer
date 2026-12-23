@@ -14,6 +14,7 @@
 # limitations under the License.
 """Quantized HF export through Megatron-Bridge matches ModelOpt's Megatron exporter, or HF PTQ export."""
 
+import copy
 import fnmatch
 import json
 import os
@@ -25,6 +26,7 @@ import pytest
 import torch
 from _test_utils.examples.hf_ptq_example_utils import convert_ggml_to_int8
 from _test_utils.torch.export.unified_checkpoint import load_safetensors_dir
+from _test_utils.torch.megatron.utils import save_distributed_checkpoint
 from _test_utils.torch.transformers_models import (
     create_tiny_glm5_next_dir,
     create_tiny_llama_dir,
@@ -32,15 +34,18 @@ from _test_utils.torch.transformers_models import (
     create_tiny_qwen3_5_moe_vl_dir,
     create_tiny_qwen3_dir,
 )
+from megatron.core.parallel_state import destroy_model_parallel
 from transformers import AutoModelForCausalLM
 
 import modelopt.torch.quantization as mtq
 from modelopt.recipe import load_recipe
 from modelopt.torch.export import export_hf_checkpoint, export_mcore_gpt_to_hf
+from modelopt.torch.opt.plugins.mcore_dist_checkpointing import save_sharded_modelopt_state
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.utils.plugins.mbridge import (
     get_language_model,
     load_mbridge_model_from_hf,
+    load_modelopt_megatron_checkpoint,
     use_moe_grouped_gemm,
 )
 from modelopt.torch.utils.plugins.megatron_generate import megatron_prefill
@@ -51,8 +56,18 @@ def _ggml(num_bits):
     return {"num_bits": num_bits, "block_sizes": {-1: block_size}, "backend": "ggml"}
 
 
+def _static_nvfp4_cfg():
+    """NVFP4 with static per-block weight scales, calibrated with max."""
+    cfg = copy.deepcopy(mtq.NVFP4_DEFAULT_CFG)
+    (weight,) = (e for e in cfg["quant_cfg"] if e.get("quantizer_name") == "*weight_quantizer")
+    weight["cfg"]["block_sizes"]["type"] = "static"
+    return cfg
+
+
 QUANT_CFGS = {
     "nvfp4": mtq.NVFP4_DEFAULT_CFG,
+    "nvfp4_static": _static_nvfp4_cfg(),
+    "nvfp4_mse": mtq.NVFP4_W4A4_WEIGHT_MSE_FP8_SWEEP_CFG,
     "fp8": mtq.FP8_DEFAULT_CFG,
     "int8_wo": mtq.INT8_WEIGHT_ONLY_CFG,
     "iq2_s_mlp-q8_0_attn": {
@@ -82,7 +97,7 @@ def _excluded(patterns, layers):
     return {layer for layer in layers if any(fnmatch.fnmatch(layer, p) for p in patterns)}
 
 
-def _quantize(source, quant_cfg_name, size):
+def _load_model(source, size, **kwargs):
     # Models in a reused worker pick their attention backend through process-wide variables.
     for name in ("NVTE_FLASH_ATTN", "NVTE_FUSED_ATTN", "NVTE_UNFUSED_ATTN"):
         os.environ.pop(name, None)
@@ -90,7 +105,13 @@ def _quantize(source, quant_cfg_name, size):
         hf_model_name_or_path=str(source),
         provider_overrides={"tensor_model_parallel_size": size, "pipeline_dtype": torch.bfloat16},
         moe_grouped_gemm=use_moe_grouped_gemm(str(source)),
+        **kwargs,
     )
+    return bridge, model, unwrapped
+
+
+def _quantize(source, quant_cfg_name, size):
+    bridge, model, unwrapped = _load_model(source, size)
     language_model, is_vlm = get_language_model(unwrapped)
     quant_cfg = QUANT_CFGS[quant_cfg_name]
     if is_vlm:
@@ -142,6 +163,8 @@ def bridge_workers(request):
     [
         # head_dim=64: FlashAttention-4 (used by TE on sm_120) cannot compile the default head_dim=2
         (partial(create_tiny_llama_dir, with_tokenizer=True, head_dim=64), "nvfp4"),
+        (partial(create_tiny_llama_dir, with_tokenizer=True, head_dim=64), "nvfp4_static"),
+        (partial(create_tiny_llama_dir, with_tokenizer=True, head_dim=64), "nvfp4_mse"),
         (partial(create_tiny_qwen3_dir, with_tokenizer=True), "fp8"),
         (partial(create_tiny_qwen3_dir, with_tokenizer=True), "int8_wo"),
         (partial(create_tiny_nemotron_h_dir, with_tokenizer=True, head_dim=64), "nvfp4"),
@@ -160,6 +183,8 @@ def bridge_workers(request):
     ],
     ids=[
         "llama-nvfp4",
+        "llama-nvfp4_static",
+        "llama-nvfp4_mse",
         "qwen3-fp8",
         "qwen3-int8_wo",
         "nemotron_h-nvfp4",
@@ -220,6 +245,46 @@ def test_matches_megatron_exporter(
     # The Megatron exporter's patterns spell the unquantized layers differently and miss some, e.g.
     # Qwen3.5's mlp.shared_expert_gate.
     assert _excluded(ref_quant["ignore"], layers) <= unquantized
+
+
+def _export_across_tp_reshards(source, quant_cfg_name, calib_tp, export_dir, rank, size):
+    """Quantize at ``calib_tp``, load that checkpoint at the other TP size and back, exporting each."""
+    other_tp = 3 - calib_tp
+    bridge, model, unwrapped = _quantize(source, quant_cfg_name, calib_tp)
+    for name, load_tp in (("calibrated", other_tp), ("resharded", calib_tp), ("back", None)):
+        bridge.save_hf_pretrained_modelopt(model, str(export_dir / name), source_path=str(source))
+        if load_tp is None:
+            return
+        checkpoint = export_dir / f"{name}_checkpoint"
+        if rank == 0:
+            checkpoint.mkdir(parents=True)
+        torch.distributed.barrier()
+        save_distributed_checkpoint(checkpoint, unwrapped)
+        save_sharded_modelopt_state([unwrapped], checkpoint)
+        torch.distributed.barrier()
+        destroy_model_parallel()
+        bridge, model, unwrapped = _load_model(source, load_tp, load_weights=False)
+        load_modelopt_megatron_checkpoint(model, str(checkpoint))
+
+
+@pytest.mark.parametrize("calib_tp", [1, 2])
+@pytest.mark.parametrize("quant_cfg_name", ["nvfp4_static", "nvfp4_mse"])
+def test_static_nvfp4_export_across_tp_reshards(
+    dist_workers_size_2, tmp_path, quant_cfg_name, calib_tp
+):
+    """Static per-block NVFP4 scales and their global scale follow the weight to another TP size."""
+    source = create_tiny_llama_dir(tmp_path, with_tokenizer=True, head_dim=64)
+    export_dir = tmp_path / "export"
+    dist_workers_size_2.run(
+        partial(_export_across_tp_reshards, source, quant_cfg_name, calib_tp, export_dir)
+    )
+    reference = load_safetensors_dir(export_dir / "calibrated")
+    assert any(name.endswith("weight_scale_2") for name in reference)
+    for name in ("resharded", "back"):
+        weights = load_safetensors_dir(export_dir / name)
+        assert weights.keys() == reference.keys(), name
+        for key, tensor in reference.items():
+            assert torch.equal(_bits(weights[key]), _bits(tensor)), (name, key)
 
 
 def _export_glm5_next_ggml(source, export_dir, use_bridge, rank, size):

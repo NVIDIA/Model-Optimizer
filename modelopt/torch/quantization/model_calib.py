@@ -65,6 +65,7 @@ from .nn import (
     StaticBlockScaleQuantizer,
     TensorQuantizer,
 )
+from .nn.modules.tensor_quantizer import _collective_device
 from .utils import (
     SHARED_PATTERNS,
     ModuleNames,
@@ -254,6 +255,55 @@ def _sync_fused_projection_global_amax(model: nn.Module) -> None:
             shared = torch.stack([q.global_amax.float().reshape(()) for q in quantizers]).max()
             for quantizer in quantizers:
                 quantizer.global_amax = shared
+
+
+def _tp_static_nvfp4_weight_quantizers(model: nn.Module):
+    """Yield ``(name, tp_group, leaf, first_stage)`` per enabled static NVFP4 leaf split over TP > 1.
+
+    ``first_stage`` says whether the leaf is a sequence's stage 0, the only stage promotion gives a
+    global amax. The structure and config decide what it yields, so every TP rank gets the same sequence.
+    """
+    for name, module in model.named_modules():
+        parallel_state = getattr(module, "_parallel_state", None)
+        if parallel_state is None or not (
+            getattr(module, "_is_column_parallel", False)
+            or getattr(module, "_is_row_parallel", False)
+        ):
+            continue
+        tp_group = parallel_state.tensor_parallel_group
+        if tp_group is None or not tp_group.is_initialized() or tp_group.world_size() <= 1:
+            continue
+        weight_quantizer = getattr(module, "weight_quantizer", None)
+        if weight_quantizer is None:
+            continue
+        # As promotion walks them: a grouped linear's per-expert entries, then a sequence's stages.
+        grouped = isinstance(weight_quantizer, GroupedQuantizer)
+        for entry in weight_quantizer if grouped else [weight_quantizer]:
+            stages = entry if isinstance(entry, SequentialQuantizer) else [entry]
+            for i, leaf in enumerate(stages):
+                if leaf.is_enabled and leaf.is_nvfp4_static:
+                    yield name, tp_group, leaf, i == 0
+
+
+def _sync_static_nvfp4_global_amax_across_tp(model: nn.Module) -> None:
+    """Give each tensor-parallel static NVFP4 weight its whole weight's global amax (MAX over TP).
+
+    Promotion derives it from the rank's own shard. MSE searches the block scales against it, and a
+    checkpoint keeps one rank's copy of it, so every shard must hold the same value.
+    """
+    # One all-reduce per group, not per quantizer: a large MoE has tens of thousands of them. Groups
+    # are met in the same structural order on every rank, so every rank issues the same collectives.
+    leaves_by_group: dict[dist.ProcessGroup, list[TensorQuantizer]] = {}
+    for _, tp_group, leaf, _ in _tp_static_nvfp4_weight_quantizers(model):
+        leaves_by_group.setdefault(tp_group.group, []).append(leaf)
+    for group, leaves in leaves_by_group.items():
+        device = _collective_device(group)
+        global_amax = torch.cat(
+            [leaf.global_amax.float().reshape(-1).to(device) for leaf in leaves]
+        )
+        dist.all_reduce(global_amax, op=dist.ReduceOp.MAX, group=group)
+        for leaf, value in zip(leaves, global_amax.split([q.global_amax.numel() for q in leaves])):
+            leaf.global_amax = value.view_as(leaf.global_amax)
 
 
 def _finalize_with_shared_state(model: nn.Module, weight_patterns: list[str]) -> None:
@@ -549,6 +599,20 @@ def max_calibrate(
     See :class:`MaxCalibConfig <modelopt.torch.quantization.config.MaxCalibConfig>` for
     details on the remaining arguments.
     """
+    # Refuse before calibrating, so a refusal leaves the model unchanged; no collectives here.
+    for name, tp_group, _, first_stage in _tp_static_nvfp4_weight_quantizers(model):
+        if not distributed_sync:
+            # Without the sync, each shard would keep a global amax of its own.
+            need = "need max calibration with distributed_sync=True"
+        elif not first_stage:
+            # Promotion, which gives the leaf the global amax the TP sync reads, takes stage 0 only.
+            need = "must be the first stage of a weight quantizer sequence"
+        else:
+            continue
+        raise NotImplementedError(
+            f"{name}: static NVFP4 weights at tensor-parallel size {tp_group.world_size()} {need}."
+        )
+
     # Discover fusible sibling groups by name regex and attach the (initially empty) shared
     # state up front, so parent-level runtime hooks can be installed by future concrete
     # states. Discovery is structural (a pattern over the module tree), so it needs no
@@ -579,14 +643,6 @@ def max_calibrate(
     for name, module in model.named_modules():
         if hasattr(module, "layer_sync_moe_local_experts_amax"):
             module.layer_sync_moe_local_experts_amax(sync_weight_amax=sync_expert_weight_amax)
-
-    # Fail fast on NVFP4 static-block with TP>1 (sharded_state_dict treats _amax as replicated).
-    try:
-        from .plugins.megatron import _check_nvfp4_static_tp_supported
-    except ImportError:
-        pass
-    else:
-        _check_nvfp4_static_tp_supported(model)
 
     if not distributed_sync:
         # Single-process: _amax is final.
@@ -771,6 +827,7 @@ def max_calibrate(
 
     # _amax is now cross-rank consistent across ranks.
     _finalize_with_shared_state(model, weight_patterns)
+    _sync_static_nvfp4_global_amax_across_tp(model)
 
 
 def _is_nvfp4_dynamic_activation_quantizer(module: nn.Module) -> bool:
