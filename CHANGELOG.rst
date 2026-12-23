@@ -10,7 +10,7 @@ Changelog
 
 - The Windows ONNX LLM quantization example supports text calibration for hybrid decoder inputs, including embedding-only exports and linear-attention states, and keeps small constants inline when exporting external weights. Install the example requirements with Transformers ``>=5.5,<5.19`` (previously ``<5.0.0``).
 - Add opt-in ``awqlite_reuse_activations`` (default: False) to share calibration activations across adjacent weights with the same input in per-node ONNX AWQ Lite/Full. For stochastic graphs, enabling reuse shares captured samples across those weights.
-- Add the ``onnx-gpu`` extra for the ONNX Runtime CUDA execution provider on Linux aarch64, such as GB300 under WSL or DGX Spark. It installs ONNX Runtime GPU 1.32.x and ``cupy-cuda13x`` in place of the CPU-only ONNX Runtime that ``onnx`` and ``all`` keep there; on other platforms it installs the same packages as ``onnx``. Uninstall the CPU ``onnxruntime`` package before switching an environment to it, because pip keeps both.
+- Add the ``onnx-gpu`` extra, which installs ONNX Runtime GPU 1.32.x and ``cupy-cuda13x`` on Linux aarch64 (e.g. GB300 under WSL or DGX Spark) in place of the CPU-only ONNX Runtime that ``onnx`` and ``all`` keep there, and the same packages as ``onnx`` elsewhere. Uninstall the CPU ``onnxruntime`` package before switching an existing environment to it.
 
 *Quantization - Algorithms*
 
@@ -156,7 +156,7 @@ Changelog
 - Fix INT4 ONNX quantization with ``awq_clip`` or ``awq_lite`` of ``Gemm`` nodes with ``transB=1`` (what ``torch.onnx.export`` writes for ``nn.Linear`` on a 2-D input) whose weight is left at 8 bit by mixed quantization: the per-channel scales were applied along the input dimension, so square weights gave wrong outputs with no error. Re-quantize affected models.
 - Fix INT4 ONNX quantization with ``use_column_major=True`` and ``awq_clip`` or ``rtn_dq`` for a weight shared by several ``MatMul`` or ``Gemm`` nodes: only the first consumer was rewritten for the transposed storage, so the model failed to run. Weights left at 8 bit by mixed quantization on ``MatMul`` or ``Gemm`` nodes with ``transB=0`` now also get their per-channel scales on the output dimension in column-major mode (square weights gave wrong outputs with no error). Asymmetric ``awq_lite`` (``use_zero_point=True``) on ``Gemm`` nodes with ``transB=1`` now also runs in column-major mode, since its zero points follow the scales. Column-major ``awq_lite`` also no longer drops the inverse pre-quant scale on ``MatMul``/``Gemm`` nodes fed directly by a graph input, which gave wrong outputs with no error.
 - Fix ONNX AutoTune benchmarking every candidate with one uniform Q/DQ scale, which enabled TensorRT fusions that the final quantized model (with real scales) cannot use, so it could run slower than measured. Candidates now get different activation scales, set so that their measured latency matches the final quantized model as closely as possible (``use_varied_activation_scales=False`` in the AutoTune ``Config`` restores the previous behavior); AutoTune CLI runs (``python -m modelopt.onnx.quantization.autotune``) resumed from an older state file keep the previous behavior.
-- On Windows ARM64, the ``onnx`` extra now installs ONNX Runtime 1.32.x (previously 1.26.x). ONNX Runtime GenAI 0.20 requires the 1.32 C API at run time and aborted on 1.26.
+- Fix ONNX Runtime GenAI 0.20 compatibility on Windows ARM64: the ``onnx`` extra now installs ONNX Runtime 1.32.x (previously 1.26.x).
 
 *Speculative Decoding*
 

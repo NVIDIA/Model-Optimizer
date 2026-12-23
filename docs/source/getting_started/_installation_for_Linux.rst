@@ -160,6 +160,16 @@ Additionally, we support installing dependencies for following 3rd-party package
   packages share. If that happened, reinstall the GPU package with
   ``pip install --force-reinstall --no-deps "onnxruntime-gpu~=1.32.0"``.
 
+  Switching back to the CPU-only ONNX Runtime works the same way in reverse: installing ``[onnx]``
+  or ``[all]`` does not remove ``onnxruntime-gpu``. Uninstall it first, then check that only
+  ``CPUExecutionProvider`` (and ``AzureExecutionProvider``) is listed:
+
+  .. code-block:: bash
+
+      pip uninstall -y onnxruntime-gpu
+      pip install -U "nvidia-modelopt[all]"
+      python -c "import onnxruntime as ort; print(ort.get_available_providers())"
+
 **CUDA 12.8 alternative on Linux x86-64**
 
 The stable CUDA 12.8 ONNX Runtime Python wheel is currently 1.29.0. Start from a
