@@ -109,7 +109,9 @@ class HistogramCalibrator(_Calibrator):
             # This branch of code is designed to match numpy version as close as possible
             with torch.no_grad():
                 if self._skip_zeros:
-                    x = x[torch.where(x != 0)]
+                    x = x[x != 0]
+                    if x.numel() == 0:
+                        return
 
                 # Because we collect histogram on absolute value, setting min=0 simplifying the rare case where
                 # minimum value is not exactly 0 and first batch collected has larger min value than later batches
