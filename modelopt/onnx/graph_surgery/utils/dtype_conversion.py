@@ -23,7 +23,7 @@ import os
 
 import numpy as np
 import onnx
-from onnx import TensorProto, numpy_helper
+from onnx import TensorProto, helper, numpy_helper
 
 from ...logging_config import logger
 
@@ -132,6 +132,39 @@ def _convert_constant_node_to_bf16(node: onnx.NodeProto) -> bool:
     return False
 
 
+def cast_fp16_constant_of_shape_to_bf16(graph: onnx.GraphProto) -> int:
+    """Make FP16 ConstantOfShape nodes produce BF16, and return how many were changed.
+
+    ConstantOfShape only supports BF16 from opset 20, so fill with FP32 and cast the result.
+    """
+    nodes = []
+    converted = 0
+    for node in graph.node:
+        nodes.append(node)
+        if node.op_type != "ConstantOfShape":
+            continue
+        for attr in node.attribute:
+            if attr.name == "value" and attr.t.data_type == TensorProto.FLOAT16:
+                fill = numpy_helper.to_array(attr.t).astype(np.float32)
+                attr.t.CopyFrom(numpy_helper.from_array(fill, attr.t.name))
+                output = node.output[0]
+                node.output[0] = f"{output}_fp32_fill"
+                nodes.append(
+                    helper.make_node(
+                        "Cast",
+                        [node.output[0]],
+                        [output],
+                        name=f"{output}_cast_to_bf16",
+                        to=TensorProto.BFLOAT16,
+                    )
+                )
+                converted += 1
+    if converted:
+        del graph.node[:]
+        graph.node.extend(nodes)
+    return converted
+
+
 def convert_fp16_to_bf16(
     model_path: str,
     output_path: str,
@@ -199,6 +232,7 @@ def convert_fp16_to_bf16(
     # 2. Convert Constant nodes and Cast nodes
     if verbose:
         logger.info("Converting Constant nodes and Cast nodes...")
+    stats["constants_converted"] += cast_fp16_constant_of_shape_to_bf16(graph)
     for node in graph.node:
         if _convert_constant_node_to_bf16(node):
             stats["constants_converted"] += 1
