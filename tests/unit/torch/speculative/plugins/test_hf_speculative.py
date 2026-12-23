@@ -221,7 +221,20 @@ class TestEagleDraftWidth:
         with open(tmp_path / "hf_quant_config.json") as f:
             quantization = json.load(f)["quantization"]
         assert quantization["quant_algo"] == "FP8"
-        assert "eagle_module.embed_tokens" in quantization["exclude_modules"]
+        # The metadata names the shipped draft's modules, not the training model's or verifier's.
+        assert sorted(quantization["exclude_modules"]) == ["embed_tokens", "lm_head"]
+
+    def test_verifier_only_quantization_exports_a_dense_draft(self, tmp_path):
+        quant_cfg = deepcopy(mtq.FP8_DEFAULT_CFG)
+        quant_cfg["quant_cfg"].append({"quantizer_name": "*eagle_module*", "enable": False})
+        model = _eagle_with_width(BASE_HIDDEN // 2)
+        mtq.quantize(model, quant_cfg, forward_loop=None)
+        model.get_exporter().export(tmp_path)
+        assert not (tmp_path / "hf_quant_config.json").exists()
+        with open(tmp_path / "config.json") as f:
+            assert "quantization_config" not in json.load(f)
+        sd = load_file(str(tmp_path / "model.safetensors"))
+        assert not any(key.endswith("_scale") for key in sd)
 
     def test_export_rejects_a_compressed_adapter(self, tmp_path):
         model = _eagle_with_width(BASE_HIDDEN // 2)

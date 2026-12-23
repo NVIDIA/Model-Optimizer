@@ -449,6 +449,7 @@ class EagleExporter(SpeculativeDecodingExporter):
 
         # Export quantized modules
         if has_quant_opt(self.model):
+            from ..quant_utils import get_quant_config
             from ..unified_export_hf import _export_transformers_checkpoint
 
             with ExitStack() as stack:
@@ -460,16 +461,26 @@ class EagleExporter(SpeculativeDecodingExporter):
                             [{"quantizer_name": "*", "enable": False}],
                         )
                     )
+                    # Describe only the shipped draft, by its exported names, not the verifier.
+                    draft_quant_config = get_quant_config(self.model.eagle_module)
                 full_sd, hf_quant_config = _export_transformers_checkpoint(self.model, dtype)
             if self._embed_tokens is not None:
                 # Unquantized layers are exported in dtype; the folded table is one of them.
                 if dtype is not None:
                     self._embed_tokens = self._embed_tokens.to(dtype)
-                quantization = hf_quant_config["quantization"]
-                exclude_modules = set(quantization.get("exclude_modules", []))
-                exclude_modules.discard("eagle_module.input_adapter")
-                exclude_modules.add("eagle_module.embed_tokens")
-                quantization["exclude_modules"] = sorted(exclude_modules)
+                quantization = draft_quant_config["quantization"]
+                if (
+                    quantization["quant_algo"] is None
+                    and quantization["kv_cache_quant_algo"] is None
+                ):
+                    # Only the verifier is quantized, so the draft ships dense.
+                    hf_quant_config = None
+                else:
+                    exclude_modules = set(quantization.get("exclude_modules", []))
+                    exclude_modules.discard("input_adapter")
+                    exclude_modules.add("embed_tokens")
+                    quantization["exclude_modules"] = sorted(exclude_modules)
+                    hf_quant_config = draft_quant_config
         else:
             full_sd, hf_quant_config = self.model.state_dict(), None
 
