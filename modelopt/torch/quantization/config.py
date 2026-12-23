@@ -1927,7 +1927,10 @@ choices: set[str] = {
 
 def need_calibration(config: QuantizeConfig | Mapping[str, Any]) -> bool:
     """Check if calibration is needed for the given config."""
-    if config["algorithm"] is not None and config["algorithm"] != "max":
+    algorithm = config["algorithm"]
+    if algorithm == {"method": "max", "skip_forward_without_activation_calib": True}:
+        algorithm = "max"
+    if algorithm is not None and algorithm != "max":
         return True
 
     def _not_dynamic(cfg):

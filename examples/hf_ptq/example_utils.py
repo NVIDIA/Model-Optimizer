@@ -311,6 +311,8 @@ def build_quant_cfg(
             }
         elif isinstance(quant_cfg["algorithm"], dict):
             quant_cfg["algorithm"]["moe_calib_experts_ratio"] = moe_calib_experts_ratio
+            # The ratio needs the routing forward, so do not skip it.
+            quant_cfg["algorithm"].pop("skip_forward_without_activation_calib", None)
         elif isinstance(quant_cfg["algorithm"], list) and all(
             isinstance(algorithm, dict) for algorithm in quant_cfg["algorithm"]
         ):
