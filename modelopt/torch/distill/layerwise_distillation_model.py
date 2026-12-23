@@ -77,8 +77,10 @@ class LayerwiseDistillationModel(DistillationModel):
 
         if hasattr(self, "_lm_head"):
             self.lm_head = self._lm_head
+            delattr(self, "_lm_head")
         if hasattr(self._teacher_model, "_lm_head"):
             self._teacher_model.lm_head = self._teacher_model._lm_head
+            delattr(self._teacher_model, "_lm_head")
 
         return super().export()
 
