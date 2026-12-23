@@ -31,6 +31,7 @@ from modelopt.torch.opt.mode import ConvertReturnType, MetadataDict
 from modelopt.torch.utils import get_unwrapped_name
 
 from .config import (
+    QuantizeAlgoCfgType,
     QuantizeConfig,
     QuantizerAttributeConfig,
     RawQuantizeQuantCfgType,
@@ -262,6 +263,82 @@ def _validate_linear_attention_quantizers(model):
         module.validate_linear_attention()
 
 
+def _validate_quantizer_calibration(
+    model: nn.Module, quant_cfg: RawQuantizeQuantCfgType | None, algorithm: QuantizeAlgoCfgType
+):
+    """Check effective operand settings before conversion or recalibration."""
+    preview = nn.Module()
+    parent_types = {}
+    validators = []
+
+    def preview_quantizer(quantizer):
+        if isinstance(quantizer, SequentialQuantizer):
+            return SequentialQuantizer(*(preview_quantizer(leaf) for leaf in quantizer))
+        if quantizer is None:
+            return TensorQuantizer()
+        preview_leaf = TensorQuantizer()
+        preview_leaf.set_from_modelopt_state(
+            quantizer.get_modelopt_state(properties_only=True), properties_only=True
+        )
+        return preview_leaf
+
+    def preview_config(cfg: QuantizerAttributeConfig) -> QuantizerAttributeConfig:
+        # Avoid instantiating user calibrators or allocating constant amax buffers.
+        return cfg.model_copy(
+            update={
+                "calibrator": "max",
+                "use_constant_amax": cfg.use_constant_amax or cfg.constant_amax is not None,
+                "constant_amax": None,
+            }
+        )
+
+    for name, module in model.named_modules():
+        quantized_type = type(module)
+        if not isinstance(module, QuantModule):
+            quantized_type = QuantModuleRegistry.get(quantized_type, quantized_type)
+        names = getattr(quantized_type, "modelopt_calibration_quantizer_names", ())
+        if not names:
+            continue
+        if quant_cfg is None:
+            if isinstance(module, QuantModule):
+                validators.append((quantized_type.modelopt_validate_calibration, module))
+            continue
+        parent = preview
+        for part in name.split(".") if name else ():
+            if not hasattr(parent, part):
+                parent.add_module(part, nn.Module())
+            parent = parent.get_submodule(part)
+        for handle in names:
+            parent.add_module(handle, preview_quantizer(getattr(module, handle, None)))
+        parent_types[name] = quantized_type
+        validators.append((quantized_type.modelopt_validate_calibration, parent))
+    if not validators:
+        return
+
+    if quant_cfg is not None:
+        entries = []
+        for entry in normalize_quant_cfg_list(quant_cfg):
+            cfg = entry.cfg
+            if isinstance(cfg, list):
+                cfg = [preview_config(leaf) for leaf in cast("list[QuantizerAttributeConfig]", cfg)]
+            elif cfg is not None:
+                cfg = preview_config(cfg)
+            entries.append(entry.model_copy(update={"cfg": cfg}))
+        _set_quantizer_by_cfg(preview, entries, parent_types=parent_types)
+
+    # The mode registry uses this module's restore functions.
+    from .mode import _iter_calibration_configs
+
+    rank_local = []
+    for _, config in _iter_calibration_configs(algorithm):
+        # A later rank-local weight refinement can still start with a synced activation pass.
+        distributed_sync = getattr(config, "distributed_sync", True)
+        if not distributed_sync:
+            rank_local.append(f"{config.method} with distributed_sync={distributed_sync}")
+    for validate, parent in validators:
+        validate(parent, rank_local=rank_local)
+
+
 def quantizer_state(model: nn.Module) -> dict[str, Any]:
     """Returns the quantizer state dict describing the quantizer states in the model."""
     return {
@@ -335,6 +412,15 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
 
     See :ref:`quant-cfg` for the full format reference and common patterns.
     """
+    _set_quantizer_by_cfg(quant_model, quant_cfg)
+
+
+def _set_quantizer_by_cfg(
+    quant_model: nn.Module,
+    quant_cfg: RawQuantizeQuantCfgType,
+    *,
+    parent_types: dict[str, type[nn.Module]] | None = None,
+):
     quant_cfg = normalize_quant_cfg_list(quant_cfg)
     # Configs that name every quantizer exactly (a finalized AutoQuantize config, or the one a
     # quantized checkpoint restores) would otherwise walk the whole model once per entry.
@@ -366,7 +452,12 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
         if cfg is None:
             # No cfg: only toggle the enable state, leave all other attributes unchanged.
             _set_attributes_partial(
-                quant_model, named_modules, quantizer_name, {"enable": enable}, parent_class
+                quant_model,
+                named_modules,
+                quantizer_name,
+                {"enable": enable},
+                parent_class,
+                parent_types=parent_types,
             )
         else:
             # Has cfg: apply full replacement with the explicit enable value.
@@ -382,7 +473,12 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
                     for c in cfg
                 ]
             if _set_attributes_full(
-                quant_model, named_modules, quantizer_name, attributes, parent_class
+                quant_model,
+                named_modules,
+                quantizer_name,
+                attributes,
+                parent_class,
+                parent_types=parent_types,
             ):
                 exact_index = None  # A quantizer was replaced, so rebuild the index.
 
@@ -438,6 +534,7 @@ def _match_quantizer(
     module: nn.Module,
     parent_class: type[nn.Module] | None,
     full_model: nn.Module,
+    parent_types: dict[str, type[nn.Module]] | None = None,
 ):
     if not isinstance(module, (TensorQuantizer, SequentialQuantizer)):
         return False
@@ -454,11 +551,12 @@ def _match_quantizer(
     else:
         raise NotImplementedError(f"Unsupported type {type(wildcard_or_filter_func)}")
 
-    # Get the parent module of this quantizer. When name has no dots (root-level quantizer),
-    # ".".join([]) == "" and get_submodule("") returns the model itself (PyTorch convention).
-    return parent_class is None or isinstance(
-        full_model.get_submodule(".".join(name.split(".")[:-1])), parent_class
-    )
+    if parent_class is None:
+        return True
+    parent = name.rpartition(".")[0]
+    if parent_types is not None and parent in parent_types:
+        return issubclass(parent_types[parent], parent_class)
+    return isinstance(full_model.get_submodule(parent), parent_class)
 
 
 def set_quantizer_attributes_full(
@@ -517,11 +615,15 @@ def _set_attributes_full(
     wildcard_or_filter_func: str | Callable,
     attributes: QuantizerAttributeConfig | list[QuantizerAttributeConfig],
     parent_class: type[nn.Module] | None,
+    *,
+    parent_types: dict[str, type[nn.Module]] | None = None,
 ) -> bool:
     """Apply ``attributes`` to the matches in ``named_modules``; return whether one was replaced."""
     replaced = False
     for name, module in named_modules:
-        if _match_quantizer(wildcard_or_filter_func, name, module, parent_class, quant_model):
+        if _match_quantizer(
+            wildcard_or_filter_func, name, module, parent_class, quant_model, parent_types
+        ):
             if isinstance(attributes, list):
                 if not isinstance(module, SequentialQuantizer):
                     parent_module = quant_model.get_submodule(name.rpartition(".")[0])
@@ -609,9 +711,13 @@ def _set_attributes_partial(
     wildcard_or_filter_func: str | Callable,
     partial_attributes: dict[str, Any] | list[dict[str, Any]],
     parent_class: type[nn.Module] | None,
+    *,
+    parent_types: dict[str, type[nn.Module]] | None = None,
 ):
     for name, module in named_modules:
-        if _match_quantizer(wildcard_or_filter_func, name, module, parent_class, quant_model):
+        if _match_quantizer(
+            wildcard_or_filter_func, name, module, parent_class, quant_model, parent_types
+        ):
             module = cast("TensorQuantizer | SequentialQuantizer", module)  # for type checker
             if isinstance(partial_attributes, list):
                 if not isinstance(module, SequentialQuantizer):
