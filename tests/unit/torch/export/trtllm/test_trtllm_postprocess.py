@@ -22,6 +22,7 @@ from modelopt.torch.export.trtllm import postprocess as trt_post
 from modelopt.torch.export.trtllm.model_config import (
     LINEAR_ROW,
     QUANTIZATION_INT4_AWQ,
+    QUANTIZATION_NVFP4_AWQ,
     EmbeddingConfig,
     LinearConfig,
     ModelConfig,
@@ -109,3 +110,53 @@ def test_merge_row_linear_preserves_calibrated_awq_block_scaling_factors(monkeyp
 
     expected_recalc = trt_post.get_scaling_factor_from_weight(torch.cat([w0_pad, w1_pad], dim=1), 8)
     assert torch.equal(cfg_pad.weights_scaling_factor, expected_recalc)
+
+
+def test_merge_row_linear_nvfp4_recomputes_primary_and_secondary_scales(monkeypatch):
+    """Unpadded NVFP4 row-parallel merge must recompute primary/secondary scales together."""
+    w0 = torch.ones(4, 16)
+    w1 = torch.ones(4, 16) * 4.0
+    s0 = torch.full((4, 1), 0.5)
+    s1 = torch.full((4, 1), 0.5)
+    s2_0 = torch.tensor(0.25)
+    s2_1 = torch.tensor(1.0)
+
+    cfg = LinearConfig(
+        linear_type=LINEAR_ROW,
+        weight=w0,
+        weights_scaling_factor=s0,
+        weights_scaling_factor_2=s2_0,
+        awq_block_size=16,
+        quantization=QUANTIZATION_NVFP4_AWQ,
+    )
+    model_cfg = ModelConfig()
+    model_cfg.lm_head = cfg
+
+    @contextmanager
+    def _fake_gather(tensor, ranks, group):
+        if tensor is w0:
+            yield [w0, w1]
+        elif tensor is s0:
+            yield [s0, s1]
+        elif tensor is s2_0:
+            yield [s2_0, s2_1]
+        else:
+            yield [tensor, tensor]
+
+    recomputed_s1 = torch.full((4, 2), 0.75)
+    recomputed_s2 = torch.tensor(0.875)
+    seen_calls = []
+
+    def _fake_nvfp4_scales(weight, block_size):
+        seen_calls.append((weight.shape, block_size))
+        return recomputed_s1, recomputed_s2
+
+    monkeypatch.setattr(trt_post, "get_tensors_parallel", _fake_gather)
+    monkeypatch.setattr(
+        trt_post.NVFP4QTensor, "get_weights_scaling_factor", staticmethod(_fake_nvfp4_scales)
+    )
+    trt_post._merge_model_configs_to_first_tp(model_cfg, ranks=[0, 1], group=None)
+
+    assert seen_calls == [((4, 32), 16)]
+    assert torch.equal(cfg.weights_scaling_factor, recomputed_s1)
+    assert torch.equal(cfg.weights_scaling_factor_2, recomputed_s2)
