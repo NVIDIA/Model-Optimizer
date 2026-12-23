@@ -446,7 +446,7 @@ def _load_onnx_model(
                     if not d.dim_value:
                         graph_input.type.tensor_type.shape.dim[idx].dim_value = s
 
-            static_shaped_onnx_path = onnx_path.replace(".onnx", "_static.onnx")
+            static_shaped_onnx_path = os.path.splitext(onnx_path)[0] + "_static.onnx"
             save_onnx(onnx_model, static_shaped_onnx_path, use_external_data_format)
             if intermediate_generated_files is not None:
                 intermediate_generated_files.append(static_shaped_onnx_path)
@@ -489,9 +489,7 @@ def _load_onnx_model(
     if onnx_model.ir_version > MAX_IR_VERSION:
         onnx_model.ir_version = MAX_IR_VERSION
         ir_version_onnx_path = (
-            static_shaped_onnx_path.replace(".onnx", f"_ir{MAX_IR_VERSION}.onnx")
-            if static_shaped_onnx_path
-            else onnx_path.replace(".onnx", f"_ir{MAX_IR_VERSION}.onnx")
+            os.path.splitext(static_shaped_onnx_path or onnx_path)[0] + f"_ir{MAX_IR_VERSION}.onnx"
         )
         save_onnx(onnx_model, ir_version_onnx_path, use_external_data_format)
         if intermediate_generated_files is not None:
