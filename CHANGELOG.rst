@@ -10,7 +10,6 @@ Changelog
 
 - The Windows ONNX LLM quantization example supports text calibration for hybrid decoder inputs, including embedding-only exports and linear-attention states, and keeps small constants inline when exporting external weights. Install the example requirements with Transformers ``>=5.5,<5.19`` (previously ``<5.0.0``).
 - Add opt-in ``awqlite_reuse_activations`` (default: False) to share calibration activations across adjacent weights with the same input in per-node ONNX AWQ Lite/Full. For stochastic graphs, enabling reuse shares captured samples across those weights.
-- Add the ``onnx-gpu`` extra, which installs ONNX Runtime GPU 1.32.x and ``cupy-cuda13x`` on Linux aarch64 (e.g. GB300 under WSL or DGX Spark) in place of the CPU-only ONNX Runtime that ``onnx`` and ``all`` keep there, and the same packages as ``onnx`` elsewhere. Uninstall the CPU ``onnxruntime`` package before switching an existing environment to it.
 
 *Quantization - Algorithms*
 
@@ -104,6 +103,7 @@ Changelog
 - Removed ``modelopt.torch.export.import_mcore_gpt_from_hf``, deprecated in 0.49.0. Load Hugging Face checkpoints into Megatron with Megatron-Bridge instead: ``modelopt.torch.utils.plugins.mbridge.load_mbridge_model_from_hf`` builds a model with the checkpoint's weights, and ``AutoBridge.from_hf_pretrained(path).load_hf_weights(model_chunks)`` loads them into a model Megatron-Bridge already built.
 - The launcher's data synthesis (``tools/launcher/common/query.py``) no longer saves rows whose response stopped at ``--max-tokens`` or that got no response; pass ``--keep-length-limited`` to keep the former. ``common/vllm/query.sh`` now passes the server's ``--max-model-len`` to ``query.py`` as ``--max-total-length`` (default 8192) unless one is given after ``--``.
 - ModelOpt's Megatron-Bridge examples and Megatron-Core integrations now need the ``nvcr.io/nvidia/nemo:26.12`` container (Megatron-Bridge 0.8, Megatron-Core 0.21) or newer; support for older containers such as ``nemo:26.10`` was removed.
+- On Linux aarch64 (e.g. GB300 or DGX Spark), the ``onnx`` and ``all`` extras now install ONNX Runtime GPU 1.32.x and ``cupy-cuda13x`` instead of CPU-only ONNX Runtime 1.24.x, and need glibc 2.34 or later. Uninstall ``onnxruntime`` before you upgrade an existing environment.
 
 **Deprecations**
 

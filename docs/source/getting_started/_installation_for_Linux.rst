@@ -119,7 +119,7 @@ need to be installed to correctly use the corresponding modules:
     *   - Module
         - Optional dependencies
     *   - ``modelopt.onnx``
-        - ``[onnx]`` (``[onnx-gpu]`` for the CUDA EP on Linux aarch64)
+        - ``[onnx]``
     *   - ``modelopt.torch._deploy``
         - ``[onnx]``
 
@@ -138,37 +138,30 @@ Additionally, we support installing dependencies for following 3rd-party package
 
 * On Linux x86-64, ``nvidia-modelopt[onnx]`` installs ``cupy-cuda13x`` and ONNX Runtime GPU 1.30.x for CUDA 13. See the CUDA 12 alternative below if you need CUDA 12.
 
-* On Linux aarch64, ``nvidia-modelopt[onnx]`` installs the CPU-only ONNX Runtime 1.24.x, and so
-  does ``[all]``. For the CUDA execution provider (e.g. on GB300 or DGX Spark), install
-  ``[onnx-gpu]`` instead. It installs ``cupy-cuda13x`` and ONNX Runtime GPU 1.32.x for CUDA 13, the
-  first release with GB300 (SM 10.3) kernels. Combine it with the other extras you need, not with
-  ``[onnx]`` or ``[all]``. ONNX Runtime GPU needs CUDA 13 and cuDNN 9 libraries; the default
-  CUDA-enabled PyTorch wheels install them.
+* On Linux aarch64 (e.g. GB300 or DGX Spark), ``nvidia-modelopt[onnx]`` installs ``cupy-cuda13x`` and ONNX Runtime GPU 1.32.x for CUDA 13. The ONNX Runtime wheel needs glibc 2.34 or later (e.g. Ubuntu 22.04).
 
-  ``onnxruntime`` and ``onnxruntime-gpu`` install the same ``onnxruntime`` Python module, and
-  pip does not remove one when it installs the other. Remove the CPU package before you install
-  ``[onnx-gpu]`` into an environment that has it, then check that ``CUDAExecutionProvider`` is
-  listed:
+ONNX Runtime GPU needs CUDA 13 and cuDNN 9 libraries; the default CUDA-enabled PyTorch wheels install
+them. Without a usable GPU, ONNX Runtime falls back to the CPU.
 
-  .. code-block:: bash
+**Upgrading or switching ONNX Runtime on Linux aarch64**
 
-      pip uninstall -y onnxruntime
-      pip install -U "nvidia-modelopt[onnx-gpu,hf]"
-      python -c "import onnxruntime as ort; print(ort.get_available_providers())"
+Earlier ModelOpt releases installed the CPU-only ``onnxruntime`` package on Linux aarch64. It provides
+the same Python module as ``onnxruntime-gpu``, and pip does not remove one when it installs the other.
+Remove both packages before you upgrade an existing environment, then check that
+``CUDAExecutionProvider`` is listed:
 
-  Uninstalling ``onnxruntime`` after ``onnxruntime-gpu`` is installed deletes files that both
-  packages share. If that happened, reinstall the GPU package with
-  ``pip install --force-reinstall --no-deps "onnxruntime-gpu~=1.32.0"``.
+.. code-block:: bash
 
-  Switching back to the CPU-only ONNX Runtime works the same way in reverse: installing ``[onnx]``
-  or ``[all]`` does not remove ``onnxruntime-gpu``. Uninstall it first, then check that only
-  ``CPUExecutionProvider`` (and ``AzureExecutionProvider``) is listed:
+    pip uninstall -y onnxruntime onnxruntime-gpu
+    pip install -U "nvidia-modelopt[onnx]"
+    python -c "import onnxruntime as ort; print(ort.get_available_providers())"
 
-  .. code-block:: bash
+To use the CPU-only ONNX Runtime instead, replace the package after you install ModelOpt:
 
-      pip uninstall -y onnxruntime-gpu
-      pip install -U "nvidia-modelopt[all]"
-      python -c "import onnxruntime as ort; print(ort.get_available_providers())"
+.. code-block:: bash
+
+    pip uninstall -y onnxruntime onnxruntime-gpu
+    pip install "onnxruntime~=1.24.2"
 
 **CUDA 12.8 alternative on Linux x86-64**
 
