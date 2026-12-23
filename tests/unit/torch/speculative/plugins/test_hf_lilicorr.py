@@ -417,6 +417,46 @@ class TestLiLiCorrForward:
         out.loss.backward()
         assert model.dflash_module.lilicorr.out_head.weight.grad.abs().sum() > 0
 
+    @pytest.mark.parametrize(
+        "prefix, valid, scored", [(3, True, 3), (1, True, 2), (0, True, 1), (3, False, 0)]
+    )
+    def test_acceptance_reduction(self, monkeypatch, prefix, valid, scored):
+        model = _converted(
+            topk=2, dflash_lilicorr_w_ce=0.0, dflash_lilicorr_w_pen=0.0, dflash_lilicorr_w_tv=1.0
+        )
+        # Candidates 0 and 1 have teacher probabilities 0.6 and 0.2. A uniform
+        # head gives overlap 0.7 and a nonzero derivative for the first score.
+        scores = torch.zeros(2, requires_grad=True)
+        teacher_logits = torch.tensor([0.6, 0.2, 0.2]).log()
+
+        def score_lattice(*, candidate_token_ids, **kwargs):
+            size = candidate_token_ids.shape[0]
+            return scores.expand(size, 1, 2), torch.zeros(size, 1, 2, 2, 2)
+
+        monkeypatch.setattr(model.dflash_module, "score_lattice", score_lattice)
+        for copies in (1, 2):
+            labels = torch.zeros(copies, 1, 4, dtype=torch.long)
+            labels[:, :, prefix + 1 :] = 2
+            loss, _, metrics = model._compute_lilicorr_loss(
+                logits=torch.tensor([2.0, 1.0, 0.0]).expand(copies, 1, 4, 3),
+                target_ids=labels,
+                slot_mask=torch.full((copies, 1, 3), valid),
+                anchor_positions=torch.zeros(copies, 1, dtype=torch.long),
+                draft_hidden=torch.zeros(copies, 1, 4, 1),
+                target_hidden=None,
+                base_outputs=None,
+                teacher=lambda size=copies: teacher_logits.expand(size, 1, 4, 3),
+            )
+            expected = -sum(0.7**s for s in range(1, scored + 1)) / max(scored, 1)
+            assert metrics["lilicorr_tv"].item() == pytest.approx(expected)
+            (grad,) = torch.autograd.grad(loss, scores)
+            assert torch.isfinite(grad).all()
+            if copies == 1:
+                reference = grad
+                assert bool(grad.abs().sum()) == valid
+            else:
+                torch.testing.assert_close(grad, reference)
+
     def test_acceptance_matches_the_closed_form(self):
         """Uniform target and head accept each slot with probability r = k / V: block 0 keeps
         the ground truth in the lattice (r + r^2 + r^3), block 1 loses it at slot 0 (r)."""
@@ -427,9 +467,8 @@ class TestLiLiCorrForward:
             target_probs=torch.full((2, num_slots, CANDIDATE_TOPK), 1 / VOCAB_SIZE),
             forced_prefix=torch.tensor([[True] * num_slots, [False] * num_slots]),
             valid_block=torch.ones(2, 1, dtype=torch.bool),
-            denominator=torch.tensor(1.0),
         )
-        assert loss.item() == pytest.approx(-(rate + rate**2 + rate**3 + rate))
+        assert loss.item() == pytest.approx(-(rate + rate**2 + rate**3 + rate) / (num_slots + 1))
 
     @pytest.mark.parametrize("prenorm", [False, True], ids=["post_norm", "pre_norm"])
     def test_offline_forward_matches_online(self, prenorm):
