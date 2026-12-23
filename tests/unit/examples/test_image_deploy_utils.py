@@ -15,10 +15,11 @@
 """Unit coverage for the image checkpoint's NVFP4 scale inventory."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
-from _test_utils.image_deploy_utils import _check_static_nvfp4
+from _test_utils.image_deploy_utils import _check_static_nvfp4, _validate_video_output
 from safetensors.torch import save_file
 
 _QUANT_CONFIG = {
@@ -128,3 +129,67 @@ def test_static_nvfp4_indexed_shard_cannot_be_shadowed(tmp_path):
     )
     with pytest.raises(AssertionError, match="invalid scales"):
         _check_static_nvfp4(component.parent, tmp_path)
+
+
+def test_static_fp8_accepts_valid_and_rejects_invalid_scales(tmp_path):
+    fp8_quant = {
+        "quantization_config": {
+            "quant_algo": "FP8",
+            "config_groups": {
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": {"dynamic": False},
+                    "input_activations": {"dynamic": False},
+                }
+            },
+        }
+    }
+    valid = {
+        _WEIGHT: torch.zeros(4, 8).to(torch.float8_e4m3fn),
+        f"{_WEIGHT[:-7]}.weight_scale": torch.tensor(1.0),
+        f"{_WEIGHT[:-7]}.input_scale": torch.tensor(0.5),
+    }
+    ok_dir = tmp_path / "ok"
+    comp = ok_dir / "snapshot/transformer"
+    comp.mkdir(parents=True)
+    (comp / "config.json").write_text(json.dumps(fp8_quant), encoding="utf-8")
+    save_file(valid, comp / "diffusion_pytorch_model.safetensors")
+    _check_static_nvfp4(comp.parent, ok_dir, expected_quant_algo="FP8")
+    evidence = json.loads((ok_dir / "static-activation-scales.json").read_text())
+    assert evidence["quant_algo"] == "FP8"
+    assert evidence["packed_modules"] == [_WEIGHT[: -len(".weight")]]
+
+    with pytest.raises(AssertionError, match="Expected published NVFP4"):
+        _check_static_nvfp4(comp.parent, ok_dir)
+
+    bad_dir = tmp_path / "bad"
+    bad_comp = bad_dir / "snapshot/transformer"
+    bad_comp.mkdir(parents=True)
+    (bad_comp / "config.json").write_text(json.dumps(fp8_quant), encoding="utf-8")
+    save_file(
+        {**valid, f"{_WEIGHT[:-7]}.weight_scale": torch.ones(4)}, bad_comp / "model.safetensors"
+    )
+    with pytest.raises(AssertionError, match="invalid scales"):
+        _check_static_nvfp4(bad_comp.parent, bad_dir, expected_quant_algo="FP8")
+
+
+def test_validate_video_output_requires_audio_for_minimax_h3():
+    params = SimpleNamespace(num_frames=2, height=4, width=6)
+    video = torch.zeros((1, 2, 4, 6, 3), dtype=torch.uint8)
+    audio = torch.zeros((1, 2, 16), dtype=torch.float32)
+
+    _validate_video_output(
+        SimpleNamespace(video=video, audio=audio), params, "MiniMaxH3ModularPipeline"
+    )
+
+    with pytest.raises(AssertionError, match="generated no audio"):
+        _validate_video_output(
+            SimpleNamespace(video=video, audio=None), params, "MiniMaxH3ModularPipeline"
+        )
+
+    bad_audio = audio.clone()
+    bad_audio[0, 0, 0] = float("nan")
+    with pytest.raises(AssertionError, match="non-finite"):
+        _validate_video_output(
+            SimpleNamespace(video=video, audio=bad_audio), params, "MiniMaxH3ModularPipeline"
+        )

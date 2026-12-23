@@ -576,3 +576,31 @@ def test_deepseek_v4_engine_version_gates(
     else:
         test_fn(command)
         assert ran == [(model_id, backend)]
+
+
+@pytest.mark.parametrize(
+    ("installed_version", "should_skip"),
+    [
+        ("1.4.0rc6", True),
+        ("1.4.0rc7", False),
+        ("1.4.0rc8", False),
+        ("1.4.0rc7.dev20261215", False),
+    ],
+)
+def test_minimax_h3_engine_version_gate(monkeypatch, tmp_path, installed_version, should_skip):
+    monkeypatch.setattr(importlib.metadata, "version", lambda _package: installed_version)
+    ran = []
+    command = SimpleNamespace(
+        model_id="nvidia/MiniMax-H3-NVFP4",
+        backend="trtllm",
+        config={"engine_version": "1.4.0rc7"},
+        run=lambda output_dir: ran.append(output_dir),
+    )
+
+    if should_skip:
+        with pytest.raises(pytest.skip.Exception):
+            deploy.test_minimax_h3(command, tmp_path)
+        assert not ran
+    else:
+        deploy.test_minimax_h3(command, tmp_path)
+        assert ran == [tmp_path]

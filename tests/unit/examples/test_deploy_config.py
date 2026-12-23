@@ -316,6 +316,24 @@ def test_image_case_rejects_unknown_pipeline_class(tmp_path):
         load_deploy_cases(tmp_path)
 
 
+def test_video_case_rejects_unsupported_backend(tmp_path):
+    (tmp_path / "video.yaml").write_text(
+        "test_video:\n"
+        "  - model_id: test/video\n"
+        "    task: video-generation\n"
+        "    revision: '0123456789abcdef0123456789abcdef01234567'\n"
+        "    pipeline_class: MiniMaxH3ModularPipeline\n"
+        "    input_config:\n"
+        "      prompt: A spinning bowl.\n"
+        "    backends:\n"
+        "      sglang:\n"
+        "        engine_version: 1.0.1\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="requires backend in"):
+        load_deploy_cases(tmp_path)
+
+
 @pytest.mark.parametrize(
     ("mapping", "expected_tp"),
     [
