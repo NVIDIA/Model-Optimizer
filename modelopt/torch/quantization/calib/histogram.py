@@ -16,7 +16,6 @@
 """Histogram based calibrators."""
 
 import warnings
-from collections import Counter
 
 import numpy as np
 import torch
@@ -232,33 +231,21 @@ def _compute_amax_entropy(calib_hist, calib_bin_edges, num_bits, unsigned, strid
     starting = start_bin
     stop = len(bins)
 
-    new_density_counts = np.zeros(nbins, dtype=np.float64)
-
     for i in range(starting, stop + 1, stride):
-        new_density_counts.fill(0)
         space = np.linspace(0, i, num=nbins + 1)
-        digitized_space = np.digitize(range(i), space) - 1
+        nonzero = np.flatnonzero(bins[:i])
+        digitized = np.digitize(nonzero, space) - 1
 
-        digitized_space[bins[:i] == 0] = -1
-
-        for idx, digitized in enumerate(digitized_space):
-            if digitized != -1:
-                new_density_counts[digitized] += bins[idx]
-
-        counter = Counter(digitized_space)
-        for key, val in counter.items():
-            if key != -1:
-                new_density_counts[key] = new_density_counts[key] / val
-
+        # Spread the counts merged into each quantized bin evenly over its nonzero source bins
+        merged_counts = np.bincount(digitized, weights=bins[nonzero], minlength=nbins)
+        num_merged = np.bincount(digitized, minlength=nbins)
         new_density = np.zeros(i, dtype=np.float64)
-        for idx, digitized in enumerate(digitized_space):
-            if digitized != -1:
-                new_density[idx] = new_density_counts[digitized]
+        new_density[nonzero] = merged_counts[digitized] / num_merged[digitized]
 
         total_counts_new = np.sum(new_density) + np.sum(bins[i:])
         _normalize_distr(new_density)
 
-        reference_density = np.array(bins[: len(digitized_space)])
+        reference_density = np.array(bins[:i])
         reference_density[-1] += np.sum(bins[i:])
 
         total_counts_old = np.sum(reference_density)
