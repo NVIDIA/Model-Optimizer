@@ -164,6 +164,23 @@ class TestHistogramCalibrator:
         # amax should be close to 5
         assert (amax - 5.0).abs() < 10 / 2048
 
+    @pytest.mark.parametrize("torch_hist", [False, True])
+    def test_skip_zeros_ignores_empty_batches(self, torch_hist):
+        calibrator = calib.HistogramCalibrator(
+            8, None, False, num_bins=32, skip_zeros=True, torch_hist=torch_hist
+        )
+        calibrator.collect(torch.empty(0))
+        calibrator.collect(torch.zeros(3))
+        assert calibrator._calib_hist is None
+        assert calibrator._calib_bin_edges is None
+
+        calibrator.collect(torch.tensor([1.0, 2.0, 4.0]))
+        hist = np.asarray(calibrator._calib_hist).copy()
+        edges = np.asarray(calibrator._calib_bin_edges).copy()
+        calibrator.collect(torch.zeros(5))
+        np.testing.assert_array_equal(calibrator._calib_hist, hist)
+        np.testing.assert_array_equal(calibrator._calib_bin_edges, edges)
+
     def test_torch_hist(self):
         torch.manual_seed(0)
         x_1 = torch.rand(15)

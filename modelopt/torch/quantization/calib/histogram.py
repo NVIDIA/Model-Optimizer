@@ -76,6 +76,9 @@ class HistogramCalibrator(_Calibrator):
 
     def collect(self, x):
         """Collect histogram."""
+        if x.numel() == 0:
+            return
+
         if torch.min(x) < 0.0:
             x = x.abs()
 
@@ -86,6 +89,8 @@ class HistogramCalibrator(_Calibrator):
 
             if self._skip_zeros:
                 x_np = x_np[np.where(x_np != 0)]
+            if x_np.size == 0:
+                return
 
             if self._calib_bin_edges is None and self._calib_hist is None:
                 # first time it uses num_bins to compute histogram.
@@ -110,6 +115,8 @@ class HistogramCalibrator(_Calibrator):
             with torch.no_grad():
                 if self._skip_zeros:
                     x = x[torch.where(x != 0)]
+                if x.numel() == 0:
+                    return
 
                 # Because we collect histogram on absolute value, setting min=0 simplifying the rare case where
                 # minimum value is not exactly 0 and first batch collected has larger min value than later batches
