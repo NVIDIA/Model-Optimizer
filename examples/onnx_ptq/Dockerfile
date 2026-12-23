@@ -55,9 +55,10 @@ WORKDIR /workspace
 FROM nvcr.io/nvidia/pytorch:26.07-py3@sha256:2140e699b3beaf7f96a0081fd9c9406bc3832b435cdb60dfa2d261f7d2f34a1c AS modelopt
 
 COPY . /opt/Model-Optimizer
+# The onnx extra pins the ONNX Runtime version for each architecture.
 RUN env -u PIP_CONSTRAINT PIP_CONFIG_FILE=/dev/null python -m pip install --no-cache-dir \
         "/opt/Model-Optimizer[onnx]" \
-        "onnxruntime-gpu[cuda,cudnn]~=1.30.0" && \
+        "onnxruntime-gpu[cuda,cudnn]" && \
     python -c "import modelopt, tensorrt as trt; assert trt.__version__ == '11.1.0.106'"
 
 WORKDIR /workspace

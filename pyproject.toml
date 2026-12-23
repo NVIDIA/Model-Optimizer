@@ -65,7 +65,7 @@ onnx = [
     # Linux x86-64: CUDA 13. For CUDA 12, see docs/source/getting_started/_installation_for_Linux.rst.
     "cupy-cuda13x; platform_system == 'Linux' and platform_machine == 'x86_64'",
     "onnxruntime-gpu>=1.29,<1.31; platform_system == 'Linux' and platform_machine == 'x86_64'",
-    # Linux aarch64 (e.g. GB300, DGX Spark): CUDA 13. 1.32 is the first release with SM 10.3 (GB300) kernels.
+    # Linux aarch64, including WSL: CUDA 13. 1.32 is the first release with SM 10.3 (GB300) kernels.
     "cupy-cuda13x; platform_system == 'Linux' and platform_machine == 'aarch64'",
     "onnxruntime-gpu~=1.32.0; platform_system == 'Linux' and platform_machine == 'aarch64'",
     # macOS: CPU-only ORT.

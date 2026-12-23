@@ -138,7 +138,7 @@ Additionally, we support installing dependencies for following 3rd-party package
 
 * On Linux x86-64, ``nvidia-modelopt[onnx]`` installs ``cupy-cuda13x`` and ONNX Runtime GPU 1.30.x for CUDA 13. See the CUDA 12 alternative below if you need CUDA 12.
 
-* On Linux aarch64 (e.g. GB300 or DGX Spark), ``nvidia-modelopt[onnx]`` installs ``cupy-cuda13x`` and ONNX Runtime GPU 1.32.x for CUDA 13. The ONNX Runtime wheel needs glibc 2.34 or later (e.g. Ubuntu 22.04).
+* On Linux aarch64, including WSL on Windows ARM64, ``nvidia-modelopt[onnx]`` installs ``cupy-cuda13x`` and ONNX Runtime GPU 1.32.x for CUDA 13. The ONNX Runtime wheel needs glibc 2.34 or later (e.g. Ubuntu 22.04). For native Windows ARM64, see :ref:`the Windows on Arm guide <Install-Page-Windows-ARM64>`.
 
 ONNX Runtime GPU needs CUDA 13 and cuDNN 9 libraries; the default CUDA-enabled PyTorch wheels install
 them. Without a usable GPU, ONNX Runtime falls back to the CPU.
@@ -147,21 +147,53 @@ them. Without a usable GPU, ONNX Runtime falls back to the CPU.
 
 Earlier ModelOpt releases installed the CPU-only ``onnxruntime`` package on Linux aarch64. It provides
 the same Python module as ``onnxruntime-gpu``, and pip does not remove one when it installs the other.
-Remove both packages before you upgrade an existing environment, then check that
-``CUDAExecutionProvider`` is listed:
+Remove both packages before you upgrade an existing environment:
 
 .. code-block:: bash
 
     pip uninstall -y onnxruntime onnxruntime-gpu
     pip install -U "nvidia-modelopt[onnx]"
-    python -c "import onnxruntime as ort; print(ort.get_available_providers())"
 
-To use the CPU-only ONNX Runtime instead, replace the package after you install ModelOpt:
+Then run a small model on the GPU. ``get_available_providers()`` is not enough, because it lists
+``CUDAExecutionProvider`` even when the CUDA libraries cannot be loaded. This check fails if ONNX
+Runtime falls back to the CPU:
+
+.. code-block:: bash
+
+    python - <<'EOF'
+    import numpy as np
+    import onnx.parser
+    import onnxruntime as ort
+
+    ort.preload_dlls()  # Load the CUDA and cuDNN libraries installed by pip
+    model = onnx.parser.parse_model(
+        '<ir_version: 9, opset_import: ["": 17]>'
+        "check (float[2,2] x) => (float[2,2] y) { y = MatMul(x, x) }"
+    )
+    options = ort.SessionOptions()
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    session = ort.InferenceSession(
+        model.SerializeToString(), options, providers=["CUDAExecutionProvider"]
+    )
+    assert "CUDAExecutionProvider" in session.get_providers(), "ONNX Runtime fell back to the CPU"
+    print(session.run(None, {"x": np.eye(2, dtype=np.float32)})[0])
+    EOF
+
+**CPU-only alternative on Linux aarch64**
+
+To use the CPU-only ONNX Runtime, e.g. with glibc older than 2.34, install the ONNX dependencies
+explicitly instead of using ``[onnx]`` or ``[all]``, which require ``onnxruntime-gpu``. Use the same
+commands to upgrade:
 
 .. code-block:: bash
 
     pip uninstall -y onnxruntime onnxruntime-gpu
-    pip install "onnxruntime~=1.24.2"
+    pip install -U nvidia-modelopt
+    pip install cppimport lief ml_dtypes "onnx-graphsurgeon>=0.6.1" "onnx~=1.21.0" \
+        "onnxconverter-common~=1.16.0" onnxscript "onnxslim>=0.1.78" "polygraphy>=0.53.4" \
+        "onnxruntime~=1.24.2"
+
+Other extras, such as ``nvidia-modelopt[hf]``, can be installed as usual.
 
 **CUDA 12.8 alternative on Linux x86-64**
 
