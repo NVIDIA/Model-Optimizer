@@ -15,6 +15,7 @@
 
 """Unittests for AWQ and SVDQuant"""
 
+import copy
 from datetime import timedelta
 from functools import partial
 
@@ -516,6 +517,219 @@ def test_svdquant_lora_weights():
         assert torch.equal(module.weight, original_weight)
         assert module.weight_quantizer.svdquant_lora_a is not None
         assert module.weight_quantizer.svdquant_lora_b is not None
+
+
+class _LinearAttn(nn.Module):  # Qwen3-Next: qkv/z read the same input as a/b but fuse apart
+    def __init__(self):
+        super().__init__()
+        self.in_proj_qkv, self.in_proj_z = nn.Linear(64, 64), nn.Linear(64, 32)
+        self.in_proj_a, self.in_proj_b = nn.Linear(64, 16), nn.Linear(64, 16)
+
+
+class _SharedInputLLM(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.self_attn = nn.Module()
+        attn = self.self_attn
+        attn.q_proj, attn.k_proj, attn.v_proj = (
+            nn.Linear(64, 64),
+            nn.Linear(64, 32),
+            nn.Linear(64, 32),
+        )
+        self.layer = nn.Module()
+        self.layer.linear_attn = _LinearAttn()
+        self.out = nn.Linear(256, 64)
+
+    def forward(self, x):
+        attn, la = self.self_attn, self.layer.linear_attn
+        projs = [attn.q_proj, attn.k_proj, attn.v_proj]
+        projs += [la.in_proj_qkv, la.in_proj_z, la.in_proj_a, la.in_proj_b]
+        return self.out(torch.cat([proj(x) for proj in projs], dim=-1))
+
+
+_QKV = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj")
+_QKVZ = ("layer.linear_attn.in_proj_qkv", "layer.linear_attn.in_proj_z")
+
+
+def _svdquant_group_scale_case(reference, loop, groups, kept, shared_states=None):
+    """Check the scales and input ranges SVDQuant gives ``groups`` and ``kept``.
+
+    ``groups`` maps each group export fuses to the input its members read.
+    """
+
+    def quantize(shared_states):
+        config = copy.deepcopy(mtq.INT8_SMOOTHQUANT_CFG)
+        config["algorithm"] = {"method": "svdquant", "shared_states": shared_states}
+        return mtq.quantize(copy.deepcopy(reference), config, loop)
+
+    per_layer = quantize({"svdquant": {"patterns": []}})  # no groups
+    shared = quantize(shared_states)
+
+    def pqs(model, name):
+        return model.get_submodule(name).input_quantizer.pre_quant_scale
+
+    for group, inputs in groups.items():
+        # Export's resmooth: the mean of the members' pre_quant_scales.
+        mean = torch.stack([pqs(per_layer, n) for n in group]).mean(0)
+        assert not torch.equal(pqs(per_layer, group[0]), mean)
+        for name in group:
+            assert torch.allclose(pqs(shared, name).float(), mean.float())
+            # The final max calibration measured the input range under the shared scale.
+            expected = (inputs * pqs(shared, name)).abs().amax()
+            assert torch.allclose(shared.get_submodule(name).input_quantizer.amax, expected)
+    for name in kept:
+        assert torch.equal(pqs(shared, name), pqs(per_layer, name))
+
+
+def test_svdquant_group_scale():
+    torch.manual_seed(0)
+    inputs = torch.randn(2, 16, 64) * torch.rand(64) * 10  # uneven channels: scales differ
+    loop = partial(forward_loop, dataloader=[inputs])
+    # in_proj_a/b are left unquantized by the default config.
+    groups = {_QKV: inputs, _QKVZ: inputs}
+    _svdquant_group_scale_case(_SharedInputLLM(), loop, groups, kept=["out"])
+    # Patterns in the config replace the default ones, for a model whose names they miss.
+    patterns = [r"(?:(.*)\.)?(?:q_proj|k_proj)"]
+    _svdquant_group_scale_case(
+        _SharedInputLLM(),
+        loop,
+        groups={_QKV[:2]: inputs},
+        kept=[_QKV[2], *_QKVZ, "out"],
+        shared_states={"svdquant": {"patterns": patterns}},
+    )
+
+
+def test_svdquant_group_svd():
+    """Each group export fuses shares its scale and lora_a, one tensor each, and its amax. That
+    export then leaves an NVFP4 model unchanged is tested in
+    ``tests/gpu/torch/quantization/test_calib_cuda.py``."""
+    torch.manual_seed(0)
+    inputs = torch.randn(2, 16, 64) * torch.rand(64) * 10
+    config = copy.deepcopy(mtq.INT8_SMOOTHQUANT_CFG)
+    # Per-tensor weight amax, which export unifies across a fused group.
+    config["quant_cfg"] = [
+        {**e, "cfg": {"num_bits": 8, "axis": None}}
+        if e.get("quantizer_name") == "*weight_quantizer"
+        else e
+        for e in config["quant_cfg"]
+    ]
+    config["algorithm"] = {"method": "svdquant"}
+
+    def quantize(config):
+        model = mtq.quantize(_SharedInputLLM(), config, partial(forward_loop, dataloader=[inputs]))
+        return lambda group: [model.get_submodule(name) for name in group]
+
+    members = quantize(config)
+    for group in (_QKV, _QKVZ):
+        first, *rest = members(group)
+        for m in rest:
+            assert m.input_quantizer._pre_quant_scale is first.input_quantizer._pre_quant_scale
+            assert m.weight_quantizer._svdquant_lora_a is first.weight_quantizer._svdquant_lora_a
+            assert torch.equal(m.weight_quantizer.amax, first.weight_quantizer.amax)
+            assert torch.equal(m.input_quantizer.amax, first.input_quantizer.amax)
+            assert not torch.equal(
+                m.weight_quantizer.svdquant_lora_b, first.weight_quantizer.svdquant_lora_b
+            )
+
+    def lora_a_shared(members):
+        first, *rest = members
+        lora_a = first.weight_quantizer.svdquant_lora_a
+        return all(torch.equal(m.weight_quantizer.svdquant_lora_a, lora_a) for m in rest)
+
+    # A group whose members differ in format or range layout keeps its per-layer scales and
+    # low-rank branches; export cannot stack its ranges either.
+    for k_differs in (
+        {"quantizer_name": "*k_proj.input_quantizer", "enable": False},
+        {"quantizer_name": "*k_proj.input_quantizer", "cfg": {"num_bits": 8, "type": "dynamic"}},
+        {"quantizer_name": "*k_proj.weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
+    ):
+        mixed = copy.deepcopy(config)
+        mixed["quant_cfg"] = [*mixed["quant_cfg"], k_differs]
+        members = quantize(mixed)
+        assert not lora_a_shared(members(_QKV)) and lora_a_shared(members(_QKVZ))
+
+    # Where export could not tell a group's format, here formats differing within the QKVZ group
+    # and an INT4 per-channel weight, the group keeps per-layer scales; calibration goes on.
+    for unexportable, group in (
+        (
+            {
+                "quantizer_name": "*in_proj_z.weight_quantizer",
+                "cfg": {"num_bits": 4, "block_sizes": {-1: 16}},
+            },
+            _QKVZ,
+        ),
+        ({"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 4, "axis": 0}}, _QKV),
+    ):
+        per_layer = copy.deepcopy(config)
+        per_layer["quant_cfg"] = [*per_layer["quant_cfg"], unexportable]
+        assert not lora_a_shared(quantize(per_layer)(group))
+
+
+def test_svdquant_group_scale_diffusers():
+    """Q/K/V group per attention block, and only the members that read one input: a cross-
+    attention's K/V, not its Q."""
+    diffusers = pytest.importorskip("diffusers")
+
+    class _CrossAttnBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attn = nn.Module()
+            self.attn.to_q, self.attn.to_k, self.attn.to_v = (nn.Linear(64, 64) for _ in range(3))
+            self.context_proj = nn.Linear(64, 64)  # reads the context too, but is not Q/K/V
+
+        def forward(self, x, context):
+            attn = self.attn
+            return (
+                x
+                + attn.to_q(x) * attn.to_k(context) * attn.to_v(context)
+                + self.context_proj(context)
+            )
+
+    class _Transformer(diffusers.ModelMixin, diffusers.ConfigMixin):
+        def __init__(self):
+            super().__init__()
+            self.blocks = nn.ModuleList(_CrossAttnBlock() for _ in range(2))
+
+        def forward(self, x, context):
+            for block in self.blocks:  # every block reads the same context tensor
+                x = block(x, context)
+            return x
+
+    torch.manual_seed(0)
+    x = torch.randn(2, 16, 64)
+    context = torch.randn(2, 16, 64) * torch.rand(64) * 10
+
+    def loop(model):
+        model(x, context)
+
+    # Export fuses each block's cross-attention K/V, not across blocks or with context_proj.
+    groups = {(f"blocks.{i}.attn.to_k", f"blocks.{i}.attn.to_v"): context for i in range(2)}
+    kept = [f"blocks.{i}.{n}" for i in range(2) for n in ("attn.to_q", "context_proj")]
+    _svdquant_group_scale_case(_Transformer(), loop, groups, kept)
+
+    # Wan 2.2's layout: a pipeline runs two backbones on one context. Quantized together, or each
+    # by itself while calibration runs the whole pipeline, as examples/diffusers does.
+    class _Pipeline(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.transformer, self.transformer_2 = _Transformer(), _Transformer()
+
+        def forward(self, x, context):
+            return self.transformer_2(self.transformer(x, context), context)
+
+    both = [f"transformer{t}." for t in ("", "_2")]
+    _svdquant_group_scale_case(
+        _Pipeline(),
+        loop,
+        {tuple(t + n for n in group): context for t in both for group in groups},
+        [t + n for t in both for n in kept],
+    )
+    transformer_2 = _Transformer()
+
+    def pipeline_loop(transformer):
+        transformer_2(transformer(x, context), context)
+
+    _svdquant_group_scale_case(_Transformer(), pipeline_loop, groups, kept)
 
 
 def test_layerwise_calibrate_support_gate():

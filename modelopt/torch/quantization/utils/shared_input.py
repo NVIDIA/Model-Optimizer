@@ -32,6 +32,7 @@ object, and can install parent-level hooks for future runtime shared computation
 """
 
 import re
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar, cast
@@ -47,7 +48,9 @@ from .core_utils import quantizer_attr_names, reduce_amax
 __all__ = [
     "SHARED_PATTERNS",
     "SHARED_PATTERNS_ACROSS_EXPERTS",
+    "SVDQUANT_PATTERNS",
     "SharedQuantState",
+    "SharedSVDQuantState",
     "SharedWeightGlobalAmaxState",
     "find_shared_input_groups",
     "iter_shared_quant_states",
@@ -78,6 +81,25 @@ SHARED_PATTERNS_ACROSS_EXPERTS = (
     *DOWN_PROJ_PATTERNS,
     r"(?:(.*)\.)?(?:gate_proj|up_proj)",
     r"(?:(.*)\.)?(?:experts|local_experts)\.\d+\.(?:w1|w3)",
+)
+
+# The groups SVDQuant gives one smoothing scale and one low-rank down-projection: those export
+# fuses, under the names deployment fuses them by. MoE experts that are separate linears are left
+# out: export fuses those across experts, which do not read one input.
+_NOT_IN_AN_EXPERT = r"(?!(?:.*\.)?(?:experts|local_experts)\.\d+\.)"
+SVDQUANT_PATTERNS = (
+    _NOT_IN_AN_EXPERT + r"(?:(.*)\.)?(?:q_proj|k_proj|v_proj)",
+    _NOT_IN_AN_EXPERT + r"(?:(.*)\.)?(?:gate_proj|up_proj)",
+    _NOT_IN_AN_EXPERT + r"(?:(.*)\.)?(?:wq|wk|wv)",
+    _NOT_IN_AN_EXPERT + r"(?:(.*)\.)?(?:w1|w3)",
+    r"(?:(.*)\.)?(?:query|key|value)",
+    HF_MLA_DOWN_PROJ_PATTERN,
+    # Qwen3-Next's linear attention: export fuses qkv with z, and a with b.
+    r"(.*\.linear_attn)\.(?:in_proj_qkv|in_proj_z)",
+    r"(.*\.linear_attn)\.(?:in_proj_a|in_proj_b)",
+    # Diffusion attention (diffusers, LTX-2), and the context stream of its joint attention.
+    r"(?:(.*)\.)?(?:to_q|to_k|to_v)",
+    r"(?:(.*)\.)?(?:add_q_proj|add_k_proj|add_v_proj)",
 )
 
 
@@ -168,8 +190,10 @@ class SharedQuantState(nn.Module, ABC):
             self._buffers[state_attr] = value
             self._non_persistent_buffers_set.add(state_attr)
 
-    def tie_member_quantizer(self, quantizer: nn.Module) -> bool:
-        """Alias a member quantizer's managed buffers to this state's canonical buffers.
+    def tie_member_quantizer(
+        self, quantizer: nn.Module, attrs: Sequence[str] | None = None
+    ) -> bool:
+        """Alias a member quantizer's managed buffers (or ``attrs``) to this state's canonical buffers.
 
         For each managed attr, point ``quantizer._buffers[attr]`` at the *same tensor object*
         as ``self.<attr>`` (register it if absent, else replace) so the member and the state
@@ -178,7 +202,7 @@ class SharedQuantState(nn.Module, ABC):
         Returns whether anything was tied.
         """
         tied_any = False
-        for attr in self.managed_attrs:
+        for attr in self.managed_attrs if attrs is None else attrs:
             value = getattr(self, attr, None)
             if value is None:
                 continue
@@ -371,6 +395,118 @@ class SharedWeightGlobalAmaxState(SharedQuantState):
         """Keep the NVFP4 scale in fp32 regardless of the model dtype after an ``_apply`` move."""
         if self.global_amax is not None:
             self.global_amax = self.global_amax.to(dtype=torch.float32)
+
+
+class SharedSVDQuantState(SharedQuantState):
+    """The smoothing scale and low-rank down-projection SVDQuant gives one fused group.
+
+    Export fuses the group into one linear, which takes one ``pre_quant_scale`` and one
+    ``lora_a``. SVDQuant calibration gives the members both, and their
+    ``input_quantizer._pre_quant_scale`` and ``weight_quantizer._svdquant_lora_a`` then alias this
+    state's buffers. Each member keeps its own ``lora_b``.
+
+    The members must read one input. While calibration runs the model, member hooks record which
+    members read each input, and :meth:`regroup_by_input` keeps the members that read one: a
+    cross-attention's K/V, for instance, but not its Q. The state is not saved with the model: a
+    restored model's members hold equal copies, which export recognizes.
+    """
+
+    name: ClassVar[str] = "svdquant"
+    managed_attrs: ClassVar[tuple[str, ...]] = ("_pre_quant_scale", "_svdquant_lora_a")
+    default_patterns: ClassVar[tuple[str, ...]] = SVDQUANT_PATTERNS
+    _quantizer_kinds: ClassVar[dict[str, str]] = {
+        "_pre_quant_scale": "input",
+        "_svdquant_lora_a": "weight",
+    }
+
+    def __init__(self) -> None:
+        """Initialize with unset canonical buffers."""
+        super().__init__()
+        for attr in self.managed_attrs:
+            self.register_buffer(attr, None, persistent=False)
+        # The sets of members (by index) seen reading one input, and the input being read now.
+        object.__setattr__(self, "_readers", set())
+        object.__setattr__(self, "_reading", (None, frozenset()))
+
+    def install_hooks(self) -> None:
+        """Record which members read each input."""
+        for index, member in enumerate(self.members):
+
+            def note_input(module, args, kwargs, index=index):
+                x = args[0] if args else kwargs.get("input")
+                ref, readers = self.__dict__["_reading"]
+                if ref is not None and ref() is x and index not in readers:
+                    object.__setattr__(self, "_reading", (ref, readers | {index}))
+                    return
+                self._close_reading()
+                # Identity, not data_ptr: a freed input's memory can hold a later layer's input.
+                ref = weakref.ref(x) if isinstance(x, torch.Tensor) else None
+                object.__setattr__(self, "_reading", (ref, frozenset({index})))
+
+            self.__dict__["_hook_handles"].append(
+                member.register_forward_pre_hook(note_input, with_kwargs=True)
+            )
+
+    def _close_reading(self) -> None:
+        _, readers = self.__dict__["_reading"]
+        if readers:
+            self.__dict__["_readers"].add(readers)
+        object.__setattr__(self, "_reading", (None, frozenset()))
+
+    def split_by_input(self) -> list[list[nn.Module]]:
+        """Return the subgroups of members that read one input whenever they ran.
+
+        A member that ran with different members at different times, or never ran, is left out.
+        """
+        self._close_reading()
+        seen = self.__dict__["_readers"]
+        return [
+            [self.members[index] for index in sorted(readers)]
+            for readers in seen
+            if len(readers) > 1 and all(other == readers or not other & readers for other in seen)
+        ]
+
+    def discard(self) -> None:
+        """Remove this state from its parent, leaving the members their own tensors."""
+        self.remove_hooks()
+        parent = self.__dict__["_parent"]
+        states = getattr(parent, "_shared_quant_states", None)
+        if states is not None:
+            parent._shared_quant_states = nn.ModuleList(s for s in states if s is not self)
+
+    @classmethod
+    def regroup_by_input(cls, model: nn.Module) -> None:
+        """Replace each group by its subgroups of members that read one input, and stop recording."""
+        for state in list(iter_shared_quant_states(model, cls)):
+            state.remove_hooks()
+            subgroups = state.split_by_input()
+            if subgroups == [list(state.members)]:
+                continue
+            parent = state.__dict__["_parent"]
+            state.discard()
+            for members in subgroups:
+                subgroup = cls()
+                object.__setattr__(subgroup, "patterns", state.patterns)
+                subgroup.set_members(parent, members)
+                _register_parent_shared_state(parent, subgroup)
+
+    def _quantizer(self, member: nn.Module, kind: str) -> nn.Module:
+        return getattr(member, getattr(quantizer_attr_names(), f"{kind}_quantizer"))
+
+    def tie_members(self) -> None:
+        """Make the members' equal scale and ``lora_a`` one tensor each, held by this state."""
+        for attr, kind in self._quantizer_kinds.items():
+            self._set_state_buffer(attr, getattr(self._quantizer(self.members[0], kind), attr))
+        self.tie_member_quantizers()
+
+    def tie_member_quantizers(self) -> None:
+        """Tie each member's input and weight quantizer to the canonical buffers."""
+        for member in self.members:
+            for attr, kind in self._quantizer_kinds.items():
+                self.tie_member_quantizer(self._quantizer(member, kind), attrs=(attr,))
+
+    def sync(self, parallel_state: ParallelState | None = None) -> None:
+        """Nothing to sync: awq_lite syncs its search across data-parallel ranks."""
 
 
 def _has_enabled_quantizer(child: nn.Module, quantizer_attr: str) -> bool:

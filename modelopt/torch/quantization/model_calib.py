@@ -18,13 +18,14 @@
 import fnmatch
 import itertools
 import math
+import re
 import sys
 import time
 import warnings
 import weakref
 from collections import Counter, defaultdict
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from typing import Any, TypeAlias
 
@@ -68,6 +69,7 @@ from .nn import (
 from .utils import (
     SHARED_PATTERNS,
     ModuleNames,
+    SharedSVDQuantState,
     SharedWeightGlobalAmaxState,
     disable_calib,
     enable_fake_quant,
@@ -77,6 +79,7 @@ from .utils import (
     is_quantized_linear,
     is_quantized_parallel_linear,
     is_quantized_row_parallel_linear,
+    iter_shared_quant_states,
     module_name_maps,
     persistent_materialization,
     promote_static_block_weight_quantizers,
@@ -1911,6 +1914,9 @@ def awq_lite(
         forward_loop: A callable which takes the model as argument and
             forwards calibration data through the model.
 
+    The members of each :class:`SharedSVDQuantState` group on ``model``, which :func:`svdquant`
+    attaches, get the mean of their searched ``pre_quant_scale``, the scale export gives them.
+
     See :class:`AWQLiteCalibConfig <modelopt.torch.quantization.config.AWQLiteCalibConfig>` for
     details on the remaining arguments.
     """
@@ -2000,7 +2006,7 @@ def awq_lite(
         self.awq_lite.loss[alpha] += loss.to(self.awq_lite.loss[alpha].device)
 
     def update_best_params(self):
-        if not self.awq_lite.is_enabled:
+        if not self.awq_lite.is_enabled or self.awq_lite.best_scale is not None:
             return
         self.awq_lite.loss.update({k: float(v) for k, v in self.awq_lite.loss.items()})
         self.awq_lite.best_alpha = min(self.awq_lite.loss, key=self.awq_lite.loss.get)
@@ -2067,6 +2073,36 @@ def awq_lite(
 
         # Now forward the actual output without any quantization
         return out_actual
+
+    def share_group_scales():
+        """Give each SVDQuant group the mean of its members' scales.
+
+        Export gives a fused group the mean of its members' pre_quant_scale
+        (``preprocess_linear_fusion``). Taking the same mean here, before the scale is applied,
+        makes the weight smoothing and every later calibration step see the exported scale.
+        """
+        SharedSVDQuantState.regroup_by_input(model)
+        for state in list(iter_shared_quant_states(model, SharedSVDQuantState)):
+            member_names = [names.module_to_name[id(m)] for m in state.members]
+            if not all(
+                hasattr(m, "awq_lite") and m.awq_lite.is_enabled and m.awq_lite.num_search_steps > 0
+                for m in state.members
+            ):
+                reason = "a member was not searched"
+            else:
+                reason = _why_export_cannot_fuse(state.members)
+            if reason:
+                warn_rank_0(f"awq_lite: {member_names} keep per-layer scales: {reason}.")
+                state.discard()
+                continue
+            members = [m.awq_lite for m in state.members]
+            for m in members:
+                update_best_params(m.module)
+            # The mean of the pre_quant_scales as export stores and averages them (weight dtype).
+            dtype, device = members[0].module.weight.dtype, members[0].best_scale.device
+            mean = torch.stack([(1.0 / m.best_scale).to(device, dtype) for m in members]).mean(0)
+            for m in members:
+                m.best_scale = 1.0 / mean.float()
 
     # Pre-compute the name maps ONCE to avoid O(n^2) complexity in enable_weight_access_and_writeback
     names = module_name_maps(model)
@@ -2143,6 +2179,8 @@ def awq_lite(
     print_rank_0("awq_lite: Searching parameters...")
     with torch.no_grad():
         forward_loop(model)
+
+    share_group_scales()
 
     def postprocess(module, name):
         update_best_params(module)
@@ -2476,6 +2514,34 @@ def _get_awq_quantizer_block_size(tensor: torch.Tensor, quantizer: TensorQuantiz
     return blocksize
 
 
+def _why_export_cannot_fuse(modules) -> str | None:
+    """Why export could not fuse ``modules`` into one linear, if it could not.
+
+    Export's fusion (``preprocess_linear_fusion``) stacks the members' input and weight ranges, so
+    they must have one quantization format and one range layout.
+    """
+    # Imported here: modelopt.torch.export imports this module.
+    from modelopt.torch.export.quant_utils import get_quantization_format
+
+    def layout(module):
+        weight = module.weight_quantizer
+        weights = weight if isinstance(weight, SequentialQuantizer) else [weight]
+        # awq_lite's search has disabled every input quantizer; its helper knows which were on.
+        return (
+            module.awq_lite.is_input_quantized,
+            module.input_quantizer.amax is not None,  # a static input range
+            repr([(type(q), q.num_bits, q.axis, q.block_sizes) for q in weights]),
+        )
+
+    try:
+        formats = {get_quantization_format(module) for module in modules}
+    except (AssertionError, NotImplementedError, TypeError) as error:
+        return f"export cannot tell their quantization format ({error!r})"
+    if len(formats) > 1 or len({layout(module) for module in modules}) > 1:
+        return "their quantization formats or range layouts differ, so export cannot fuse them"
+    return None
+
+
 def svd(weight, rank):
     original_device = weight.device
     original_dtype = weight.dtype
@@ -2508,9 +2574,14 @@ def svdquant(
     forward_loop: ForwardLoop | None = None,
     lowrank: int = 32,
     skip_layers: list[str] | None = None,
+    shared_states: Mapping[str, Mapping[str, Sequence[str]]] | None = None,
     **kwargs,
 ):
     """Lite version of SVDQuant.
+
+    The linears that export fuses, which :class:`SharedSVDQuantState` groups by name, get the
+    smoothing scale, low-rank down-projection and ranges that export writes, so export keeps them
+    as calibrated.
 
     Args:
         model: Model to be calibrated.
@@ -2524,17 +2595,30 @@ def svdquant(
     def is_skipped(name):
         return any(fnmatch.fnmatch(name, pattern) for pattern in skip_layers or [])
 
-    def postprocess(module, name):
-        print_rank_0(f"SVD {name}")
-        weight = module.weight.data
-        us, vt = svd(weight, lowrank)
-        module.weight_quantizer.svdquant_lora_a = vt
-        module.weight_quantizer.svdquant_lora_b = us
-        module.weight.data.sub_(
-            module.weight_quantizer.svdquant_lora_b @ module.weight_quantizer.svdquant_lora_a
+    def postprocess(modules, names):
+        # One SVD of the stacked weights: the members share lora_a, as export fuses them.
+        print_rank_0(f"SVD {', '.join(names)}")
+        weights = [m.weight.data for m in modules]
+        us, vt = svd(weights[0] if len(weights) == 1 else torch.cat(weights), lowrank)
+        for module, lora_b in zip(modules, us.split([m.weight.shape[0] for m in modules])):
+            module.weight_quantizer.svdquant_lora_a = vt
+            module.weight_quantizer.svdquant_lora_b = lora_b
+            module.weight.data.sub_(lora_b @ vt)
+            module.weight_quantizer.reset_amax()
+            module.input_quantizer.reset_amax()
+
+    # Export's rule for experts that are separate linears (requantize_resmooth_fused_llm_layers)
+    experts = [
+        name
+        for name, module in model.named_modules()
+        if is_quantized_linear(module) and re.search(r"experts?\.\d+\.", name)
+    ]
+    if experts:
+        warn_rank_0(
+            f"SVDQuant calibrates MoE experts that are separate linears (e.g. {experts[0]}) one "
+            "linear at a time: export still averages their scales across experts and re-fits their "
+            "low-rank branches."
         )
-        module.weight_quantizer.reset_amax()
-        module.input_quantizer.reset_amax()
 
     create_and_replace_svdquant_linear_on_the_fly(model=model)
 
@@ -2556,21 +2640,58 @@ def svdquant(
                         quantizer.disable()
                         skipped_quantizers.append(quantizer)
 
-    awq(model, forward_loop, "awq_lite", **kwargs)
+    # Attached after the skipped layers are disabled, so that the groups leave them out.
+    SharedSVDQuantState.attach(
+        model, patterns=SharedSVDQuantState.resolve_patterns(shared_states=shared_states)
+    )
+    try:
+        awq(model, forward_loop, "awq_lite", **kwargs)
+    finally:
+        for state in iter_shared_quant_states(model, SharedSVDQuantState):
+            state.remove_hooks()
 
     for quantizer in skipped_quantizers:
         quantizer.enable()
 
     names = module_name_maps(model)
+    groups = []
+    for state in list(iter_shared_quant_states(model, SharedSVDQuantState)):
+        scales = [m.input_quantizer.pre_quant_scale for m in state.members]
+        if any(scale is None or not torch.equal(scale, scales[0]) for scale in scales):
+            state.discard()  # awq_lite did not share their scale, e.g. without a forward loop
+        else:
+            groups.append(state.members)
+    group_of = {id(m): members for members in groups for m in members}
+    done = set()
     for name, module in names.name_to_module.items():
         if (
             is_quantized_linear(module)
             and module.weight_quantizer.is_enabled
             and not is_skipped(name)
+            and id(module) not in done
         ):
-            with enable_weight_access_and_writeback(module, model, names):
-                postprocess(module, name)
+            modules = group_of.get(id(module), [module])
+            with ExitStack() as stack:
+                for m in modules:
+                    stack.enter_context(enable_weight_access_and_writeback(m, model, names))
+                postprocess(modules, [names.module_to_name[id(m)] for m in modules])
+            done.update(id(m) for m in modules)
     max_calibrate(model, forward_loop)
+
+    if groups:
+        # Imported here: modelopt.torch.export imports this module.
+        from modelopt.torch.export.quant_utils import preprocess_linear_fusion
+
+        # Export's own fusion: the shared scale and lora_a are kept, and the members get the
+        # group max of their input and weight amax, so export leaves these groups unchanged.
+        for modules in groups:
+            with ExitStack() as stack:
+                for m in modules:
+                    stack.enter_context(enable_weight_access_and_writeback(m, model, names))
+                preprocess_linear_fusion(modules)
+        for state in iter_shared_quant_states(model, SharedSVDQuantState):
+            state.tie_members()
+    print_rank_0(f"SVDQuant: {len(groups)} fused group(s) share their scale and lora_a")
 
 
 @torch.no_grad()

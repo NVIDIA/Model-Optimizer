@@ -342,7 +342,8 @@ def _refuse_awq_on_a_sharded_fsdp2_model(
     if dist.size() == 1 or not dist.is_fsdp2_model(model):
         return
     methods = [mode.removesuffix("_calibrate") for mode, _ in get_modelike_from_algo_cfg(algorithm)]
-    awq = [method for method in methods if method in ("awq_lite", "awq_full")]
+    # SVDQuant picks its smoothing scales with awq_lite.
+    awq = [method for method in methods if method in ("awq_lite", "awq_full", "svdquant")]
     if awq:
         # For the message only: the FSDP2 shard mesh can be narrower than the run (HSDP, 2D).
         mesh = _get_fsdp2_mesh(next(m for m in model.modules() if isinstance(m, FSDPModule)))
@@ -350,9 +351,9 @@ def _refuse_awq_on_a_sharded_fsdp2_model(
         what = f"AutoQuantize candidate {candidate!r} calibrates" if candidate else "Calibrating"
         raise NotImplementedError(
             f"{what} with {', '.join(awq)}, which is not supported yet on an FSDP2 model sharded "
-            f"over {ranks} ranks: each rank calibrates on its own data and folds the AWQ scale it "
+            f"over {ranks} ranks: each rank calibrates on its own data and folds the smoothing scale it "
             "picks into its own weight shard, so the shards would not match. Calibrate in a single "
-            "process, or with an algorithm other than AWQ."
+            "process, or with an algorithm other than AWQ and SVDQuant."
         )
 
 
