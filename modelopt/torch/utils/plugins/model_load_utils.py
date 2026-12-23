@@ -3679,6 +3679,9 @@ def _ckpt_quant_method(cfg, ckpt_path: str | None = None):
     for c in config_levels(cfg):
         qc = getattr(c, "quantization_config", None)
         m = qc.get("quant_method") if isinstance(qc, dict) else getattr(qc, "quant_method", None)
+        # Transformers also recognizes legacy bitsandbytes configs without quant_method.
+        if not m and isinstance(qc, dict) and (qc.get("load_in_4bit") or qc.get("load_in_8bit")):
+            return "bitsandbytes"
         if m:
             # transformers' config objects carry a QuantizationMethod enum, whose str() is not its value.
             m = str(getattr(m, "value", m))

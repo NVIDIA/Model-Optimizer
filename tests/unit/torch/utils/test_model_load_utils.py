@@ -6503,6 +6503,8 @@ def test_get_model_uses_expected_dtype_kwarg(
         # A wrapper that cannot take "auto" loads on one device, unless the run asks for sequential.
         ("NemotronH_Nano_VL_V2", "NemotronH_Nano_VL_V2", 2, False, None, None),
         ("NemotronH_Nano_VL_V2", "NemotronH_Nano_VL_V2", 2, True, "sequential", None),
+        ("llama", "LlamaForCausalLM", 1, False, "auto", {"load_in_4bit": True}),
+        ("llama", "LlamaForCausalLM", 1, False, "auto", {"load_in_8bit": True}),
         (
             "llama",
             "LlamaForCausalLM",
