@@ -1442,6 +1442,30 @@ def _resolve_init_config(hf_config, auto_model_module, ckpt_path, config_kwargs)
         return hf_config
 
 
+def _config_with_placement_dtype(config, ckpt_path: str):
+    """Match the dtype that from_pretrained will load with dtype="auto"."""
+    if (
+        getattr(config, "dtype", None) is not None
+        or getattr(config, "torch_dtype", None) is not None
+    ):
+        return config
+
+    # Without a configured dtype, Transformers infers it from checkpoint metadata or meta tensors.
+    checkpoint_files, metadata = hf_modeling_utils._get_resolved_checkpoint_files(
+        ckpt_path,
+        variant=None,
+        gguf_file=None,
+        use_safetensors=None,
+        user_agent=None,
+        transformers_explicit_filename=getattr(config, "transformers_weights", None),
+        is_remote_code=type(config).__module__.startswith("transformers_modules"),
+    )
+    config, _ = hf_modeling_utils._get_dtype(
+        "auto", checkpoint_files, config, metadata, None, weights_only=True
+    )
+    return config
+
+
 def _get_config_dtype(config):
     config_dtype = (
         getattr(config, "dtype", None) or getattr(config, "torch_dtype", None) or torch.bfloat16
@@ -1500,13 +1524,14 @@ def get_model(
         experts_implementation: The MoE experts implementation to load, e.g. ``"eager"``;
             ``None`` leaves the choice to transformers.
         offload_folder: Where the weights beyond the GPU and CPU budgets stream from. The
-            speculative, pack-quantized and MXFP4 load paths ignore it, with a warning.
+            dense general load requires this if automatic placement needs disk. The speculative,
+            pack-quantized and MXFP4 load paths ignore it, with a warning.
         max_cpu_memory_gb: The host-memory budget in GiB, read only with ``offload_folder``.
         max_gpu_memory_gb: Each GPU's budget in GiB, in place of ``gpu_mem_percentage``, read
             only with ``offload_folder``.
     """
     # Only callers of this need accelerate, an optional dependency, as for build_meta_causal_lm.
-    from accelerate import infer_auto_device_map, init_empty_weights
+    from accelerate import init_empty_weights
     from accelerate.utils import get_max_memory
 
     # Importing modelopt.torch.models registers every model spec; only callers of this need them.
@@ -1600,7 +1625,10 @@ def get_model(
         device_map = "sequential"
         # If we use sequential, set max_memory limit to ensure that the model does not occupy the full GPU
         max_memory = get_max_memory()
-        max_memory = {key: value * gpu_mem_percentage for key, value in max_memory.items()}
+        max_memory = {
+            key: value * gpu_mem_percentage if isinstance(key, int) else value
+            for key, value in max_memory.items()
+        }
         model_kwargs["max_memory"] = max_memory
 
     if ptq.no_device_map is not None:
@@ -1708,6 +1736,17 @@ def get_model(
             hf_config, auto_model_module, ckpt_path, config_kwargs
         )
 
+        with dist.fail_together("model placement dtype"):
+            # Native quantizers can change weight sizes, so let the loader place them.
+            infer_placement = (
+                not _disk_offload
+                and not pinned
+                and device_map not in (None, "cpu")
+                and _ckpt_quant_method(hf_config, ckpt_path) is None
+            )
+            if infer_placement and ptq.dtype_kwarg == "dtype":
+                config_for_init = _config_with_placement_dtype(config_for_init, ckpt_path)
+
         with (
             prepare_model_for_loading(
                 hf_config.model_type,
@@ -1732,40 +1771,58 @@ def get_model(
             model_kwargs2.pop("max_memory", None)
             model = from_config(config_for_init, **model_kwargs2)
 
-        max_memory = get_max_memory()
+        # The loader can broadcast a rank-0 plan its peers were not passed as input.
+        # Every rank must join the placement guard before entering that broadcast.
+        with dist.fail_together("model placement"):
+            max_memory = get_max_memory()
 
-        if _disk_offload:
-            for _k in max_memory:
-                if isinstance(_k, int):
-                    if max_gpu_memory_gb is not None:
-                        max_memory[_k] = int(max_gpu_memory_gb * 1024**3)
-                    else:
-                        max_memory[_k] = int(max_memory[_k] * gpu_mem_percentage)
-            if max_cpu_memory_gb is not None:
-                max_memory["cpu"] = int(max_cpu_memory_gb * 1024**3)
-            model_kwargs["max_memory"] = max_memory
-            print_rank_0(
-                "Disk-offload mode enabled. "
-                f"Memory budgets: {_fmt_max_memory(max_memory)}\n"
-                f"Offload folder: {offload_folder}\n"
-                "Weights exceeding GPU+CPU budgets will be streamed from disk."
-            )
-        elif not pinned:
-            # A pinned copy goes onto its rank's GPU whole, by a map that ignores max_memory: sizing
-            # it over the node's GPUs would print a limit the load does not apply.
-            inferred_device_map = infer_auto_device_map(model, max_memory=max_memory)
-            if "cpu" in inferred_device_map.values():
-                for _device in max_memory:
-                    if isinstance(_device, int):
-                        max_memory[_device] *= gpu_mem_percentage
-
-                print_rank_0(
-                    "Model does not fit to the GPU mem. "
-                    f"We apply the following memory limit for calibration: \n{max_memory}\n"
-                    "If you hit GPU OOM issue, please adjust `gpu_mem_percentage` or "
-                    "reduce the calibration `batch_size` manually."
-                )
+            if _disk_offload:
+                for _k in max_memory:
+                    if isinstance(_k, int):
+                        if max_gpu_memory_gb is not None:
+                            max_memory[_k] = int(max_gpu_memory_gb * 1024**3)
+                        else:
+                            max_memory[_k] = int(max_memory[_k] * gpu_mem_percentage)
+                if max_cpu_memory_gb is not None:
+                    max_memory["cpu"] = int(max_cpu_memory_gb * 1024**3)
                 model_kwargs["max_memory"] = max_memory
+                print_rank_0(
+                    "Disk-offload mode enabled. "
+                    f"Memory budgets: {_fmt_max_memory(max_memory)}\n"
+                    f"Offload folder: {offload_folder}\n"
+                    "Weights exceeding GPU+CPU budgets will be streamed from disk."
+                )
+            elif infer_placement:
+                # Use the loader's reserve and no-split policy, then keep its decision: a second
+                # automatic placement can change as memory availability changes between the calls.
+                inferred_device_map = hf_modeling_utils._get_device_map(
+                    model, device_map, model_kwargs.get("max_memory"), None
+                )
+                if "cpu" in inferred_device_map.values() and "max_memory" not in model_kwargs:
+                    for _device in max_memory:
+                        if isinstance(_device, int):
+                            max_memory[_device] *= gpu_mem_percentage
+
+                    print_rank_0(
+                        "Model does not fit to the GPU mem. "
+                        f"We apply the following memory limit for calibration: \n{max_memory}\n"
+                        "If you hit GPU OOM issue, please adjust `gpu_mem_percentage` or "
+                        "reduce the calibration `batch_size` manually."
+                    )
+                    model_kwargs["max_memory"] = max_memory
+                    inferred_device_map = hf_modeling_utils._get_device_map(
+                        model, device_map, max_memory, None
+                    )
+
+                if "disk" in inferred_device_map.values():
+                    raise ValueError(
+                        "Automatic model placement requires disk offload, but offload_folder was "
+                        "not provided. Free device memory or configure offload_folder and explicit "
+                        "memory budgets. In HF PTQ, remove --use_seq_device_map before enabling "
+                        "--offload_folder. "
+                        f"Available memory before placement: {_fmt_max_memory(max_memory)}."
+                    )
+                device_map = inferred_device_map
 
         model_kwargs2 = _apply_dtype_to_config(model_kwargs, config_dtype, ptq.dtype_kwarg)
         if _disk_offload:
@@ -3622,6 +3679,9 @@ def _ckpt_quant_method(cfg, ckpt_path: str | None = None):
     for c in config_levels(cfg):
         qc = getattr(c, "quantization_config", None)
         m = qc.get("quant_method") if isinstance(qc, dict) else getattr(qc, "quant_method", None)
+        # Transformers also recognizes legacy bitsandbytes configs without quant_method.
+        if not m and isinstance(qc, dict) and (qc.get("load_in_4bit") or qc.get("load_in_8bit")):
+            return "bitsandbytes"
         if m:
             # transformers' config objects carry a QuantizationMethod enum, whose str() is not its value.
             m = str(getattr(m, "value", m))
