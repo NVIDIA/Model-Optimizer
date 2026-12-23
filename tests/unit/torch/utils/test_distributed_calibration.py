@@ -770,6 +770,17 @@ def test_expert_parallel_calibration_needs_the_experts_expert_parallel_group(
     cpu_dist_workers.run(_expert_parallel_calibration_job, layout=layout)
 
 
+def test_unseeded_experts_are_refused_before_quantizing_without_an_algorithm_key():
+    """A config without "algorithm" calibrates with max, so it is refused as max is: before any
+    module is converted."""
+    model = nn.Sequential(OrderedDict(experts=nn.Linear(16, 16)))
+    set_distribution_plan(model, DistributionPlan(world_size=2, ep_size=2))
+    config = {k: v for k, v in mtq.INT8_DEFAULT_CFG.items() if k != "algorithm"}
+    with pytest.raises(NotImplementedError, match="experts are sharded over 2 ranks"):
+        mtq.quantize(model, config, lambda m: m(torch.randn(2, 16)))
+    assert type(model.experts) is nn.Linear
+
+
 # Rank 0 of four at EP 2, in the (edp, ep) = (2, 2) mesh: ranks 0 and 1 shard the experts between
 # them, ranks 2 and 3 do the same, and rank 2 holds the same shard as rank 0. The two-rank pool cannot
 # build these groups, so the process group answers as a four-rank launch's would.
