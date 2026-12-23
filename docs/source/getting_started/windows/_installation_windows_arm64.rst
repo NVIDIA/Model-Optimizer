@@ -87,24 +87,22 @@ Create one virtual environment for ModelOpt and any local dependency builds:
    $PythonExe = "$Venv\Scripts\python.exe"
    & $PythonExe -m pip install --upgrade pip
 
-Install ModelOpt core from the checkout, followed by ARM64-compatible ONNX dependencies. This
-explicit dependency installation avoids selecting the Windows x64 ``onnxruntime-gpu`` package.
+Install ModelOpt from the checkout with the ``onnx`` extra. On Windows ARM64 it selects
+``cupy-cuda13x``, ONNX Runtime 1.32.x (CPU EP host) and the TensorRT RTX ABI EP package
+``onnxruntime-ep-nv-tensorrt-rtx-cu13``.
 
 .. code-block:: powershell
 
    Push-Location $ModelOptSource
    try {
-       & $PythonExe -m pip install -e .
+       & $PythonExe -m pip install -e ".[onnx]"
    } finally {
        Pop-Location
    }
 
-   & $PythonExe -m pip install `
-       cppimport cupy-cuda13x lief ml_dtypes `
-       "onnx~=1.23.2" "onnx-graphsurgeon>=0.6.1" `
-       "onnxconverter-common~=1.16.0" onnxscript `
-       "onnxslim>=0.1.76" "polygraphy>=0.49.22" `
-       "onnxruntime>=1.24.2" onnxruntime-ep-nv-tensorrt-rtx-cu13
+If you also use ONNX Runtime GenAI, install it in the same environment. ``onnxruntime-genai``
+0.20 needs the ONNX Runtime 1.32 C API at run time even though its Windows ARM64 wheel accepts
+older ONNX Runtime versions, so keep ONNX Runtime at 1.32.x or later.
 
 If a different workflow requires another ModelOpt extra, install its compatible dependencies in
 the same environment. If dependency resolution stops because no Windows ARM64 PyArrow wheel is
