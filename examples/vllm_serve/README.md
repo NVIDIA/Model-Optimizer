@@ -647,8 +647,8 @@ Additional limits:
 
 - All `ReplicatedLinear` layers (including routers and some MLA latent projections),
   normalization, embeddings and LM-head layers have no dedicated
-  runtime quantizer registration. GDN/KDA recurrent state and decay also have no dedicated
-  vLLM hooks. Projection layers that use the registered linear execution paths are covered
+  runtime quantizer registration. For recurrent states, see [FP4 GDN and KDA state simulation](#fp4-gdn-and-kda-state-simulation).
+  Projection layers that use the registered linear execution paths are covered
   by the linear-layer support above.
 - N:M sparse softmax can combine with compact attention Q/DQ during prefill; N:M is not
   applied during decode. Skip-softmax cannot combine with active attention Q/K/P/V Q/DQ.
@@ -660,3 +660,20 @@ Additional limits:
 1. **MCore reload uses export sidecars rather than `MODELOPT_STATE_PATH`**. Current exports write both `quantizer_state.pth` and `quant_recipe.yaml`; serving the export directory through this launcher auto-detects both. For a legacy export without the YAML sidecar, pass `QUANT_FILE_PATH` and set `QUANT_CFG` to match the original MCore quantization recipe.
 2. **Channel-wise activation/KV ranges remain unsupported.** MCore KV fakequant export/reload is supported through the exported quantizer recipe and ranges described above.
 3. **Keep vLLM's torch.compile cache off** (`VLLM_DISABLE_COMPILE_CACHE=1`, which the launcher sets when fakequant is requested). The cache is not keyed on the fake quant, so a graph compiled earlier for the same model without it is reused and the fake quant is silently skipped. If you run `FakeQuantWorker` without this launcher, set it yourself or pass `--enforce-eager`.
+
+## FP4 GDN and KDA state simulation
+
+Run the fake-quant worker with a matching ModelOpt recipe for the original model, or point it at a Bridge export containing `linear_attention_recipe.yaml`. Omit the explicit recipe flag for an exported model. The worker restores the saved policy without calibration.
+
+```bash
+python examples/vllm_serve/vllm_serve_fakequant.py "$MODEL" \
+    --modelopt-recipe-path general/ptq/gdn_state_e2m1_k128_zbsr \
+    --dtype bfloat16 --tensor-parallel-size 1 --no-async-scheduling \
+    --no-enable-prefix-caching --mamba-cache-mode none --mamba-cache-dtype float32 \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --additional-config '{"gdn_prefill_backend":"triton"}'
+```
+
+For Kimi-Linear, set `--additional-config '{"kda_prefill_backend":"triton","kda_decode_backend":"triton"}'`.
+
+With vLLM 0.30, use `gdn` for Qwen GDN or `kda` for Kimi-Linear. Both support the `rne_norm` and `zbsr` suffixes. Test each with full decode graphs and synchronous scheduling. Leave speculative decoding, prefix reuse and cache transfer disabled. The worker keeps prompt state in FP32, including one-token prompt chunks, and simulates an FP4 write after each decode readout. The physical cache remains FP32.

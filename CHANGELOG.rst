@@ -27,6 +27,7 @@ Changelog
 
 *Quantization - QAT / QAD*
 
+- Export the GDN or KDA FP4 state policy with Bridge weights and simulate decode writes in vLLM.
 - Add GDN and KDA FP4 state recipes with Megatron checkpoint support. Existing GDN FP8 recipes remain available.
 - Connect native GDN and KDA prefill to differentiable FP4 state updates with per-sequence decode boundaries.
 - Add differentiable per-token FP4 decode windows for scalar GDN and per-key KDA gates.
