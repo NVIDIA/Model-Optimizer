@@ -423,7 +423,10 @@ def _merge_model_configs_to_first_tp(config, ranks: list[int], group=None):
                                 scaling_factors_total_size = 0
                                 for _, w_scaling_factor in enumerate(w_scaling_factors):
                                     scaling_factors_total_size += w_scaling_factor.numel()
-                                if scaling_factors_total_size != config.weight.numel():
+                                if (
+                                    scaling_factors_total_size * config.awq_block_size
+                                    != config.weight.numel()
+                                ):
                                     # The weights from each rank are padded to a multiple of group_size in this case.
                                     # We need to merge the weights and recalculate the scaling factors.
                                     config.weights_scaling_factor = get_scaling_factor_from_weight(
