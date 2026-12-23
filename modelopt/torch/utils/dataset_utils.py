@@ -99,7 +99,8 @@ def prepare_messages_for_chat_template(
         if reasoning_content != "native":
             rc = msg.pop("reasoning_content", None)
             if reasoning_content == "inline" and rc:
-                msg["content"] = f"<think>\n{rc}\n</think>\n{msg.get('content', '')}"
+                # OpenAI-style tool-call turns carry ``content: null``; do not render it as "None".
+                msg["content"] = f"<think>\n{rc}\n</think>\n{msg.get('content') or ''}"
         if normalize_tool_calls and has_tool_calls:
             fixed_tool_calls = []
             for tc in msg["tool_calls"]:
