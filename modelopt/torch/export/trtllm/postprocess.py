@@ -423,23 +423,28 @@ def _merge_model_configs_to_first_tp(config, ranks: list[int], group=None):
                                 scaling_factors_total_size = 0
                                 for _, w_scaling_factor in enumerate(w_scaling_factors):
                                     scaling_factors_total_size += w_scaling_factor.numel()
-                                if scaling_factors_total_size != config.weight.numel():
+                                if config.quantization in [
+                                    QUANTIZATION_NVFP4,
+                                    QUANTIZATION_NVFP4_AWQ,
+                                    QUANTIZATION_NVFP4_SVDQUANT,
+                                ]:
+                                    # NVFP4 primary block scales are normalized by each rank's
+                                    # secondary scale, so recompute both from the merged weight.
+                                    (
+                                        config.weights_scaling_factor,
+                                        config.weights_scaling_factor_2,
+                                    ) = NVFP4QTensor.get_weights_scaling_factor(
+                                        config.weight, config.awq_block_size
+                                    )
+                                elif (
+                                    scaling_factors_total_size * config.awq_block_size
+                                    != config.weight.numel()
+                                ):
                                     # The weights from each rank are padded to a multiple of group_size in this case.
                                     # We need to merge the weights and recalculate the scaling factors.
                                     config.weights_scaling_factor = get_scaling_factor_from_weight(
                                         config.weight, config.awq_block_size
                                     )
-                                    if config.quantization in [
-                                        QUANTIZATION_NVFP4,
-                                        QUANTIZATION_NVFP4_AWQ,
-                                        QUANTIZATION_NVFP4_SVDQUANT,
-                                    ]:
-                                        (
-                                            config.weights_scaling_factor,
-                                            config.weights_scaling_factor_2,
-                                        ) = NVFP4QTensor.get_weights_scaling_factor(
-                                            config.weight, config.awq_block_size
-                                        )
                                 else:
                                     config.weights_scaling_factor = torch.cat(
                                         w_scaling_factors, dim=1
