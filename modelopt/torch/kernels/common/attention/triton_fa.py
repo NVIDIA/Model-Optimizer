@@ -450,9 +450,13 @@ def _attn_fwd(
         if not skip_tile:
             # --- Online softmax update ---
             m_new = tl.maximum(row_max, tl.max(scores, 1))
-            p = tl.math.exp2(scores - m_new[:, None])
+            # Fully masked rows keep m_new = -inf; guard exp2(-inf - (-inf)) = NaN.
+            safe_m_new = tl.where(m_new == float("-inf"), 0.0, m_new)
+            p = tl.math.exp2(scores - safe_m_new[:, None])
             l_new = tl.sum(p, 1)
-            correction = tl.math.exp2(row_max - m_new)
+            correction = tl.where(
+                m_new == float("-inf"), 1.0, tl.math.exp2(row_max - safe_m_new)
+            )
             row_sum = row_sum * correction + l_new
             acc = acc * correction[:, None]
 
@@ -719,7 +723,11 @@ def _attn_bwd_dq(
                 DENSE_RECENT_TOKENS,
             )
 
-        p = tl.math.exp2(scores - lse[:, None])
+        # Rows skipped in forward store lse = -inf; their p must stay 0.
+        safe_lse = tl.where(lse == float("-inf"), 0.0, lse)
+        p = tl.where(
+            lse[:, None] == float("-inf"), 0.0, tl.math.exp2(scores - safe_lse[:, None])
+        )
 
         # Skip-softmax backward: zero out P for rows with negligible contribution.
         # Per-row using final LSE because forward/backward tile sizes may differ
@@ -875,7 +883,11 @@ def _attn_bwd_dkdv(
                     DENSE_RECENT_TOKENS,
                 )
 
-            p = tl.math.exp2(scores - lse[:, None])
+            # Rows skipped in forward store lse = -inf; their p must stay 0.
+            safe_lse = tl.where(lse == float("-inf"), 0.0, lse)
+            p = tl.where(
+                lse[:, None] == float("-inf"), 0.0, tl.math.exp2(scores - safe_lse[:, None])
+            )
 
             # Skip-softmax backward: zero out P for rows with negligible contribution.
             # Per-row using final LSE because forward/backward tile sizes may differ
