@@ -6248,7 +6248,7 @@ def test_get_model_checks_final_placement_before_loading(monkeypatch, tmp_path, 
 
     monkeypatch.setattr(model_load_utils, "load_pretrained", load)
     if placement not in ("cpu", "tied_cpu", "sequential_cpu", "missing_dtype_cpu"):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="requires disk offload"):
             model_load_utils.get_model(str(tmp_path), device="cuda")
         assert not loads, "Disk placement must be refused before the checkpoint loader runs"
     else:

@@ -1442,6 +1442,30 @@ def _resolve_init_config(hf_config, auto_model_module, ckpt_path, config_kwargs)
         return hf_config
 
 
+def _config_with_placement_dtype(config, ckpt_path: str):
+    """Match the dtype that from_pretrained will load with dtype="auto"."""
+    if (
+        getattr(config, "dtype", None) is not None
+        or getattr(config, "torch_dtype", None) is not None
+    ):
+        return config
+
+    # Without a configured dtype, Transformers infers it from checkpoint metadata or meta tensors.
+    checkpoint_files, metadata = hf_modeling_utils._get_resolved_checkpoint_files(
+        ckpt_path,
+        variant=None,
+        gguf_file=None,
+        use_safetensors=None,
+        user_agent=None,
+        transformers_explicit_filename=getattr(config, "transformers_weights", None),
+        is_remote_code=type(config).__module__.startswith("transformers_modules"),
+    )
+    config, _ = hf_modeling_utils._get_dtype(
+        "auto", checkpoint_files, config, metadata, None, weights_only=True
+    )
+    return config
+
+
 def _get_config_dtype(config):
     config_dtype = (
         getattr(config, "dtype", None) or getattr(config, "torch_dtype", None) or torch.bfloat16
@@ -1712,8 +1736,6 @@ def get_model(
             hf_config, auto_model_module, ckpt_path, config_kwargs
         )
 
-        # Retained placement must use the dtype from_pretrained will actually load.
-        # With no config dtype, Transformers derives it from checkpoint metadata on meta.
         with dist.fail_together("model placement dtype"):
             # Native quantizers can change weight sizes, so let the loader place them.
             infer_placement = (
@@ -1722,28 +1744,8 @@ def get_model(
                 and device_map not in (None, "cpu")
                 and _ckpt_quant_method(hf_config, ckpt_path) is None
             )
-            if (
-                infer_placement
-                and ptq.dtype_kwarg == "dtype"
-                and getattr(config_for_init, "dtype", None) is None
-                and getattr(config_for_init, "torch_dtype", None) is None
-            ):
-                checkpoint_files, metadata = hf_modeling_utils._get_resolved_checkpoint_files(
-                    ckpt_path,
-                    variant=None,
-                    gguf_file=None,
-                    use_safetensors=None,
-                    user_agent=None,
-                    transformers_explicit_filename=getattr(
-                        config_for_init, "transformers_weights", None
-                    ),
-                    is_remote_code=type(config_for_init).__module__.startswith(
-                        "transformers_modules"
-                    ),
-                )
-                config_for_init, _ = hf_modeling_utils._get_dtype(
-                    "auto", checkpoint_files, config_for_init, metadata, None, weights_only=True
-                )
+            if infer_placement and ptq.dtype_kwarg == "dtype":
+                config_for_init = _config_with_placement_dtype(config_for_init, ckpt_path)
 
         with (
             prepare_model_for_loading(
