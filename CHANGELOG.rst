@@ -193,6 +193,7 @@ Changelog
 
 - Restoring PEFT LoRA layers from a ModelOpt state now refuses a ``lora_a_init`` / ``lora_b_init`` initializer name outside ``torch.nn.init`` before importing it, so a crafted checkpoint can no longer make ModelOpt import arbitrary modules.
 - ``load_multimodal_components`` (used by Megatron export of vision-language models) now refuses a shard name in ``model.safetensors.index.json``, or a link, that resolves outside the checkpoint, and the deprecated ``copy_non_safetensor_files_from_ckpt`` skips such links with a warning, so a crafted checkpoint can no longer read host files into an export.
+- Fix ``RemoveExpertsIndependentHook.to_dict()`` returning sorted expert IDs instead of per-expert ascending ranks in ``expert_ranks_mse`` and ``expert_ranks_cosine``. Re-run expert scoring with ``force_restart_scoring=true`` for previously saved ``rank_*.pth`` logs, or set ``expert_scores_key: "mse_diffs"`` to read existing logs directly.
 
 0.49.0 (2026-12-09)
 ^^^^^^^^^^^^^^^^^^^
