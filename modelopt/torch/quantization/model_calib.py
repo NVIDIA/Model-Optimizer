@@ -23,7 +23,7 @@ import time
 import warnings
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import Any, TypeAlias
 
@@ -2341,15 +2341,82 @@ def _get_awq_quantizer_block_size(tensor: torch.Tensor, quantizer: TensorQuantiz
     return blocksize
 
 
+@contextmanager
+def _ieee_fp32_matmuls():
+    """Run float32 matmuls in full precision, whichever TF32 API the caller set.
+
+    PyTorch refuses to read the legacy TF32 settings (``allow_tf32``, the global matmul precision)
+    while they disagree with the per-backend ``fp32_precision``. Overriding only the latter would
+    break legacy readers in between, such as TunableOp and torch.compile.
+    """
+    backends = (torch.backends.cuda.matmul, torch.backends.mkldnn.matmul)
+    saved = [backend.fp32_precision for backend in backends]
+    try:
+        legacy = torch.get_float32_matmul_precision()
+    except RuntimeError:  # the caller's per-backend settings already disagree with the legacy ones
+        legacy = None
+    if legacy is not None:
+        torch.set_float32_matmul_precision("highest")
+    for backend in backends:  # oneDNN too, for weights on CPU
+        backend.fp32_precision = "ieee"
+    try:
+        yield
+    finally:
+        if legacy is not None:
+            torch.set_float32_matmul_precision(legacy)
+        # The global setter also sets oneDNN's matmul precision, which the caller may have set apart.
+        for backend, precision in zip(backends, saved):
+            backend.fp32_precision = precision
+
+
+def _top_singular_factors(w, rank, oversample=32):
+    """Return ``(U_r·S_r, V_rᵀ)`` of ``w``, computed through an eigendecomposition of its Gram matrix.
+
+    The symmetric eigensolver is 6-20x faster than the SVD solvers on GPU at 1024-4096 columns. Its top
+    ``rank + oversample`` eigenvectors span the top singular subspace, and a small SVD of ``w`` projected
+    onto them (Rayleigh-Ritz) gives the singular triplets. On Qwen3 SVDQuant weights, the rank-``rank``
+    residual is closer to a float64 SVD's than a full float32 SVD's is. A weight whose spectrum the Gram
+    matrix cannot resolve takes the full SVD instead.
+    """
+
+    def full_svd():
+        u, s, vt = torch.linalg.svd(w, full_matrices=False)
+        return u[:, :rank] * s[:rank], vt[:rank]
+
+    if rank + oversample >= min(w.shape):
+        return full_svd()
+    wide = w.shape[0] < w.shape[1]
+    a = w.T if wide else w
+    lo, hi = w.aminmax()
+    peak = torch.maximum(-lo, hi).item()  # a host sync, as eigh's own is
+    if peak > 0 and not 1e-15 < peak < 1e15:
+        # The Gram matrix squares the weight's magnitudes, which float32 would overflow or underflow.
+        # Rescaled only then, as the rescaled copy costs as much memory as the weight.
+        a = a / peak
+    else:
+        peak = 1.0
+    # TF32's 10-bit mantissa, or the 16-bit dtype autocast would run the matmuls in, would swamp the
+    # squared condition number of the Gram matrix.
+    with _ieee_fp32_matmuls(), torch.autocast(w.device.type, enabled=False):
+        basis = torch.linalg.eigh(a.T @ a)[1][:, -(rank + oversample) :]
+        u, s, yt = torch.linalg.svd(a @ basis, full_matrices=False)
+        v = basis @ yt[:rank].T
+    # The Gram matrix resolves the k-th direction only to about eps·(s_1/s_k)² of its size. Past 1e-4,
+    # no longer far below BF16's rounding of the factors, the full SVD is taken instead (in float32,
+    # when s_rank < 0.035·s_1). Ritz values only underestimate s_rank, so the check errs that way.
+    if rank > 0 and s[rank - 1] < s[0] * (torch.finfo(s.dtype).eps / 1e-4) ** 0.5:
+        return full_svd()
+    u, s = u[:, :rank], s[:rank] * peak
+    return (v * s, u.T) if wide else (u * s, v.T)  # a = U·S·Vᵀ, and w = aᵀ when wide
+
+
 def svd(weight, rank):
     original_device = weight.device
     original_dtype = weight.dtype
     # float32 is enough because the factors are cast back to the weight dtype, while float64 is
     # over 20x slower on GPUs with low float64 throughput, such as GB300.
     compute_dtype = torch.float64 if original_dtype == torch.float64 else torch.float32
-    u, s, vt = torch.linalg.svd(weight.to(compute_dtype), full_matrices=False)
-    us = u[:, :rank] * s[:rank]
-    vt = vt[:rank]
+    us, vt = _top_singular_factors(weight.to(compute_dtype), rank)
     us = us.to(device=original_device, dtype=original_dtype)
     vt = vt.to(device=original_device, dtype=original_dtype)
     if us.shape[1] < rank or vt.shape[0] < rank:

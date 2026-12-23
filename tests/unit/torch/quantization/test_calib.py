@@ -32,6 +32,7 @@ from modelopt.torch.quantization.model_calib import (
     disable_pre_quant_scale_and_resmooth,
     layerwise_calibrate,
     max_calibrate,
+    svd,
 )
 from modelopt.torch.quantization.nn import QuantLinear, TensorQuantizer
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
@@ -516,6 +517,81 @@ def test_svdquant_lora_weights():
         assert torch.equal(module.weight, original_weight)
         assert module.weight_quantizer.svdquant_lora_a is not None
         assert module.weight_quantizer.svdquant_lora_b is not None
+
+
+@pytest.mark.parametrize(
+    ("autocast", "scale", "lead"),
+    [
+        (False, 1.0, 1.0),
+        (True, 1.0, 1.0),
+        (False, 1e20, 1.0),
+        (False, 1e-25, 1.0),
+        (False, 1.0, 1e3),
+    ],
+)
+@pytest.mark.parametrize(
+    ("shape", "rank"), [((128, 48), 4), ((48, 128), 4), ((6, 8), 8), ((128, 48), 0)]
+)
+def test_svd_matches_full_svd(shape, rank, autocast, scale, lead):
+    """The top-rank factors match the full SVD for tall and wide weights, and pad past the rank.
+    Under BF16 autocast too, which would otherwise compute the Gram matrix in BF16; for weights
+    whose squares overflow or underflow float32; and when the first singular value is ``lead``
+    times larger, which leaves the Gram matrix unable to resolve the others."""
+    torch.manual_seed(0)
+    spectrum = torch.logspace(0, -2, min(shape))
+    spectrum[0] *= lead
+    u = torch.linalg.qr(torch.randn(shape[0], min(shape)))[0]
+    v = torch.linalg.qr(torch.randn(shape[1], min(shape)))[0]
+    weight = u * spectrum @ v.T * scale
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast):
+        us, vt = svd(weight, rank)
+    assert us.shape == (shape[0], rank) and vt.shape == (rank, shape[1])
+    k = min(rank, *shape)
+    atol = 1e-5 if lead == 1 else 3e-4  # a full float32 SVD's own error grows with s_1
+    torch.testing.assert_close(
+        us @ vt / scale, u[:, :k] * spectrum[:k] @ v[:, :k].T, atol=atol, rtol=0
+    )
+    torch.testing.assert_close(vt[:k] @ vt[:k].T, torch.eye(k), atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "enable_tf32",
+    [
+        lambda: setattr(torch.backends.cuda.matmul, "allow_tf32", True),
+        lambda: torch.set_float32_matmul_precision("high"),
+        lambda: setattr(torch.backends.cuda.matmul, "fp32_precision", "tf32"),
+    ],
+    ids=["allow_tf32", "float32_matmul_precision", "fp32_precision"],
+)
+def test_svd_turns_tf32_off_through_either_api(monkeypatch, enable_tf32):
+    """The fast path turns TF32 off however the caller turned it on, so that what reads the legacy
+    settings in between, such as TunableOp, still can, and the caller's settings come back."""
+    matmul, onednn = torch.backends.cuda.matmul, torch.backends.mkldnn.matmul
+
+    def settings():
+        try:
+            legacy = (matmul.allow_tf32, torch.get_float32_matmul_precision())
+        except RuntimeError:  # refused when the per-backend setting disagrees with them
+            legacy = None
+        return legacy, matmul.fp32_precision, onednn.fp32_precision
+
+    seen, eigh = [], torch.linalg.eigh
+
+    def eigh_reading_legacy_settings(gram):
+        seen.append((matmul.allow_tf32, matmul.fp32_precision))
+        return eigh(gram)
+
+    monkeypatch.setattr(torch.linalg, "eigh", eigh_reading_legacy_settings)
+    default = (torch.get_float32_matmul_precision(), matmul.fp32_precision, onednn.fp32_precision)
+    enable_tf32()
+    before = settings()
+    try:
+        svd(torch.randn(128, 48), 4)
+        assert seen == [(False, "ieee")]
+        assert settings() == before
+    finally:
+        torch.set_float32_matmul_precision(default[0])
+        matmul.fp32_precision, onednn.fp32_precision = default[1:]
 
 
 def test_layerwise_calibrate_support_gate():
