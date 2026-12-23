@@ -54,7 +54,7 @@ def _fused_window_decode(
         else:
             rate, bias = gate_inputs
             raw_g, raw_beta = raw
-            read_g = -rate.float().exp() * torch.nn.functional.softplus(
+            read_g = -rate.flatten().float().exp() * torch.nn.functional.softplus(
                 raw_g.bfloat16().float() + bias.float()
             )
             read_beta = raw_beta.bfloat16().float().sigmoid()
