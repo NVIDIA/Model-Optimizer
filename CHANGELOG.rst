@@ -27,6 +27,7 @@ Changelog
 
 *Quantization - QAT / QAD*
 
+- Add GDN and KDA FP4 state recipes with Megatron checkpoint support. Existing GDN FP8 recipes remain available.
 - Connect native GDN and KDA prefill to differentiable FP4 state updates with per-sequence decode boundaries.
 - Add differentiable per-token FP4 decode windows for scalar GDN and per-key KDA gates.
 - Simulate FP4 recurrent-state writes with one FP32 scale per 128 keys and either state normalization or zero-biased stochastic rounding.
