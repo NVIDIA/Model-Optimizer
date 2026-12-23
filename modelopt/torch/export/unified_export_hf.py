@@ -154,8 +154,6 @@ from .quant_format import (
     QUANTIZATION_NVFP4,
     QUANTIZATION_NVFP4_AWQ,
     QUANTIZATION_NVFP4_SVDQUANT,
-    QUANTIZATION_W4A8_AWQ,
-    QUANTIZATION_W4A8_NVFP4_FP8,
     QUANTIZATION_W4A16_NVFP4,
 )
 from .quant_utils import (
@@ -163,6 +161,7 @@ from .quant_utils import (
     _fused_experts_formats,
     _get_kv_cache_postprocess_config,
     _get_uncalibrated_static_input_module_names,
+    _unify_weight_amax,
     assert_prq_exportable,
     fuse_prequant_layernorm,
     fuse_prequant_to_linear,
@@ -577,13 +576,38 @@ def _llm_dummy_forward(model: torch.nn.Module) -> None:
         model(fake_input)
 
 
+def _mtp_qkv(parent: nn.Module) -> list[nn.Module] | None:
+    """Return a compatible QKV triplet, excluding indexers with only Q and K."""
+    group = []
+    layout = None
+    for name in ("q_proj", "k_proj", "v_proj"):
+        proj = parent._modules.get(name)
+        if proj is None or not is_quantlinear(proj):
+            return None
+        fmt = get_quantization_format(proj)
+        if fmt in FUSION_FREE_FORMATS:
+            return None
+        quantizer = proj.weight_quantizer
+        if isinstance(quantizer, SequentialQuantizer):
+            # The first stage defines the block layout. The last supplies the global range.
+            quantizer = quantizer[0]
+        if not isinstance(quantizer, TensorQuantizer) or not quantizer.block_sizes:
+            return None
+        current = (fmt, type(quantizer), quantizer.block_sizes)
+        if layout is not None and current != layout:
+            return None
+        layout = current
+        group.append(proj)
+    return group
+
+
 def requantize_resmooth_fused_llm_layers(model: torch.nn.Module):
     """Group modules that take the same input and register shared parameters in module."""
     quantization_format = get_quantization_format(model)
     model_hf_type = hf_model_type(model)
-    module_names = set()
     # Built once: every fusion below resolves module names through it.
     names = module_name_maps(model)
+    module_names = names.name_to_module
 
     # NVFP4 SVDQuant does not need pre-quant scale fusion (either into previous linear or layernorm) because
     # 1) its kernel handles pre-quant scale.
@@ -593,9 +617,11 @@ def requantize_resmooth_fused_llm_layers(model: torch.nn.Module):
     if quantization_format is not None and "nvfp4_awq" in quantization_format.lower():
         fuse_prequant_to_linear(model, model_type=model_hf_type)
 
-    # Pre-process MoE experts
-    for name, module in model.named_modules():
-        module_names.add(name)
+    mtp_groups = []
+    for name, module in module_names.items():
+        if "q_proj" in module._modules and "mtp" in name.split("."):
+            if (group := _mtp_qkv(module)) is not None:
+                mtp_groups.append(group)
 
         # For MoE models update pre_quant_scale to average pre_quant_scale amongst experts
         if is_moe(module, model_hf_type) and (
@@ -621,6 +647,15 @@ def requantize_resmooth_fused_llm_layers(model: torch.nn.Module):
         quantization_format=quantization_format,
         names=names,
     )
+
+    # Calibration can run an optional MTP head that the export forward skips. Prefer the
+    # actual input groups whenever the forward visited any projection in a triplet.
+    if mtp_groups:
+        observed = {m for modules in input_to_linear.values() for m in modules}
+        for group in mtp_groups:
+            if observed.isdisjoint(group):
+                # A skipped head can have distinct, recipe-pinned activation ranges.
+                _unify_weight_amax(group)
 
     # The dummy forward may not be able to activate all the experts.
     # Process experts by naming rules like experts.0, experts.1, etc.
@@ -823,22 +858,16 @@ def _export_quantized_weight(
                 ).squeeze(),
             )
 
-    if quantization_format in [
-        QUANTIZATION_NVFP4_AWQ,
-        QUANTIZATION_NVFP4_SVDQUANT,
-        QUANTIZATION_NVFP4,
-        QUANTIZATION_W4A16_NVFP4,
-        QUANTIZATION_W4A8_AWQ,
-        QUANTIZATION_W4A8_NVFP4_FP8,
-    ]:
-        # Register weight_scale_2
-        sub_module.register_buffer(
-            quantizer_attrs.weight_scale_2,
-            get_weight_scaling_factor_2(sub_module, weight_name).squeeze(),
+    weight_scale_2 = get_weight_scaling_factor_2(sub_module, weight_name) if block_size else None
+    if weight_scale_2 is not None:
+        weight_scale_2 = weight_scale_2.squeeze()
+        sub_module.register_buffer(quantizer_attrs.weight_scale_2, weight_scale_2)
+    elif isinstance(weight_quantizer, SequentialQuantizer):
+        raise ValueError(
+            f"Missing secondary weight scale for {weight_name}. Calibrate both stages."
         )
 
     weight_scale: torch.Tensor | None = getattr(sub_module, quantizer_attrs.weight_scale, None)
-    weight_scale_2: torch.Tensor | None = getattr(sub_module, quantizer_attrs.weight_scale_2, None)
 
     # Transpose weight for bmm-style expert quantization (llama4, gpt-oss)
     # Check if this is a BMM-style expert weight that needs transposition

@@ -15,6 +15,7 @@
 
 
 import dataclasses
+from copy import deepcopy
 
 import pytest
 import torch
@@ -153,6 +154,9 @@ def test_prq_export_shares_weight_scale_2_across_fused_weights():
     from _test_utils.torch.transformers_models import get_tiny_llama
 
     model = get_tiny_llama(num_hidden_layers=1)
+    # The export forward skips this head, so its QKV group must be found without hooks.
+    layer = model.model.layers[0]
+    layer.mtp = deepcopy(layer.self_attn)
     prq = {"num_bits": "prq3", "block_sizes": {-1: 16, "type": "dynamic"}, "backend": "prq"}
     mtq.quantize(
         model,
@@ -164,9 +168,14 @@ def test_prq_export_shares_weight_scale_2_across_fused_weights():
             "algorithm": "max",
         },
     )
-    layer = model.model.layers[0]
+    # A restored per-tensor range can have shape [1] alongside scalar K and V ranges.
+    q = layer.mtp.q_proj.weight_quantizer
+    q_amax = q.amax.reshape(1)
+    q.reset_amax()
+    q.amax = q_amax
     groups = {
         "self_attn": ["q_proj", "k_proj", "v_proj"],
+        "mtp": ["q_proj", "k_proj", "v_proj"],
         "mlp": ["gate_proj", "up_proj"],
     }
     weights = {
