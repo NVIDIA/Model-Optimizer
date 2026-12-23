@@ -37,6 +37,7 @@ from modelopt.torch.quantization.model_calib import (
 )
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
 from modelopt.torch.quantization.prq import (
+    check_input_scale,
     check_weight_packable,
     is_prq_quantizer,
     iter_prq_weights,
@@ -544,6 +545,7 @@ def assert_prq_exportable(model: nn.Module, keep_fused_experts: bool = False) ->
     for name, module in model.named_modules():
         where = name or type(module).__name__
         has_prq_experts = False
+        inputs_enabled = set()
         for weight_name, quantizers, per_expert in iter_prq_weights(module):
             if not (per_expert or (weight_name == "weight" and is_quantlinear(module))):
                 # e.g. convolutions, or Llama4 and GPT-OSS 3-D experts that store K first.
@@ -579,14 +581,21 @@ def assert_prq_exportable(model: nn.Module, keep_fused_experts: bool = False) ->
                     "calibration records for block_sizes of type 'dynamic'."
                 )
             attrs = quantizer_attr_names(weight_name)
+            input_quantizer = getattr(module, attrs.input_quantizer, None)
+            inputs_enabled.add(getattr(input_quantizer, "is_enabled", False))
             for q in quantizers:
                 if is_prq_quantizer(q):
                     check_weight_packable(
                         weight.shape[-1],
                         q,
-                        getattr(module, attrs.input_quantizer, None),
+                        input_quantizer,
                         getattr(module, attrs.output_quantizer, None),
                     )
+        if len(inputs_enabled) > 1:
+            raise NotImplementedError(
+                f"{where}: PRQ export needs NVFP4 inputs on all of its PRQ weights or none, as the "
+                "quant config records one activation format per layer."
+            )
         if has_prq_experts:
             experts = [
                 q
@@ -603,6 +612,26 @@ def assert_prq_exportable(model: nn.Module, keep_fused_experts: bool = False) ->
     for name, quantizer in model.named_modules():
         if is_prq_quantizer(quantizer) and id(quantizer) not in packed:
             raise NotImplementedError(f"{name}: PRQ export packs only weight quantizers.")
+
+
+def assert_prq_input_scales(model: nn.Module) -> None:
+    """Refuse NVFP4 inputs of PRQ weights with a zero or non-finite amax.
+
+    Run once MoE export has filled the input amax of experts that calibration routed no tokens to.
+    A missing amax is left to :func:`~modelopt.torch.quantization.prq.pack_weight`, as export
+    handlers such as Step's MoE linears fill theirs only when they run.
+    """
+    for name, module in model.named_modules():
+        for weight_name, _, _ in iter_prq_weights(module):
+            input_quantizer = getattr(
+                module, quantizer_attr_names(weight_name).input_quantizer, None
+            )
+            if getattr(input_quantizer, "amax", None) is None:
+                continue
+            try:
+                check_input_scale(input_quantizer)
+            except RuntimeError as e:
+                raise RuntimeError(f"{name}.{weight_name}: {e}") from None
 
 
 def _get_quantization_from_quantizers(
@@ -876,7 +905,7 @@ def process_layer_quant_config(
     exclude_modules = []
 
     for k, v in layer_config_dict.items():
-        if "awq_block_size" in k or k.endswith(".pre_quant_scale"):
+        if "awq_block_size" in k or k.endswith((".pre_quant_scale", ".input_quant_algo")):
             continue
 
         # Get layer name for constructing quantized_layers dictionary under per_layer_config
@@ -961,6 +990,8 @@ def process_layer_quant_config(
                 "quant_algo": v.upper(),
                 "group_size": block_size_value,
             }
+            if prefix + ".input_quant_algo" in layer_config_dict:
+                layer_config["input_quant_algo"] = layer_config_dict[prefix + ".input_quant_algo"]
         elif v in GGML_FORMATS:
             ggml_format = GGML_FORMAT_REGISTRY[v]
             block_size, payload_bytes = ggml_format.block_size, ggml_format.block_bytes
@@ -1797,6 +1828,13 @@ def preprocess_linear_fusion(modules: list[torch.nn.Module], resmooth_only=False
     """
     quantization_format_list = [get_quantization_format(module) for module in modules]
     assert all_items_same(quantization_format_list), "Modules have different quantization formats"
+    # A PRQ format names only the weights, so also match the inputs of the weights fused into one GEMM.
+    if quantization_format_list[0] in PRQ_FORMATS and not all_items_same(
+        [getattr(getattr(m, "input_quantizer", None), "is_enabled", False) for m in modules]
+    ):
+        raise NotImplementedError(
+            "PRQ export needs NVFP4 inputs on all of the weights fused into one GEMM or none."
+        )
 
     # Activation
     if hasattr(modules[0], "input_quantizer"):
@@ -2148,6 +2186,13 @@ def get_quant_config(
             # Construct per layer config dictionary
             layer_config_dict[name + ".quantization"] = quantization_format
             layer_config_dict[name + ".awq_block_size"] = block_size
+            # check_weight_packable admits only NVFP4 inputs on PRQ layers.
+            if quantization_format in PRQ_FORMATS and any(
+                attr.endswith("input_quantizer") and q.is_enabled
+                for attr, q in module.named_children()
+                if isinstance(q, TensorQuantizer)
+            ):
+                layer_config_dict[name + ".input_quant_algo"] = "NVFP4"
             if quantization_format in (
                 QUANTIZATION_INT4_AWQ,
                 QUANTIZATION_W4A8_AWQ,
