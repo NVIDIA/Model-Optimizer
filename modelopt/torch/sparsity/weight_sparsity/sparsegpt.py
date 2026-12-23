@@ -50,8 +50,6 @@ def prepare(
     weight = tensor.detach().clone()
     # move the hessian matrix from CPU to GPU for acceleration
     hessian = hessian.to(weight.device)
-    if len(weight.size()) == 4:
-        weight = weight.flatten(1)
 
     zero = torch.diag(hessian) == 0
     hessian[zero, zero] = 1
@@ -77,6 +75,16 @@ def create_sgpt_mask(
 ) -> torch.Tensor:
     """Create a sparse mask for the given tensor."""
     shape = tensor.size()
+    if tensor.dim() == 4:
+        # The N:M groups must run along the input channels for every kernel position, like the
+        # magnitude mask. The hessian is collected over unfolded columns ordered (C, R, S), so
+        # reorder both to (R, S, C) before flattening.
+        k, c, r, s = shape
+        tensor = tensor.permute(0, 2, 3, 1).reshape(k, -1)
+        hessian = hessian.to(tensor.device)
+        order = torch.arange(c * r * s, device=tensor.device).view(c, r, s).permute(1, 2, 0)
+        order = order.reshape(-1)
+        hessian = hessian[order][:, order]
     weight, hessian_inv = prepare(tensor, hessian, config["hessian_damp"])
     rows, cols = weight.size()
     hessian_inv_diag = torch.diagonal(hessian_inv, dim1=0, dim2=1)
@@ -138,6 +146,9 @@ def create_sgpt_mask(
 
     mask = weight != 0
 
+    if len(shape) == 4:
+        k, c, r, s = shape
+        return mask.view(k, r, s, c).permute(0, 3, 1, 2).contiguous()
     return mask.view(shape)
 
 
