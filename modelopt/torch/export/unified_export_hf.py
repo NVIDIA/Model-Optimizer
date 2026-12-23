@@ -86,10 +86,7 @@ except ImportError:  # transformers without the layer type renames has nothing t
 from modelopt.torch.opt.conversion import ModeloptStateManager, modelopt_state
 from modelopt.torch.opt.plugins.huggingface import _MODELOPT_STATE_SAVE_NAME
 from modelopt.torch.quantization import prq, set_quantizer_by_cfg_context
-from modelopt.torch.quantization.algorithms import (
-    _linear_attn_ba_group_key,
-    _linear_attn_qkvz_group_key,
-)
+from modelopt.torch.quantization.algorithms import runtime_fusion_key
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
 from modelopt.torch.quantization.nn.modules.tensor_quantizer import _QUANT_BACKEND_EXPORT_CONVERTERS
@@ -417,8 +414,7 @@ def _shared_input_fusion_groups(model, input_to_linear):
         groups = defaultdict(list)
         for module in modules:
             name = getattr(module, "name", "")
-            key = _linear_attn_qkvz_group_key(model, name) or _linear_attn_ba_group_key(model, name)
-            groups[key].append(module)
+            groups[runtime_fusion_key(model, name)].append(module)
         for key, group in groups.items():
             if key is not None:
                 assert len({get_quantization_format(module) for module in group}) == 1, (

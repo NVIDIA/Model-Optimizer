@@ -86,6 +86,7 @@ from .utils.calib_utils import (
     _GPTQ_HELPER_REGISTRY,
     _IMATRIX_ENCODER_REGISTRY,
     _LOCAL_HESSIAN_ENCODER_REGISTRY,
+    _MAX_ENCODER_REGISTRY,
     GPTQHelper,
     bfloat16_hessian_gemm,
     forward_and_gemm_input,
@@ -102,6 +103,7 @@ __all__ = [
     "local_hessian_calibrate",
     "lsq",
     "max_calibrate",
+    "max_calibrate_and_encode",
     "mse_calibrate",
     "nvfp4_act_headroom_calibrate",
     "smoothquant",
@@ -771,6 +773,78 @@ def max_calibrate(
 
     # _amax is now cross-rank consistent across ranks.
     _finalize_with_shared_state(model, weight_patterns)
+
+
+@torch.no_grad()
+def max_calibrate_and_encode(model: nn.Module, forward_loop: ForwardLoop | None = None, **kwargs):
+    """The ``max`` algorithm: :func:`max_calibrate`, then encode the weights a max encoder accepts.
+
+    Formats whose fake quantizer searches codes on every forward register a
+    :class:`~modelopt.torch.quantization.utils.calib_utils.MaxEncoder`, which keeps each weight's
+    codes on its quantizer for later forwards and export. Algorithms that run ``max_calibrate`` as
+    their first step choose their own codes, so they do not encode here.
+    """
+    names = module_name_maps(model)
+    target_modules, encoders = _encoder_target_modules(names, _MAX_ENCODER_REGISTRY)
+    fused = [
+        module
+        for _, module in target_modules
+        if isinstance(quantizer := getattr(module, "weight_quantizer", None), TensorQuantizer)
+        and getattr(encoders.get(id(quantizer)), "share_fused_amax", False)
+    ]
+    groups, handles = _shared_input_groups(fused) if forward_loop is not None else ([], [])
+    try:
+        max_calibrate(model, forward_loop, **kwargs)
+    finally:
+        for handle in handles:
+            handle.remove()
+    _share_weight_amax(model, names, groups)
+    if encoders:
+        encoded = _encode_weights(
+            model, names, target_modules, encoders, lambda w, q: encoders[id(q)].encode(w, q)
+        )
+        print_rank_0(f"max: encoded {encoded} weights")
+
+
+def _shared_input_groups(modules: list[nn.Module]):
+    """Hooks grouping ``modules`` by the input tensor of their first forward; returns the groups.
+
+    Weights that take one input are the ones a serving engine fuses (q/k/v, gate/up). A group is
+    keyed by its live input tensor, so a later tensor that reuses a freed one's id starts a new group.
+    """
+    groups: list[list[nn.Module]] = []
+    latest: dict[int, tuple[weakref.ref, list[nn.Module]]] = {}
+    seen: set[int] = set()
+
+    def hook(module, args):
+        if id(module) in seen or not args or not isinstance(args[0], torch.Tensor):
+            return
+        seen.add(id(module))
+        entry = latest.get(id(args[0]))
+        if entry is None or entry[0]() is not args[0]:
+            entry = latest[id(args[0])] = (weakref.ref(args[0]), [])
+            groups.append(entry[1])
+        entry[1].append(module)
+
+    return groups, [module.register_forward_pre_hook(hook) for module in modules]
+
+
+def _share_weight_amax(model: nn.Module, names, groups: list[list[nn.Module]]) -> None:
+    """Give the weight quantizers of each runtime fusion group their largest amax, as export does."""
+    from .algorithms import runtime_fusion_key  # Local: algorithms imports this module.
+
+    for group in groups:
+        fused: dict[str | None, list[nn.Module]] = defaultdict(list)
+        for module in group:
+            fused[runtime_fusion_key(model, names.module_to_name[id(module)])].append(module)
+        for modules in fused.values():
+            quantizers = [module.weight_quantizer for module in modules]
+            amaxes = [quantizer.amax for quantizer in quantizers]
+            if len(modules) < 2 or any(a is None or a.numel() != 1 for a in amaxes):
+                continue
+            shared = max(float(a) for a in amaxes)
+            for quantizer, amax in zip(quantizers, amaxes):
+                quantizer.amax = torch.full_like(amax, shared)
 
 
 def _is_nvfp4_dynamic_activation_quantizer(module: nn.Module) -> bool:

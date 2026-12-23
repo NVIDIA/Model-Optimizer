@@ -81,6 +81,7 @@ from ..nn import (
     TensorQuantizer,
 )
 from ..nn.modules.quant_linear import RealQuantLinear
+from ..prq.pinning import PINNED_PREFIX as PRQ_PINNED_PREFIX
 from ..qtensor import QTensorWrapper
 from ..utils import sync_moe_expert_amax
 from ..utils.layerwise_calib import LayerActivationCollector
@@ -678,6 +679,14 @@ def _checkpoint_tp_group(linear):
     return get_tensor_model_parallel_group_if_none(group)
 
 
+def _without_prq_pins(sharded_state_dict: dict) -> dict:
+    """``sharded_state_dict`` without PRQ pins, which MCore saves with a module's other buffers.
+
+    Pins are not saved: the restored model searches its PRQ codes again.
+    """
+    return {k: v for k, v in sharded_state_dict.items() if PRQ_PINNED_PREFIX not in k}
+
+
 class _MegatronParallelLinear(_ParallelLinear):
     _functionals_to_replace = [
         (megatron_parallel, "linear_with_grad_accumulation_and_async_allreduce"),
@@ -905,6 +914,8 @@ class _MegatronParallelLinear(_ParallelLinear):
 
         quantizer_state_dict = {}
         for k, v in self.state_dict(prefix="", keep_vars=True).items():
+            if PRQ_PINNED_PREFIX in k:
+                continue  # Not saved: the restored model searches its PRQ codes again.
             if "_quantizer" in k and "_amax" in k:
                 self._process_quantizer_amax(k, v, quantizer_state_dict)
             elif k == "input_quantizer._pre_quant_scale":
@@ -921,7 +932,9 @@ class _MegatronParallelLinear(_ParallelLinear):
                     "Please use regular state_dict."
                 )
         sharded_axis_dict = self._get_shard_axis_dict(quantizer_state_dict)
-        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
+        sharded_state_dict = _without_prq_pins(
+            super().sharded_state_dict(prefix, sharded_offsets, metadata)
+        )
         sharded_state_dict.update(
             **make_sharded_tensors_for_checkpoint(
                 quantizer_state_dict,
@@ -936,6 +949,12 @@ class _MegatronParallelLinear(_ParallelLinear):
         return sharded_state_dict
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # The restore recreated the PRQ pins that sharded_state_dict leaves out; drop them.
+        for name, quantizer in self.named_modules():
+            if isinstance(quantizer, TensorQuantizer):
+                for pin in [b for b in quantizer._buffers if b.startswith(PRQ_PINNED_PREFIX)]:
+                    if f"{prefix}{name}.{pin}" not in state_dict:
+                        delattr(quantizer, pin)
         for k in list(state_dict.keys()):
             if not any(qt + "_quantizer" in k for qt in ["weight", "input", "output"]):
                 continue
@@ -1817,13 +1836,17 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
         # Weights/bias/_extra_state come from the wrapped TE grouped linear, which already
         # assigns each expert its global identity. Skip _MegatronParallelLinear's local-index
         # amax emission by starting from the base MCore module's sharded_state_dict.
-        sharded_state_dict = super(_MegatronParallelLinear, self).sharded_state_dict(
-            prefix, sharded_offsets, metadata
+        sharded_state_dict = _without_prq_pins(
+            super(_MegatronParallelLinear, self).sharded_state_dict(
+                prefix, sharded_offsets, metadata
+            )
         )
 
         # Collect the quantizer buffers exactly like _MegatronParallelLinear.sharded_state_dict.
         quantizer_state_dict = {}
         for k, v in self.state_dict(prefix="", keep_vars=True).items():
+            if PRQ_PINNED_PREFIX in k:
+                continue  # Not saved: the restored model searches its PRQ codes again.
             if "_quantizer" in k and "_amax" in k:
                 self._process_quantizer_amax(k, v, quantizer_state_dict)
             elif k == "input_quantizer._pre_quant_scale":
