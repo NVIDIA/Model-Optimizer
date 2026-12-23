@@ -148,6 +148,26 @@ class TestHistogramCalibrator:
         # amax should be closer to 255
         assert (amax - 255.0).abs() < 0.5
 
+    @pytest.mark.parametrize("initialized", [False, True])
+    @pytest.mark.parametrize("shape", [(), (8,)])
+    def test_skip_zero_batch(self, initialized, shape):
+        calibrator = calib.HistogramCalibrator(num_bins=16, torch_hist=True, skip_zeros=True)
+        if initialized:
+            calibrator.collect(torch.tensor([-1.0, 0.0, 0.5]))
+            hist = calibrator._calib_hist.clone()
+            edges = calibrator._calib_bin_edges.clone()
+
+        calibrator.collect(torch.zeros(shape))
+
+        if initialized:
+            torch.testing.assert_close(calibrator._calib_hist, hist)
+            torch.testing.assert_close(calibrator._calib_bin_edges, edges)
+        else:
+            assert calibrator._calib_hist is None
+            assert calibrator._calib_bin_edges is None
+            calibrator.collect(torch.tensor([0.0, -1.0, 0.5]))
+            assert calibrator._calib_hist.sum() == 2
+
     def test_skip_zeros(self, verbose):
         x_1 = torch.tensor([0, 0, 0, 0, 0, 1, 2, 3, 4, 5])
         x_2 = torch.tensor([0, 0, 0, 0, 0, 6, 7, 8, 9, 10])
