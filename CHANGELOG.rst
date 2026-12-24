@@ -142,6 +142,7 @@ Changelog
 - Static NVFP4 weight calibration with the FP8 scale sweep (``mse`` with ``fp8_scale_sweep`` since 0.45.0, ``local_hessian`` since 0.46.0) now finds the right block scales for a weight of more than ``2**31`` elements, such as a large embedding table; the blocks past the first ``2**31`` elements of such a weight were calibrated on the wrong values. Re-quantize affected checkpoints.
 - Hugging Face export now shares the global weight scale across compatible Q, K and V projections in skipped multi-token prediction (MTP) heads for NVFP4, W4A8 AWQ and PRQ. Re-export affected checkpoints for engines that fuse these projections.
 
+- Unified HF export now writes the tensor names of a source checkpoint stored without the model's base-model prefix, as DeepSeek-V4's release is (``layers.0...``, ``embed.weight``, ``hc_head_fn``), and names the config's modules to match. It kept the ``model.`` prefix transformers adds on load, so names such as ``model.hc_head.hc_fn`` did not load in vLLM. Re-export affected checkpoints.
 
 *ONNX*
 
