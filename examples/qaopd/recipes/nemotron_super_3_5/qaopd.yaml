@@ -1,0 +1,149 @@
+# Nemotron 3.5 Super text-only QAOPD. See README.md.
+# Model ID, revision and license: sources.lock.json.
+defaults: ../../qaopd.yaml
+
+policy:
+  # Keep optimizer state on GPU to limit host-memory use between phases.
+  offload_optimizer_for_refit: false
+  offload_optimizer_for_logprob: false
+  tokenizer:
+    chat_template_kwargs:
+      enable_thinking: false
+  hf_config_overrides:
+    router_aux_loss_coef: 0
+  megatron_cfg:
+    tensor_model_parallel_size: 2
+    expert_model_parallel_size: 8
+    sequence_parallel: true
+    mtp_num_layers: 0
+    freeze_vision_model: true
+    freeze_vision_projection: true
+    freeze_sound_encoder: true
+    freeze_sound_projection: true
+    freeze_moe_router: true
+    moe_router_dtype: fp32
+    moe_router_load_balancing_type: none
+    moe_router_bias_update_rate: 0.0
+    moe_enable_deepep: false
+    moe_token_dispatcher_type: alltoall
+    moe_shared_expert_overlap: false
+    bias_activation_fusion: false
+  generation:
+    vllm_cfg:
+      tensor_parallel_size: 4
+      expert_parallel_size: 4
+      gpu_memory_utilization: 0.5
+    vllm_kwargs:
+      mamba_ssm_cache_dtype: float32
+      limit_mm_per_prompt:
+        image: 0
+        video: 0
+
+teacher:
+  megatron_cfg:
+    mtp_num_layers: 0
+    freeze_moe_router: true
+    moe_router_dtype: fp32
+    moe_router_load_balancing_type: none
+    moe_router_bias_update_rate: 0.0
+    moe_enable_deepep: false
+    moe_token_dispatcher_type: alltoall
+    moe_shared_expert_overlap: false
+    bias_activation_fusion: false
+
+ptq:
+  model_overrides:
+    mtp_num_layers: ${policy.megatron_cfg.mtp_num_layers}
+    # PTQ loads the Bridge provider directly; clear its inherited MTP template.
+    mtp_hybrid_override_pattern:
+    mtp_use_repeated_layer: false
+    freeze_vision_model: ${policy.megatron_cfg.freeze_vision_model}
+    freeze_vision_projection: ${policy.megatron_cfg.freeze_vision_projection}
+    freeze_sound_encoder: ${policy.megatron_cfg.freeze_sound_encoder}
+    freeze_sound_projection: ${policy.megatron_cfg.freeze_sound_projection}
+    moe_router_dtype: ${policy.megatron_cfg.moe_router_dtype}
+    moe_router_load_balancing_type: ${policy.megatron_cfg.moe_router_load_balancing_type}
+    moe_router_bias_update_rate: ${policy.megatron_cfg.moe_router_bias_update_rate}
+    moe_enable_deepep: ${policy.megatron_cfg.moe_enable_deepep}
+    moe_token_dispatcher_type: ${policy.megatron_cfg.moe_token_dispatcher_type}
+    moe_shared_expert_overlap: ${policy.megatron_cfg.moe_shared_expert_overlap}
+    bias_activation_fusion: ${policy.megatron_cfg.bias_activation_fusion}
+
+# Example topology, not a measured hardware minimum.
+cluster:
+  num_nodes: 4
+  gpus_per_node: 4
+
+# NVFP4 experts, FP8 projections/head, BF16 attention BMMs and multimodal modules.
+quantization_recipe:
+  metadata:
+    recipe_type: ptq
+    description: Nemotron 3.5 Super mixed NVFP4 and FP8 student
+  imports:
+    nvfp4: configs/numerics/nvfp4
+    fp8: configs/numerics/fp8
+  quantize:
+    algorithm:
+      method: max
+      layerwise:
+        enable: false
+    quant_cfg:
+      - quantizer_name: '*'
+        enable: false
+      - quantizer_name: '*.experts.*weight_quantizer'
+        cfg: {$import: nvfp4}
+      - quantizer_name: '*.experts.*input_quantizer'
+        cfg: {$import: nvfp4}
+      - quantizer_name: '*shared_experts*weight_quantizer'
+        cfg: {$import: nvfp4}
+      - quantizer_name: '*shared_experts*input_quantizer'
+        cfg: {$import: nvfp4}
+      - quantizer_name: '*[qkvo]_proj.weight_quantizer'
+        cfg: {$import: fp8}
+      - quantizer_name: '*[qkvo]_proj.input_quantizer'
+        cfg: {$import: fp8}
+      - quantizer_name: '*mixer.in_proj.weight_quantizer'
+        cfg: {$import: fp8}
+      - quantizer_name: '*mixer.in_proj.input_quantizer'
+        cfg: {$import: fp8}
+      - quantizer_name: '*mixer.out_proj.weight_quantizer'
+        cfg: {$import: fp8}
+      - quantizer_name: '*mixer.out_proj.input_quantizer'
+        cfg: {$import: fp8}
+      - quantizer_name: '*self_attention.linear_qkv.weight_quantizer'
+        cfg: {$import: fp8}
+      - quantizer_name: '*self_attention.linear_qkv.input_quantizer'
+        cfg: {$import: fp8}
+      - quantizer_name: '*self_attention.linear_proj.weight_quantizer'
+        cfg: {$import: fp8}
+      - quantizer_name: '*self_attention.linear_proj.input_quantizer'
+        cfg: {$import: fp8}
+      - quantizer_name: '*[qkv]_bmm_quantizer'
+        # Native real export cannot carry internal BMM quantizers into vLLM.
+        enable: false
+        # QDQ-only experiment variant: replace enable:false with
+        # cfg: {$import: fp8, use_constant_amax: true}, and set real_quant=false.
+      - quantizer_name: '*lm_head*weight_quantizer'
+        cfg: {$import: fp8}
+      - quantizer_name: '*lm_head*input_quantizer'
+        cfg: {$import: fp8}
+      - quantizer_name: '*output_layer.weight_quantizer'
+        cfg: {$import: fp8}
+      - quantizer_name: '*output_layer.input_quantizer'
+        cfg: {$import: fp8}
+      - quantizer_name: '*vision*'
+        enable: false
+      - quantizer_name: '*radio_model*'
+        enable: false
+      - quantizer_name: '*visual*'
+        enable: false
+      - quantizer_name: '*multi_modal_projector*'
+        enable: false
+      - quantizer_name: '*mlp1*'
+        enable: false
+      - quantizer_name: '*audio*'
+        enable: false
+      - quantizer_name: '*sound*'
+        enable: false
+      - quantizer_name: '*mtp*'
+        enable: false

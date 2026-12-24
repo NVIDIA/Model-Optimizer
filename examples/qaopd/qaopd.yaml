@@ -1,0 +1,179 @@
+# Shared QAOPD settings. Select a model recipe from recipes/ with --config.
+defaults: ${oc.env:NEMO_RL_HOME}/examples/modelopt/qa_distillation_math_megatron.yaml
+
+distillation:
+  seed: 42
+  num_prompts_per_step: 8
+  num_generations_per_prompt: 1
+  max_rollout_turns: 1
+  max_num_steps: 1
+  max_num_epochs: 1
+  topk_logits_k: 64
+  val_period: 0
+  val_at_start: false
+  val_at_end: false
+
+loss_fn:
+  kl_type: reverse
+  mixed_kl_weight: 0.0
+  zero_outside_topk: false
+
+policy:
+  model_name: ${oc.env:QAOPD_MODEL,./models/student}
+  precision: bfloat16
+  tokenizer:
+    name: ${policy.model_name}
+  hf_config_overrides: {}
+  train_global_batch_size: 8
+  train_micro_batch_size: 1
+  generation_batch_size: 8
+  logprob_batch_size: 1
+  logprob_chunk_size: 1024
+  offload_optimizer_for_logprob: true
+  max_total_sequence_length: 2048
+  sequence_packing:
+    enabled: false
+  # The entrypoint materializes the recipe's quantization config for native workers.
+  quant_cfg: embedded
+  # Match the native Bridge layer layout saved by the PTQ stage.
+  disable_modelopt_layer_spec: true
+  pretrained_checkpoint:
+    path: ${oc.env:QAOPD_PTQ_CHECKPOINT}/iter_0000000
+    format: megatron_bridge
+  quant_calib_data:
+  quant_calib_size: 0
+  megatron_cfg:
+    empty_unused_memory_level: 1
+    activation_checkpointing: true
+    tensor_model_parallel_size: 1
+    expert_model_parallel_size: 1
+    expert_tensor_parallel_size: 1
+    pipeline_model_parallel_size: 1
+    context_parallel_size: 1
+    sequence_parallel: false
+    defer_fp32_logits: true
+    gradient_accumulation_fusion: false
+    optimizer:
+      lr: 5.0e-6
+      min_lr: 5.0e-6
+      weight_decay: 0.0
+      adam_beta1: 0.9
+      adam_beta2: 0.99
+      adam_eps: 1.0e-10
+      clip_grad: 1.0
+    scheduler:
+      lr_warmup_iters: 0
+      lr_warmup_init: 5.0e-6
+  generation:
+    backend: vllm
+    # Real rollout receives packed mixed-format weights from the learner.
+    quant_cfg:
+    # For fake-quant/QDQ rollout, override policy.generation.real_quant=false.
+    real_quant: true
+    real_quant_export_cpu_offload: true
+    max_new_tokens: 128
+    temperature: 1.0
+    top_p: 1.0
+    vllm_cfg:
+      load_format: dummy
+      async_engine: false
+      tensor_parallel_size: 1
+      pipeline_parallel_size: 1
+      expert_parallel_size: 1
+      max_model_len: ${policy.max_total_sequence_length}
+      enforce_eager: false
+      kv_cache_dtype: auto
+    vllm_kwargs:
+      max_num_seqs: 8
+      max_num_batched_tokens: 2048
+      enable_chunked_prefill: true
+      compilation_config:
+        backend: inductor
+        mode: VLLM_COMPILE
+        cudagraph_mode: FULL_AND_PIECEWISE
+    colocated:
+      enabled: true
+
+# Native teacher workers are initialized without an optimizer.
+teacher:
+  model_name: ${policy.model_name}
+  precision: bfloat16
+  quant_cfg:
+  tokenizer:
+    name: ${teacher.model_name}
+  hf_config_overrides: ${policy.hf_config_overrides}
+  max_total_sequence_length: ${policy.max_total_sequence_length}
+  logprob_batch_size: 1
+  logprob_chunk_size: ${policy.logprob_chunk_size}
+  sequence_packing:
+    enabled: false
+  megatron_cfg:
+    defer_fp32_logits: true
+    empty_unused_memory_level: 1
+    activation_checkpointing: true
+    tensor_model_parallel_size: ${policy.megatron_cfg.tensor_model_parallel_size}
+    expert_model_parallel_size: ${policy.megatron_cfg.expert_model_parallel_size}
+    expert_tensor_parallel_size: 1
+    pipeline_model_parallel_size: 1
+    context_parallel_size: 1
+    sequence_parallel: ${policy.megatron_cfg.sequence_parallel}
+    gradient_accumulation_fusion: false
+
+data:
+  max_input_seq_length: 1920
+  shuffle: true
+  train:
+    dataset_name: ResponseDataset
+    data_path: ${oc.env:QAOPD_DATA_DIR}/train.jsonl
+    split_validation_size: 0
+  validation:
+  default:
+    prompt_file:
+    system_prompt_file:
+    processor: qaopd_prompt_only
+    env_name: math
+
+# Prompt carrier only; its reward is not an accuracy metric.
+env:
+  math:
+    num_workers: 1
+
+checkpointing:
+  enabled: true
+  checkpoint_dir: ${oc.env:QAOPD_OUTPUT_DIR}/checkpoints
+  metric_name:
+  keep_top_k:
+  save_period: 1
+  save_optimizer: true
+  load_replay_buffer: true
+
+logger:
+  log_dir: ${oc.env:QAOPD_OUTPUT_DIR}/logs
+  wandb_enabled: false
+  mlflow_enabled: false
+  swanlab_enabled: false
+  tensorboard_enabled: true
+
+# Model recipes must choose the allocation and quantization map.
+cluster:
+  num_nodes: ???
+  gpus_per_node: ???
+
+quantization_recipe: ???
+
+# Used only by --prepare-ptq; removed before native training schema validation.
+ptq:
+  checkpoint_dir: ${oc.env:QAOPD_PTQ_CHECKPOINT}
+  calibration_data: ${oc.env:QAOPD_DATA_DIR}/calibration.jsonl
+  num_samples: 16
+  batch_size: 1
+  sequence_length: 512
+  model_overrides:
+    tensor_model_parallel_size: ${policy.megatron_cfg.tensor_model_parallel_size}
+    pipeline_model_parallel_size: ${policy.megatron_cfg.pipeline_model_parallel_size}
+    expert_model_parallel_size: ${policy.megatron_cfg.expert_model_parallel_size}
+    expert_tensor_parallel_size: ${policy.megatron_cfg.expert_tensor_parallel_size}
+    context_parallel_size: ${policy.megatron_cfg.context_parallel_size}
+    sequence_parallel: ${policy.megatron_cfg.sequence_parallel}
+    seq_length: ${ptq.sequence_length}
+    gradient_accumulation_fusion: false

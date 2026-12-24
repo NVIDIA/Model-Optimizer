@@ -32,6 +32,8 @@ Changelog
 - NVFP4 KV-cache fake quant now matches vLLM and TRT-LLM, which write the cache with the global scale ``1 / k_scale`` (``k_scale = amax / 448``, the exported KV-cache scale) and read it as FP8. The new NVFP4 ``block_sizes`` key ``fp8_upcast`` (preset ``configs/numerics/nvfp4_fp8_upcast``) simulates this, and the ``kv_nvfp4``, ``kv_nvfp4_cast`` and ``kv_nvfp4_rotate`` units (so ``NVFP4_KV_CFG`` and ``NVFP4_KV_ROTATE_CFG``) now use it, as do the NVFP4-cast candidates of the KV-cache AutoQuantize recipes; affine and MLA NVFP4 KV caches keep the previous numerics. Exported KV-cache scales are unchanged. Uncalibrated NVFP4 K/V quantizers set up by the vLLM sparse-attention runtime now default to amax 448, as FP8 KV does, instead of 2688.
 - Add the opt-in ``q_fp8_cast`` recipe unit, which casts the attention query to FP8 with scale 1 as engines running FP8 attention over a quantized KV cache do (for example vLLM and SGLang FA3, and the TRT-LLM-gen kernels on Blackwell), so QAT and QAD can see that cast. Import it after a KV-cache unit; no query scale is exported. ``kv_nvfp4_mla`` keeps the vLLM MLA query in BF16 when imported after it.
 
+- Add an experimental public-data QAOPD example with PTQ checkpoint preparation, model-specific recipes and native NeMo RL training.
+
 *Quantization - Export & Deployment*
 
 - ``examples/hf_ptq/convert_ggml_to_int8.py`` now also converts GGML exports that hold other formats (FP8, NVFP4, KV cache quantization): their GGML layers become ModelOpt ``INT8_PB_WO`` layers beside the rest of the export, which vLLM newer than 0.34.0 serves. Exports with only GGML layers still become compressed-tensors, and fused MoE experts now convert in both.
