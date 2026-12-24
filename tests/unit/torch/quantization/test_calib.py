@@ -29,6 +29,7 @@ from modelopt.torch.quantization.config import MaxCalibConfig, QuantizerAttribut
 from modelopt.torch.quantization.model_calib import (
     _needs_activation_forward_for_max_calib,
     apply_pre_quant_scale_and_smooth,
+    awq_clip,
     disable_pre_quant_scale_and_resmooth,
     layerwise_calibrate,
     max_calibrate,
@@ -826,3 +827,39 @@ def test_max_calib_config_skip_is_opt_in():
     assert MaxCalibConfig(
         skip_forward_without_activation_calib=True
     ).skip_forward_without_activation_calib
+
+
+def test_awq_clip_reenables_quantizers_for_zero_token_modules():
+    """Modules receiving zero tokens during awq_clip (e.g. unvisited MoE experts) must stay enabled."""
+
+    class _SparseExpertModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.visited = nn.Linear(16, 16, bias=False)
+            self.unvisited = nn.Linear(16, 16, bias=False)
+            self.empty_routed = nn.Linear(16, 16, bias=False)
+
+        def forward(self, x):
+            _ = self.empty_routed(x[:0])
+            return self.visited(x)
+
+    model = _SparseExpertModel()
+    cfg = {
+        "quant_cfg": [
+            {
+                "quantizer_name": "*weight_quantizer",
+                "cfg": {"num_bits": 4, "block_sizes": {-1: 16}},
+                "enable": True,
+            },
+            {"quantizer_name": "*input_quantizer", "cfg": {"num_bits": 8}, "enable": True},
+        ],
+        "algorithm": "max",
+    }
+    mtq.quantize(model, cfg, forward_loop=lambda m: m(torch.randn(2, 16)))
+
+    awq_clip(model, forward_loop=lambda m: m(torch.randn(2, 16)))
+
+    for mod in (model.visited, model.unvisited, model.empty_routed):
+        assert mod.weight_quantizer.is_enabled
+        assert mod.input_quantizer.is_enabled
+        assert not hasattr(mod, "awq_clip")

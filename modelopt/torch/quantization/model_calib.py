@@ -2457,6 +2457,10 @@ def awq_clip(
             if module.awq_clip.num_tokens > 0:
                 with enable_weight_access_and_writeback(module, model, names):
                     postprocess(module)
+            else:
+                module.weight_quantizer.enable()
+                if module.awq_clip.is_input_quantized:
+                    module.input_quantizer.enable()
 
             if not debug:
                 delattr(module, "awq_clip")
