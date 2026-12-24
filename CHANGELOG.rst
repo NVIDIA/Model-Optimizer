@@ -187,6 +187,7 @@ Changelog
 
 *Sparsity*
 
+- Fix updated sparsity masks being ignored when reading or exporting sharded FSDP2 weights after calling ``set_mask()``.
 - Fix VSA (and other sparse attention methods that replace ``F.scaled_dot_product_attention``) leaving SDPA patched globally after an exception inside the attention forward, e.g. a missing kernel package.
 
 *Misc*
