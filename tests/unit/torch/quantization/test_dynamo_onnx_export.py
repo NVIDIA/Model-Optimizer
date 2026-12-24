@@ -33,6 +33,7 @@ import modelopt.torch.quantization as mtq
 from modelopt.torch._deploy.utils import OnnxBytes, get_onnx_bytes_and_metadata
 from modelopt.torch.quantization import tensor_quant
 from modelopt.torch.quantization._dynamo_onnx import _get_dynamo_onnx_translation_table
+from modelopt.torch.quantization.utils import export_torch_mode, is_torch_export_mode
 
 _NVFP4_ARGS = (4, 2, 8, 4, "Float")
 _MXFP8_ARGS = (8, 4, 9, 8, "Float")
@@ -1110,3 +1111,86 @@ def test_helper_rejects_dynamic_axes():
             onnx_opset=23,
             dynamic_axes={"input": {0: "batch"}},
         )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_helper_exports_rotated_nvfp4_linear(tmp_path, block_quant_export_only, dtype):
+    torch.manual_seed(0)
+    inputs = (torch.randn(2, 48, dtype=dtype),)
+    cfg = copy.deepcopy(mtq.NVFP4_DEFAULT_CFG)
+    for entry in cfg["quant_cfg"]:
+        if entry["quantizer_name"] in {"*input_quantizer", "*weight_quantizer"}:
+            entry["cfg"]["rotate"] = {"enable": True, "rotate_fp32": True, "block_size": 16}
+
+    with export_torch_mode():
+        model = _quantize(nn.Linear(48, 32, bias=True, dtype=dtype).eval(), inputs, cfg)
+
+    exported = _helper_export(model, inputs, 23, tmp_path)
+    assert not any(node.op_type == "TRT_FP4QDQ" for node in exported.graph.node)
+    assert any(node.op_type == "TRT_FP4DynamicQuantize" for node in exported.graph.node)
+    initializer_dtypes = {init.data_type for init in exported.graph.initializer}
+    assert {onnx.TensorProto.FLOAT4E2M1, onnx.TensorProto.FLOAT8E4M3FN} <= initializer_dtypes
+
+    # Verify butterfly Split outputs feed Add/Sub directly without FP16 round-trip casts.
+    split_nodes = [node for node in exported.graph.node if node.op_type == "Split"]
+    assert split_nodes
+    split_outputs = {out for node in split_nodes for out in node.output}
+    split_consumers = [
+        node for node in exported.graph.node if any(inp in split_outputs for inp in node.input)
+    ]
+    assert {node.op_type for node in split_consumers} == {"Add", "Sub"}
+
+    # Verify the rotated input tensor flows from graph input to TRT_FP4DynamicQuantize.
+    input_name = exported.graph.input[0].name
+    dq_inputs = {
+        node.input[0] for node in exported.graph.node if node.op_type == "TRT_FP4DynamicQuantize"
+    }
+    producers = {out: node for node in exported.graph.node for out in node.output}
+    visited = set()
+    stack = list(dq_inputs)
+    reaches_input = False
+    while stack:
+        cur = stack.pop()
+        if cur == input_name:
+            reaches_input = True
+            break
+        if cur in visited or cur not in producers:
+            continue
+        visited.add(cur)
+        stack.extend(producers[cur].input)
+    assert reaches_input
+
+
+@pytest.mark.parametrize("weight_scale", [1.0, 1e-6])
+def test_helper_rejects_clipped_rotated_nvfp4_amax(
+    fail_dynamo_capture, block_quant_export_only, weight_scale
+):
+    inputs = (torch.randn(2, 32),)
+    cfg = copy.deepcopy(mtq.NVFP4_DEFAULT_CFG)
+    for entry in cfg["quant_cfg"]:
+        if entry["quantizer_name"] == "*weight_quantizer":
+            entry["cfg"]["rotate"] = True
+
+    linear = nn.Linear(32, 32).eval()
+    with torch.no_grad():
+        linear.weight.mul_(weight_scale)
+    model = _quantize(linear, inputs, cfg)
+    model.weight_quantizer._amax.mul_(0.5)
+
+    assert not is_torch_export_mode()
+    with pytest.raises(ValueError, match="NVFP4 amax that differs"):
+        get_onnx_bytes_and_metadata(model, inputs, dynamo_export=True)
+    assert not is_torch_export_mode()
+
+
+def test_helper_rejects_rotate_back_nvfp4_weight(fail_dynamo_capture, block_quant_export_only):
+    inputs = (torch.randn(2, 32),)
+    cfg = copy.deepcopy(mtq.NVFP4_DEFAULT_CFG)
+    for entry in cfg["quant_cfg"]:
+        if entry["quantizer_name"] == "*weight_quantizer":
+            entry["cfg"]["rotate"] = {"enable": True, "mode": "rotate_back"}
+
+    model = _quantize(nn.Linear(32, 32).eval(), inputs, cfg)
+
+    with pytest.raises(NotImplementedError, match="rotate_back"):
+        get_onnx_bytes_and_metadata(model, inputs, dynamo_export=True)
