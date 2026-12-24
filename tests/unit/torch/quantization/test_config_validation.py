@@ -804,10 +804,10 @@ class TestNVFP4BlockSizeValidation:
                     "quantizer_name": "*weight_quantizer",
                     "cfg": {
                         "num_bits": (2, 1),
-                        "block_sizes": {-1: 32, "type": "dynamic", "scale_bits": (8, 0)},
+                        "block_sizes": {-1: 128, "type": "dynamic", "scale_bits": (8, 0)},
                     },
                 },
             ],
             algorithm=None,
         )
-        assert cfg.quant_cfg[0]["cfg"]["block_sizes"][-1] == 32
+        assert cfg.quant_cfg[0]["cfg"]["block_sizes"][-1] == 128
