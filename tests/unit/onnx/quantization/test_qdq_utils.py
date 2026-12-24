@@ -1093,10 +1093,12 @@ class TestColumnMajorTransformation:
         Also verifies output equivalence between original and transformed models.
         """
 
+        # fp32 keeps the comparison exact enough for 1e-3: ORT 1.32 on ARM64 CPU accumulates fp16 Gemm
+        # in fp16, so transB=0 and transB=1 can differ by ~0.06 at these magnitudes.
         # Original model: weight (N=16, K=32) with Gemm transB=1
         # Gemm computes: A @ B^T = (4, 32) @ (16, 32)^T = (4, 16)
         weight_data = np.random.randint(-8, 8, size=(16, 32), dtype=np.int8)  # Shape (N, K)
-        scale_data = np.random.uniform(0.1, 1.0, size=(16, 1)).astype(np.float16)
+        scale_data = np.random.uniform(0.1, 1.0, size=(16, 1)).astype(np.float32)
 
         # Pack INT4 data for original model
         packed_weight = pack_float32_to_4bit_cpp_based(weight_data, signed=True).astype(np.int8)
@@ -1109,7 +1111,7 @@ class TestColumnMajorTransformation:
         )
         scale_tensor = numpy_helper.from_array(scale_data, "scale")
 
-        input_tensor = helper.make_tensor_value_info("input", TensorProto.FLOAT16, [4, 32])
+        input_tensor = helper.make_tensor_value_info("input", TensorProto.FLOAT, [4, 32])
 
         dq_node = helper.make_node(
             "DequantizeLinear",
@@ -1132,7 +1134,7 @@ class TestColumnMajorTransformation:
             nodes=[dq_node, gemm_node],
             name="test_graph",
             inputs=[input_tensor],
-            outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT16, [4, 16])],
+            outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, [4, 16])],
             initializer=[weight_tensor, scale_tensor],
         )
 
@@ -1140,7 +1142,7 @@ class TestColumnMajorTransformation:
         original_model.ir_version = 10
 
         # Run original model
-        input_data = np.random.randn(4, 32).astype(np.float16)
+        input_data = np.random.randn(4, 32).astype(np.float32)
         # Compare the graph rewrites without version-dependent ORT quantization fusions.
         options = ort.SessionOptions()
         options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
@@ -1192,7 +1194,7 @@ class TestColumnMajorTransformation:
             nodes=[dq_node_col, gemm_node_col],
             name="test_graph",
             inputs=[input_tensor],
-            outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT16, [4, 16])],
+            outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, [4, 16])],
             initializer=[transposed_weight_tensor, transposed_scale_tensor],
         )
 

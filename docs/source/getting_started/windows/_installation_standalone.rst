@@ -42,8 +42,8 @@ If you install ModelOpt-Windows without the extra ``[onnx]`` option, only the mi
 .. note::
 
     Windows ARM64 users should follow the :ref:`Windows on Arm installation guide
-    <Install-Page-Windows-ARM64>`. Some Windows x64 dependencies selected by the standard
-    ``onnx`` extra are not suitable for ARM64 and must be replaced with native packages.
+    <Install-Page-Windows-ARM64>`. On ARM64, the ``onnx`` extra installs native packages:
+    ONNX Runtime 1.32.x with the TensorRT RTX ABI EP, and ``cupy-cuda13x``.
 
 **4. ONNX Model Quantization: Setup ONNX Runtime Execution Provider for Calibration**
 

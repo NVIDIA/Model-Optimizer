@@ -65,14 +65,18 @@ onnx = [
     # Linux x86-64: CUDA 13. For CUDA 12, see docs/source/getting_started/_installation_for_Linux.rst.
     "cupy-cuda13x; platform_system == 'Linux' and platform_machine == 'x86_64'",
     "onnxruntime-gpu>=1.29,<1.31; platform_system == 'Linux' and platform_machine == 'x86_64'",
-    # Linux aarch64 and macOS: CPU-only ORT.
-    "onnxruntime~=1.24.2; platform_machine == 'aarch64' or platform_system == 'Darwin'",
+    # Linux aarch64, including WSL: CUDA 13. 1.32 is the first release with SM 10.3 (GB300) kernels.
+    "cupy-cuda13x; platform_system == 'Linux' and platform_machine == 'aarch64'",
+    "onnxruntime-gpu~=1.32.0; platform_system == 'Linux' and platform_machine == 'aarch64'",
+    # macOS: CPU-only ORT.
+    "onnxruntime~=1.24.2; platform_system == 'Darwin'",
     # Windows x64: CUDA 12.
     "cupy-cuda12x; platform_system == 'Windows' and platform_machine == 'AMD64'",
     "onnxruntime-gpu==1.22.0; platform_system == 'Windows' and platform_machine == 'AMD64'",
-    # Windows ARM64: ORT host plus the standalone TensorRT-RTX ABI EP.
+    # Windows ARM64: ORT host plus the standalone TensorRT-RTX ABI EP. onnxruntime-genai 0.20 needs
+    # the ORT 1.32 C API at run time, although its wheel accepts older ORT.
     "cupy-cuda13x>=14.2.0; platform_system == 'Windows' and platform_machine == 'ARM64'",
-    "onnxruntime~=1.26.0; platform_system == 'Windows' and platform_machine == 'ARM64'",
+    "onnxruntime~=1.32.0; platform_system == 'Windows' and platform_machine == 'ARM64'",
     "onnxruntime-ep-nv-tensorrt-rtx-cu13==0.4.0; platform_system == 'Windows' and platform_machine == 'ARM64'",
 ]
 hf = [

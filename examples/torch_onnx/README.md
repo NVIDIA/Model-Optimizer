@@ -36,6 +36,8 @@ export LD_LIBRARY_PATH="${CUDNN_LIB_DIR}:${LD_LIBRARY_PATH}"
 
 Install Model Optimizer with `onnx` dependencies using `pip` from [PyPI](https://pypi.org/project/nvidia-modelopt/) and install the requirements for the example:
 
+> **Linux aarch64:** if the environment already has ONNX Runtime, follow the [upgrade steps](https://nvidia.github.io/Model-Optimizer/getting_started/_installation_for_Linux.html#upgrade-ort-linux-aarch64) first. pip does not remove the CPU-only `onnxruntime` package that earlier ModelOpt releases installed, and it conflicts with `onnxruntime-gpu`. The same page covers CPU-only installs.
+
 ```bash
 pip install -U "nvidia-modelopt[onnx]"
 pip install -r requirements.txt
