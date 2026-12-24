@@ -81,6 +81,8 @@ Model Optimizer is also integrated with [NVIDIA Megatron-Bridge](https://github.
 
 To install stable release packages for Model Optimizer with `pip` from [PyPI](https://pypi.org/project/nvidia-modelopt/):
 
+> **Linux aarch64:** if the environment already has ONNX Runtime, follow the [upgrade steps](https://nvidia.github.io/Model-Optimizer/getting_started/_installation_for_Linux.html#upgrade-ort-linux-aarch64) first.
+
 ```bash
 pip install -U nvidia-modelopt[all]
 ```

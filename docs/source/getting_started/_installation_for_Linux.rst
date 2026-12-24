@@ -98,6 +98,12 @@ optional dependencies pre-installed.
 If you use other suggested docker images, ModelOpt is pre-installed with some of the below optional dependencies.
 Make sure to upgrade to the latest version of ModelOpt (with appropriate optional dependencies you need) using pip as shown below.
 
+.. important::
+
+    On Linux aarch64, if the environment already has ONNX Runtime, follow the
+    :ref:`upgrade steps <Upgrade-ORT-Linux-aarch64>` first. For a CPU-only ONNX Runtime, use the
+    :ref:`CPU-only alternative <CPU-Only-ORT-Linux-aarch64>` instead of ``[all]`` or ``[onnx]``.
+
 .. code-block:: bash
 
     pip install -U "nvidia-modelopt[all]"
@@ -143,6 +149,8 @@ Additionally, we support installing dependencies for following 3rd-party package
 ONNX Runtime GPU needs CUDA 13 and cuDNN 9 libraries; the default CUDA-enabled PyTorch wheels install
 them. Without a usable GPU, ONNX Runtime falls back to the CPU.
 
+.. _Upgrade-ORT-Linux-aarch64:
+
 **Upgrading or switching ONNX Runtime on Linux aarch64**
 
 Earlier ModelOpt releases installed the CPU-only ``onnxruntime`` package on Linux aarch64. It provides
@@ -176,8 +184,11 @@ Runtime falls back to the CPU:
         model.SerializeToString(), options, providers=["CUDAExecutionProvider"]
     )
     assert "CUDAExecutionProvider" in session.get_providers(), "ONNX Runtime fell back to the CPU"
+    session.disable_fallback()  # Fail instead of retrying on the CPU if the run fails
     print(session.run(None, {"x": np.eye(2, dtype=np.float32)})[0])
     EOF
+
+.. _CPU-Only-ORT-Linux-aarch64:
 
 **CPU-only alternative on Linux aarch64**
 
