@@ -55,6 +55,12 @@ def parse_args() -> argparse.Namespace:
         help="Responses cut at this length or at --max-seq-len are kept, truncated.",
     )
     parser.add_argument(
+        "--temperature",
+        type=float,
+        default=1.0,
+        help="Sampling temperature, applied before top-k and top-p. Use the serving one.",
+    )
+    parser.add_argument(
         "--top-k",
         type=int,
         default=20,
@@ -135,6 +141,10 @@ def main(args: argparse.Namespace) -> None:
     # Import lazily so --help and the unit tests work without vLLM installed.
     from vllm import LLM, SamplingParams
 
+    # At 0 vLLM samples greedily and returns logprobs without top-k/top-p; NaN or inf
+    # would scale every logit to NaN or 0.
+    if not 0 < args.temperature < math.inf:
+        raise ValueError(f"--temperature must be finite and above 0, got {args.temperature}")
     if args.top_k < 1:
         raise ValueError(f"--top-k must be at least 1, got {args.top_k}")
     if args.chunk_size < 1:
@@ -153,12 +163,13 @@ def main(args: argparse.Namespace) -> None:
             seed=args.seed,
             max_logprobs=args.top_k,
             # The policy the draft is trained against is the one sampled from: after
-            # top-k and top-p, renormalised. The default returns the raw distribution.
+            # temperature, top-k and top-p, renormalised. The default returns the raw
+            # distribution.
             # Needs vLLM 0.10.2 or later: earlier releases return these before top-k/top-p.
             logprobs_mode="processed_logprobs",
         )
         params = SamplingParams(
-            temperature=1.0,
+            temperature=args.temperature,
             top_k=args.top_k,
             top_p=args.top_p,
             max_tokens=args.max_new_tokens,
