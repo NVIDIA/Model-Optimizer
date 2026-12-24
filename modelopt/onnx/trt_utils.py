@@ -20,6 +20,8 @@ import ctypes
 import os
 import platform
 import tempfile
+from contextlib import ExitStack
+from pathlib import Path
 
 import lief
 import onnx
@@ -28,6 +30,7 @@ import onnx_graphsurgeon as gs
 from modelopt.onnx.logging_config import logger
 from modelopt.onnx.utils import (
     export_onnx,
+    get_compatible_ir_version,
     get_dynamic_graph_inputs,
     get_tensor_by_name,
     parse_shapes_spec,
@@ -42,6 +45,7 @@ try:
 except ImportError:
     TRT_PYTHON_AVAILABLE = False
 
+# Maximum supported by ONNX Runtime 1.22.
 MAX_IR_VERSION = 10
 
 
@@ -390,6 +394,8 @@ def _load_onnx_model(
     use_external_data_format: bool = False,
     intermediate_generated_files: list[str] | None = None,
     allow_cpu_fallback: bool = False,
+    *,
+    _ir_repair_cleanup: ExitStack | None = None,
 ) -> tuple[onnx.ModelProto, bool, list[str], str, bool, bool]:
     """Internal implementation of ``load_onnx_model()`` with opt-in CPU fallback.
 
@@ -451,13 +457,13 @@ def _load_onnx_model(
             if intermediate_generated_files is not None:
                 intermediate_generated_files.append(static_shaped_onnx_path)
 
+    model_path = static_shaped_onnx_path or onnx_path
+    saved_ir_version = onnx_model.ir_version
     if TRT_PYTHON_AVAILABLE and platform.system() != "Windows":
         # Check if there's a custom TensorRT op in the ONNX model. If so, make it ORT compatible by adding
         # `trt.plugins to the ONNX graph.
         try:
-            custom_layers, all_tensor_info = get_custom_layers(
-                static_shaped_onnx_path or onnx_path, trt_plugins
-            )
+            custom_layers, all_tensor_info = get_custom_layers(model_path, trt_plugins)
         except _TensorRTUnavailableError as e:
             if not allow_cpu_fallback or trt_plugins is not None:
                 raise
@@ -484,33 +490,53 @@ def _load_onnx_model(
     graph.toposort()
     onnx_model = export_onnx(graph)
 
-    # Enforce IR version = 10
-    ir_version_onnx_path = None
-    if onnx_model.ir_version > MAX_IR_VERSION:
-        onnx_model.ir_version = MAX_IR_VERSION
-        ir_version_onnx_path = (
-            static_shaped_onnx_path.replace(".onnx", f"_ir{MAX_IR_VERSION}.onnx")
-            if static_shaped_onnx_path
-            else onnx_path.replace(".onnx", f"_ir{MAX_IR_VERSION}.onnx")
-        )
-        save_onnx(onnx_model, ir_version_onnx_path, use_external_data_format)
-        if intermediate_generated_files is not None:
-            intermediate_generated_files.append(ir_version_onnx_path)
+    ir_version = get_compatible_ir_version(onnx_model)
+    if ir_version > MAX_IR_VERSION and saved_ir_version == ir_version and not has_custom_op:
+        # A GraphSurgeon export can change only the in-memory label of an already valid file.
+        onnx_model.ir_version = ir_version
+    versions = (onnx_model.ir_version, saved_ir_version)
+    needs_newer_ir_file = ir_version > MAX_IR_VERSION and any(v != ir_version for v in versions)
+    needs_downgrade = max(versions) > ir_version
+    with ExitStack() as rollback:
+        if needs_newer_ir_file:
+            # Reserve both outputs before saving so separate loads can use the same source.
+            with tempfile.NamedTemporaryFile(
+                dir=Path(model_path).parent, suffix=f"_ir{ir_version}.onnx", delete=False
+            ) as temporary:
+                model_path = temporary.name
+                rollback.callback(Path(model_path).unlink, missing_ok=True)
+            sidecar = Path(model_path + "_data")
+            sidecar.touch(exist_ok=False)
+            rollback.callback(sidecar.unlink, missing_ok=True)
+            save_onnx(onnx_model, model_path, use_external_data_format)
+            # save_onnx can choose external data even when inline output was requested.
+            if sidecar.exists():
+                if sidecar.stat().st_size:
+                    use_external_data_format = True
+                else:
+                    sidecar.unlink()
+        elif needs_downgrade:
+            model_path = f"{os.path.splitext(model_path)[0]}_ir{ir_version}.onnx"
+            save_onnx(onnx_model, model_path, use_external_data_format)
+            if intermediate_generated_files is not None:
+                intermediate_generated_files.append(model_path)
 
-    # Check that the model is valid
-    if use_external_data_format:
-        # For large models, use the file path to avoid protobuf size limitation
-        model_path_to_check = ir_version_onnx_path or static_shaped_onnx_path or onnx_path
-        onnx.checker.check_model(model_path_to_check)
-    else:
-        # For smaller models, checking the model object is fine
-        onnx.checker.check_model(onnx_model)
+        # Validate the new file itself and avoid the protobuf size limit for large models.
+        onnx.checker.check_model(
+            model_path if needs_newer_ir_file or use_external_data_format else onnx_model
+        )
+        if needs_newer_ir_file and _ir_repair_cleanup is not None:
+            _ir_repair_cleanup.enter_context(rollback.pop_all())
+        else:
+            if needs_newer_ir_file and intermediate_generated_files is not None:
+                intermediate_generated_files.append(model_path)
+            rollback.pop_all()
 
     return (
         onnx_model,
         has_custom_op,
         custom_ops,
-        ir_version_onnx_path or static_shaped_onnx_path or onnx_path,
+        model_path,
         use_external_data_format,
         trt_unavailable,
     )
