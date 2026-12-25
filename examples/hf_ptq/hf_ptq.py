@@ -169,6 +169,14 @@ def make_calib_dataloader(
     model_type: str | None,
     autoquant_gradient_recipe: bool = False,
 ) -> tuple[DataLoader | DeviceDataLoader, str | None]:
+    # Refused before any data is read. A processor means the data is not text: image-text data, which
+    # load_model also turns on by default for a VLM wrapper, or a model type's own calibration data.
+    # parse_args already refuses the flags that ask for data other than text.
+    if args.calib_pack and processor is not None:
+        data = "image-text data" if args.calib_with_images else "its own calibration data"
+        raise ValueError(
+            f"--calib_pack packs calibration text; a {model_type} model calibrates on {data}."
+        )
     # Every distributed plan is data-parallel over the world: each rank calibrates on its own shard,
     # and the quantizers' amax is synced across the ranks.
     world_size = distribution_plan(language_model).world_size
@@ -246,6 +254,7 @@ def make_calib_dataloader(
             max_sample_length=args.calib_seq,
             device=device,
             include_labels=include_labels,
+            pack=args.calib_pack,
         )
     if world_size > 1 and calib_dataloader is not None and not args.calib_with_images:
         calib_dataloader = shard_calib_dataloader(
@@ -476,8 +485,11 @@ def sparsity_main(
     device: torch.device,
 ):
     if args.batch_size == 0:
-        # Sparse algorithm takes more GPU memory so we reduce the batch_size by 4.
-        args.batch_size = max(get_max_batch_size(full_model) // 4, 1)
+        # Sparse algorithm takes more GPU memory so we reduce the batch_size by 4. Rows are up to
+        # --calib_seq tokens long, and exactly that long under --calib_pack.
+        args.batch_size = max(
+            get_max_batch_size(full_model, max_sample_length=args.calib_seq) // 4, 1
+        )
         args.batch_size = min(args.batch_size, sum(args.calib_size))
 
     print(f"Use calib batch_size {args.batch_size}")
@@ -494,6 +506,7 @@ def sparsity_main(
         num_samples=args.calib_size,
         max_sample_length=args.calib_seq,
         device=device,
+        pack=args.calib_pack,
     )
     full_model = mts.sparsify(
         full_model,
@@ -1341,6 +1354,15 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=512,
     )
+    parser.add_argument(
+        "--calib_pack",
+        action="store_true",
+        help=(
+            "Pack the calibration text into rows of exactly --calib_seq tokens, the documents joined "
+            "by the EOS token and split across rows, instead of one padded document per row. Only the "
+            "last row can then hold padding, if the text runs out."
+        ),
+    )
     parser.add_argument("--export_path", default="exported_model")
     parser.add_argument(
         "--dataset",
@@ -1622,6 +1644,12 @@ def parse_args() -> argparse.Namespace:
 
     if args.calib_seq <= 0:
         parser.error("--calib_seq must be positive.")
+
+    if args.calib_pack and (args.calib_with_images or args.specdec_offline_dataset is not None):
+        parser.error(
+            "--calib_pack packs calibration text; it does not apply to --calib_with_images or "
+            "--specdec_offline_dataset."
+        )
 
     if args.specdec_offline_dataset is not None and args.sparsity_fmt != "dense":
         parser.error("--specdec_offline_dataset is only supported with --sparsity_fmt dense (PTQ).")
