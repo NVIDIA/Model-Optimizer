@@ -333,15 +333,15 @@ def test_kl_padding_exclusion_is_scoped_to_kv_autoquant(
     assert observed["shape"] == expected_shape
 
 
-@pytest.mark.parametrize("use_fsdp2", [True, False], ids=["use_fsdp2", "replicated"])
+@pytest.mark.parametrize("dense", ["fsdp", "replicate"])
 @pytest.mark.parametrize("domain", ["weight", "kv_cache"])
 def test_autoquant_scores_a_batch_per_rank_and_retains_fsdp2_warning(
-    autoquant_utils, monkeypatch, domain, use_fsdp2
+    autoquant_utils, monkeypatch, domain, dense
 ):
     """Every rank of a distributed plan scores a batch of its own shard per step, so the score
-    steps cover the recipe's score size together; --use_fsdp2 keeps its warning."""
+    steps cover the recipe's score size together. FSDP2 sharding warns."""
     model = torch.nn.Module()
-    set_distribution_plan(model, DistributionPlan(2, dense="fsdp" if use_fsdp2 else "replicate"))
+    set_distribution_plan(model, DistributionPlan(2, dense=dense))
     inputs = {
         "search_domain": domain,
         "constraints": {"effective_bits": 8.0},
@@ -366,7 +366,6 @@ def test_autoquant_scores_a_batch_per_rank_and_retains_fsdp2_warning(
     args = SimpleNamespace(
         calib_with_images=False,
         inference_pipeline_parallel=1,
-        use_fsdp2=use_fsdp2,
         batch_size=1,
         auto_quantize_checkpoint=None,
     )
@@ -374,7 +373,7 @@ def test_autoquant_scores_a_batch_per_rank_and_retains_fsdp2_warning(
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         assert autoquant_utils.auto_quantize(args, model, [None] * 8, SimpleNamespace()) is model
-    assert any("experimental" in str(warning.message) for warning in caught) is use_fsdp2
+    assert any("experimental" in str(warning.message) for warning in caught) is (dense == "fsdp")
     assert observed["num_calib_steps"] == 8
     assert observed["num_score_steps"] == 4
 

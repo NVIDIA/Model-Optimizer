@@ -18,7 +18,7 @@
 # Multi-node post-training quantization with FSDP2, ready to run under Slurm.
 #
 # Slurm allocates the nodes and launches one task per node; each task starts a `torchrun` that
-# spawns one process per GPU. `hf_ptq.py --use_fsdp2` then shards the model across all ranks
+# spawns one process per GPU. The distribution plan below shards the whole model across all ranks
 # (world_size = num_nodes * gpus_per_node) for distributed loading, calibration, and export.
 #
 # The defaults below quantize nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16 to NVFP4 with an FP8
@@ -53,6 +53,8 @@ export HF_HOME={path_to_hf_cache}                       # HF cache; persist so a
 export RECIPE=general/ptq/nvfp4_default-kv_fp8_cast     # built-in recipe name or /path/to/recipe.yaml
 export CALIB_SIZE=512
 export BATCH_SIZE=4
+export MODELOPT_EP_DEGREE=1
+export MODELOPT_FSDP_SIZE=world
 
 # Rendezvous: node 0 is the master; all ranks meet at MASTER_ADDR:MASTER_PORT.
 export MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -1)
@@ -85,6 +87,5 @@ srun --container-image="${CONTAINER_IMAGE}" \
         --recipe "${RECIPE}" \
         --calib_size "${CALIB_SIZE}" \
         --batch_size "${BATCH_SIZE}" \
-        --export_path "${EXPORT_PATH}" \
-        --use_fsdp2
+        --export_path "${EXPORT_PATH}"
   '

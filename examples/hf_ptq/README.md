@@ -139,7 +139,7 @@ Please reference our [framework scripts](#framework-scripts) and our [docs](http
 > *<sup>10.</sup>GPT-OSS ships with native MXFP4 weights; NVFP4 export is produced via the closed-form `--cast_mxfp4_to_nvfp4` cast (see [MXFP4 → NVFP4 cast](#mxfp4--nvfp4-cast-for-gpt-oss)).* \
 > *<sup>11.</sup>Vision-language model (VLM): by default, only the language model is quantized while the vision encoder is kept in high precision. Pass `--vlm` to the shell script (see [VLM quantization](#vlm-quantization)).* \
 > *<sup>12.</sup>For VLMs, `int8_smoothquant` only supports TensorRT-LLM checkpoint export and is not compatible with the TensorRT-LLM torch backend.* \
-> *<sup>13.</sup>The Nemotron VL model types `NemotronH_Nano_VL_V2`, `NemotronH_Nano_Omni_Reasoning_V3`, `nemotron_h_omni`, `Llama_Nemotron_Nano_VL` and `nemotron_parse` calibrate with image-text pairs by default; other VLMs need `--calib_with_images`. The default does not apply with `--use_fsdp2`, where these types need the flag too, or with an AutoQuantize recipe, whose calibration is text-only. See [VLM calibration with image-text pairs](#vlm-calibration-with-image-text-pairs-eg-nemotron-vl).* \
+> *<sup>13.</sup>The Nemotron VL model types `NemotronH_Nano_VL_V2`, `NemotronH_Nano_Omni_Reasoning_V3`, `nemotron_h_omni`, `Llama_Nemotron_Nano_VL` and `nemotron_parse` calibrate with image-text pairs by default. Other VLMs and whole-model FSDP2 need `--calib_with_images` for image-text calibration. AutoQuantize calibration uses text. See [VLM calibration with image-text pairs](#vlm-calibration-with-image-text-pairs-eg-nemotron-vl).* \
 > *<sup>14.</sup>Qwen3-VL and dense Qwen3.5 VLM checkpoints support opt-in FP8 vision encoder quantization through model-specific recipes. Vision Linear layers, including primary and deepstack merger Linears where present, are quantized; patch embedding and vision-attention BMMs remain in high precision. MoE variants are not validated by these recipes.* \
 > *<sup>15.</sup>Kimi K3's routed experts are released as packed MXFP4 tensors. The calibration-free [streaming converter](../kimi/README.md) casts them to NVFP4 without loading the model; `hf_ptq.py` quantizes Kimi K3 expert-parallel under `torchrun` (see [Kimi K3](#kimi-k3)).*
 
@@ -709,19 +709,17 @@ mtq.calibrate(model, algorithm="max", forward_loop=calibrate_loop)
 
 ## Multi-Node Post-Training Quantization with FSDP2
 
-ModelOpt enables quantization of LLMs across multiple GPU nodes using FSDP2 for distributed model sharding and calibration, exposed via the `--use_fsdp2` flag on the standard `hf_ptq.py` entry point.
+Under `torchrun`, `hf_ptq.py` chooses [expert parallelism and dense placement](#expert-parallel-post-training-quantization-for-moe-models) in the same distribution plan. By default the dense part is FSDP2-sharded when a rank's weights would exceed 60% of one GPU's memory. Set `MODELOPT_FSDP_SIZE=world` to force dense sharding or `MODELOPT_FSDP_SIZE=1` to replicate it. Without expert parallelism, the dense part is the whole model.
 
-> *Weight and KV-cache AutoQuantize with `--use_fsdp2` are experimental, and refused when a candidate format is one of those refused below.*
+`--use_fsdp2` (also spelled `--use-fsdp2`) shards the whole model with FSDP2 and overrides `MODELOPT_EP_DEGREE` and `MODELOPT_FSDP_SIZE`. Whole-model FSDP2 supports `--cpu_offload`. For FSDP2 on one GPU, use the flag with `torchrun --nproc_per_node=1`.
 
-> *Nemotron-H checkpoints containing MTP weights are not supported with `--use_fsdp2` and are rejected before distributed model loading. Remove `--use_fsdp2` to load and calibrate the MTP modules; the distributed loader does not construct them.*
+> *Weight and KV-cache AutoQuantize with FSDP2 sharding are experimental.*
 
-> *AWQ calibration (`awq_lite`, `awq_full`), as the AWQ formats and recipes use, AutoQuantize candidates included, is not supported with `--use_fsdp2` on more than one rank and is rejected before distributed model loading: each rank would fold its own smoothing scale into its weight shard. Drop `--use_fsdp2` (the single-process `device_map` still spreads the model over all the GPUs), run on one rank, or use a non-AWQ format.*
+> *For Nemotron-H checkpoints containing MTP weights, launch without `torchrun` to load and calibrate the MTP modules.*
 
-> *With `--use_fsdp2` on more than one GPU, calibration other than AWQ that keeps its statistics on each rank is refused when quantization starts: SVDQuant (`--qformat nvfp4_svdquant`), local Hessian (`nvfp4_w4a4_weight_local_hessian`), imatrix (the `iq*` formats), the recipes that use them, and AutoQuantize recipes with such a candidate format. Each rank calibrates on its own share of the data, so the ranks would calibrate their shards of a weight differently. Run these without `--use_fsdp2`. For AWQ, see the note above.*
+> *AWQ-Lite, AWQ-Full, SVDQuant, local Hessian, and imatrix need single-process calibration, including when used as AutoQuantize candidates. These algorithms keep statistics on each rank. AWQ-Clip (`nvfp4_awq_clip`) supports multiple ranks because its clip search aggregates the loss across ranks.*
 
-> *`nvfp4_awq_clip` still works with `--use_fsdp2` on more than one GPU: it calibrates with AWQ-Clip alone, which folds no smoothing scale into the weights, and its clip search averages each candidate clip's loss over the ranks, so every rank takes the same clip.*
-
-> *On more than one GPU, with `--use_fsdp2` or in any other `torchrun` launch of several ranks, a calibration batch that runs out of memory is not retried in smaller pieces, since a rank that runs out of memory partway through a forward would leave the others waiting in its collectives. With `--batch_size 0`, each rank estimates the batch size from one forward and the ranks use the smallest, which is not probed for out-of-memory either: set `--batch_size` if calibration runs out of memory.*
+> *In a multi-rank launch, a calibration batch that runs out of memory fails the run because the other ranks can be waiting in collectives. With `--batch_size 0`, the run uses the smallest estimate across the ranks. Set `--batch_size` if calibration runs out of memory.*
 
 ### Usage
 
@@ -738,7 +736,7 @@ sbatch --nodes=2 slurm/multinode_fsdp2_ptq.slurm
 Without Slurm, start `torchrun` on every node yourself:
 
 ```bash
-torchrun \
+MODELOPT_FSDP_SIZE=world torchrun \
     --nnodes=<num_nodes> --node_rank=<current_node_rank> \
     --master_addr=<node0_ip_addr> --master_port=<port> \
     --nproc_per_node=<num_gpus_per_node> \
@@ -747,8 +745,7 @@ torchrun \
     --recipe general/ptq/nvfp4_default-kv_fp8_cast \
     --batch_size <calib_batch_size> \
     --calib_size <num_calib_samples> \
-    --export_path <export_path> \
-    --use_fsdp2
+    --export_path <export_path>
 ```
 
 See [Recipe-based Quantization](#recipe-based-quantization) for the recipe format and built-in recipe names. The exported checkpoint can be deployed using TensorRT-LLM/ vLLM/ SGLang. For more details refer to the [deployment section](#deployment) of this document.
@@ -789,7 +786,7 @@ Two environment variables override the automatic distribution plan:
 | Variable | Default | Effect |
 | :--- | :--- | :--- |
 | `MODELOPT_EP_DEGREE` | `auto` | Expert-parallel degree. `auto` picks the largest degree that divides both the routed-expert count and the world size, or 1 for a model whose spec refuses expert parallelism or needs a newer transformers. Below the world size, each group of `MODELOPT_EP_DEGREE` ranks holds a full set of experts, and the groups calibrate on different data. |
-| `MODELOPT_FSDP_SIZE` | `auto` | Whether to FSDP2-shard the dense part. `auto` shards it when it would take more than 60% of one GPU's memory; `world` always shards it; `1` replicates it. With `MODELOPT_EP_DEGREE` below the world size the export cannot write a sharded dense part yet, so such a run fails before loading. |
+| `MODELOPT_FSDP_SIZE` | `auto` | Dense placement. `auto` shards the dense part when a rank's weights would exceed 60% of one GPU's memory. `world` always shards it. `1` replicates it. Export supports dense sharding with EP degree 1 or an EP degree equal to the world size. |
 
 On more than one rank, `max` and `mse` calibration have run on GPUs; `gptq`, `smoothquant`, `awq_clip` and `nvfp4_act_headroom` are supported but not yet run on GPUs; `awq_lite`, `awq_full`, `svdquant`, `local_hessian` and `imatrix`, and `max` or `mse` with `distributed_sync` off, are refused before quantizing; and an LSQ recipe runs with a warning, since nothing has checked its learnable scales across ranks yet.
 
@@ -797,7 +794,7 @@ On more than one rank, `max` and `mse` calibration have run on GPUs; `gptq`, `sm
 
 A recipe that quantizes with a custom backend registered with an export converter (`register_quant_backend(..., export_converter=...)`) exports under expert parallelism and FSDP2 alike. The Hugging Face checkpoint export refuses it on a model that accelerate offloads to the CPU or disk (such as with `--offload_folder`), and hf_ptq refuses that before calibrating, apart from an AutoQuantize search. `--vllm_fakequant_export` and the TensorRT-LLM checkpoint export run no converter, so hf_ptq does not refuse them.
 
-A run that cannot shard the model the way the plan asks fails before loading, rather than loading the whole model on every rank. `--use_fsdp2` skips expert parallelism and uses the [FSDP2 path](#multi-node-post-training-quantization-with-fsdp2) instead. Expert parallelism refuses GPT-OSS and Llama-4: their experts are stored transposed, which the expert-parallel export cannot write yet. `--use_fsdp2` refuses their released checkpoints too (GPT-OSS's carry an MXFP4 `quantization_config`, and Llama-4's are multimodal), so quantize those in a single process (without `torchrun`), which spreads the model over the node's GPUs.
+Set `MODELOPT_EP_DEGREE=1 MODELOPT_FSDP_SIZE=world` to FSDP2-shard the whole model. Quantize GPT-OSS and Llama-4 in a single process so the loader can spread the model across the node's GPUs.
 
 ## Evaluate Accuracy
 
@@ -1030,7 +1027,7 @@ The tracking itself lives in `modelopt.torch.utils.mlflow`
 ([`MlflowRunLogger`](../../modelopt/torch/utils/mlflow.py)), so other example scripts can
 record runs the same way; `hf_ptq.py` only supplies the params and artifacts specific to PTQ.
 
-> Note: only the main rank uploads, so `--use_fsdp2` runs produce a single run. The log
+> Only the main rank uploads, so a distributed launch produces a single tracked run. The log
 > captures Python output; output written directly by native libraries (NCCL, CUDA) goes to
 > the terminal only. On SLURM, keep the job's own `.out` file for those.
 

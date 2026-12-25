@@ -993,6 +993,8 @@ def distributed_forward_loop(
     device: torch.device | str | None = None,
     ep_mesh: "torch.distributed.device_mesh.DeviceMesh | None" = None,
     forward: Callable[[Mapping], object] | None = None,
+    *,
+    release_cuda_cache: bool = True,
 ) -> Callable[[torch.nn.Module], None]:
     """Build an ``mtq.quantize`` ``forward_loop`` for a distributed (e.g. expert-parallel) model.
 
@@ -1011,6 +1013,7 @@ def distributed_forward_loop(
     only its tensor values move to ``device``, so tensors nested in a value (a list of images, say)
     must already be there. ``forward`` gets a new dict when ``device`` is given, and the loader's own
     mapping otherwise: copy that before changing it.
+    ``release_cuda_cache`` gives NCCL room for its buffers before and after the forwards.
     """
     # Local import to avoid any import cycle within modelopt.torch.utils.
     from modelopt.torch.utils.dataset_utils import _disable_use_cache
@@ -1027,8 +1030,8 @@ def distributed_forward_loop(
     def calibrate(_inner_model):
         reinstall_a2a_forwards(model, ep_mesh)
         with _disable_use_cache(model), torch.no_grad():
-            # Hand the caching allocator's unused pool back: NCCL allocates its buffers outside it.
-            _release_cached_cuda_memory()
+            if release_cuda_cache:
+                _release_cached_cuda_memory()
             for batch in tqdm(dataloader, desc="Calibrating", disable=not is_master()):
                 if not isinstance(batch, Mapping):
                     raise TypeError(
@@ -1044,8 +1047,8 @@ def distributed_forward_loop(
                     model(**batch)
                 else:
                     forward(batch)
-            # Again for what runs next (amax sync, export collectives), past the forwards' pool.
-            _release_cached_cuda_memory()
+            if release_cuda_cache:
+                _release_cached_cuda_memory()
 
     return calibrate
 
