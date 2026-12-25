@@ -91,6 +91,8 @@ Changelog
 - The helper modules of ``examples/hf_ptq`` (``vlm_utils.py``, ``cast_mxfp4_to_nvfp4.py`` and most of ``example_utils.py``) moved into the library, so other scripts can import them: model and tokenizer loading into ``modelopt.torch.utils.plugins.model_load_utils``, VLM calibration into ``modelopt.torch.utils.vlm_dataset_utils``, generation previews into ``modelopt.torch.utils.plugins.hf_generate``, the layerwise-config helpers into ``modelopt.torch.quantization.utils.layerwise_calib`` and the MXFP4 cast into ``modelopt.torch.quantization.utils.cast_mxfp4_to_nvfp4``. Scripts that imported them from the example directory import them from these modules; ``example_utils.py`` keeps the run checks and the MLflow tool, which read ``hf_ptq.py``'s parsed arguments, and ``autoquant_utils.py`` keeps recipe-driven AutoQuantize.
 - The ``evaluation`` agent skill has an opt-in GPU-efficient mode for agentic evaluations (Terminal-Bench, SWE-bench): when asked, it turns on MTP speculative decoding where the model supports it, starts each shard's hardest tasks first, and sizes per-shard concurrency with ``scripts/agentic_concurrency.py`` so fewer GPU nodes serve the same trials. Each trial runs longer, so use the same setting for baseline and candidate runs.
 
+- Multi-rank Hugging Face PTQ can automatically select whole-model FSDP2 for a model too large to replicate on one GPU. Set ``MODELOPT_EP_DEGREE=1 MODELOPT_FSDP_SIZE=world`` to select it explicitly.
+
 **Backward Breaking Changes**
 
 - The early-stage DLA helpers shipped in 0.49, including the graph-cache and graph-mutation helpers, ``resolve_reshape_shape``, and ``parse_qdq_quantized_dtype_list``, are removed from ``graph_surgery.utils.graph_utils`` without a deprecation period. Replace direct imports of these helpers with ONNXScript IR APIs for graph transformations.
@@ -103,6 +105,8 @@ Changelog
 - Removed ``modelopt.torch.export.import_mcore_gpt_from_hf``, deprecated in 0.49.0. Load Hugging Face checkpoints into Megatron with Megatron-Bridge instead: ``modelopt.torch.utils.plugins.mbridge.load_mbridge_model_from_hf`` builds a model with the checkpoint's weights, and ``AutoBridge.from_hf_pretrained(path).load_hf_weights(model_chunks)`` loads them into a model Megatron-Bridge already built.
 - The launcher's data synthesis (``tools/launcher/common/query.py``) no longer saves rows whose response stopped at ``--max-tokens`` or that got no response; pass ``--keep-length-limited`` to keep the former. ``common/vllm/query.sh`` now passes the server's ``--max-model-len`` to ``query.py`` as ``--max-total-length`` (default 8192) unless one is given after ``--``.
 - ModelOpt's Megatron-Bridge examples and Megatron-Core integrations now need the ``nvcr.io/nvidia/nemo:26.12`` container (Megatron-Bridge 0.8, Megatron-Core 0.21) or newer; support for older containers such as ``nemo:26.10`` was removed.
+
+- Hugging Face PTQ refuses ``--use_seq_device_map`` and ``--offload_folder`` with whole-model FSDP2. Use those placement options in a single process.
 
 **Deprecations**
 
@@ -141,6 +145,8 @@ Changelog
 - Quantized Hugging Face exports (including Megatron-Bridge's and ``export_mcore_gpt_to_hf``) now warn when a MoE layer's routed experts aren't all quantized in one format, e.g. NVFP4 ``gate_proj`` with FP8 ``down_proj`` or some experts left unquantized: vLLM, TensorRT-LLM and SGLang apply one format to a layer's whole experts module, so such a checkpoint does not load correctly in them. Experts quantized with a GGML format are exempt. An expert-parallel export of fused experts now refuses, on every rank, a projection whose experts differ in format, which it cannot pack.
 - Static NVFP4 weight calibration with the FP8 scale sweep (``mse`` with ``fp8_scale_sweep`` since 0.45.0, ``local_hessian`` since 0.46.0) now finds the right block scales for a weight of more than ``2**31`` elements, such as a large embedding table; the blocks past the first ``2**31`` elements of such a weight were calibrated on the wrong values. Re-quantize affected checkpoints.
 - Hugging Face export now shares the global weight scale across compatible Q, K and V projections in skipped multi-token prediction (MTP) heads for NVFP4, W4A8 AWQ and PRQ. Re-export affected checkpoints for engines that fuse these projections.
+
+- Whole-model FSDP2 loading in Hugging Face PTQ now uses Transformers' weight conversion engine. This fixes checkpoints with fused vision QKV weights, such as BF16 Kimi-K2.7-Code.
 
 
 *ONNX*
@@ -291,8 +297,8 @@ Changelog
 
 - Offline speculative-training ``.pt`` files now use ``training.data_seed`` (falling back to ``training.seed``) to shuffle before applying ``data.sample_size``, and model initialization now follows ``training.seed``. Runs resumed from earlier versions may see a different sample order or selected subset.
 - ``QDQAutotunerBase.export_onnx(output_path=...)`` now returns ``None`` instead of serialized bytes. Omit ``output_path`` to keep the bytes-returning behavior, which remains subject to protobuf size limits.
-- ``examples/hf_ptq/hf_ptq.py`` under multi-rank ``torchrun`` runs one distributed job, with a calibration data shard per rank and rank-zero export for a replicated model. This launch requires ``--device cuda`` and refuses ``--low_memory_mode``, ``--use_seq_device_map``, ``--offload_folder``, layerwise export, and TensorRT-LLM checkpoint export.
-- Multi-rank Hugging Face PTQ refuses calibration that keeps statistics on each rank, including AWQ-Lite, AWQ-Full, SVDQuant, local Hessian, and imatrix. Run these in a single process and set a smaller ``--batch_size`` if multi-rank calibration runs out of memory with a supported algorithm.
+- ``examples/hf_ptq/hf_ptq.py`` launched by ``torchrun`` on more than one rank without ``--use_fsdp2`` now runs one distributed job instead of one independent run per process: an MoE that can shard its experts runs expert-parallel, any other model is replicated with each rank calibrating its own share of the data, and only rank 0 exports a replicated model. Such a launch refuses ``--low_memory_mode``, ``--use_seq_device_map``, ``--offload_folder``, AutoQuantize recipes and, under expert parallelism, ``--vllm_fakequant_export`` and ``--experts_implementation``, and any multi-rank launch now refuses layerwise-export recipes, the TensorRT-LLM checkpoint export and a ``--device`` other than ``cuda``: launch without ``torchrun`` for them.
+- ``examples/hf_ptq/hf_ptq.py --use_fsdp2`` on more than one GPU now refuses calibration that keeps its statistics on each rank, which calibrated the ranks' shards of a weight differently: AWQ-Lite, AWQ-Full, SVDQuant, local Hessian and imatrix, also as an AutoQuantize candidate (run them without ``--use_fsdp2``). It also raises when a calibration batch runs out of GPU memory, instead of retrying it in smaller pieces: set ``--batch_size`` to one that fits.
 - ``export_mcore_gpt_to_hf`` given a Hugging Face Hub model ID no longer writes the tokenizer, processor, generation config or remote-code files. Pass a local directory instead, e.g. from ``modelopt.torch.export.ensure_local_checkpoint``.
 - Drop support for Python 3.10, which has reached end-of-life. ModelOpt now requires Python 3.11 or later.
 - Bump minimum required PyTorch version to 2.10.
