@@ -25,12 +25,17 @@ from _test_utils.torch.transformers_models import (
     tf_modelopt_state_and_output_tester,
 )
 from safetensors.torch import load_file
-from transformers import AutoModelForCausalLM
+from transformers import AutoModelForCausalLM, Gemma3ForCausalLM, Gemma3TextConfig
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 import modelopt.torch.speculative as mtsp
 from modelopt.torch.export.plugins.hf_spec_export import EagleExporter
+from modelopt.torch.quantization.nn import (
+    TensorQuantizer,
+    register_quant_backend,
+    unregister_quant_backend,
+)
 from modelopt.torch.speculative.config import EAGLE3_DEFAULT_CFG
 from modelopt.torch.speculative.plugins.hf_eagle import HFEagleModel
 
@@ -152,9 +157,23 @@ BASE_HIDDEN = 32  # get_tiny_llama's hidden_size
 BASE_VOCAB = 32  # get_tiny_llama's vocab_size
 
 
-def _eagle_with_width(width, **arch_config):
-    """A tiny Llama converted to EAGLE-3, with the draft at ``width`` (None: unset)."""
-    model = get_tiny_llama(num_hidden_layers=8)
+def _tiny_gemma3():
+    config = Gemma3TextConfig(
+        hidden_size=BASE_HIDDEN,
+        intermediate_size=32,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        num_hidden_layers=8,
+        vocab_size=BASE_VOCAB,
+        pad_token_id=0,
+    )
+    return Gemma3ForCausalLM(config)
+
+
+def _eagle_with_width(width, model=None, **arch_config):
+    """A tiny model (default: Llama) as EAGLE-3, with the draft at ``width`` (None: unset)."""
+    model = get_tiny_llama(num_hidden_layers=8) if model is None else model
     config = deepcopy(EAGLE3_DEFAULT_CFG["config"])
     config["eagle_architecture_config"].update(
         intermediate_size=32, num_attention_heads=4, num_key_value_heads=2, head_dim=8
@@ -193,8 +212,21 @@ class TestEagleDraftWidth:
         expected = (embedding.float() @ adapter.float().T).to(embedding.dtype)
         assert torch.equal(sd["embed_tokens.weight"], expected.cpu())
         # A large vocabulary is folded in chunks of rows.
-        chunked = EagleExporter._fold_input_adapter(embedding, adapter, chunk_rows=3)
+        chunked = EagleExporter._fold_input_adapter(
+            model.get_input_embeddings(), model.eagle_module.input_adapter, chunk_rows=3
+        )
         assert torch.equal(chunked, expected)
+
+    def test_export_folds_the_scaled_embedding(self, tmp_path):
+        # Gemma 3 multiplies the embedding by sqrt(hidden_size) in the module's forward.
+        model = _eagle_with_width(BASE_HIDDEN // 2, model=_tiny_gemma3())
+        table = model.get_input_embeddings()(torch.arange(BASE_VOCAB))
+        assert not torch.allclose(table, model.get_input_embeddings().weight)
+        adapter = model.eagle_module.input_adapter.weight
+        expected = (table.float() @ adapter.float().T).to(table.dtype)
+        model.get_exporter().export(tmp_path)
+        sd = load_file(str(tmp_path / "model.safetensors"))
+        assert torch.equal(sd["embed_tokens.weight"], expected.cpu())
 
     def test_quantized_export_folds_the_unquantized_adapter(self, tmp_path):
         # The adapter in another format than the rest would make the config mixed-precision.
@@ -235,6 +267,32 @@ class TestEagleDraftWidth:
             assert "quantization_config" not in json.load(f)
         sd = load_file(str(tmp_path / "model.safetensors"))
         assert not any(key.endswith("_scale") for key in sd)
+
+    def test_quant_config_follows_a_custom_backends_converter(self, tmp_path):
+        def convert(model):
+            # A converter may turn a quantizer into a built-in one or disable it.
+            for name, module in model.named_modules():
+                if isinstance(module, TensorQuantizer) and module.backend == "toy_eagle":
+                    module.backend = None
+                    if ".fc." in name:
+                        module.disable()
+
+        quant_cfg = deepcopy(mtq.FP8_DEFAULT_CFG)
+        for entry in quant_cfg["quant_cfg"]:
+            if entry["quantizer_name"] in ("*weight_quantizer", "*input_quantizer"):
+                entry["cfg"]["backend"] = "toy_eagle"
+        register_quant_backend("toy_eagle", lambda inputs, q: inputs, export_converter=convert)
+        try:
+            model = _eagle_with_width(BASE_HIDDEN // 2)
+            mtq.quantize(model, quant_cfg, forward_loop=None)
+            model.get_exporter().export(tmp_path)
+        finally:
+            unregister_quant_backend("toy_eagle")
+        with open(tmp_path / "hf_quant_config.json") as f:
+            quantization = json.load(f)["quantization"]
+        assert quantization["quant_algo"] == "FP8"
+        assert quantization["exclude_modules"] == ["embed_tokens", "fc", "lm_head"]
+        assert "fc.weight_scale" not in load_file(str(tmp_path / "model.safetensors"))
 
     def test_export_rejects_a_compressed_adapter(self, tmp_path):
         model = _eagle_with_width(BASE_HIDDEN // 2)
