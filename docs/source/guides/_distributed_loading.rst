@@ -29,8 +29,9 @@ Routes
   FSDP2-sharded as the plan says, and tokens reach their experts' ranks by all-to-all.
 * A plan with ``ep_size=1`` and ``dense="fsdp"`` takes the FSDP2 load
   (``parallel_load_and_prepare_fsdp2``): a supported causal LM or VLM is sharded over the process
-  group, each rank reading its own layers and loading their weights through Transformers' conversion
-  engine.
+  group. For shard-compatible conversions, each rank reads and converts its own rows or experts
+  directly from the checkpoint. Packed checkpoints and conversions that need complete weights
+  use parallel layer reads, Transformers' weight loading engine, and broadcasts to place the shards.
   Checkpoints whose model spec supports on-the-fly decompression can load their packed experts
   directly. For these checkpoints, each owner stages and broadcasts one unpacked layer at a time.
   The Kimi model specs share their backbone and fused-expert preparation with expert parallelism.
@@ -69,7 +70,8 @@ Whole-model loads
 * The options only the FSDP2 load takes are refused, except at the FSDP2 load's own defaults
   (``cpu_offload=False``, ``mp_policy=None``, ``broadcast_chunk_size=8``) or
   ``cpu_offload=None``, which ask nothing of a whole-model load, so a caller can forward them
-  whatever the plan. ``broadcast_chunk_size=None`` asks for all of a source's layers at once.
+  whatever the plan. On the broadcast reader, ``broadcast_chunk_size=None`` asks for all of a
+  source's layers at once.
 
 Sharded loads
 =============

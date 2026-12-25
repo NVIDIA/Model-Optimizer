@@ -68,6 +68,7 @@ from transformers.core_model_loading import (
 from modelopt.torch.export.quant_aware_conversion import build_reverse_name_mapper
 from modelopt.torch.models import ModelSpec, specs
 from modelopt.torch.models import _onfly_decompress as onfly
+from modelopt.torch.utils.plugins import model_load_utils
 from modelopt.torch.utils.plugins.model_load_utils import parallel_load_and_prepare_fsdp2
 
 PACKED = ("weight_packed", "weight_scale", "weight_shape")  # what pack-quantized stores per weight
@@ -1080,6 +1081,9 @@ def _compare_fsdp2_rebuild_job(rank, size, path):
         patch.setattr(mu, "get_model_conversion_mapping", mu.get_model_conversion_mapping)
         patch.setattr(onfly, "_LOAD", {"decompressing": False})
         config = AutoConfig.from_pretrained(path)
+        if getattr(config, "quantization_config", None) is None:
+            # The BF16 case exercises the broadcast reader's root-template rebuild.
+            patch.setattr(model_load_utils, "rank_local_read_mode", lambda converter: None)
         init = MixtralForCausalLM.__init__
 
         def init_with_config_mutation(self, config):
