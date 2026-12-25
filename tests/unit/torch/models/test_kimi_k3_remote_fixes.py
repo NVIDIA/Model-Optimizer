@@ -35,6 +35,31 @@ from transformers import modeling_utils
 from transformers.utils import generic
 
 from modelopt.torch.models.kimi_k3 import _remote_fixes
+from modelopt.torch.models.kimi_k3.ep import _patch_remote_module
+
+
+def test_sharded_attention_residual_projection_retains_its_weight():
+    remote = remote_module()
+
+    class KimiLinearModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.output_attn_res_proj = nn.Linear(8, 1, bias=False)
+
+        def forward(self, hidden):
+            return hidden @ self.output_attn_res_proj.weight.T
+
+    remote.KimiLinearModel = KimiLinearModel
+    reference = KimiLinearModel()
+    _patch_remote_module(remote)
+    model = KimiLinearModel()
+    model.load_state_dict(reference.state_dict())
+
+    assert tuple(model.state_dict()) == ("output_attn_res_proj.weight",)
+    assert type(model.output_attn_res_proj).forward is nn.Module.forward
+    inputs = torch.randn(3, 8)
+    torch.testing.assert_close(model(inputs), reference(inputs), atol=0, rtol=0)
+
 
 # ------------------------------------------------------------------- the linear-attention fixes
 

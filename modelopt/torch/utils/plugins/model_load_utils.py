@@ -108,13 +108,13 @@ from modelopt.torch.utils.moe import (
     apply_distributed_support,
     check_distributed_support,
     config_levels,
+    prepare_sharded_model,
     register_torch_a2a,
 )
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     checkpoint_tensor_files,
     ensure_local_checkpoint,
     indexed_weight_map,
-    off_index_safetensors_files,
     read_safetensors_subset,
 )
 
@@ -133,6 +133,7 @@ __all__ = [
     "parallel_load_and_prepare_fsdp2",
     "record_unplaced_source_keys",
     "resolve_distribution_plan",
+    "supports_fsdp2_checkpoint",
     "unplaced_source_keys",
 ]
 
@@ -908,9 +909,7 @@ def _sharded_load_kwargs(
         hf_config = AutoConfig.from_pretrained(
             ckpt_path, trust_remote_code=trust_remote_code, **hub_options
         )
-    nested = (getattr(hf_config, name, None) for name in ("text_config", "llm_config"))
-    if any(getattr(c, "quantization_config", None) is not None for c in (hf_config, *nested)):
-        # Read as stored, quantized weights (a VLM's language model's too) would load as if not.
+    if not supports_fsdp2_checkpoint(hf_config):
         raise NotImplementedError(
             f"The {route} load cannot dequantize this {model_type} checkpoint. To load it whole on "
             f"every rank: {_whole_instead(decided)}."
@@ -2179,22 +2178,44 @@ def parallel_load_and_prepare_fsdp2(
 
     ``broadcast_chunk_size`` sets how many of a source's owned layers are broadcast per collective:
     a smaller value lowers the peak transient GPU memory at the cost of more collectives (default 8;
-    pass ``None`` to broadcast all of a source's layers at once).
+    pass ``None`` to broadcast all of a source's layers at once). Compressed checkpoints stage and
+    broadcast one layer per owner at a time to bound the unpacked weights in host memory.
 
     It records no distribution plan: a caller records its own, as :func:`load_pretrained` does
     (:func:`~modelopt.torch.utils.distributed.set_distribution_plan`).
     """
     resolved_path = _resolve_checkpoint_dir(ckpt_path, rank)
-    weight_map = indexed_weight_map(resolved_path)
-    if not weight_map:
-        raise RuntimeError(
-            f"No safetensors checkpoint at {resolved_path} "
-            "(expected model.safetensors or model.safetensors.index.json)."
-        )
-
     with dist.fail_together("FSDP2 checkpoint setup"):
+        from modelopt.torch.models import _onfly_decompress
+
+        weight_map = indexed_weight_map(resolved_path)
+        if not weight_map:
+            raise RuntimeError(
+                f"No safetensors checkpoint at {resolved_path} "
+                "(expected model.safetensors or model.safetensors.index.json)."
+            )
+        if hf_config is None:
+            hf_config = AutoConfig.from_pretrained(
+                resolved_path, trust_remote_code=trust_remote_code
+            )
+        if not supports_fsdp2_checkpoint(hf_config):
+            raise NotImplementedError("The FSDP2 load cannot decompress this checkpoint.")
+        hf_config = prepare_sharded_model(
+            hf_config.model_type,
+            copy.deepcopy(hf_config),
+            ckpt_path=resolved_path,
+            trust_remote_code=trust_remote_code,
+        )
+        compressed_names: set[str] = set()
+        if _decompressed_as_loaded(hf_config):
+            tensor_files = _onfly_decompress.check_compressed_keys(hf_config, resolved_path)
+            compressed_names = set(_onfly_decompress.stored_names(hf_config)) - {"weight"}
+            _onfly_decompress.check_compressed_sidecars(resolved_path, compressed_names)
+        else:
+            tensor_files = checkpoint_tensor_files(resolved_path)
+        # Remote model constructors can change their config. Keep the prepared config for rebuilds.
         model = build_meta_causal_lm(
-            resolved_path, trust_remote_code, attn_implementation, hf_config
+            resolved_path, trust_remote_code, attn_implementation, copy.deepcopy(hf_config)
         )
         decoder_layers = LayerActivationCollector.get_decoder_layers(model)
         if decoder_layers is None:
@@ -2203,75 +2224,115 @@ def parallel_load_and_prepare_fsdp2(
         layer_prefixes = [module_to_name[layer] + "." for layer in decoder_layers]
         meta_state = model.state_dict(keep_vars=True)
         legacy = getattr(model, "_checkpoint_conversion_mapping", None)
-        conversions = get_model_conversion_mapping(model, key_mapping=legacy or None)
+        conversions = hf_modeling_utils.get_model_conversion_mapping(
+            model, key_mapping=legacy or None
+        )
+        # Rebuilds reuse these converters and do not need the load-only decompression marker.
+        _onfly_decompress.clear_decompression_mark(hf_config)
         layer_sources, non_layer_sources, unplaced, used = _fsdp2_source_groups(
             model,
-            checkpoint_tensor_files(resolved_path),
+            tensor_files,
             weight_map,
             conversions,
             meta_state,
             layer_prefixes,
         )
+        if packed_key := next(
+            (
+                key
+                for key in chain(unplaced, tensor_files.keys() - weight_map.keys())
+                if key.rpartition(".")[2] in compressed_names
+            ),
+            None,
+        ):
+            raise NotImplementedError(
+                f"The FSDP2 load cannot place compressed tensor {packed_key!r}. "
+                "Decompress the checkpoint first."
+            )
         dtype = getattr(model.config, "dtype", None) or torch.bfloat16
         load_config = hf_modeling_utils.LoadStateDictConfig(
             dtype=dtype,
             dtype_plan=model._get_dtype_plan(dtype),
             weight_mapping=conversions,
         )
-
-    owned_layer_indices = _layers_for_rank(len(decoder_layers), world_size, rank)
-    with dist.fail_together("FSDP2 weight reads"):
-        owned_layer_state_dicts = {
-            i: _read_fsdp2_weights(
-                model, resolved_path, layer_sources[i], meta_state, load_config, layer_prefixes[i]
+        template = model
+        layers_by_rank = [
+            _layers_for_rank(len(decoder_layers), world_size, r) for r in range(world_size)
+        ]
+        max_owned = max(1, len(layers_by_rank[0]))
+        read_chunk_size = 1 if compressed_names else max_owned
+        if read_chunk_size < max_owned:
+            model = build_meta_causal_lm(
+                resolved_path,
+                trust_remote_code,
+                attn_implementation,
+                copy.deepcopy(hf_config),
             )
-            for i in owned_layer_indices
-        }
 
-    # Validate the actual conversion outputs, including every target of a split conversion.
+    decoder_prefixes = tuple(layer_prefixes)
+    loaded_names: set[str] = set()
+    for start in range(0, max_owned, read_chunk_size):
+        end = start + read_chunk_size
+        owned = layers_by_rank[rank][start:end]
+        with dist.fail_together("FSDP2 weight reads"):
+            states = {
+                i: _read_fsdp2_weights(
+                    template,
+                    resolved_path,
+                    layer_sources[i],
+                    meta_state,
+                    load_config,
+                    layer_prefixes[i],
+                )
+                for i in owned
+            }
+            if owned:
+                sourced = set(chain.from_iterable(states.values()))
+                _check_every_param_sourced(
+                    template, sourced, tuple(layer_prefixes[i] for i in owned)
+                )
+                loaded_names.update(sourced)
+
+        if start == 0:
+            decoder_layers = fsdp2_wrap(model, mp_policy=mp_policy, cpu_offload=cpu_offload)
+            _materialize_meta_model(model, torch.device("cpu") if cpu_offload else device)
+        for source_rank, layers in enumerate(layers_by_rank):
+            active = layers[start:end]
+            chunk = broadcast_chunk_size or read_chunk_size
+            for offset in range(0, len(active), chunk):
+                _broadcast_load_group(
+                    active[offset : offset + chunk],
+                    source_rank,
+                    rank,
+                    states,
+                    decoder_layers,
+                    layer_prefixes,
+                    device,
+                    cpu_offload,
+                )
+
     sourced = set(
         dist.all_reduce(
             "FSDP2 loaded decoder weights",
-            lambda: list(chain.from_iterable(owned_layer_state_dicts.values())),
+            lambda: sorted(loaded_names),
             lambda keys: list(chain.from_iterable(keys)),
         )
     )
-    decoder_prefixes = tuple(layer_prefixes)
-    with dist.fail_together("FSDP2 decoder coverage"):
-        _check_every_param_sourced(model, sourced, decoder_prefixes)
-    model._weight_conversions = used
-    record_unplaced_source_keys(model, resolved_path, unplaced)
     del meta_state
-
-    decoder_layers = fsdp2_wrap(model, mp_policy=mp_policy, cpu_offload=cpu_offload)
-    _materialize_meta_model(model, torch.device("cpu") if cpu_offload else device)
-
-    # Smaller broadcast_chunk_size lowers the transient GPU peak (more, smaller collectives).
-    for source_rank in range(world_size):
-        source_layer_indices = _layers_for_rank(len(decoder_layers), world_size, source_rank)
-        if not source_layer_indices:
-            continue
-        chunk = broadcast_chunk_size or len(source_layer_indices)
-        for start in range(0, len(source_layer_indices), chunk):
-            _broadcast_load_group(
-                source_layer_indices[start : start + chunk],
-                source_rank,
-                rank,
-                owned_layer_state_dicts,
-                decoder_layers,
-                layer_prefixes,
-                device,
-                cpu_offload,
-            )
 
     non_layer = None
     with dist.fail_together("FSDP2 root weights"):
         if rank == 0:
             # Read the root after releasing the decoder copies. Transformers needs unsharded
             # parameters as its conversion targets, so use a fresh meta template.
-            root_template = build_meta_causal_lm(
-                resolved_path, trust_remote_code, attn_implementation, copy.deepcopy(model.config)
-            )
+            root_template = template
+            if template is model:
+                root_template = build_meta_causal_lm(
+                    resolved_path,
+                    trust_remote_code,
+                    attn_implementation,
+                    copy.deepcopy(hf_config),
+                )
             non_layer = _read_fsdp2_weights(
                 root_template,
                 resolved_path,
@@ -2301,6 +2362,8 @@ def parallel_load_and_prepare_fsdp2(
         _promote_non_dtensor_to_gpu(model, device)
     if hasattr(model, "tie_weights"):
         model.tie_weights()
+    model._weight_conversions = used
+    record_unplaced_source_keys(model, resolved_path, unplaced)
     return model
 
 
@@ -3389,6 +3452,23 @@ def _fsdp2_shard_dense(model: nn.Module, fsdp_mesh, expert_modules) -> int:
 # fp8 is block FP8; _ckpt_quant_method calls per-tensor FP8 fp8-per-tensor, which the load refuses.
 _EP_SOURCE_FORMATS: frozenset[str | None] = frozenset({None, "fp8"})
 
+
+def supports_fsdp2_checkpoint(hf_config) -> bool:
+    """Whether whole-model FSDP2 can load the checkpoint's quantization method."""
+    if _decompressed_as_loaded(hf_config):
+        return True
+    if all(getattr(c, "quantization_config", None) is None for c in config_levels(hf_config)):
+        return True
+    return _ckpt_quant_method(hf_config) in _decompressed_formats(hf_config.model_type)
+
+
+def _decompressed_formats(model_type: str) -> tuple[str, ...]:
+    from modelopt.torch.models import get_spec
+
+    spec = get_spec(model_type)
+    return spec.decompressed_formats if spec is not None else ()
+
+
 # The ep_plan styles the expert-parallel load swaps for its torch_a2a styles.
 _EP_STYLE_SWAP = {
     "ep_router": "torch_a2a_router",
@@ -3571,8 +3651,7 @@ def _ep_load_refusal(hf_config, ep_plan: dict[str, str]) -> Exception | None:
     """
     # The formats it takes include those the spec's prepare, which runs only once the plan is
     # decided, has the experts decompress as they load.
-    ep = _ep_spec(hf_config.model_type)
-    takes = _EP_SOURCE_FORMATS | frozenset(ep.decompressed_formats if ep is not None else ())
+    takes = _EP_SOURCE_FORMATS | frozenset(_decompressed_formats(hf_config.model_type))
     if (method := _ckpt_quant_method(hf_config)) not in takes:
         return NotImplementedError(
             f"The expert-parallel load cannot dequantize a {method!r} checkpoint; an unquantized "
@@ -3983,17 +4062,9 @@ def load_and_prepare_ep(
             # 5.13 claims the same expert converters first. Deleted rather than set to None: before
             # 5.11 transformers takes any quantization_config attribute, None too, for a quantized
             # checkpoint. Every level _ckpt_quant_method reads is cleared.
-            levels = config_levels(hf_config)
-            for cfg in levels:
-                vars(cfg).pop("quantization_config", None)
-            # Checked once every level is cleared: a property forwarding to a nested level's is gone
-            # then, while a class attribute, or a property of its own, is not.
-            if kept := [cfg for cfg in levels if hasattr(cfg, "quantization_config")]:
-                raise NotImplementedError(
-                    f"{type(kept[0]).__name__} keeps quantization_config off its instance, so this "
-                    "load cannot clear it, and transformers' own quantizer would compete with the "
-                    "decompressor. Decompress the checkpoint first."
-                )
+            from modelopt.torch.models import _onfly_decompress
+
+            _onfly_decompress.clear_quantization_config(hf_config)
         ep_cfg = _ep_config(hf_config)  # for VLMs the plan lives on .text_config
         ep_plan = dict(getattr(ep_cfg, "base_model_ep_plan", None) or {})
         if not ep_plan:
@@ -4092,20 +4163,7 @@ def load_and_prepare_ep(
             # The files the load never opens (GLM-4.7's standalone mtp.safetensors, say) the export
             # copies as stored, and this load drops the config a compressed tensor there needs:
             # refused here too. A plain one is carried as before.
-            sidecar = []
-            for file_name in off_index_safetensors_files(ckpt_path):
-                with safe_open(os.path.join(ckpt_path, file_name), framework="pt") as f:
-                    sidecar += [
-                        f"{file_name}'s {name}"
-                        for name in f.keys()  # noqa: SIM118 - safe_open is not iterable
-                        if name.rpartition(".")[2] in compressed_names
-                    ]
-            if sidecar:
-                raise NotImplementedError(
-                    f"The checkpoint stores {len(sidecar)} compressed tensors in files the load "
-                    f"never opens, such as {sidecar[0]}: the export would copy them as stored, with "
-                    "no quantization_config to read them. Decompress the checkpoint first."
-                )
+            _onfly_decompress.check_compressed_sidecars(ckpt_path, compressed_names)
 
     # Experts are sharded over ``ep`` and replicated over ``edp``; the dense part is replicated over
     # the whole world (``dp``).

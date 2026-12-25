@@ -16,7 +16,14 @@
 """Kimi-K3's spec: a remote-code VLM on kimi_linear, whose packed MXFP4 experts decompress as they load."""
 
 from ..specs import EPSpec, ModelSpec, register
-from .ep import BASE_MODEL_EP_PLAN, MODEL_TYPE, make_buildable, prepare, prepare_refusal
+from .ep import (
+    BASE_MODEL_EP_PLAN,
+    MODEL_TYPE,
+    make_buildable,
+    prepare_ep,
+    prepare_refusal,
+    prepare_sharded,
+)
 
 __all__: list[str] = []
 
@@ -24,13 +31,14 @@ register(
     ModelSpec(
         model_type=MODEL_TYPE,
         modeling_source="remote_code",
+        decompressed_formats=("compressed-tensors",),
+        prepare_sharded=prepare_sharded,
         ep_spec=EPSpec(
-            prepare=prepare,
+            prepare=prepare_ep,
             prepare_refusal=prepare_refusal,
             prepared_ep_plan=BASE_MODEL_EP_PLAN,
             plan_config_attr="text_config",
             make_buildable=make_buildable,
-            decompressed_formats=("compressed-tensors",),
             # prepare's patches to the checkpoint's remote code were validated on this release.
             requires_transformers="5.13",
         ),

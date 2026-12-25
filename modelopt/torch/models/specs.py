@@ -41,13 +41,11 @@ no torch import.
 """
 
 import functools
+from collections.abc import Callable
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, Literal, get_args, get_type_hints
+from typing import TYPE_CHECKING, Any, Literal, get_args, get_type_hints
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-    from typing import Any
-
     import torch.nn as nn
 
 __all__ = [
@@ -172,10 +170,7 @@ class EPSpec(SpecSection):
     which modules are the routed experts and how they shard, which transformers release
     first ships that information, and -- for a VLM -- which nested config carries it.
 
-    Most models need only the data below. A checkpoint whose modeling code it ships itself
-    may need actual code run against it before it can be loaded expert-parallel (patching a
-    remote-code class, decompressing packed experts); that is what ``prepare`` is for, and it
-    is deliberately the exception rather than the interface.
+    Model and checkpoint adaptation is shared with FSDP2 in ``ModelSpec.prepare_sharded``.
     """
 
     base_model_ep_plan: dict[str, str] | None = None
@@ -211,11 +206,8 @@ class EPSpec(SpecSection):
     prepare: "Callable[..., Any] | None" = None
     """Escape hatch for a model that cannot be made expert-parallel by data alone.
 
-    Called as ``prepare(hf_config, ckpt_path=..., trust_remote_code=...)`` and returns the
-    config to load. Reserved for checkpoints carrying their own modeling code, where the work is
-    patching classes or installing on-the-fly weight decompression. Runs after the declarative
-    fields above have been applied, so a ``prepare`` that returns another config than the one it
-    was handed must carry over the ``base_model_ep_plan`` they attached.
+    Called as ``prepare(hf_config, ckpt_path=..., trust_remote_code=...)`` after shared preparation
+    and the declarative fields above. Returns the config with any EP-specific runtime settings.
 
     It runs only once a plan is decided expert-parallel: on every rank, in the plan decision's
     collective "model spec prepared" step, on a copy of the config as read, so a refusal there
@@ -237,19 +229,13 @@ class EPSpec(SpecSection):
     but patches no MoE or expert class, config, weight converter or weight-loading hook."""
 
     prepare_refusal: "Callable[..., str | None] | None" = None
-    """Why ``prepare`` would refuse this checkpoint, or ``None``, found without changing anything.
+    """Why model preparation would refuse this checkpoint, or ``None``, without changing anything.
 
     Called as ``prepare_refusal(hf_config, ckpt_path=..., trust_remote_code=...)`` by the plan
     decision, which runs no ``prepare`` before the plan is decided. An EP degree left to ``auto``
     then plans the model without expert parallelism, with the decision's warning, rather than decide
     expert parallelism ``prepare`` then refuses on every rank; one asked for meets the refusal from
     ``prepare``."""
-
-    decompressed_formats: tuple[str, ...] = ()
-    """The checkpoint formats (a ``quantization_config``'s ``quant_method``) whose experts
-    ``prepare`` has decompress as they load, which the expert-parallel load then takes beside
-    unquantized checkpoints. The plan decision runs before ``prepare``, and reads this to count such
-    a checkpoint as one the expert-parallel load takes."""
 
     prepared_ep_plan: dict[str, str] | None = None
     """The ``base_model_ep_plan`` ``prepare`` attaches, for a model whose plan only ``prepare``
@@ -258,7 +244,7 @@ class EPSpec(SpecSection):
     Deciding the plan attaches it with no ``prepare`` run, so the decision counts the routed experts
     in the model the checkpoint's own code builds. A run that rules expert parallelism out finds
     them the same way, to tell an expert-parallel MoE it would hold whole on every rank from a dense
-    model. ``prepare`` replaces the experts in place, so the plan names their containers there too."""
+    model. Shared preparation replaces the experts in place, so the plan names their containers."""
 
     unsupported: str | None = None
     """Why this model cannot be quantized expert-parallel yet, when its config would route it there.
@@ -416,6 +402,12 @@ class ModelSpec:
 
     moe_spec: MoESpec | None = None
     """The model's MoE architecture facts, or ``None`` for a dense model."""
+
+    decompressed_formats: tuple[str, ...] = ()
+    """Checkpoint quantization methods whose expert weights can be decompressed during sharded loading."""
+
+    prepare_sharded: Callable[..., Any] | None = None
+    """Adapt the checkpoint's model config and modeling code for both EP and whole-model FSDP2."""
 
     export_spec: ExportSpec | None = None
     """Per-model data of the unified HF export path, or ``None`` when export needs

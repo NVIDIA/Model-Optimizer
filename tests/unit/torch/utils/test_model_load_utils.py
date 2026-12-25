@@ -335,7 +335,7 @@ def test_published_layout_vlm_loads_every_weight(tmp_path, gloo_group, monkeypat
         weights.unlink()
         save_file(state, str(weights), metadata={"format": "pt"})
 
-        original_mapping = model_load_utils.get_model_conversion_mapping
+        original_mapping = modeling_utils.get_model_conversion_mapping
 
         def mapping(model, *args, **kwargs):
             return [
@@ -347,7 +347,7 @@ def test_published_layout_vlm_loads_every_weight(tmp_path, gloo_group, monkeypat
                 ),
             ]
 
-        monkeypatch.setattr(model_load_utils, "get_model_conversion_mapping", mapping)
+        monkeypatch.setattr(modeling_utils, "get_model_conversion_mapping", mapping)
     model = _fsdp2_load(tmp_path)
 
     ref_params = dict(ref.named_parameters())
@@ -500,13 +500,13 @@ def test_vlm_keys_its_text_submodel_renames_away_load_as_named(
     index = {"metadata": {}, "weight_map": {k: shard for k in state if k not in off_index}}
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
     (tmp_path / "config.json").write_text(json.dumps(ref.config.to_dict()))
-    get_mapping = model_load_utils.get_model_conversion_mapping
+    get_mapping = modeling_utils.get_model_conversion_mapping
     rule = core_model_loading.WeightRenaming(r"^model.language_model.", r"model.")
 
     def with_text_submodel_rule(model, *args, **kwargs):
         return [*get_mapping(model, *args, **kwargs), rule]
 
-    monkeypatch.setattr(model_load_utils, "get_model_conversion_mapping", with_text_submodel_rule)
+    monkeypatch.setattr(modeling_utils, "get_model_conversion_mapping", with_text_submodel_rule)
     if off_index:
         with pytest.raises(RuntimeError, match=off_index[0]):
             _fsdp2_load(tmp_path)
@@ -1381,19 +1381,6 @@ def test_a_layout_the_knobs_ask_to_shard_still_refuses_an_mtp_checkpoint(
     assert loaders == {}
 
 
-def _prepares_as_its_spec_states(model_type):
-    """A stand-in for ``model_type``'s spec ``prepare`` that patches nothing: it puts the plan the spec
-    states on the text config, where the real ``prepare`` attaches it, and returns the config, as the
-    expert-parallel load requires of a ``prepare``."""
-    plan = get_spec(model_type).ep_spec.prepared_ep_plan
-
-    def prepare(hf_config, **kwargs):
-        hf_config.text_config.base_model_ep_plan = dict(plan)
-        return hf_config
-
-    return prepare
-
-
 @pytest.mark.skipif(
     Version(transformers.__version__) < Version(_ep_floor("kimi_k25")),
     reason="Kimi-K2.5's expert parallelism needs a later transformers",
@@ -1408,11 +1395,12 @@ def test_a_checkpoint_its_spec_decompresses_is_decided_expert_parallel(
     checkpoint whose spec decompresses its experts as they load (Kimi-K2.5's) is planned
     expert-parallel all the same; one whose spec does not (Kimi-VL's) is planned without it, as the
     expert-parallel load would refuse it."""
-    spec = get_spec(model_type).ep_spec
-    monkeypatch.setattr(spec, "prepare", _prepares_as_its_spec_states(model_type))
-    monkeypatch.setattr(spec, "make_buildable", lambda *args, **kwargs: None)
+    spec = get_spec(model_type)
+    monkeypatch.setattr(spec, "prepare_sharded", lambda cfg, **kwargs: cfg)
+    monkeypatch.setattr(_onfly_decompress, "install_onfly_decompress", lambda cfg: None)
+    monkeypatch.setattr(spec.ep_spec, "make_buildable", lambda *args, **kwargs: None)
     # What prepare itself would refuse is the next test's.
-    monkeypatch.setattr(spec, "prepare_refusal", None)
+    monkeypatch.setattr(spec.ep_spec, "prepare_refusal", None)
     monkeypatch.setattr(model_load_utils, "build_meta_causal_lm", lambda *a, **k: _remote_kimi())
     monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: None)
     run_as(4)
@@ -1423,8 +1411,7 @@ def test_a_checkpoint_its_spec_decompresses_is_decided_expert_parallel(
     assert resolve_distribution_plan(str(tmp_path))[0].is_expert_parallel == expert_parallel
 
 
-# transformers' own Kimi-K2.5 port (from 5.13), which a load without trust_remote_code builds; the
-# checkpoint below is compressed, which only the checkpoint's own code decompresses here.
+# A stand-in for Transformers' Kimi-K2.5 port without a native DeepSeek-V3 text config.
 _KimiK25PortConfig = type(
     "KimiK25Config", (SimpleNamespace,), {"__module__": "transformers.models.kimi_k25.config"}
 )

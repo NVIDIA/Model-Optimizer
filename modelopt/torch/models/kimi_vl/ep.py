@@ -52,27 +52,16 @@ def prepare_refusal(
     return why
 
 
-def prepare(hf_config, *, ckpt_path: str | None = None, trust_remote_code: bool = False, **_):
-    """Load Kimi-VL's language model as the transformers-native deepseek_v3.
-
-    Swap text_config to native deepseek_v3 + apply the EP plan + monkey-patch Kimi-VL's modeling to
-    build the native EP-capable DeepseekV3ForCausalLM for the language sub-model. No decompressor: the
-    Kimi-VL checkpoint is plain bf16.
-    """
-    # Not at module scope: the model registry imports this module, and modelopt.torch.utils.moe
-    # imports the registry.
-    from modelopt.torch.utils.moe import apply_distributed_support
-
+def prepare_sharded(
+    hf_config, *, ckpt_path: str | None = None, trust_remote_code: bool = False, **_
+):
+    """Patch Kimi-VL to build the native DeepSeek-V3 backbone with fused experts."""
     ckpt_path = _kimi.checkpoint_to_patch("kimi_vl", hf_config, ckpt_path, trust_remote_code)
     _kimi.refuse_quantization_only_on_text_config("kimi_vl", hf_config)
 
     _kimi.make_importable()  # the swap below loads the code and adapts its tie_weights
 
-    # A native deepseek_v3 config, with deepseek_v3's plan, which reaches the VLM root under
-    # language_model.*. Its type is what has the swapped name below build the native class;
-    # dropping auto_map only keeps it from naming the checkpoint's classes.
     hf_config.text_config = _onfly_decompress.to_native_backbone_config(hf_config)
-    hf_config.text_config = apply_distributed_support("deepseek_v3", hf_config.text_config)
 
     _kimi.patch_language_model_to_native(
         "kimi_vl",

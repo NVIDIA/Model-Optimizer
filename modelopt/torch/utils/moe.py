@@ -184,8 +184,8 @@ def _ep_floor(model_type: str) -> str:
     return max(_EP_MIN_TRANSFORMERS, stated or _EP_MIN_TRANSFORMERS, key=parse)
 
 
-# The whole-model FSDP2 loader reads weights as stored and cannot build auxiliary MTP modules.
-_FSDP2_TAKES = "an unquantized causal LM with no MTP head it cannot build (such as Nemotron-H's)"
+# Whole-model FSDP2 uses model-specific decompression and cannot build auxiliary MTP modules.
+_FSDP2_TAKES = "a supported LM or VLM checkpoint without an auxiliary MTP head"
 
 
 def _spec_refusal(model_type: str) -> RuntimeError | None:
@@ -236,6 +236,30 @@ def _spec_refuses_ep(model_type: str) -> bool:
     return _spec_refusal(model_type) is not None
 
 
+def prepare_sharded_model(model_type: str, hf_config, *, ckpt_path, trust_remote_code: bool):
+    """Prepare the model and its weight converters before either sharded loader builds it."""
+    from modelopt.torch.models import _onfly_decompress, get_spec
+
+    spec = get_spec(model_type)
+    if (
+        spec is not None
+        and spec.decompressed_formats
+        and not _onfly_decompress.is_marked(hf_config)
+    ):
+        quant = _onfly_decompress._find_quantization_config(hf_config) or {}
+        if quant.get("quant_method") in spec.decompressed_formats:
+            _onfly_decompress.install_onfly_decompress(hf_config)
+    if spec is not None and spec.prepare_sharded is not None:
+        hf_config = spec.prepare_sharded(
+            hf_config, ckpt_path=ckpt_path, trust_remote_code=trust_remote_code
+        )
+        if hf_config is None:
+            raise ValueError(f"{model_type}'s prepare_sharded must return a model config.")
+    if _onfly_decompress.is_marked(hf_config):
+        _onfly_decompress.clear_quantization_config(hf_config)
+    return hf_config
+
+
 def apply_distributed_support(
     model_type: str,
     hf_config,
@@ -270,6 +294,10 @@ def apply_distributed_support(
     it is per-model.
     """
     check_distributed_support(model_type)
+    if prepare:
+        hf_config = prepare_sharded_model(
+            model_type, hf_config, ckpt_path=ckpt_path, trust_remote_code=trust_remote_code
+        )
     ep = _ep_spec(model_type)
     if ep is None:
         return hf_config

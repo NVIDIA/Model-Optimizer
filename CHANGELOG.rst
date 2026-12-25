@@ -92,6 +92,7 @@ Changelog
 - The ``evaluation`` agent skill has an opt-in GPU-efficient mode for agentic evaluations (Terminal-Bench, SWE-bench): when asked, it turns on MTP speculative decoding where the model supports it, starts each shard's hardest tasks first, and sizes per-shard concurrency with ``scripts/agentic_concurrency.py`` so fewer GPU nodes serve the same trials. Each trial runs longer, so use the same setting for baseline and candidate runs.
 
 - Multi-rank Hugging Face PTQ can automatically select whole-model FSDP2 for a model too large to replicate on one GPU. Set ``MODELOPT_EP_DEGREE=1 MODELOPT_FSDP_SIZE=world`` to select it explicitly.
+- Whole-model FSDP2 can load supported Kimi checkpoints with packed experts directly and uses the same fused expert model as expert parallelism.
 
 **Backward Breaking Changes**
 

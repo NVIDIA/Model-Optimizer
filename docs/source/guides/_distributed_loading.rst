@@ -27,9 +27,13 @@ Routes
 * A plan with ``ep_size > 1`` takes the expert-parallel load (``load_and_prepare_ep``): each rank
   holds ``num_experts / ep_size`` of an MoE's routed experts and the dense part, replicated or
   FSDP2-sharded as the plan says, and tokens reach their experts' ranks by all-to-all.
-* A plan with ``dense="fsdp"`` takes the FSDP2 load (``parallel_load_and_prepare_fsdp2``): a causal
-  LM, or a text-only VLM it supports (Qwen3.5), is FSDP2-sharded over the process group, each rank
-  reading its own layers and loading their weights through Transformers' conversion engine.
+* A plan with ``ep_size=1`` and ``dense="fsdp"`` takes the FSDP2 load
+  (``parallel_load_and_prepare_fsdp2``): a supported causal LM or VLM is sharded over the process
+  group, each rank reading its own layers and loading their weights through Transformers' conversion
+  engine.
+  Checkpoints whose model spec supports on-the-fly decompression can load their packed experts
+  directly. For these checkpoints, each owner stages and broadcasts one unpacked layer at a time.
+  The Kimi model specs share their backbone and fused-expert preparation with expert parallelism.
 * Any other plan gives every rank the whole model, through ``auto_class.from_pretrained``
   (``auto_class`` defaults to ``AutoModelForCausalLM``).
 
@@ -81,10 +85,11 @@ Sharded loads
   passed as ``None``, ``from_pretrained``'s own default, asks nothing and is not refused, nor is an
   FSDP2 option at that load's own default. The expert-parallel load leaves the model unfrozen, as
   the other loads do, unless ``freeze=True``.
-* Each keeps the checkpoint's dtype, so it refuses a ``dtype``. The FSDP2 load reads the tensors as
-  stored, so it refuses a quantized checkpoint; the expert-parallel load loads unquantized ones
-  only. Neither can run the model type's loading hook, so each refuses a checkpoint the hook would
-  build modules for, such as a Nemotron-H MTP head. Left to decide, the plan loads such a
+* Each chooses its load dtype from the checkpoint and refuses a ``dtype`` override. The FSDP2
+  load accepts unquantized checkpoints and packed experts supported by the model spec. The EP
+  load also accepts supported block-FP8 checkpoints. Neither can run the model type's loading hook,
+  so each refuses a checkpoint the hook would build modules for, such as a Nemotron-H MTP head.
+  Left to decide, the plan loads such a
   checkpoint whole on every rank instead, by the hook ``model_type`` selects. Each rank's GPU then
   holds a whole copy, and each node's host memory the copies its ranks stage while they load (about
   225 GiB per rank for Nemotron-3-Super-120B in BF16), so fewer ranks per node may be needed.

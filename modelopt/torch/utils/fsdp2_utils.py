@@ -97,7 +97,9 @@ def _auxiliary_modules(model, decoder_layers) -> list[torch.nn.Module]:
     group they would be all-gathered on every forward, although text-only calibration never runs
     them; in their own group each is gathered only when it runs. Input and
     output embeddings stay with the root, as the two are often tied, and so do modules holding only
-    1-D parameters (norms), which are too small to be worth a group of their own.
+    1-D parameters (norms), which are too small to be worth a group of their own. So does a module
+    that never runs (no ``forward``, no submodules), holding weights its parent reads: a group of its
+    own would never be gathered.
     """
     layer_ids = {id(layer) for layer in decoder_layers}
     # Modules on the path from the root to a decoder layer: their other children are the candidates.
@@ -124,6 +126,11 @@ def _auxiliary_modules(model, decoder_layers) -> list[torch.nn.Module]:
             if id(child) in ancestor_ids or id(child) in layer_ids or id(child) in embedding_ids:
                 continue
             if any(id(m) in embedding_ids for m in child.modules()):
+                continue
+            if (
+                type(child).forward is torch.nn.Module.forward
+                and next(child.children(), None) is None
+            ):
                 continue
             if any(p.dim() >= 2 for p in child.parameters()):
                 aux.append(child)

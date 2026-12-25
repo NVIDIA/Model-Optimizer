@@ -316,6 +316,47 @@ def stored_names(hf_config) -> tuple[str, ...]:
     raise ValueError("The config is not marked for on-the-fly decompression: install it first.")
 
 
+def clear_decompression_mark(hf_config) -> None:
+    """Remove the load-only marker from the root and nested configs."""
+    for config in config_levels(hf_config):
+        if hasattr(config, _MARK):
+            delattr(config, _MARK)
+
+
+def clear_quantization_config(hf_config) -> None:
+    """Leave the expert converters as the only decompressor for this load."""
+    levels = config_levels(hf_config)
+    for config in levels:
+        # Before Transformers 5.11, even a quantization_config of None enables quantization.
+        vars(config).pop("quantization_config", None)
+    if kept := [config for config in levels if hasattr(config, "quantization_config")]:
+        raise NotImplementedError(
+            f"{type(kept[0]).__name__} keeps quantization_config off its instance, so this "
+            "load cannot clear it, and transformers' own quantizer would compete with the "
+            "decompressor. Decompress the checkpoint first."
+        )
+
+
+def check_compressed_sidecars(ckpt_dir, compressed_names: set[str]) -> None:
+    """Refuse compressed tensors that export would copy as stored without their config."""
+    from modelopt.torch.utils.plugins.hf_checkpoint_utils import off_index_safetensors_files
+
+    sidecar = []
+    for file in off_index_safetensors_files(ckpt_dir):
+        with safe_open(os.path.join(ckpt_dir, file), framework="pt") as f:
+            sidecar += [
+                f"{file}'s {name}"
+                for name in f.keys()  # noqa: SIM118 - safe_open is not iterable
+                if name.rpartition(".")[2] in compressed_names
+            ]
+    if sidecar:
+        raise NotImplementedError(
+            f"The checkpoint stores {len(sidecar)} compressed tensors in files the load never opens, "
+            f"such as {sidecar[0]}: the export would copy them as stored, with no "
+            "quantization_config to read them. Decompress the checkpoint first."
+        )
+
+
 def _checked_compression(hf_config):
     """What :func:`install_onfly_decompress` checks before it installs anything, changing nothing.
 
@@ -422,9 +463,7 @@ def install_onfly_decompress(hf_config):
             )
         # from_pretrained loads from a copy of the marked config; the mark must not reach the config
         # a later save writes, at any level. Cleared once the experts' converters are rewritten.
-        for c in config_levels(config):
-            if hasattr(c, _MARK):
-                delattr(c, _MARK)
+        clear_decompression_mark(config)
         return out
 
     setattr(patched, "_onfly_compression", compression)

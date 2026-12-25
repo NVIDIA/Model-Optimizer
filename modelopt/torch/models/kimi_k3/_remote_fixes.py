@@ -261,6 +261,46 @@ def _patch_kimi_cache_get_mask_sizes(kmod) -> None:
     )
 
 
+class _AttnResWeight(nn.Module):
+    """An attention-residual projection, kept as the weight the remote code reads."""
+
+    def __init__(self, linear: nn.Linear):
+        super().__init__()
+        self.weight = linear.weight
+
+
+def _patch_attn_res_projections(kmod) -> None:
+    """Keep the attention-residual projections out of quantization, as vLLM and SGLang do.
+
+    The decoder layers' ``self_attention_res_proj`` and ``mlp_res_proj`` and the model's
+    ``output_attn_res_proj`` are ``nn.Linear(hidden_size, 1)``, but the remote code only reads their
+    weights (``_apply_attn_res``). A quantizer on them never runs, so AutoQuantize scores them 0 and
+    picks the cheapest format, and an export would quantize weights vLLM loads unquantized. Keep each
+    weight, under the same name, in a module quantization does not wrap. Idempotent.
+    """
+    for cls_name, attrs in (
+        ("KimiDecoderLayer", ("self_attention_res_proj", "mlp_res_proj")),
+        ("KimiLinearModel", ("output_attn_res_proj",)),
+    ):
+        cls = getattr(kmod, cls_name, None)
+        if cls is None or getattr(cls, "_kimi_k3_attn_res_patched", False):
+            continue
+
+        def _make(init, attrs):
+            @functools.wraps(init)
+            def _init(self, *args, **kwargs):
+                init(self, *args, **kwargs)
+                for attr in attrs:
+                    proj = getattr(self, attr, None)
+                    if isinstance(proj, nn.Linear):
+                        setattr(self, attr, _AttnResWeight(proj))
+
+            return _init
+
+        cls.__init__ = _make(cls.__init__, attrs)
+        cls._kimi_k3_attn_res_patched = True
+
+
 def _shim_tie_weights_kwargs(package: str) -> None:
     """Absorb the ``recompute_mapping`` kwarg newer transformers passes to ``tie_weights``.
 
