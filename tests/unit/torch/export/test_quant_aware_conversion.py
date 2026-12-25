@@ -666,6 +666,7 @@ def test_build_reverse_rules_from_mixtral_conversion_mapping_cpu():
 
 def test_expert_bias_converters_map_per_expert_biases_and_reject_unexpanded():
     """Expert bias WeightConverters reverse alongside expert weight converters and reject fused biases."""
+    # Imports stay function-local: unit tests must import without transformers installed.
     pytest.importorskip("transformers.core_model_loading")
     from transformers.core_model_loading import Concatenate, MergeModulelist, WeightConverter
 
@@ -713,6 +714,28 @@ def test_expert_bias_converters_map_per_expert_biases_and_reject_unexpanded():
     mapper = build_reverse_name_mapper(model, tensor_keys=True)
     assert mapper is not None
     assert mapper(f"{p}.gate_proj.bias") == "model.layers.0.mlp.experts.0.w1.bias"
+
+    # When an explicit bias converter targets a distinct checkpoint name from the weight converter
+    # (in either converter order), weights/scales and module-config names follow the weight
+    # converter while .bias follows the bias converter.
+    distinct_bias_conv = WeightConverter(
+        r"\.experts\.\*\.b2\.bias",
+        r"\.experts\.down_proj_bias",
+        [MergeModulelist(dim=0)],
+    )
+    for conv_list in (
+        [*conversions[:3], distinct_bias_conv],
+        [distinct_bias_conv, *conversions[:3]],
+    ):
+        distinct_model = types.SimpleNamespace(_weight_conversions=conv_list)
+        distinct_out = revert_weight_conversion_quant_aware(distinct_model, sd)
+        assert f"{p}.w2.weight" in distinct_out
+        assert f"{p}.w2.weight_scale" in distinct_out
+        assert torch.equal(distinct_out[f"{p}.b2.bias"], torch.full((16,), 3.0))
+        assert f"{p}.w2.bias" not in distinct_out
+        module_mapper = build_reverse_name_mapper(distinct_model)
+        assert module_mapper is not None
+        assert module_mapper(f"{p}.down_proj") == f"{p}.w2"
 
     with pytest.raises(QuantConversionUnsupportedError, match="gate_up_proj_bias"):
         revert_weight_conversion_quant_aware(

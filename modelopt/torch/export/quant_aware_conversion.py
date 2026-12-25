@@ -871,7 +871,7 @@ def _build_reverse_rules(
     # separately so they can be ordered correctly on the save path -- see the
     # ``rename_rules`` assembly below.
     weight_renamings: list[RenameRule] = []
-    leaf_renamings: list[RenameRule] = []
+    expert_converters: list[Any] = []
     # In-memory fused expert leaf names (e.g. ``gate_up_proj``, ``down_proj``). Used by
     # the caller to detect experts that were NOT pre-expanded (stacked 3-D tensors),
     # which the per-expert-index leaf renames cannot rewrite.
@@ -890,7 +890,7 @@ def _build_reverse_rules(
             if any(isinstance(op, SplitModulelist) for op in ops):
                 # Expert converter: ModelOpt already un-stacked/un-fused experts to
                 # per-expert 2-D linears, so only per-expert leaf names remain to map.
-                leaf_renamings.extend(_expert_leaf_renames(rev))
+                expert_converters.append(rev)
                 expert_fused_leaves.append(_leaf(_as_list(rev.source_patterns)[0]))
             elif ops and all(isinstance(op, Chunk) for op in ops):
                 if scope_prefixes:
@@ -931,7 +931,7 @@ def _build_reverse_rules(
     # renames rely on. Expert leaf renames act on disjoint ``.experts.<i>.<leaf>``
     # substrings and are applied first.
     weight_renamings = _drop_shadowed_prefix_renames(model, weight_renamings)
-    rename_rules = list(dict.fromkeys(leaf_renamings)) + list(reversed(weight_renamings))
+    rename_rules = _expert_leaf_renames(expert_converters) + list(reversed(weight_renamings))
     return (
         split_rules,
         merge_rules,
@@ -943,37 +943,78 @@ def _build_reverse_rules(
 
 # ModelOpt's export splits fused ``gate_up_proj`` (and per-expert ``*_proj_bias``) into
 # these per-expert linears, in this order (see modelopt.torch.export.layer_utils.get_expert_linear_names).
-_FUSED_EXPERT_PART_NAMES = {
-    "gate_up_proj": ["gate_proj", "up_proj"],
+_FUSED_EXPERT_WEIGHT_PART_NAMES = {"gate_up_proj": ["gate_proj", "up_proj"]}
+_FUSED_EXPERT_BIAS_PART_NAMES = {
     "gate_up_proj_bias": ["gate_proj", "up_proj"],
     "up_proj_bias": ["up_proj"],
     "down_proj_bias": ["down_proj"],
 }
 
 
-def _expert_leaf_renames(rev) -> list[RenameRule]:
-    """Per-expert leaf renames for an expert converter (ModelOpt pre-expands experts).
+def _bias_target_leaves(patterns: list[str]) -> list[str]:
+    """The checkpoint bias leaf names ``patterns`` restore (e.g. ``w1.bias`` or ``w1_bias``)."""
+    leaves = []
+    for pattern in patterns:
+        clean = pattern.removesuffix("$")
+        leaf = _leaf(clean)
+        leaves.append(f"{leaf}.bias" if clean.endswith(".bias") else leaf)
+    return list(dict.fromkeys(leaves))
+
+
+def _expert_leaf_renames(converters: list[Any]) -> list[RenameRule]:
+    """Per-expert leaf renames for expert converters (ModelOpt pre-expands experts).
 
     ``rev`` reverses hub<-in-memory, so ``rev.source_patterns`` is the fused in-memory
     leaf (e.g. ``.experts.gate_up_proj``) and ``rev.target_patterns`` the hub leaves
-    (e.g. ``.experts.*.w1.weight``, ``.experts.*.w3.weight``). ModelOpt exports the
-    fused leaf as per-expert parts, mapped back to the hub leaves positionally.
+    (e.g. ``.experts.*.w1.weight``, ``.experts.*.w3.weight``). Explicit ``*_proj_bias``
+    converters scope to ``.bias`` keys so a distinct checkpoint bias name neither clobbers
+    weights/scales nor is clobbered by the weight rule.
     """
-    src_leaf = _leaf(_as_list(rev.source_patterns)[0])
-    hub_leaves = _distinct_leaves(_as_list(rev.target_patterns))
-    part_leaves = _FUSED_EXPERT_PART_NAMES.get(src_leaf, [src_leaf])
-    if len(part_leaves) != len(hub_leaves):
-        raise QuantConversionUnsupportedError(
-            f"expert converter arity mismatch: {part_leaves} vs {hub_leaves}"
+    weight_entries: list[tuple[tuple[str, ...], str, str]] = []
+    bias_entries: list[tuple[tuple[str, ...], str, str]] = []
+    bias_targets: dict[tuple[tuple[str, ...], str], set[str]] = {}
+
+    for rev in converters:
+        src_leaf = _leaf(_as_list(rev.source_patterns)[0])
+        scope = _scope_prefixes(rev)
+        targets = _as_list(rev.target_patterns)
+        if src_leaf in _FUSED_EXPERT_BIAS_PART_NAMES:
+            part_leaves = _FUSED_EXPERT_BIAS_PART_NAMES[src_leaf]
+            hub_leaves = _bias_target_leaves(targets)
+            target_entries = bias_entries
+        else:
+            part_leaves = _FUSED_EXPERT_WEIGHT_PART_NAMES.get(src_leaf, [src_leaf])
+            hub_leaves = _distinct_leaves(targets)
+            target_entries = weight_entries
+        if len(part_leaves) != len(hub_leaves):
+            raise QuantConversionUnsupportedError(
+                f"expert converter arity mismatch: {part_leaves} vs {hub_leaves}"
+            )
+        for part, hub in zip(part_leaves, hub_leaves):
+            target_entries.append((scope, part, hub))
+            if target_entries is bias_entries:
+                bias_targets.setdefault((scope, part), set()).add(hub)
+
+    rules: list[RenameRule] = []
+    covered_biases: set[tuple[tuple[str, ...], str, str]] = set()
+    for scope, part, hub in weight_entries:
+        bias_hubs = bias_targets.get((scope, part))
+        if bias_hubs is None or bias_hubs == {f"{hub}.bias"}:
+            suffix = r"\b"
+            covered_biases.add((scope, part, f"{hub}.bias"))
+        else:
+            suffix = r"\b(?!\.bias$)"
+        rules.append(
+            RenameRule(rf"(\.experts\.\d+\.){re.escape(part)}{suffix}", rf"\g<1>{hub}", scope)
         )
-    return [
-        RenameRule(
-            rf"(\.experts\.\d+\.){re.escape(part)}\b",
-            rf"\g<1>{hub}",
-            scope_prefixes=_scope_prefixes(rev),
-        )
-        for part, hub in zip(part_leaves, hub_leaves)
-    ]
+    for scope, part, hub_bias in bias_entries:
+        if (scope, part, hub_bias) not in covered_biases:
+            rules.append(
+                RenameRule(
+                    rf"(\.experts\.\d+\.){re.escape(part)}\.bias$", rf"\g<1>{hub_bias}", scope
+                )
+            )
+    return list(dict.fromkeys(rules))
 
 
 def _dense_split_rule(rev, ops) -> SplitRule:
