@@ -891,16 +891,17 @@ def _distributed_save_hf_checkpoint_impl(
     for _k in list(sharded_sd.keys()):
         sharded_sd[_k] = _to_normal(sharded_sd[_k])
     prefixes = _fused_experts_prefixes(sharded_sd)
-    prefix_set = set(prefixes)
     prefix_dots = tuple(prefix + "." for prefix in prefixes)
+    fused_expert_keys = {
+        f"{prefix}.{proj}{suffix}"
+        for prefix in prefixes
+        for proj in _FUSED_PROJ
+        if f"{prefix}.{proj}" in sharded_sd
+        for suffix in ("", "_bias", "_weight_scale", "_weight_scale_2", "_input_scale")
+    }
 
     def _is_expert_key(key: str) -> bool:
-        for proj in _FUSED_PROJ:
-            for suffix in ("", "_weight_scale", "_weight_scale_2", "_input_scale"):
-                if key.endswith(f".experts.{proj}{suffix}"):
-                    if key[: key.rfind(".experts.") + len(".experts")] in prefix_set:
-                        return True
-        return False
+        return key in fused_expert_keys
 
     # Sync the shared per-module activation (input) scales across ranks (global max), so every
     # expert of a module gets the same input_scale regardless of which rank owns it. Reduced on the
@@ -941,11 +942,12 @@ def _distributed_save_hf_checkpoint_impl(
     def split_experts(sharded: dict, into: dict) -> tuple[dict, dict]:
         held = {}
         if plan.is_expert_parallel:
-            # Only the experts' own weights and scales are split by expert. Any other plain tensor
-            # under a fused-experts module (a fused bias, say) is this rank's own slice under expert
-            # parallelism, which the dense path would take for one tensor every rank holds whole,
-            # writing a single rank's slice with no error. Unless the load recorded it as a whole
-            # replica (a post-expert norm): then its digest is checked against the other ranks' below.
+            # Only the experts' own weights, biases, and scales are split by expert. Any other
+            # plain tensor under a fused-experts module (an unsplit buffer, say) is this rank's own
+            # slice under expert parallelism, which the dense path would take for one tensor every
+            # rank holds whole, writing a single rank's slice with no error. Unless the load
+            # recorded it as a whole replica (a post-expert norm): then its digest is checked
+            # against the other ranks' below.
             plain = [
                 k
                 for k, v in sharded.items()
@@ -960,8 +962,8 @@ def _distributed_save_hf_checkpoint_impl(
             if sliced:
                 raise NotImplementedError(
                     f"The expert-parallel export cannot write {sliced[:3]}: plain tensors under a "
-                    "fused-experts module other than its experts' weights and scales are not "
-                    "split by expert, and each rank holds only its own experts' share of them "
+                    "fused-experts module other than its experts' weights, biases, and scales are "
+                    "not split by expert, and each rank holds only its own experts' share of them "
                     "unless the expert-parallel load replicated them whole."
                 )
         numbers = {}

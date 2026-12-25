@@ -40,9 +40,11 @@ def _delete_fused_moe_source_attrs(module: nn.Module) -> None:
     first_proj_input_quantizer_attr = f"{first_proj_attr}_input_quantizer"
     for attr in (
         first_proj_attr,
+        f"{first_proj_attr}_bias",
         first_proj_weight_quantizers_attr,
         first_proj_input_quantizer_attr,
         "down_proj",
+        "down_proj_bias",
         "down_proj_weight_quantizers",
         "down_proj_input_quantizer",
         f"{first_proj_attr}_scale_inv",
@@ -243,6 +245,23 @@ def _export_fused_experts_keep_fused(module: nn.Module, dtype: torch.dtype) -> N
                 "(unpack_weight())."
             )
         is_dt = isinstance(wdata, DTensor)
+        bias_param = getattr(module, f"{proj}_bias", None)
+        if bias_param is not None:
+            bdata = bias_param.data
+            if bdata.dim() != 2 or bdata.shape != (wdata.shape[0], wdata.shape[1]):
+                raise ValueError(
+                    f"{type(module).__name__}.{proj}_bias: expected shape "
+                    f"({wdata.shape[0]}, {wdata.shape[1]}), got {tuple(bdata.shape)}."
+                )
+            if isinstance(bdata, DTensor) and (
+                not is_dt
+                or bdata.device_mesh != wdata.device_mesh
+                or bdata.placements != wdata.placements
+            ):
+                raise NotImplementedError(
+                    f"{type(module).__name__}.{proj}_bias: placements {bdata.placements} must "
+                    f"match {proj} placements {wdata.placements if is_dt else ()}."
+                )
         if is_dt:
             _refuse_unfoldable_shards(module, proj, wdata, len(weight_quantizers))
             if len(weight_quantizers) != wdata.shape[0]:
@@ -453,9 +472,27 @@ def _export_fused_experts(
 
     first_proj = getattr(module, first_proj_attr).data  # gate_up_proj or up_proj
     down = module.down_proj.data
+    first_bias_param = getattr(module, f"{first_proj_attr}_bias", None)
+    down_bias_param = getattr(module, "down_proj_bias", None)
+    first_bias = first_bias_param.data if first_bias_param is not None else None
+    down_bias = down_bias_param.data if down_bias_param is not None else None
 
     # 2-3. Split + export each per-expert projection.
     fused_dim0 = first_proj.shape[1]  # gated: 2 * expert_dim; non-gated: expert_dim
+    if first_bias is not None and (
+        first_bias.dim() != 2
+        or first_bias.shape != (n, fused_dim0)
+        or (is_gated and expert_dim * 2 != fused_dim0)
+    ):
+        raise ValueError(
+            f"{type(module).__name__}.{first_proj_attr}_bias: expected shape ({n}, {fused_dim0}), "
+            f"got {tuple(first_bias.shape)}."
+        )
+    if down_bias is not None and (down_bias.dim() != 2 or down_bias.shape != (n, down.shape[1])):
+        raise ValueError(
+            f"{type(module).__name__}.down_proj_bias: expected shape ({n}, {down.shape[1]}), "
+            f"got {tuple(down_bias.shape)}."
+        )
 
     for idx in range(n):
         expert = nn.Module()
@@ -503,21 +540,57 @@ def _export_fused_experts(
                     first_weight, first_proj_weight_quantizers[idx]
                 )
             projections = [
-                ("gate_proj", first_weight[:expert_dim, :], 0, fused_dim0, True),
-                ("up_proj", first_weight[expert_dim:, :], expert_dim, fused_dim0, True),
-                ("down_proj", down_weight, 0, down.shape[1], False),
+                (
+                    "gate_proj",
+                    first_weight[:expert_dim, :],
+                    None if first_bias is None else first_bias[idx, :expert_dim],
+                    0,
+                    fused_dim0,
+                    True,
+                ),
+                (
+                    "up_proj",
+                    first_weight[expert_dim:, :],
+                    None if first_bias is None else first_bias[idx, expert_dim:],
+                    expert_dim,
+                    fused_dim0,
+                    True,
+                ),
+                (
+                    "down_proj",
+                    down_weight,
+                    None if down_bias is None else down_bias[idx],
+                    0,
+                    down.shape[1],
+                    False,
+                ),
             ]
         else:
             # Non-gated: the single up_proj maps 1:1 to its weight quantizer, so it
             # is exported whole (no dim-0 split, no shared gate/up weight_scale_2).
             projections = [
-                ("up_proj", first_weight, 0, fused_dim0, True),
-                ("down_proj", down_weight, 0, down.shape[1], False),
+                (
+                    "up_proj",
+                    first_weight,
+                    None if first_bias is None else first_bias[idx],
+                    0,
+                    fused_dim0,
+                    True,
+                ),
+                (
+                    "down_proj",
+                    down_weight,
+                    None if down_bias is None else down_bias[idx],
+                    0,
+                    down.shape[1],
+                    False,
+                ),
             ]
 
         for (
             proj_name,
             weight_slice,
+            bias_slice,
             fused_start,
             fused_total,
             uses_first_proj_quantizers,
@@ -583,6 +656,10 @@ def _export_fused_experts(
 
             proj = nn.Module()
             proj.weight = wrapper.weight
+            if bias_slice is not None:
+                proj.bias = nn.Parameter(
+                    bias_slice.detach().clone().contiguous(), requires_grad=False
+                )
             for attr in ("weight_scale", "weight_scale_2", "input_scale"):
                 if hasattr(wrapper, attr):
                     proj.register_buffer(attr, getattr(wrapper, attr))
@@ -719,6 +796,25 @@ def split_fused_experts_state_dict(state_dict: dict) -> dict:
 
         first_ws, first_in, first_ws2 = _scales(first)
         down_ws, down_in, down_ws2 = _scales("down_proj")
+        first_bias = state_dict.get(f"{prefix}.{first}_bias")
+        down_bias = state_dict.get(f"{prefix}.down_proj_bias")
+        for bias_name, bias_tensor, weight_rows, must_halve in (
+            (f"{first}_bias", first_bias, first_w.shape[1], gated),
+            ("down_proj_bias", down_bias, down_w.shape[1], False),
+        ):
+            if bias_tensor is None:
+                continue
+            # INT4 packs two output rows per byte along dim 1 while biases stay at full width.
+            if (
+                bias_tensor.dim() != 2
+                or bias_tensor.shape[0] != n_experts
+                or bias_tensor.shape[1] not in (weight_rows, 2 * weight_rows)
+                or (must_halve and bias_tensor.shape[1] % 2 != 0)
+            ):
+                raise ValueError(
+                    f"{prefix}.{bias_name}: incompatible bias shape {tuple(bias_tensor.shape)} "
+                    f"for weight shape ({n_experts}, {weight_rows}, ...)."
+                )
 
         def _slice_weight_scale(ws, expert_idx, row_slice, rows):
             # A per-expert scalar as is; else the expert's scale rows covering ``row_slice``, a cut of
@@ -745,12 +841,14 @@ def split_fused_experts_state_dict(state_dict: dict) -> dict:
         for expert_idx in range(n_experts):
             if gated:
                 inter = first_w.shape[1] // 2
+                bias_inter = first_bias.shape[1] // 2 if first_bias is not None else 0
                 # gate and up are halves of the fused gate_up: they share its single per-tensor
                 # weight_scale_2 (first_ws2), matching the in-model export + vLLM's W1/W3 fusion.
                 projections = [
                     (
                         "gate_proj",
                         first_w[expert_idx, :inter, :],
+                        None if first_bias is None else first_bias[expert_idx, :bias_inter],
                         first_ws,
                         first_in,
                         first_ws2,
@@ -759,25 +857,52 @@ def split_fused_experts_state_dict(state_dict: dict) -> dict:
                     (
                         "up_proj",
                         first_w[expert_idx, inter:, :],
+                        None if first_bias is None else first_bias[expert_idx, bias_inter:],
                         first_ws,
                         first_in,
                         first_ws2,
                         slice(inter, None),
                     ),
-                    ("down_proj", down_w[expert_idx], down_ws, down_in, down_ws2, None),
+                    (
+                        "down_proj",
+                        down_w[expert_idx],
+                        None if down_bias is None else down_bias[expert_idx],
+                        down_ws,
+                        down_in,
+                        down_ws2,
+                        None,
+                    ),
                 ]
             else:
                 projections = [
-                    ("up_proj", first_w[expert_idx], first_ws, first_in, first_ws2, None),
-                    ("down_proj", down_w[expert_idx], down_ws, down_in, down_ws2, None),
+                    (
+                        "up_proj",
+                        first_w[expert_idx],
+                        None if first_bias is None else first_bias[expert_idx],
+                        first_ws,
+                        first_in,
+                        first_ws2,
+                        None,
+                    ),
+                    (
+                        "down_proj",
+                        down_w[expert_idx],
+                        None if down_bias is None else down_bias[expert_idx],
+                        down_ws,
+                        down_in,
+                        down_ws2,
+                        None,
+                    ),
                 ]
-            for proj_name, weight, ws, ins, ws2, row_slice in projections:
+            for proj_name, weight, bias, ws, ins, ws2, row_slice in projections:
                 base = f"{prefix}.{expert_idx}.{proj_name}"
                 # .clone() every emitted tensor so no two keys share storage. gate/up share the
                 # per-tensor scale object (and slices alias the fused parent); without cloning,
                 # safetensors/save_pretrained shared-tensor dedup silently drops the duplicate
                 # (e.g. up_proj.weight_scale/input_scale would go missing).
                 out[f"{base}.weight"] = weight.detach().clone().contiguous()
+                if bias is not None:
+                    out[f"{base}.bias"] = bias.detach().clone().contiguous()
                 sliced_ws = _slice_weight_scale(ws, expert_idx, row_slice, first_w.shape[1])
                 if sliced_ws is not None:
                     out[f"{base}.weight_scale"] = sliced_ws.detach().clone().contiguous()
@@ -789,9 +914,9 @@ def split_fused_experts_state_dict(state_dict: dict) -> dict:
                 if ins is not None:
                     out[f"{base}.input_scale"] = ins.detach().clone()
 
-        # Mark the fused tensors + their scale buffers consumed.
+        # Mark the fused tensors, biases, and scale buffers consumed.
         for proj in (first, "down_proj"):
-            for suffix in ("", "_weight_scale", "_weight_scale_2", "_input_scale"):
+            for suffix in ("", "_bias", "_weight_scale", "_weight_scale_2", "_input_scale"):
                 consumed.add(f"{prefix}.{proj}{suffix}")
 
     out.update({key: tensor for key, tensor in state_dict.items() if key not in consumed})
@@ -885,6 +1010,19 @@ def _split_local_fused_module(
         f"{prefix}.down_proj": _loc(f"{prefix}.down_proj"),
     }
     for proj in (first, "down_proj"):
+        bias_key = f"{prefix}.{proj}_bias"
+        bias = sharded_sd.get(bias_key)
+        if bias is not None:
+            if isinstance(bias, DTensor):
+                bias = bias.to_local()
+            elif bias.dim() != 2 or bias.shape[0] not in (n_local, group_size):
+                raise ValueError(
+                    f"{bias_key}: {bias.shape[0] if bias.dim() else 0} per-expert biases for a "
+                    f"weight of {group_size} experts, {n_local} of them on this rank."
+                )
+            elif bias.shape[0] != n_local:
+                bias = bias[dp_offset : dp_offset + n_local]
+            local_fused[bias_key] = bias
         ws = _loc_scale(f"{prefix}.{proj}_weight_scale")
         if ws is not None:
             local_fused[f"{prefix}.{proj}_weight_scale"] = ws

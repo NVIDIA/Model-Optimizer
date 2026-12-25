@@ -211,6 +211,14 @@ def _with_source_scales(experts, projections):
         experts.register_buffer(f"{proj}_activation_scale", torch.ones(()))
 
 
+def _with_biases(experts, projections):
+    """Attach distinct per-expert 2-D biases on the requested fused projections."""
+    for proj in projections:
+        rows, out_dim = getattr(experts, proj).shape[:2]
+        bias = torch.arange(rows * out_dim, dtype=torch.bfloat16).reshape(rows, out_dim) * 0.01
+        setattr(experts, f"{proj}_bias", nn.Parameter(bias, requires_grad=False))
+
+
 def _export_cases():
     layouts = [(_KeepFusedGatedExperts, "gated"), (_KeepFusedUngatedExperts, "ungated")]
     cfgs = [
@@ -242,6 +250,20 @@ def _export_cases():
             id=f"{name}-source-scales",
         )
         for cls, name in layouts
+    ]
+    cases += [
+        pytest.param(
+            cls,
+            cfg,
+            _with_biases,
+            projs,
+            id=f"{name}-biases-{cfg_name}-{which}",
+        )
+        for cls, name in layouts
+        for cfg, cfg_name, which, projs in (
+            (mtq.NVFP4_DEFAULT_CFG, "nvfp4", "both", ("first", "down_proj")),
+            (mtq.FP8_DEFAULT_CFG, "fp8", "first-only", ("first",)),
+        )
     ]
     cases += [
         pytest.param(
@@ -330,13 +352,22 @@ def test_keep_fused_then_split_writes_unpacked_native_fp8_experts_as_the_per_exp
     ids=["int4-blockwise", "w4a8-awq", "fp8-2d-blockwise"],
 )
 def test_the_split_cuts_packed_and_block_scales_with_their_rows(monkeypatch, quant_cfg):
-    """An INT4 weight packs two rows a byte while its scales stay per row, and an FP8 2-D block
-    scale covers 128 rows: gate and up each take the scale rows of their own weight rows. Their
-    blocks need dimensions of whole 128-blocks."""
+    """An INT4 weight packs two rows a byte while its scales and biases stay per row, and an FP8 2-D
+    block scale covers 128 rows: gate and up each take the scale and bias rows of their own weight
+    rows. Their blocks need dimensions of whole 128-blocks."""
     monkeypatch.setitem(globals(), "HIDDEN_DIM", 128)
     monkeypatch.setitem(globals(), "INTERMEDIATE_DIM", 128)
     experts = _quantized_experts(_KeepFusedGatedExperts, quant_cfg)
+    _with_biases(experts, ("gate_up_proj", "down_proj"))
     want = _per_expert_export(experts)
+    assert f"{PREFIX}.0.gate_proj.bias" in want and want[f"{PREFIX}.0.gate_proj.bias"].shape == (
+        128,
+    )
+    assert f"{PREFIX}.0.up_proj.bias" in want and want[f"{PREFIX}.0.up_proj.bias"].shape == (128,)
+    assert f"{PREFIX}.0.down_proj.bias" in want and want[f"{PREFIX}.0.down_proj.bias"].shape == (
+        128,
+    )
+    assert not any(k.endswith("_bias") for k in want)
 
     got = split_fused_experts_state_dict(_keep_fused_export(experts))
 
@@ -475,6 +506,10 @@ def _fused_state_dict(*, gated, rows=4, cols=6):
         f"{PREFIX}.{first}": torch.arange(n * fused_rows * cols, dtype=torch.float32)
         .reshape(n, fused_rows, cols)
         .to(torch.float8_e4m3fn),
+        f"{PREFIX}.{first}_bias": torch.arange(n * fused_rows, dtype=torch.bfloat16).reshape(
+            n, fused_rows
+        )
+        + 50.0,
         # Per-row (per-channel) weight scale: its rows are split along with the weight's.
         f"{PREFIX}.{first}_weight_scale": torch.arange(n * fused_rows).view(n, fused_rows) + 100.0,
         # Per-expert scalars.
@@ -483,6 +518,8 @@ def _fused_state_dict(*, gated, rows=4, cols=6):
         f"{PREFIX}.down_proj": torch.arange(n * cols * rows, dtype=torch.float32)
         .reshape(n, cols, rows)
         .to(torch.float8_e4m3fn),
+        f"{PREFIX}.down_proj_bias": torch.arange(n * cols, dtype=torch.bfloat16).reshape(n, cols)
+        + 20.0,
         f"{PREFIX}.down_proj_weight_scale": torch.arange(n) + 3.0,
         f"{PREFIX}.down_proj_input_scale": torch.tensor(0.25),
     }
@@ -601,6 +638,30 @@ def test_split_refuses_scales_for_another_number_of_experts():
         _split_local_fused_module(PREFIX, sd, ep_rank=1, total_experts=2 * LOCAL_EXPERTS)
 
 
+def test_malformed_fused_expert_bias_is_refused_before_mutating():
+    """Mismatched per-expert bias shapes fail closed before mutating the module or splitting."""
+    experts = _quantized_experts(_KeepFusedGatedExperts, mtq.FP8_DEFAULT_CFG)
+    experts.gate_up_proj_bias = nn.Parameter(
+        torch.zeros(NUM_EXPERTS, INTERMEDIATE_DIM), requires_grad=False
+    )
+    before = {k: v.clone() for k, v in experts.state_dict().items()}
+
+    with pytest.raises(ValueError, match="gate_up_proj_bias: expected shape"):
+        _export_fused_experts(experts, torch.bfloat16)
+    _assert_byte_identical(experts.state_dict(), before)
+
+    with pytest.raises(ValueError, match="gate_up_proj_bias: expected shape"):
+        _export_fused_experts_keep_fused(experts, torch.bfloat16)
+    _assert_byte_identical(experts.state_dict(), before)
+
+    sd = _fused_state_dict(gated=True)
+    sd[f"{PREFIX}.down_proj_bias"] = torch.zeros(LOCAL_EXPERTS + 1, 6)
+    with pytest.raises(ValueError, match="per-expert biases for a weight of"):
+        _split_local_fused_module(PREFIX, sd, ep_rank=1, total_experts=2 * LOCAL_EXPERTS)
+    with pytest.raises(ValueError, match="down_proj_bias: incompatible bias shape"):
+        split_fused_experts_state_dict(sd)
+
+
 # ------------------------------------------------------------------ sharded (DTensor) experts
 
 
@@ -609,6 +670,10 @@ def _shard_fused_weights(experts, mesh):
         weight = getattr(experts, proj).data
         sharded = distribute_tensor(weight, mesh, [Shard(0)])
         setattr(experts, proj, nn.Parameter(sharded, requires_grad=False))
+        bias = getattr(experts, f"{proj}_bias", None)
+        if bias is not None:
+            sharded_bias = distribute_tensor(bias.data, mesh, [Shard(0)])
+            setattr(experts, f"{proj}_bias", nn.Parameter(sharded_bias, requires_grad=False))
     return experts
 
 
