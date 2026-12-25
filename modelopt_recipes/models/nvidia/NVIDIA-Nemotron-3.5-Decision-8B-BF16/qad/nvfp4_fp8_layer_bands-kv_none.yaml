@@ -1,0 +1,90 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# NVIDIA Nemotron 3.5 Decision 8B -- mixed NVFP4 / FP8 layout for quantization-aware distillation.
+#
+# Keyed to the BF16 source checkpoint nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16. It reproduces
+# the precision assignment of nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4 (139 NVFP4 W4A4 and
+# 99 FP8 W8A8 decoder projections), not its weights: the released weights and NVFP4 weight scales
+# come from quantization-aware distillation started from this layout (see README.md).
+#
+#   layers 0-3, all projections (q/k/v/o, gate/up/down)      FP8 W8A8, per-tensor
+#   layers 4-18, 22 and 25, attention q/k/v/o                FP8 W8A8, per-tensor
+#   layer 33, MLP gate/up/down                               FP8 W8A8, per-tensor
+#   every other decoder projection                           NVFP4 W4A4, block 16
+#   embeddings, lm_head, norms                               BF16
+#   KV cache                                                 BF16 (not quantized)
+#
+# The model has 34 decoder layers. quant_cfg is ordered and the LAST match wins: NVFP4 is the
+# default for every linear and the FP8 bands override it. Attention q/k/v always share one format
+# within a layer, so the fused qkv projection at serving time has a single format.
+
+# modelopt-schema: modelopt.recipe.config.ModelOptPTQRecipe
+imports:
+  base_disable_all: configs/ptq/units/base_disable_all
+  w4a4_nvfp4_nvfp4: configs/ptq/units/w4a4_nvfp4_nvfp4
+  default_disabled_quantizers: configs/ptq/units/default_disabled_quantizers
+  fp8: configs/numerics/fp8
+
+metadata:
+  description: >-
+    Starting layout for quantization-aware distillation of NVIDIA Nemotron 3.5 Decision 8B, as
+    published in nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4: NVFP4 W4A4 on 139 decoder
+    projections, FP8 W8A8 on 99 (layers 0-3, attention in layers 4-18, 22 and 25, MLP in
+    layer 33), BF16 embeddings and lm_head, no KV-cache quantization; uses max calibration.
+quantize:
+  algorithm: max
+  quant_cfg:
+    - $import: base_disable_all
+    - $import: w4a4_nvfp4_nvfp4
+
+    # Layers 0-3: every projection FP8.
+    - quantizer_name: '*layers.[0-3].*weight_quantizer'
+      cfg:
+        $import: fp8
+    - quantizer_name: '*layers.[0-3].*input_quantizer'
+      cfg:
+        $import: fp8
+
+    # Attention FP8 in layers 4-18, 22 and 25.
+    - quantizer_name: '*layers.[4-9].self_attn.*weight_quantizer'
+      cfg:
+        $import: fp8
+    - quantizer_name: '*layers.[4-9].self_attn.*input_quantizer'
+      cfg:
+        $import: fp8
+    - quantizer_name: '*layers.1[0-8].self_attn.*weight_quantizer'
+      cfg:
+        $import: fp8
+    - quantizer_name: '*layers.1[0-8].self_attn.*input_quantizer'
+      cfg:
+        $import: fp8
+    - quantizer_name: '*layers.2[25].self_attn.*weight_quantizer'
+      cfg:
+        $import: fp8
+    - quantizer_name: '*layers.2[25].self_attn.*input_quantizer'
+      cfg:
+        $import: fp8
+
+    # MLP FP8 in the last layer (33).
+    - quantizer_name: '*layers.33.mlp.*weight_quantizer'
+      cfg:
+        $import: fp8
+    - quantizer_name: '*layers.33.mlp.*input_quantizer'
+      cfg:
+        $import: fp8
+
+    # Standard exclusions: lm_head, embeddings and the other default patterns stay BF16.
+    - $import: default_disabled_quantizers
