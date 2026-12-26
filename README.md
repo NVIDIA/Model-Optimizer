@@ -1,3 +1,74 @@
+<!-- SECOURSES:START -->
+<div align="center">
+
+# NVIDIA Model Optimizer Fork for FLUX NVFP4 Quantization
+
+**The fork behind the SECourses NVFP4 Model Converter: it quantizes FLUX models to NVFP4 and mixed precision, and a finished FLUX SRPO model takes only 6.32 GB.**
+
+<a href="https://www.patreon.com/posts/148217625"><img src="https://img.shields.io/badge/Patreon-Get%20the%20files-F96854?style=for-the-badge&amp;logo=patreon&amp;logoColor=white" alt="NVFP4 Model Converter Gradio App for FLUX: Windows &amp; Linux"></a>
+<a href="https://furkangozukara.com/apps/nvfp4-model-converter-gradio-app-for-flux-windows-linux/"><img src="https://img.shields.io/badge/Guide-furkangozukara.com-0EA5E9?style=for-the-badge&amp;logo=readthedocs&amp;logoColor=white" alt="Guide on furkangozukara.com"></a>
+<a href="https://www.youtube.com/watch?v=yOj9PYq3XYM"><img src="https://img.shields.io/badge/YouTube-SECourses-C50C0C?style=for-the-badge&amp;logo=youtube&amp;logoColor=white" alt="SECourses video tutorial on YouTube"></a>
+<a href="https://discord.com/servers/software-engineering-courses-secourses-772774097734074388"><img src="https://img.shields.io/badge/Discord-Community-5865F2?style=for-the-badge&amp;logo=discord&amp;logoColor=white" alt="SECourses Discord community"></a>
+
+</div>
+
+> [!IMPORTANT]
+> **This repository is made to be only used by SECourses Patreon members.** Get the 1-click installer, the files and every update from this Patreon post: **[NVFP4 Model Converter Gradio App for FLUX: Windows & Linux](https://www.patreon.com/posts/148217625)**
+>
+> Not a member, or want to use this repository in another way? Ask me through [the About page of furkangozukara.com](https://furkangozukara.com/about/).
+>
+> Original project: [NVIDIA/Model-Optimizer](https://github.com/NVIDIA/Model-Optimizer)
+
+Model Optimizer is the NVIDIA library for making models smaller and faster through quantization, pruning, distillation and speculative decoding. The library itself is the work of NVIDIA and its contributors.
+
+SECourses changed the diffusers quantization example in this fork: the NVFP4 export to safetensors was fixed and a mixed precision option was added. The NVFP4 Model Converter installer clones this repository and puts a Gradio app on top of it.
+
+## 📺 Video tutorials
+
+<table>
+<tr>
+<td width="50%" align="center" valign="top"><a href="https://www.youtube.com/watch?v=yOj9PYq3XYM"><img src="https://img.youtube.com/vi/yOj9PYq3XYM/maxresdefault.jpg" width="100%" alt="Generate AI Images 2x Faster in ComfyUI and SwarmUI: NVFP4 and CUDA 13 on RTX 50 Explained"></a><br><a href="https://www.youtube.com/watch?v=yOj9PYq3XYM"><b>Generate AI Images 2x Faster in ComfyUI and SwarmUI: NVFP4 and CUDA 13 on RTX 50 Explained</b></a><br><a href="https://furkangozukara.com/videos/make-ai-images-2x-faster-on-rtx-50-gpus-nvfp4-with-cuda-13-in-comfyui/">Chapters, notes and transcript</a></td>
+<td width="50%" align="center" valign="top"><a href="https://www.youtube.com/watch?v=XDzspWgnzxI"><img src="https://img.youtube.com/vi/XDzspWgnzxI/maxresdefault.jpg" width="100%" alt="Which FLUX Dev Model Format Is Fastest? GGUF, FP8 Scaled, NVFP4 and BF16 Tested in ComfyUI"></a><br><a href="https://www.youtube.com/watch?v=XDzspWgnzxI"><b>Which FLUX Dev Model Format Is Fastest? GGUF, FP8 Scaled, NVFP4 and BF16 Tested in ComfyUI</b></a><br><a href="https://furkangozukara.com/videos/stop-using-gguf-for-flux-dev-fp8-scaled-and-nvfp4-run-up-to-2x-faster/">Chapters, notes and transcript</a></td>
+</tr>
+</table>
+
+## 📖 Guides on furkangozukara.com
+
+- [NVFP4 Model Converter Gradio App for FLUX: Windows & Linux](https://furkangozukara.com/apps/nvfp4-model-converter-gradio-app-for-flux-windows-linux/): NVFP4 Model Converter app quantizes FLUX models to NVFP4, which runs 100%+ faster than BF16, FP8 or GGUF; the FLUX SRPO NVFP4 result is only 6.32 GB.
+- [Research, Comparisons and Experiments](https://furkangozukara.com/topics/research/): Our own measured comparisons, benchmarks and training experiments: models, precisions, GPUs, trainers and settings, with full results.
+- [PC Setup, CUDA and Troubleshooting](https://furkangozukara.com/topics/pc-setup/): Make your PC AI-ready: the Windows and Ubuntu requirements installers, fixes for CUDA and C++ build errors, pre-compiled libraries, Hugging Face errors and installation tips.
+- [FLUX AI Image Tutorials: FLUX Dev, Kontext, Krea, LoRA Training & Speed Tests](https://furkangozukara.com/playlists/flux-tutorials/): Everything about FLUX image models by Black Forest Labs: run FLUX Dev, FLUX Kontext and other FLUX models locally in ComfyUI and SwarmUI.
+
+## 🧩 Related SECourses apps and posts
+
+- **[NVFP4 With CUDA 13 Tutorial: 100%+ Speed Gain & Quality Comparison](https://www.patreon.com/posts/147993041)**: NVFP4 models run over 100% faster in ComfyUI and SwarmUI with CUDA 13; this full tutorial compares NVFP4 quality on FLUX 2, Z Image Turbo and FLUX 1 in grids. ([guide](https://furkangozukara.com/apps/nvfp4-with-cuda-13-tutorial-100-speed-gain-quality-comparison/))
+- **[BF16 vs GGUF Q8 vs FP8 Scaled vs NVFP4: Quality and Speed Comparison](https://www.patreon.com/posts/148472710)**: BF16, GGUF Q8, FP8 Scaled and NVFP4 precisions compared for speed and quality in ComfyUI with CUDA 13; NVFP4 ran 87% faster than GGUF Q8 on Z Image Turbo. ([guide](https://furkangozukara.com/apps/bf16-vs-gguf-q8-vs-fp8-scaled-vs-nvfp4-quality-and-speed-comparison/))
+- **[ComfyUI Auto Installer: 1-Click Windows, Linux & Cloud With Presets](https://www.patreon.com/posts/105023709)**: ComfyUI auto installer that sets up Sage Attention, Triton, xFormers and Flash Attention in one click, with ready presets for image, video and lip sync models. ([guide](https://furkangozukara.com/apps/comfyui-auto-installer-1-click-windows-linux-cloud-with-presets/))
+
+## ❓ Questions and answers
+
+**Where do I get the NVFP4 converter app for FLUX?**
+
+The installer for Windows, Linux and cloud GPUs is attached to the [NVFP4 Model Converter post on Patreon](https://www.patreon.com/posts/148217625).
+
+**How much VRAM does it take to convert a FLUX model to NVFP4?**
+
+The conversion needs a 48 GB GPU, so the post includes instructions for SimplePod, RunPod and Massed Compute. The finished model is small enough for much smaller cards.
+
+**Which models does the converter support?**
+
+Only FLUX models are tested and verified in the app.
+
+## 🔗 SECourses links
+
+[Patreon](https://www.patreon.com/c/SECourses) · [furkangozukara.com](https://furkangozukara.com/) · [YouTube](https://www.youtube.com/@SECourses) · [Discord](https://discord.com/servers/software-engineering-courses-secourses-772774097734074388) · [Stable Diffusion and generative AI hub](https://github.com/FurkanGozukara/Stable-Diffusion) · [About Dr. Furkan Gözükara](https://furkangozukara.com/about/)
+
+---
+
+## Original project README
+
+<!-- SECOURSES:END -->
+
 <div align="center">
 
 ![Banner image](docs/source/assets/model-optimizer-banner.png)
