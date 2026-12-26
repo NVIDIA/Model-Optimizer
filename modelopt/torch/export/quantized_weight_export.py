@@ -547,7 +547,9 @@ def capture_quantized_weight_export_state(
         weight_scale_2 = (
             weight_quantizer._amax.float() / 448.0
             if quantization_format == QUANTIZATION_W4A8_NVFP4_FP8
-            else NVFP4QTensor.get_weights_scaling_factor_2_from_quantizer(weight_quantizer)
+            else NVFP4QTensor.get_weights_scaling_factor_2_from_quantizer(
+                weight_quantizer, weight=quantized_view
+            )
         )
         tensors.append(_state_tensor("weight_scale_2", weight_scale_2, cpu=cpu))
     elif quantization_format == QUANTIZATION_FP8:
