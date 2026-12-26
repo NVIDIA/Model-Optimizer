@@ -16,6 +16,7 @@
 """Graph sanitization and optimization for ONNX models."""
 
 import os
+from functools import cached_property
 
 import numpy as np
 import onnx
@@ -312,9 +313,12 @@ class GraphSanitizer:
             Dict | None: Pattern information if matched, None otherwise.
         """
         try:
-            axis = mean_node.attribute[0].ints[0]
+            input_name = mean_node.input[0]
             sub_node = utils.get_unique_consumer_node(self.model, mean_node.output[0])
-            if sub_node.op_type != "Sub":
+            if sub_node.op_type != "Sub" or list(sub_node.input) != [
+                input_name,
+                mean_node.output[0],
+            ]:
                 return None
 
             # Find variance computation branch
@@ -360,6 +364,10 @@ class GraphSanitizer:
             if not div_node:
                 return None
 
+            axis = self._get_layernorm_axis(mean_node, input_name)
+            if axis is None or self._get_layernorm_axis(var_mean_node, input_name) != axis:
+                return None
+
             # Get epsilon value
             epsilon = self._get_initializer_value(add_eps_node.input[1])
             if epsilon is None:
@@ -394,8 +402,10 @@ class GraphSanitizer:
                 if len(consumers) == 1 and consumers[0].op_type == "Add":
                     add_node = consumers[0]
                     bias = self._get_initializer_value(add_node.input[1], return_array=True)
-                    final_node = add_node
-                    nodes_to_remove.append(add_node)
+                    # Any other Add, such as a residual connection, is not part of the LayerNorm.
+                    if bias is not None:
+                        final_node = add_node
+                        nodes_to_remove.append(add_node)
             elif len(consumers) == 1 and consumers[0].op_type == "Add":
                 # just bias, no scale
                 add_node = consumers[0]
@@ -415,7 +425,7 @@ class GraphSanitizer:
 
             return {
                 "mean_node": mean_node,
-                "input_name": sub_node.input[0],
+                "input_name": input_name,
                 "scale_dimension": scale_dimension,
                 "output_name": final_node.output[0],
                 "epsilon": epsilon,
@@ -428,6 +438,38 @@ class GraphSanitizer:
         except Exception as e:
             logger.debug(f"Failed to match LayerNorm pattern at {mean_node.name}: {e!s}")
             return None
+
+    def _get_layernorm_axis(self, reduce_node: onnx.NodeProto, input_name: str) -> int | None:
+        """Get the LayerNormalization axis, as a negative index, equivalent to a ReduceMean's axes.
+
+        LayerNormalization always normalizes from its axis to the last one, so any other set of
+        axes, such as only the channels of an NCHW tensor, has no equivalent and returns None.
+
+        Args:
+            reduce_node: The ReduceMean node with an axes attribute.
+            input_name: The LayerNorm input, which has the same rank as the ReduceMean input.
+        """
+        attrs = {attr.name: helper.get_attribute_value(attr) for attr in reduce_node.attribute}
+        if not attrs.get("keepdims", 1):
+            return None
+
+        axes = attrs["axes"]
+        if any(axis >= 0 for axis in axes):
+            rank = self._tensor_ranks.get(input_name)
+            if rank is None:
+                return None
+            axes = [axis - rank if axis >= 0 else axis for axis in axes]
+        return min(axes) if sorted(axes) == list(range(-len(axes), 0)) else None
+
+    @cached_property
+    def _tensor_ranks(self) -> dict[str, int]:
+        """Ranks of the tensors with a known shape."""
+        graph = onnx_utils.infer_shapes(self.model).graph
+        return {
+            tensor.name: len(tensor.type.tensor_type.shape.dim)
+            for tensor in (*graph.input, *graph.value_info, *graph.output)
+            if tensor.type.tensor_type.HasField("shape")
+        }
 
     def sanitize_io_casts(self) -> None:
         """Handle the special case where an input is casted directly to an output.
