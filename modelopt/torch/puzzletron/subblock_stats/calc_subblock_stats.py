@@ -416,7 +416,13 @@ def _load_subblock_configs_from_replacement_library(
     Args:
         master_puzzle_dir: Directory with "replacement_library.json" file
     """
-    replacement_library = json.loads((master_puzzle_dir / "replacement_library.json").read_text())
+    replacement_library_path = master_puzzle_dir / "replacement_library.json"
+    try:
+        replacement_library = json.loads(replacement_library_path.read_text())
+    except json.JSONDecodeError as e:
+        raise ValueError(
+            f"Failed to parse replacement library JSON at {replacement_library_path}: {e}"
+        ) from e
     subblock_configs = set()
     for layer_replacement in replacement_library:
         layer_replacement = parse_layer_replacement(layer_replacement)
