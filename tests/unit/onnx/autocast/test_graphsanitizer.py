@@ -92,6 +92,7 @@ def create_layernorm_model(
 
     model = helper.make_model(graph, producer_name="layernorm_test")
     model.opset_import[0].version = 13
+    model.ir_version = 10
     return model
 
 
