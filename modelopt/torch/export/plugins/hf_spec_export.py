@@ -17,18 +17,35 @@
 
 import json
 import re
+import tempfile
+import warnings
 from abc import ABC, abstractmethod
+from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
+from safetensors import safe_open
 from safetensors.torch import save_file
+
+from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
+    indexed_weight_map,
+    resolve_checkpoint_file,
+)
 
 from ..quant_aware_conversion import revert_quant_config_names
 from .hf_spec_configs import kimik2_eagle_template_config, llama_eagle_template_config
 
+if TYPE_CHECKING:
+    from modelopt.torch.opt.conversion import ModeloptStateList
+    from modelopt.torch.speculative.mtp.adapter import _NativeMTPExportSource
+
 ALL_SPEC_MODES = ["eagle", "dflash"]
+
+# The writer holds a shard in host memory. Cap the buffer for MTP-only export.
+_NATIVE_MTP_SHARD_SIZE = 1_000_000_000
 
 
 def _get_rope_theta(config, default=None):
@@ -98,10 +115,15 @@ KIMIK2_EAGLE_SINGLE_LAYER = {
 }
 
 
+def _has_spec_opt_mode(opt_modes: "ModeloptStateList") -> bool:
+    return any(mode in ALL_SPEC_MODES for mode, _ in opt_modes)
+
+
 def has_spec_opt(model: nn.Module):
-    """Check if the model has speculative decoding optimization."""
-    opt_modes = getattr(model, "_modelopt_state", [])
-    return any(mode[0] in ALL_SPEC_MODES for mode in opt_modes)
+    """Check for a speculative optimization mode or a checkpoint-backed native MTP draft."""
+    if getattr(model, "_native_mtp_export_source", None) is not None:
+        return True
+    return _has_spec_opt_mode(getattr(model, "_modelopt_state", []))
 
 
 def has_quant_opt(model: nn.Module):
@@ -125,6 +147,75 @@ class SpeculativeDecodingExporter(ABC):
     ):
         """Export the model to the deployment format."""
         raise NotImplementedError("Subclasses must implement this method.")
+
+
+class NativeMTPExporter(SpeculativeDecodingExporter):
+    """Stream a saved MTP checkpoint into its adapter's native deployment layout."""
+
+    def __init__(self, model: nn.Module, source: "_NativeMTPExportSource"):
+        """Use the draft's meta tensors to validate the weights streamed from disk."""
+        super().__init__(model)
+        self.source = source
+
+    def export(self, export_dir: Path | str, dtype: torch.dtype | None = None):
+        """Write only native MTP tensors and the original model configuration."""
+        # Speculative plugins import this module; the streaming writer imports unified export.
+        from modelopt.torch.speculative.mtp import NativeMTPCheckpointError
+
+        from ..unified_export_hf_streaming import _StreamingShardWriter
+
+        if dtype is not None:
+            raise ValueError("Native MTP export preserves native tensor dtypes; omit dtype.")
+        output = Path(export_dir).absolute()
+        if output.exists():
+            raise FileExistsError(f"Native MTP export destination already exists: {output}")
+        checkpoint = self.source.checkpoint
+        expected = self.model.state_dict()
+        trained_shards = {
+            key.removeprefix("eagle_module."): shard
+            for key, shard in indexed_weight_map(checkpoint).items()
+            if key.startswith("eagle_module.")
+        }
+        if trained_shards.keys() != expected.keys():
+            raise NativeMTPCheckpointError(
+                "Expected a complete HF MTP training checkpoint matching the native model"
+            )
+
+        with ExitStack() as stack, torch.no_grad():
+            handles = {
+                name: stack.enter_context(
+                    safe_open(
+                        resolve_checkpoint_file(checkpoint, name, max_bytes=None),
+                        framework="pt",
+                    )
+                )
+                for name in set(trained_shards.values())
+            }
+            state = {}
+            for key, parameter in expected.items():
+                saved_key = "eagle_module." + key
+                tensor = handles[trained_shards[key]].get_slice(saved_key)
+                if tensor.get_shape() != list(parameter.shape) or tensor.get_dtype() not in (
+                    "BF16",
+                    "F32",
+                ):
+                    raise NativeMTPCheckpointError(f"Incompatible trained MTP tensor: {saved_key}")
+                state[key] = tensor
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".mtp-export-", dir=output.parent) as temporary:
+                # Keep staging private while giving the published directory normal permissions.
+                staging = Path(temporary) / "checkpoint"
+                staging.mkdir()
+                writer = _StreamingShardWriter(staging, max_shard_size=_NATIVE_MTP_SHARD_SIZE)
+                for name, tensor in self.source.adapter.export_tensors(
+                    self.model, state, self.source.layout, device=self.source.device
+                ):
+                    writer.add(name, tensor.detach().cpu().contiguous())
+                writer.finalize()
+                (staging / "config.json").write_bytes(self.source.base_config_text.encode("utf-8"))
+                if output.exists():
+                    raise FileExistsError(output)
+                staging.rename(output)
 
 
 class EagleExporter(SpeculativeDecodingExporter):
@@ -419,6 +510,20 @@ class DFlashExporter(SpeculativeDecodingExporter):
             "num_target_layers": base_config.num_hidden_layers,
         }
 
+        # A draft whose width differs from the target's carries input_adapter and
+        # output_adapter; SGLang sizes them and fc from target_hidden_size. Written only
+        # then, so equal-width exports are unchanged.
+        target_hidden_size = getattr(draft_config, "target_hidden_size", None)
+        if target_hidden_size is not None and target_hidden_size != config["hidden_size"]:
+            config["target_hidden_size"] = target_hidden_size
+            warnings.warn(
+                f"This DFlash draft runs at hidden_size={config['hidden_size']}, not the target's "
+                f"{target_hidden_size}, so the export adds target_hidden_size and the "
+                "input_adapter / output_adapter weights. Serving it needs a runtime that reads "
+                "them, such as SGLang with sgl-project/sglang#54229; vLLM can't load it yet.",
+                stacklevel=2,
+            )
+
         # Add layer_types if present (Qwen3-style)
         if hasattr(draft_config, "layer_types"):
             config["layer_types"] = draft_config.layer_types
@@ -463,6 +568,8 @@ class DFlashExporter(SpeculativeDecodingExporter):
 
     def export(self, export_dir: Path | str, dtype: torch.dtype | None = None):
         """Export the DFlash draft model to deployment format."""
+        # Build the config first, since it can warn or raise, so nothing is written then.
+        drafter_config = self._export_config()
         export_dir = Path(export_dir)
         export_dir.mkdir(parents=True, exist_ok=True)
 
@@ -488,9 +595,7 @@ class DFlashExporter(SpeculativeDecodingExporter):
             drafter_sd = {k: v.to(dtype) for k, v in drafter_sd.items()}
         save_file(drafter_sd, f"{export_dir}/model.safetensors")
 
-        # Export config
-        drafter_config = self._export_config()
-        # Update torch_dtype to match actual exported weights
+        # Export config; update torch_dtype to match actual exported weights
         if dtype is not None:
             drafter_config["torch_dtype"] = str(dtype).replace("torch.", "")
         if hf_quant_config is not None:

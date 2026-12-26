@@ -15,7 +15,7 @@
 
 """Nemotron-H specs (HF model type ``nemotron_h``)."""
 
-from ..specs import EPSpec, ExportSpec, ModelSpec, MoESpec, PTQSpec, register
+from ..specs import EPSpec, ExportSpec, ModelSpec, MoESpec, PTQSpec, SoloSpecSpec, register
 
 __all__: list[str] = []
 
@@ -47,6 +47,14 @@ register(
             # NemotronHMOE experts (NemotronHMLP) use up_proj and down_proj only (no gate).
             block_names=("NemotronHMOE",),
             expert_linear_names=("up_proj", "down_proj"),
+        ),
+        solospec_spec=SoloSpecSpec(
+            # PEFT refuses a LoRA on a Mamba out_proj because HF's fused training kernel reads
+            # out_proj.weight directly and would skip it; draft mode always runs with a cache, which
+            # never takes that kernel.
+            lora_target_modules=r".*\.mixer\.(q_proj|k_proj|v_proj|o_proj|in_proj|out_proj)$",
+            recurrent_mixer="mixer",
+            config_defaults=(("solospec_serving_dt_limit", True),),
         ),
     )
 )

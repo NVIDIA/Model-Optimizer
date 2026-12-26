@@ -16,6 +16,7 @@
 """Native MTP modules trained through the shared Hugging Face EAGLE forward."""
 
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from typing import NamedTuple
 
 import torch
@@ -23,8 +24,10 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 from transformers import Cache, DynamicCache, PretrainedConfig, PreTrainedModel
 
+from ...export.plugins.hf_spec_export import NativeMTPExporter
 from ..config import EagleConfig, MTPConfig
 from ..eagle.conversion import EagleDMRegistry
+from ..mtp.adapter import NativeMTPCheckpointError, _NativeMTPExportSource
 from .modeling_fakebase import FakeBaseModel
 
 __all__ = ["MTPModule", "MTPModuleOutput", "create_mtp_model"]
@@ -46,6 +49,15 @@ class MTPModule(nn.Module, ABC):
         super().__init__()
         self.config = config
         self.state_shape = (config.hidden_size,) if state_shape is None else state_shape
+        self._native_mtp_export_source: _NativeMTPExportSource | None = None
+
+    def get_exporter(self) -> NativeMTPExporter:
+        """Get the exporter for this checkpoint-backed draft model."""
+        if self._native_mtp_export_source is None:
+            raise NativeMTPCheckpointError(
+                "Load the saved draft with load_native_mtp_for_export()."
+            )
+        return NativeMTPExporter(self, self._native_mtp_export_source)
 
     def make_cache(self) -> Cache:
         """Keep every round's keys for EAGLE's training-time-test attention masks.
@@ -53,6 +65,10 @@ class MTPModule(nn.Module, ABC):
         Native attention windows belong in the adapter's attention, not cache eviction.
         """
         return DynamicCache()
+
+    def fsdp2_context(self):
+        """Allow an adapter to preserve model-specific precision during FSDP2 preparation."""
+        return nullcontext()
 
     def _maybe_init_rope(self, device):
         """Adapters may initialize rotary buffers here, before the shared round loop."""
@@ -162,6 +178,7 @@ def create_mtp_model(
     model.config.mtp_boost = cfg.model_dump()
     model.mtp_config = cfg
     model.is_native_mtp_boost = True
+    model._no_split_modules = [type(mtp).__name__]
     # HF owns serialization; the adapter reconstructs the frozen target, including its norm.
     model._keys_to_ignore_on_save = frozen_keys
     return model

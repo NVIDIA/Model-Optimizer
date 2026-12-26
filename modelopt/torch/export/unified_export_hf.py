@@ -85,7 +85,7 @@ except ImportError:  # transformers without the layer type renames has nothing t
 
 from modelopt.torch.opt.conversion import ModeloptStateManager, modelopt_state
 from modelopt.torch.opt.plugins.huggingface import _MODELOPT_STATE_SAVE_NAME
-from modelopt.torch.quantization import set_quantizer_by_cfg_context
+from modelopt.torch.quantization import prq, set_quantizer_by_cfg_context
 from modelopt.torch.quantization.algorithms import (
     _linear_attn_ba_group_key,
     _linear_attn_qkvz_group_key,
@@ -103,10 +103,12 @@ from modelopt.torch.quantization.utils import (
     fsdp2_aware_weight_update,
     module_name_maps,
     quantizer_attr_names,
+    weight_attr_names,
 )
 from modelopt.torch.quantization.utils.core_utils import (
     _fsdp2_sharded_alone,
     _parameter_owner,
+    _weight_quantizer_container,
     fsdp2_weight_access_and_writeback_context,
     has_accelerate_offload,
 )
@@ -143,6 +145,7 @@ from .quant_aware_conversion import (
 from .quant_format import (
     FUSION_FREE_FORMATS,
     GGML_FORMATS,
+    PRQ_FORMATS,
     QUANTIZATION_FP8,
     QUANTIZATION_FP8_PB_REAL,
     QUANTIZATION_FP8_PC_PT,
@@ -151,13 +154,15 @@ from .quant_format import (
     QUANTIZATION_NVFP4,
     QUANTIZATION_NVFP4_AWQ,
     QUANTIZATION_NVFP4_SVDQUANT,
-    QUANTIZATION_W4A8_AWQ,
-    QUANTIZATION_W4A8_NVFP4_FP8,
     QUANTIZATION_W4A16_NVFP4,
 )
 from .quant_utils import (
+    PRQ_EXPORT_UNSUPPORTED,
+    _fused_experts_formats,
     _get_kv_cache_postprocess_config,
     _get_uncalibrated_static_input_module_names,
+    _unify_weight_amax,
+    assert_prq_exportable,
     fuse_prequant_layernorm,
     fuse_prequant_to_linear,
     get_activation_scaling_factor,
@@ -172,6 +177,7 @@ from .quant_utils import (
     preprocess_linear_fusion,
     sync_tied_input_amax,
     to_quantized_weight,
+    uses_prq_quantization,
 )
 from .registry import ExportContext, ExportModuleRegistry, PrepareMoEInputsRegistry
 
@@ -570,13 +576,38 @@ def _llm_dummy_forward(model: torch.nn.Module) -> None:
         model(fake_input)
 
 
+def _mtp_qkv(parent: nn.Module) -> list[nn.Module] | None:
+    """Return a compatible QKV triplet, excluding indexers with only Q and K."""
+    group = []
+    layout = None
+    for name in ("q_proj", "k_proj", "v_proj"):
+        proj = parent._modules.get(name)
+        if proj is None or not is_quantlinear(proj):
+            return None
+        fmt = get_quantization_format(proj)
+        if fmt in FUSION_FREE_FORMATS:
+            return None
+        quantizer = proj.weight_quantizer
+        if isinstance(quantizer, SequentialQuantizer):
+            # The first stage defines the block layout. The last supplies the global range.
+            quantizer = quantizer[0]
+        if not isinstance(quantizer, TensorQuantizer) or not quantizer.block_sizes:
+            return None
+        current = (fmt, type(quantizer), quantizer.block_sizes)
+        if layout is not None and current != layout:
+            return None
+        layout = current
+        group.append(proj)
+    return group
+
+
 def requantize_resmooth_fused_llm_layers(model: torch.nn.Module):
     """Group modules that take the same input and register shared parameters in module."""
     quantization_format = get_quantization_format(model)
     model_hf_type = hf_model_type(model)
-    module_names = set()
     # Built once: every fusion below resolves module names through it.
     names = module_name_maps(model)
+    module_names = names.name_to_module
 
     # NVFP4 SVDQuant does not need pre-quant scale fusion (either into previous linear or layernorm) because
     # 1) its kernel handles pre-quant scale.
@@ -586,9 +617,11 @@ def requantize_resmooth_fused_llm_layers(model: torch.nn.Module):
     if quantization_format is not None and "nvfp4_awq" in quantization_format.lower():
         fuse_prequant_to_linear(model, model_type=model_hf_type)
 
-    # Pre-process MoE experts
-    for name, module in model.named_modules():
-        module_names.add(name)
+    mtp_groups = []
+    for name, module in module_names.items():
+        if "q_proj" in module._modules and "mtp" in name.split("."):
+            if (group := _mtp_qkv(module)) is not None:
+                mtp_groups.append(group)
 
         # For MoE models update pre_quant_scale to average pre_quant_scale amongst experts
         if is_moe(module, model_hf_type) and (
@@ -614,6 +647,15 @@ def requantize_resmooth_fused_llm_layers(model: torch.nn.Module):
         quantization_format=quantization_format,
         names=names,
     )
+
+    # Calibration can run an optional MTP head that the export forward skips. Prefer the
+    # actual input groups whenever the forward visited any projection in a triplet.
+    if mtp_groups:
+        observed = {m for modules in input_to_linear.values() for m in modules}
+        for group in mtp_groups:
+            if observed.isdisjoint(group):
+                # A skipped head can have distinct, recipe-pinned activation ranges.
+                _unify_weight_amax(group)
 
     # The dummy forward may not be able to activate all the experts.
     # Process experts by naming rules like experts.0, experts.1, etc.
@@ -703,6 +745,19 @@ def _export_quantized_weight(
             weight, getattr(sub_module, quantizer_attrs.weight_quantizer, None)
         )
         setattr(sub_module, weight_name, nn.Parameter(packed_weight, requires_grad=False))
+        maybe_clear_cuda_cache()
+        return
+
+    if quantization_format in PRQ_FORMATS:
+        # Encode the module's own weight on its fusion group's amax.
+        packed = prq.pack_weight(
+            weight,
+            getattr(sub_module, quantizer_attrs.weight_quantizer),
+            getattr(sub_module, quantizer_attrs.input_quantizer, None),
+        )
+        setattr(sub_module, weight_name, nn.Parameter(packed["weight"], requires_grad=False))
+        sub_module.register_buffer(quantizer_attrs.weight_scale, packed["weight_scale"])
+        sub_module.register_buffer(quantizer_attrs.weight_scale_2, packed["weight_scale_2"])
         maybe_clear_cuda_cache()
         return
 
@@ -803,22 +858,16 @@ def _export_quantized_weight(
                 ).squeeze(),
             )
 
-    if quantization_format in [
-        QUANTIZATION_NVFP4_AWQ,
-        QUANTIZATION_NVFP4_SVDQUANT,
-        QUANTIZATION_NVFP4,
-        QUANTIZATION_W4A16_NVFP4,
-        QUANTIZATION_W4A8_AWQ,
-        QUANTIZATION_W4A8_NVFP4_FP8,
-    ]:
-        # Register weight_scale_2
-        sub_module.register_buffer(
-            quantizer_attrs.weight_scale_2,
-            get_weight_scaling_factor_2(sub_module, weight_name).squeeze(),
+    weight_scale_2 = get_weight_scaling_factor_2(sub_module, weight_name) if block_size else None
+    if weight_scale_2 is not None:
+        weight_scale_2 = weight_scale_2.squeeze()
+        sub_module.register_buffer(quantizer_attrs.weight_scale_2, weight_scale_2)
+    elif isinstance(weight_quantizer, SequentialQuantizer):
+        raise ValueError(
+            f"Missing secondary weight scale for {weight_name}. Calibrate both stages."
         )
 
     weight_scale: torch.Tensor | None = getattr(sub_module, quantizer_attrs.weight_scale, None)
-    weight_scale_2: torch.Tensor | None = getattr(sub_module, quantizer_attrs.weight_scale_2, None)
 
     # Transpose weight for bmm-style expert quantization (llama4, gpt-oss)
     # Check if this is a BMM-style expert weight that needs transposition
@@ -1252,13 +1301,14 @@ def _check_export_offload(model, *, whole_state=False):
         )
 
 
-def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
+def _prepare_model_for_export(model, dtype, is_modelopt_qlora, keep_fused_experts=False):
     """Run the shared export setup. Packing the weights is a separate step.
 
     Both export paths call this so they cannot drift. Returns the dtype, the tied-weight map and
     the quant config.
     """
     _check_export_offload(model, whole_state=True)
+    assert_prq_exportable(model, keep_fused_experts)
 
     _convert_custom_backends(model)
     dtype = _resolve_export_dtype(model, dtype)
@@ -1339,7 +1389,9 @@ def _process_hf_model_for_export(
     there the fused MoE experts stay fused, since each rank folds only its local shard, and the
     writer then splits each rank's experts into per-expert tensors.
     """
-    dtype, _, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
+    dtype, _, quant_config = _prepare_model_for_export(
+        model, dtype, is_modelopt_qlora, keep_fused_experts=True
+    )
     # Only the no-gather writer calls this, and only for a sharded model, so the experts stay fused
     # without reading the plan a second time.
     pack_quantized_weights(model, dtype, is_modelopt_qlora, keep_fused_experts=True)
@@ -1611,6 +1663,8 @@ def _export_diffusers_checkpoint(
     }
 
     # Refuse before any component is fused, packed or written.
+    if any(uses_prq_quantization(comp) for comp in module_components.values()):
+        raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
     uncalibrated = {
         name: module_names
         for name, comp in module_components.items()
@@ -2740,49 +2794,63 @@ def export_hf_checkpoint(
 
 
 def _agree_on_fused_expert_quantization(model: nn.Module) -> None:
-    """Refuse, on every rank, a fused-experts projection quantized for some experts and not others.
+    """Refuse, on every rank, a fused-experts projection whose experts aren't quantized alike.
 
-    The no-gather export writes each projection's experts as one fused tensor, so they must be all
-    quantized or all not. Under expert parallelism a rank holds only its own experts' quantizers
-    and sees only its share: ranks that disagree would fold differently, and only the quantized
-    ones would join the writer's input-scale all-reduce. So every rank's view is gathered, and every
-    rank raises, before any of them folds. Collective.
+    The no-gather export writes each projection's experts as one fused tensor, so they must share
+    one format (the fold cannot stack experts packed differently), or all be unquantized. Under
+    expert parallelism a rank holds only its own experts' quantizers and sees only its share: ranks
+    that disagree would fold differently, or fail to fold alone, and only the quantized ones would
+    join the writer's input-scale all-reduce. So every rank's view is gathered, and every rank
+    raises, before any of them folds. Collective.
     """
 
     def states() -> dict[str, str]:
         found: dict[str, str] = {}
         for name, module in model.named_modules():
-            if _hf_export_handlers._has_fused_experts_quantizers(module):
-                for proj in (getattr(module, "_first_proj_attr", "gate_up_proj"), "down_proj"):
-                    # As iter_weights_for_calibration does: a layout may register only the first.
-                    quantizers = getattr(module, f"{proj}_weight_quantizers", None)
-                    if quantizers is None:
-                        continue
-                    enabled = [q.is_enabled for q in quantizers]
-                    found[f"{name}.{proj}"] = (
-                        "quantized" if all(enabled) else "mixed" if any(enabled) else "unquantized"
+            if not _hf_export_handlers._has_fused_experts_quantizers(module):
+                continue
+            if _backends_to_convert(module):
+                # A custom backend has no export format before its converter, after which
+                # _convert_custom_backends agrees again. A converter may disable a quantizer and
+                # leave its backend set, so only enabled quantizers count.
+                formats = {
+                    proj: ["quantized" if q.is_enabled else None for q in quantizers]
+                    for proj in weight_attr_names(module)
+                    if isinstance(
+                        quantizers := _weight_quantizer_container(module, proj), nn.ModuleList
                     )
+                }
+            else:
+                formats = {
+                    proj: [fmt and "quantized as {} (block {})".format(*fmt) for fmt in fmts]
+                    for proj, fmts in _fused_experts_formats(module).items()
+                }
+            for proj, states in formats.items():
+                found[f"{name}.{proj}"] = (
+                    "mixed" if len(set(states)) > 1 else states[0] or "unquantized"
+                )
         return found
 
-    def agree(per_rank: list[dict[str, str]]) -> dict[str, str]:
-        # A projection's state where every rank reports the same one, else what each rank reported.
-        merged: dict[str, str] = {}
+    def disagree(per_rank: list[dict[str, str]]) -> dict[str, str]:
+        # The projections that are mixed on a rank or differ between ranks, with each rank's state.
+        refused: dict[str, str] = {}
         for key in sorted(set().union(*per_rank)):
             seen = [found.get(key, "absent") for found in per_rank]
-            merged[key] = (
-                seen[0]
-                if len(set(seen)) == 1
-                else ", ".join(f"rank {r}: {state}" for r, state in enumerate(seen))
-            )
-        return merged
+            # A rank whose converter is pending has no format yet: its fully quantized projection
+            # agrees with any other rank's, and the check after converting compares the formats.
+            pending = "quantized" in seen
+            if len({state.split(" as ")[0] if pending else state for state in seen}) > 1:
+                refused[key] = ", ".join(f"rank {r}: {state}" for r, state in enumerate(seen))
+            elif seen[0] == "mixed":
+                refused[key] = seen[0]
+        return refused
 
-    agreed = all_reduce("fused expert quantization", states, agree)
-    unsupported = {k: v for k, v in agreed.items() if v not in ("quantized", "unquantized")}
-    if unsupported:
+    refused = all_reduce("fused expert quantization", states, disagree)
+    if refused:
         raise NotImplementedError(
             "The expert-parallel export writes each fused-experts projection as one tensor, so its "
-            "experts must be all quantized or all unquantized, on every rank: "
-            + "; ".join(f"{key} ({state})" for key, state in unsupported.items())
+            "experts must be quantized alike, or all unquantized, on every rank: "
+            + "; ".join(f"{key} ({state})" for key, state in refused.items())
         )
 
 

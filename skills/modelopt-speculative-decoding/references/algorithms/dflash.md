@@ -73,7 +73,11 @@ streaming EAGLE3, splitting nodes into serve replicas plus DDP trainers. See
 `common/eagle3/train_eagle_streaming.sh` for dispatch and sharding.
 
 **Benchmark** (`specdec_bench_dflash_vllm.yaml`) — `common/specdec_bench/run.sh` with
-`--speculative_algorithm DFLASH` and `--block_size`.
+`--speculative_algorithm DFLASH` and `--block_size`. On vLLM that flag is
+`num_speculative_tokens`: for a fill-in drafter, which is what ModelOpt exports, the
+block size minus 1 as in `NUM_SPEC_TOKENS` (7 for block 8); from vLLM v0.35.0, a
+drafter whose config sets `sample_from_anchor: true` takes the block size (8). On
+SGLang it is the block size.
 
 ## Recipe and training knobs
 
@@ -115,7 +119,8 @@ Export is automatic: after training, rank 0 exports every `checkpoint-<step>` to
 | Task | Log evidence | Artifact |
 | --- | --- | --- |
 | Hidden-state dump (offline) | vLLM extraction completes over the input data | Dump directory populated |
-| Training | `Training time: N seconds`, then `=== Exporting: <ckpt> → <export_dir> ===` and `=== Regression Check (...) ===` | `<output_dir>/checkpoint-*/trainer_state.json`, `<output_dir>/exported-checkpoint-*`, `<output_dir>/regression_check.json` |
+| Training, online or offline (`dflash_online_training.sh`) | `Training time: N seconds`, then `=== Exporting: <ckpt> → <export_dir> ===` and `=== Regression Check (...) ===` | `<output_dir>/checkpoint-*/trainer_state.json`, `<output_dir>/exported-checkpoint-*`, `<output_dir>/regression_check.json` |
+| Training, streaming (`train_eagle_streaming.sh`) | `Exported checkpoint to <export_path>` | `<output_dir>/checkpoint-*/trainer_state.json`, the export at `EXPORT_PATH` (default `/scratchspace/export`); no regression artifact |
 | Smoke test | `Auto-detected draft model: ...`, `Server ready after Ns` | Smoke-test log with responses |
 | AR eval | Per-category MT-Bench AR output | AR results |
 | Benchmark | `Average_AL` in the saved results | JSON under `--save_dir` |
@@ -137,8 +142,10 @@ convergence baseline (8×B200, bs=1, seq_len=4096, 5-layer draft, block_size=16,
 samples, 1 epoch ≈ 12,500 steps) is in the YAML header — compare against it when
 judging whether a run under-trained.
 
-Judge the run by `<output_dir>/regression_check.json`: it passed only if `pass` is true
-and `thresholds` is non-empty; no file means the check never ran (training failed).
+Judge an online or offline run by `<output_dir>/regression_check.json`: it passed only
+if `pass` is true and `thresholds` is non-empty. A missing file means no verdict was
+written: training, the export or the check itself failed, and the training task log
+shows which.
 `failure_class` is `TRAIN_REGRESSION` (a metric missed its threshold or is NaN/inf) or
 `METRICS_MISSING` (no readable metrics, or an invalid threshold). Only
 `REGRESSION_STRICT=1` (DFlash2 online) fails the task on either; elsewhere a green Slurm

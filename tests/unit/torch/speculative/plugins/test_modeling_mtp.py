@@ -17,16 +17,18 @@
 
 import json
 from copy import deepcopy
-from pathlib import Path
 
 import pytest
 import torch
 from pydantic import ValidationError
-from safetensors.torch import load_file, save_file
-from torch import nn
-from torch.nn import functional as F
+from safetensors.torch import load_file
 
 pytest.importorskip("transformers")
+from _test_utils.torch.speculative.mtp import (
+    TinyMTPAdapter,
+    TinyMTPModule,
+    write_native_mtp_checkpoint,
+)
 from transformers import DynamicCache, LlamaConfig, Trainer, TrainingArguments
 
 from modelopt.torch.speculative.config import MTPConfig
@@ -39,7 +41,6 @@ from modelopt.torch.speculative.losses import (
     masked_lk_lambda_loss,
 )
 from modelopt.torch.speculative.mtp import (
-    NativeMTPAdapter,
     NativeMTPCheckpointError,
     create_native_mtp_boost_model,
     get_native_mtp_adapter,
@@ -47,101 +48,13 @@ from modelopt.torch.speculative.mtp import (
 )
 from modelopt.torch.speculative.mtp import adapter as adapter_registry
 from modelopt.torch.speculative.plugins.modeling_fakebase import FakeBaseConfig, FakeBaseModel
-from modelopt.torch.speculative.plugins.modeling_mtp import (
-    MTPModule,
-    MTPModuleOutput,
-    create_mtp_model,
-)
-
-
-class TinyMTPModule(MTPModule):
-    def __init__(self, config):
-        state_shape = (
-            (config.streams, config.hidden_size) if config.streams > 1 else (config.hidden_size,)
-        )
-        super().__init__(config, state_shape=state_shape)
-        self.proj = nn.Linear(config.hidden_size, config.hidden_size)
-        self.register_buffer("route_bias", torch.zeros(config.hidden_size))
-
-    def _forward(
-        self,
-        hidden_states,
-        inputs_embeds,
-        attention_mask,
-        position_ids,
-        past_key_values,
-        use_cache,
-        input_ids,
-    ):
-        projected = self.proj(hidden_states)
-        query = projected.mean(2) if self.config.streams > 1 else projected
-        query = query.unsqueeze(1)
-        # Include tokens and positions so missing/misaligned adapter inputs change the result.
-        key = query + input_ids[:, None, :, None].to(query.dtype) / self.config.vocab_size
-        value = query + position_ids[:, None, :, None].to(query.dtype) / 100
-        if past_key_values is not None:
-            key, value = past_key_values.update(key, value, 0)
-        context = F.scaled_dot_product_attention(query, key, value, attn_mask=attention_mask)
-        inputs_embeds = inputs_embeds + context.squeeze(1)
-        if self.config.streams > 1:
-            inputs_embeds = inputs_embeds.unsqueeze(2)
-        state = torch.tanh(projected + inputs_embeds + self.route_bias)
-        hidden = state.mean(2) if self.config.streams > 1 else state
-        return MTPModuleOutput(hidden, state, past_key_values)
-
-
-class TinyMTPAdapter(NativeMTPAdapter):
-    name = "tiny_native_mtp"
-
-    @classmethod
-    def supports(cls, model_path):
-        path = Path(model_path) / "config.json"
-        return path.is_file() and json.loads(path.read_text()).get("native_mtp") is True
-
-    @classmethod
-    def load_mtp(cls, model_path, *, dtype, device):
-        architecture = LlamaConfig(**json.loads((Path(model_path) / "config.json").read_text()))
-        mtp = TinyMTPModule(architecture).to(device=device, dtype=dtype)
-        weights = load_file(Path(model_path) / "model.safetensors")
-        mtp.load_state_dict(
-            {k.removeprefix("mtp."): v for k, v in weights.items() if k.startswith("mtp.")}
-        )
-        return mtp
+from modelopt.torch.speculative.plugins.modeling_mtp import create_mtp_model
 
 
 @pytest.fixture(autouse=True)
 def _register_tiny_adapter(monkeypatch):
     monkeypatch.setattr(adapter_registry, "_ADAPTERS", {})
     register_native_mtp_adapter(TinyMTPAdapter)
-
-
-def _write_base(path, streams=1, tied=True, **config_kwargs):
-    torch.manual_seed(7)
-    architecture = LlamaConfig(
-        vocab_size=11,
-        hidden_size=4,
-        streams=streams,
-        native_mtp=True,
-        num_hidden_layers=1,
-        num_attention_heads=1,
-        num_key_value_heads=1,
-        intermediate_size=8,
-        max_position_embeddings=512,
-        tie_word_embeddings=tied,
-        dtype="float32",
-        **config_kwargs,
-    )
-    (path / "config.json").write_text(architecture.to_json_string())
-    mtp = TinyMTPModule(architecture)
-    weights = {
-        "model.embed_tokens.weight": torch.randn(11, 4),
-        "model.norm.weight": torch.linspace(0.7, 1.3, 4),
-        **{f"mtp.{key}": value for key, value in mtp.state_dict().items()},
-    }
-    if not tied:
-        weights["lm_head.weight"] = torch.randn(11, 4)
-    save_file(weights, path / "model.safetensors")
-    return path
 
 
 def _batch(streams, length=7):
@@ -286,7 +199,7 @@ def test_native_rounds_share_eagle_alignment_and_gradients(
     tmp_path, streams, loss_type, steps, mix_hidden_states, length, dtype, prenorm, cache_config
 ):
     model = create_native_mtp_boost_model(
-        _write_base(tmp_path, streams, tied=streams == 1, **cache_config),
+        write_native_mtp_checkpoint(tmp_path, streams, tied=streams == 1, **cache_config),
         dtype=dtype,
         mtp_ttt_steps=steps,
         mtp_mix_hidden_states=mix_hidden_states,
@@ -341,7 +254,10 @@ def test_native_rounds_share_eagle_alignment_and_gradients(
 
 def test_offline_batch_and_empty_assistant_mask(tmp_path):
     model = create_native_mtp_boost_model(
-        _write_base(tmp_path, 3), dtype=torch.float32, mtp_ttt_steps=2, mtp_use_torch_compile=False
+        write_native_mtp_checkpoint(tmp_path, 3),
+        dtype=torch.float32,
+        mtp_ttt_steps=2,
+        mtp_use_torch_compile=False,
     )
     batch = _batch(3)
     features = ("target_mtp_hidden_states", "target_lm_head_hidden_states")
@@ -408,7 +324,7 @@ def test_offline_batch_and_empty_assistant_mask(tmp_path):
 def test_trainer_checkpoint_roundtrip_preserves_dtype_and_frozen_endpoints(
     tmp_path, dtype, sharded
 ):
-    base = _write_base(tmp_path)
+    base = write_native_mtp_checkpoint(tmp_path)
     model = create_native_mtp_boost_model(base, dtype=dtype)
     with torch.no_grad():
         model.eagle_module.proj.weight.add_(1)
@@ -470,7 +386,7 @@ def test_adapter_selection_rejects_unsupported_and_ambiguous_checkpoints(tmp_pat
         get_native_mtp_adapter(tmp_path)
     with pytest.raises(NativeMTPCheckpointError):
         get_native_mtp_adapter(tmp_path, TinyMTPAdapter.name)
-    base = _write_base(tmp_path)
+    base = write_native_mtp_checkpoint(tmp_path)
     with pytest.raises(ValueError):
         register_native_mtp_adapter(TinyMTPAdapter)
 

@@ -208,6 +208,8 @@ def test_sparse_data_path_selects_mode_and_rejects_conflicts():
     assert DataArguments().mode == "online"
     with pytest.raises(ValueError, match="ambiguous"):
         DataArguments(sparse_data_path="/tmp/x", offline_data_path="/tmp/y")
+    with pytest.raises(ValueError, match=r"needs data\.sparse_data_path"):
+        DataArguments(offline_data_path="/tmp/x", sparse_eval_fraction=0.1)
 
 
 def test_an_explicit_top_k_rebuilds_a_cache_built_at_another_width(tmp_path):
@@ -505,6 +507,26 @@ def test_source_weights_oversample_by_source(tmp_path, weights, expected):
     base = {tuple(plain[i]["input_ids"].tolist()) for i in range(len(plain))}
     for i in range(len(ds)):
         assert tuple(ds[i]["input_ids"].tolist()) in base
+
+
+def test_eval_split_is_disjoint_stable_and_kept_out_of_weighting(tmp_path):
+    p = tmp_path / "s.jsonl.gz"
+    _write_sourced(p, ["a"] * 10 + ["b"] * 10)
+
+    def rows(**kw):
+        ds = SparsePolicyDataset([str(p)], max_length=32, top_k=TOPK, **kw)
+        return [tuple(ds[i]["input_ids"].tolist()) for i in range(len(ds))]
+
+    everything = set(rows())
+    train = rows(eval_fraction=0.25)
+    held = rows(eval_fraction=0.25, split="eval")
+    assert len(held) == 5 and len(train) == 15
+    assert set(train) | set(held) == everything and not set(train) & set(held)
+    # a second run, or another rank, must draw the same partition
+    assert rows(eval_fraction=0.25, split="eval") == held
+    # oversampling and sampling act on the training side only, never pulling eval rows in
+    weighted = rows(eval_fraction=0.25, source_weights={"a": 3.0}, limit=12)
+    assert not set(weighted) & set(held)
 
 
 def test_source_weights_reject_an_unknown_source(tmp_path):

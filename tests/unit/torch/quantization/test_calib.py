@@ -731,6 +731,34 @@ def test_max_calib_runs_forward_when_activation_needs_data():
     assert lin.input_quantizer.amax is not None
 
 
+def test_max_calib_takes_weight_stats_from_the_weight_pass():
+    """Each weight is calibrated once, on the weight itself, not again on every calibration batch."""
+    lin = _make_quant_linear(QuantizerAttributeConfig(num_bits=8))
+    weight_amax = lin.weight.abs().amax()
+
+    def forward_loop(model):
+        with torch.no_grad():
+            model.weight.mul_(2)  # a weight only the forward sees
+        model(torch.randn(4, 16))
+        with torch.no_grad():
+            model.weight.div_(2)
+
+    max_calibrate(lin, forward_loop, distributed_sync=False)
+    assert torch.equal(lin.weight_quantizer.amax, weight_amax)
+
+
+def test_max_calib_collects_a_partitioned_weight_in_the_forward():
+    """A weight empty outside the forward, like a ZeRO-3 partition, still calibrates there."""
+    lin = _make_quant_linear(QuantizerAttributeConfig(num_bits=8))
+    full = lin.weight.data
+    lin.weight.data = torch.empty(0)
+    lin.register_forward_pre_hook(lambda module, _: setattr(module.weight, "data", full))
+    lin.register_forward_hook(lambda module, *_: setattr(module.weight, "data", torch.empty(0)))
+
+    max_calibrate(lin, lambda model: model(torch.randn(4, 16)), distributed_sync=False)
+    assert torch.equal(lin.weight_quantizer.amax, full.abs().amax())
+
+
 def test_max_calib_default_does_not_skip_forward():
     """Default flag is opt-out=False for direct callers: forward always runs (backward compat)."""
     lin = _make_quant_linear(QuantizerAttributeConfig(num_bits=8, constant_amax=127.0))

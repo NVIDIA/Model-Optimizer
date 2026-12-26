@@ -50,6 +50,7 @@ with the backbone.
 The objective adds weighted terms to the DFlash loss::
 
     loss = dflash_loss + w_ce * L_ce + w_margin * L_margin + w_pen * L_pen + w_cal * L_cal
+           + w_tv * L_tv
 
 - ``L_ce``: a softmax over each slot's ``k`` candidate scores, pushing the
   ground-truth candidate up and the competing ones down.
@@ -62,6 +63,9 @@ The objective adds weighted terms to the DFlash loss::
 - ``L_cal`` (optional, off by default): KL divergence from the target's distribution
   renormalized over the ``k`` candidates to the head's. An alternative to ``L_pen``
   whose gradient does not scale with the target's logit gap.
+- ``L_tv`` (optional, off by default): minus the expected number of accepted draft
+  tokens, ``sum_s prod_{j<=s} (1 - TV(p_j, q_j))`` per block against the target's
+  full-vocabulary distribution, normalized like the other terms.
 
 The weights are absolute, with no outer multiplier, so
 ``loss == origin_loss + lilicorr_loss`` holds exactly. Two variants ship and differ
@@ -93,6 +97,17 @@ _TERM_WEIGHT_FIELDS = (
     "dflash_lilicorr_w_margin",
     "dflash_lilicorr_w_pen",
 )
+
+
+@torch.no_grad()
+def _candidate_probs(logits, candidate_ids, chunk=64):
+    """``softmax(logits)`` at ``candidate_ids`` in float32, chunked to bound the float32 copy."""
+    return torch.cat(
+        [
+            F.log_softmax(rows, -1, dtype=torch.float32).gather(-1, ids).exp()
+            for rows, ids in zip(logits.split(chunk), candidate_ids.split(chunk))
+        ]
+    )
 
 
 @LiLiCorrDMRegistry.register({PreTrainedModel: "hf.PreTrainedModel"})
@@ -139,11 +154,15 @@ class HFLiLiCorrModel(HFDFlashModel):
         self.dflash_lilicorr_w_margin = weights["dflash_lilicorr_w_margin"]
         self.dflash_lilicorr_w_pen = weights["dflash_lilicorr_w_pen"]
         self.dflash_lilicorr_w_cal = float(config.dflash_lilicorr_w_cal)
-        if not any(weights.values()) and self.dflash_lilicorr_w_cal == 0.0:
+        self.dflash_lilicorr_w_tv = float(config.dflash_lilicorr_w_tv)
+        if (
+            not any(weights.values())
+            and self.dflash_lilicorr_w_cal == self.dflash_lilicorr_w_tv == 0.0
+        ):
             raise ValueError(
                 "All LiLiCorr objective weights are 0, so the reranker would never "
                 "receive a gradient and would be exported randomly initialized. Set at "
-                "least one of dflash_lilicorr_w_ce / _w_margin / _w_pen / _w_cal above 0."
+                "least one of dflash_lilicorr_w_ce / _w_margin / _w_pen / _w_cal / _w_tv above 0."
             )
 
         self.dflash_lilicorr_margin = float(config.dflash_lilicorr_margin)
@@ -159,9 +178,9 @@ class HFLiLiCorrModel(HFDFlashModel):
         logger.info(
             "LiLiCorr enabled: candidate_topk=%d, factor_dim=%d, num_layers=%d, "
             "num_heads=%d, logit_scale=%.3g, vector_eps=%.3g | objective: "
-            "w_ce=%.4g, w_margin=%.4g, w_pen=%.4g, w_cal=%.4g, margin=%.4g. Total loss is "
-            "dflash_loss + w_ce*CE + w_margin*hinge + w_pen*penalty + w_cal*calibration, "
-            "with no outer multiplier.",
+            "w_ce=%.4g, w_margin=%.4g, w_pen=%.4g, w_cal=%.4g, w_tv=%.4g, margin=%.4g. Total "
+            "loss is dflash_loss + w_ce*CE + w_margin*hinge + w_pen*penalty + "
+            "w_cal*calibration + w_tv*acceptance, with no outer multiplier.",
             head.candidate_topk,
             head.factor_dim,
             len(head.layers),
@@ -172,16 +191,18 @@ class HFLiLiCorrModel(HFDFlashModel):
             self.dflash_lilicorr_w_margin,
             self.dflash_lilicorr_w_pen,
             self.dflash_lilicorr_w_cal,
+            self.dflash_lilicorr_w_tv,
             self.dflash_lilicorr_margin,
         )
 
     @property
     def _needs_base_logits(self) -> bool:
-        """The distractor penalty and the calibration term both read the target's logits."""
+        """The distractor penalty, calibration and acceptance terms read the target's logits."""
         return (
             super()._needs_base_logits
             or self.dflash_lilicorr_w_pen > 0.0
             or self.dflash_lilicorr_w_cal > 0.0
+            or self.dflash_lilicorr_w_tv > 0.0
         )
 
     def get_exporter(self):
@@ -211,6 +232,7 @@ class HFLiLiCorrModel(HFDFlashModel):
             draft_hidden=batch.hidden,
             target_hidden=batch.base_outputs.target_hidden,
             base_outputs=batch.base_outputs,
+            teacher=ctx.teacher,
         )
         # The identity `loss == origin_loss + lilicorr_loss` is the cheap parity check
         # on this objective, so both halves are reported next to the total.
@@ -231,6 +253,7 @@ class HFLiLiCorrModel(HFDFlashModel):
         draft_hidden,
         target_hidden,
         base_outputs,
+        teacher,
     ):
         """Score the candidate lattice and evaluate the LiLiCorr objective.
 
@@ -387,6 +410,19 @@ class HFLiLiCorrModel(HFDFlashModel):
             )
             loss = loss + self.dflash_lilicorr_w_cal * cal_loss
 
+        tv_loss = ce_loss.new_zeros(())
+        if self.dflash_lilicorr_w_tv > 0.0:
+            # Block positions 1.. are the lattice's slots.
+            target_probs = _candidate_probs(teacher()[:, :, 1:].flatten(0, 1), candidate_ids)
+            tv_loss = self._tv_loss(
+                node_potentials=node_potentials,
+                target_probs=target_probs,
+                forced_prefix=forced_prefix,
+                valid_block=valid_block,
+                denominator=denominator,
+            )
+            loss = loss + self.dflash_lilicorr_w_tv * tv_loss
+
         raw_metrics = self._lattice_metrics(
             log_start=log_start,
             log_pair=log_pair,
@@ -406,6 +442,7 @@ class HFLiLiCorrModel(HFDFlashModel):
         raw_metrics["lilicorr_margin"] = margin_loss
         raw_metrics["lilicorr_penalty"] = penalty_loss
         raw_metrics["lilicorr_calibration"] = cal_loss
+        raw_metrics["lilicorr_tv"] = tv_loss
 
         metrics = {name: value.detach().reshape(()).float() for name, value in raw_metrics.items()}
         # Weights recorded alongside the terms so a run states its own composition
@@ -415,6 +452,7 @@ class HFLiLiCorrModel(HFDFlashModel):
             "lilicorr_w_margin": self.dflash_lilicorr_w_margin,
             "lilicorr_w_pen": self.dflash_lilicorr_w_pen,
             "lilicorr_w_cal": self.dflash_lilicorr_w_cal,
+            "lilicorr_w_tv": self.dflash_lilicorr_w_tv,
         }
         # float32, like the terms above: pinned rather than left to the global default, so a
         # diagnostic is never the reason the step needs a dtype the device may not carry.
@@ -517,6 +555,21 @@ class HFLiLiCorrModel(HFDFlashModel):
 
         per_slot = (target_probs * (target_log_probs - head_log_probs)).sum(dim=-1)
         return (per_slot * supervised).sum() / denominator
+
+    @staticmethod
+    def _tv_loss(*, node_potentials, target_probs, forced_prefix, valid_block, denominator):
+        """Minus the expected number of accepted draft tokens.
+
+        Slot ``s`` is accepted with probability ``sum_x min(p_s(x), q_s(x))``, ``q_s`` the
+        head's distribution over the slot's candidates and ``p_s`` the target's, and drafting
+        stops at the first rejection. Teacher-forced, and summed over blocks and divided by
+        ``denominator`` (the supervised-slot count), like the other terms.
+        """
+        reach = torch.cat([torch.ones_like(forced_prefix[:, :1]), forced_prefix[:, :-1]], dim=1)
+        head_probs = F.softmax(torch.stack(node_potentials, dim=1).float(), dim=-1)
+        alpha = torch.minimum(target_probs, head_probs).sum(dim=-1)
+        accepted = torch.cumprod(alpha, dim=1) * (reach & valid_block)
+        return -accepted.sum() / denominator
 
     @torch.no_grad()
     def _lattice_metrics(

@@ -237,7 +237,12 @@ class TestRunJobsExtended:
         t0 = SandboxTask0(
             script="test.sh",
             slurm_config=MagicMock(),
-            environment=[{"A": "1"}, {"B": "2"}, {"MLFLOW_RUN_ID": "task-metric-run"}],
+            environment=[
+                {"A": "1"},
+                {"B": "2"},
+                {"MLFLOW_RUN_ID": "task-metric-run"},
+                {"LAUNCH_SCRIPT": "torchrun --nproc_per_node 4"},
+            ],
         )
         pipeline = SandboxPipeline(
             task_0=t0, task_1=SandboxTask1(script="next.sh", slurm_config=MagicMock())
@@ -258,6 +263,8 @@ class TestRunJobsExtended:
             first, second = [call.kwargs["env"] for call in mock_script.call_args_list]
             assert first["A"] == "1" and first["B"] == "2"
             assert first["MLFLOW_RUN_ID"] == "task-metric-run"
+            # Slurm keeps its own LAUNCH_SCRIPT: srun already starts one process per task.
+            assert first["LAUNCH_SCRIPT"] == ("python" if remote else "torchrun --nproc_per_node 4")
             assert second["MLFLOW_RUN_ID"] == "ambient-metric-run"
             assert (
                 first["PENSIEVE_MLFLOW_RUN_ID"]

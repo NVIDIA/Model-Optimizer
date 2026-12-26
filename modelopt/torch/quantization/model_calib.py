@@ -21,6 +21,7 @@ import math
 import sys
 import time
 import warnings
+import weakref
 from collections import Counter, defaultdict
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
@@ -316,6 +317,32 @@ def weight_only_quantize(model: nn.Module):
         seen_modules.add(module)
 
 
+def _stop_weight_stats_after_weight_pass(model: nn.Module):
+    """Stop the weight quantizers collecting statistics once :func:`weight_only_quantize` has run.
+
+    The forward loop feeds them the same weights again, so collecting there would recompute the
+    weight statistics for every calibration batch. Their calibrators keep the weight pass's, which
+    :func:`finish_stats_collection` loads. Quantizers fed something else in the forward
+    (:meth:`QuantModule.iter_weight_quantizers_calibrated_in_forward`) keep collecting, and so do
+    those of modules whose weights the pass could not read.
+    """
+    modules = [module for module in model.modules() if isinstance(module, QuantModule)]
+    in_forward = {
+        id(leaf)
+        for module in modules
+        for quantizer in module.iter_weight_quantizers_calibrated_in_forward()
+        for leaf in _iter_leaf_quantizers(quantizer)
+    }
+    for module in modules:
+        # A ZeRO-3 partition is empty outside the forward, so the weight pass collected nothing.
+        if any(param.numel() == 0 for param in module.parameters(recurse=False)):
+            continue
+        for quantizer in module.iter_weight_quantizers_for_calibration():
+            for leaf in _iter_leaf_quantizers(quantizer):
+                if isinstance(leaf, TensorQuantizer) and id(leaf) not in in_forward:
+                    leaf.disable_calib()
+
+
 def _run_and_load_max_stats(model: nn.Module, forward_loop: ForwardLoop | None = None):
     """Run max-stat collection and load collected stats without post-processing."""
     enable_stats_collection(model)
@@ -464,6 +491,33 @@ def _every_rank_calibrating() -> Generator[None, None, None]:
         _EVERY_RANK_CALIBRATES = every_rank_calibrates
 
 
+# The modules of each model being calibrated, as they were when its calibration began: _calibrating holds them
+# until the calibration returns or raises.
+_CALIBRATING: dict[object, weakref.WeakSet] = {}
+
+
+@contextmanager
+def _calibrating(model: nn.Module) -> Generator[None, None, None]:
+    """Mark ``model`` as being calibrated for the block, which ends with it even when it raises.
+
+    A forward that only calibration should trigger, such as the MTP head that a model's forward skips, checks
+    :func:`_calibration_running` instead of quantizer state that a failed calibration may leave set.
+    """
+    key = object()
+    _CALIBRATING[key] = weakref.WeakSet(model.modules())
+    try:
+        yield
+    finally:
+        del _CALIBRATING[key]
+
+
+def _calibration_running(module: nn.Module | None = None) -> bool:
+    """Whether a calibration (:func:`_calibrating`) is running: of any model, or of one that holds ``module``."""
+    if module is None:
+        return bool(_CALIBRATING)
+    return any(module in modules for modules in tuple(_CALIBRATING.values()))
+
+
 @torch.no_grad()
 def max_calibrate(
     model: nn.Module,
@@ -508,6 +562,7 @@ def max_calibrate(
     # (MSE, AWQ, export) then no longer need to patch in a missing ``_amax``.
     enable_stats_collection(model)
     weight_only_quantize(model)
+    _stop_weight_stats_after_weight_pass(model)
     if forward_loop is not None:
         if skip_forward_without_activation_calib and not _needs_activation_forward_for_max_calib(
             model
@@ -1276,13 +1331,16 @@ def _expert_slices(offs: torch.Tensor, num_experts: int, rows: int):
 
 
 class _WeightInputHook:
-    """Identify active input collectors so auxiliary modules can request a calibration forward."""
+    """Identify active input collectors so auxiliary modules can request a calibration forward.
+
+    Wraps a forward pre-hook or forward hook and discards its result, so it never replaces inputs or outputs.
+    """
 
     def __init__(self, hook: Callable):
         self.hook = hook
 
-    def __call__(self, module, args):
-        self.hook(module, args)
+    def __call__(self, module, *args):
+        self.hook(module, *args)
 
 
 def _register_weight_input_hooks(model, names, capture, on_weight=None):
@@ -2885,7 +2943,7 @@ def gptq(
                         expert_handles.update((id(quantizers[i]), h) for i, h in per_expert.items())
                         hooks.append(
                             input_quantizer.register_forward_hook(
-                                _make_expert_hook(module, per_expert)
+                                _WeightInputHook(_make_expert_hook(module, per_expert))
                             )
                         )
 
