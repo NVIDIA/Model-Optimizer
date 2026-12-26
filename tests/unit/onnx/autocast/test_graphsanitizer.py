@@ -18,6 +18,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import onnx
+import onnxruntime as ort
 import pytest
 from onnx import TensorProto, helper, numpy_helper
 
@@ -26,16 +27,32 @@ from modelopt.onnx.autocast.graphsanitizer import GraphSanitizer
 from modelopt.onnx.utils import register_simplified_layer_norm_schema
 
 
-def create_layernorm_model(input_shape, epsilon=1e-5, axis=-1, add_scale=True, add_bias=True):
-    """Helper function to create an ONNX model with a decomposed LayerNorm pattern"""
+def create_layernorm_model(
+    input_shape,
+    epsilon=1e-5,
+    axis=-1,
+    add_scale=True,
+    add_bias=True,
+    axes=None,
+    var_axes=None,
+    sub_inputs=("X", "mean"),
+    add_residual=False,
+):
+    """Helper function to create an ONNX model with a decomposed LayerNorm pattern.
+
+    The mean and variance reduce every axis from ``axis`` to the last one, unless overridden.
+    """
+    rank = len(input_shape)
+    axes = axes or list(range(axis % rank, rank))
+    var_axes = var_axes or axes
     x = helper.make_tensor_value_info("X", TensorProto.FLOAT, input_shape)
     y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, input_shape)
 
     # Create nodes for LayerNorm pattern
-    mean = helper.make_node("ReduceMean", ["X"], ["mean"], axes=[axis])
-    sub1 = helper.make_node("Sub", ["X", "mean"], ["sub1"])
+    mean = helper.make_node("ReduceMean", ["X"], ["mean"], axes=axes)
+    sub1 = helper.make_node("Sub", list(sub_inputs), ["sub1"])
     pow_node = helper.make_node("Pow", ["sub1", "pow_const"], ["pow_out"])
-    var_mean = helper.make_node("ReduceMean", ["pow_out"], ["var_mean"], axes=[axis])
+    var_mean = helper.make_node("ReduceMean", ["pow_out"], ["var_mean"], axes=var_axes)
     add_eps = helper.make_node("Add", ["var_mean", "epsilon"], ["add_eps"])
     sqrt = helper.make_node("Sqrt", ["add_eps"], ["sqrt_out"])
     div = helper.make_node("Div", ["sub1", "sqrt_out"], ["div_out"])
@@ -50,8 +67,10 @@ def create_layernorm_model(input_shape, epsilon=1e-5, axis=-1, add_scale=True, a
         bias_input = "scale_out" if add_scale else "div_out"
         bias_add = helper.make_node("Add", [bias_input, "bias"], ["Y"])
         nodes.append(bias_add)
-    else:
-        nodes[-1].output[0] = "Y"
+    if add_residual:
+        nodes[-1].output[0] = "norm_out"
+        nodes.append(helper.make_node("Add", ["norm_out", "X"], ["Y"]))
+    nodes[-1].output[0] = "Y"
 
     # Create initializers
     initializers = [
@@ -92,6 +111,42 @@ def test_layernorm_with_axis(axis):
     ln_node = ln_nodes[0]
     assert ln_node.attribute[0].name == "axis"
     assert ln_node.attribute[1].name == "epsilon"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "is_layernorm"),
+    [
+        ({"axis": 1}, True),
+        ({"axis": -2, "axes": [-1, -2]}, True),
+        ({"add_bias": False, "add_residual": True}, True),
+        ({"axis": 1, "axes": [1]}, False),  # Normalizes only the channels of an NCHW input
+        ({"axes": [-1], "var_axes": [1]}, False),
+        ({"sub_inputs": ["mean", "X"]}, False),
+    ],
+)
+def test_layernorm_replacement_preserves_output(kwargs, is_layernorm):
+    """Test that a pattern is only replaced by an equivalent LayerNormalization."""
+    input_shape = [2, 3, 4, 5]
+    model = create_layernorm_model(input_shape, **kwargs)
+    inputs = {"X": np.random.default_rng(0).normal(size=input_shape).astype(np.float32)}
+
+    # ONNX Runtime has its own LayerNorm fusion
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+
+    def run(model):
+        session = ort.InferenceSession(
+            model.SerializeToString(), options, providers=["CPUExecutionProvider"]
+        )
+        return session.run(None, inputs)[0]
+
+    expected = run(model)
+    sanitizer = GraphSanitizer(model, max_ir_version=10)
+    sanitizer.sanitize()
+
+    op_types = [node.op_type for node in sanitizer.model.graph.node]
+    assert ("LayerNormalization" in op_types) == is_layernorm
+    np.testing.assert_allclose(run(sanitizer.model), expected, rtol=1e-3, atol=1e-5)
 
 
 @pytest.mark.parametrize("add_bias", [True, False])
