@@ -208,6 +208,14 @@ class TestHistogramCalibrator:
 
 
 class TestEntropyCalibrator:
+    @pytest.mark.parametrize("torch_hist", [False, True])
+    def test_entropy_skips_empty_prefixes(self, torch_hist):
+        calibrator = calib.HistogramCalibrator(num_bins=32, torch_hist=torch_hist)
+        calibrator.collect(torch.tensor([0.0, 0.0, 0.25, 2.0]))
+
+        # The full range preserves both occupied bins exactly, so its KL divergence is zero.
+        assert calibrator.compute_amax("entropy", start_bin=2).item() == 2.0
+
     # ``num_bins=512`` (down from 2048) keeps the entropy KL-search ~8x cheaper while
     # still discarding the single outlier; ``start_bin`` scales with num_bins (128->32).
     def test_one_tensor(self, verbose):
