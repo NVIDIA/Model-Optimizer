@@ -18,7 +18,10 @@ import onnx
 import onnx_graphsurgeon as gs
 import pytest
 
-from modelopt.onnx.quantization.qdq_graph import get_parallel_conv_fusion_tensors
+from modelopt.onnx.quantization.qdq_graph import (
+    get_parallel_conv_fusion_tensors,
+    get_qdq_tensor_groups,
+)
 
 TAILS = [
     (),
@@ -74,6 +77,68 @@ def test_parallel_conv_fusion_preserves_supported_tails(conv_type, tail):
     assert get_parallel_conv_fusion_tensors(model, ["sink_0", "sink_1"]) == dict.fromkeys(
         tensors, tensors
     )
+
+
+@pytest.mark.parametrize("conv_type", ["Conv", "ConvTranspose"])
+def test_parallel_conv_fusion_infers_kernel_without_matching_output_channels(conv_type):
+    graph = _parallel_conv_graph(conv_type, ())
+    first, second = (node for node in graph.nodes if node.op == conv_type)
+    for node in (first, second):
+        del node.attrs["kernel_shape"]
+    channels = (3, 2) if conv_type == "Conv" else (2, 3)
+    second.inputs[1] = gs.Constant("other_weights", np.ones((*channels, 1, 1), dtype=np.float32))
+    graph.outputs[1].shape = [1, 3, None, None]
+    sinks = ["sink_0", "sink_1"]
+    groups = get_parallel_conv_fusion_tensors(gs.export_onnx(graph), sinks)
+    assert groups["branch_0_0"] == {"branch_0_0", "branch_1_0"}
+
+    second.inputs[1] = gs.Constant("larger_kernel", np.ones((*channels, 3, 3), dtype=np.float32))
+    assert get_parallel_conv_fusion_tensors(gs.export_onnx(graph), sinks) == {}
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value"), [("output_padding", [1, 1]), ("output_shape", [8, 8])]
+)
+def test_parallel_conv_fusion_rejects_different_output_geometry(attribute, value):
+    graph = _parallel_conv_graph("ConvTranspose", ())
+    for node in graph.nodes:
+        if node.op == "ConvTranspose":
+            node.attrs["strides"] = [2, 2]
+    graph.nodes[0].attrs[attribute] = value
+    graph.outputs[0].shape = [1, 2, 8, 8]
+    graph.outputs[1].shape = [1, 2, 7, 7]
+    assert get_parallel_conv_fusion_tensors(gs.export_onnx(graph), ["sink_0", "sink_1"]) == {}
+
+
+def test_parallel_conv_fusion_requires_quantized_tail_outputs():
+    graph = _parallel_conv_graph("Conv", ("Relu",))
+    assert get_parallel_conv_fusion_tensors(gs.export_onnx(graph), ["sink_0"]) == {}
+
+
+def test_parallel_conv_fusion_merges_overlapping_concat_group():
+    graph = _parallel_conv_graph("Conv", ())
+    concat = gs.Variable("concat_out", dtype=np.float32)
+    graph.nodes.append(
+        gs.Node(
+            "Concat", "concat", {"axis": 1}, [graph.nodes[0].outputs[0], graph.inputs[0]], [concat]
+        )
+    )
+    graph.nodes[1].inputs = [concat]
+    graph.outputs[0].shape = [1, 4, 4, 4]
+    model = gs.export_onnx(graph.toposort())
+    onnx.checker.check_model(model)
+    quantized = ["concat", "sink_0", "sink_1"]
+    concat_group = {"input", "branch_0_0", "concat_out"}
+    parallel_group = {"branch_0_0", "branch_1_0"}
+    assert get_qdq_tensor_groups(model, quantized, ["concat_elimination"]) == dict.fromkeys(
+        concat_group, concat_group
+    )
+    assert get_qdq_tensor_groups(model, quantized, ["parallel_conv_fusion"]) == dict.fromkeys(
+        parallel_group, parallel_group
+    )
+    groups = get_qdq_tensor_groups(model, quantized, ["concat_elimination", "parallel_conv_fusion"])
+    expected = concat_group | parallel_group
+    assert groups == dict.fromkeys(expected, expected)
 
 
 @pytest.mark.parametrize("conv_type", ["Conv", "ConvTranspose"])

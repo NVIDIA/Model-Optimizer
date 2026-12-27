@@ -33,7 +33,6 @@ from modelopt.onnx.op_types import is_copy_op, is_linear_op
 from modelopt.onnx.quantization.graph_indexing import (
     expand_node_names_from_patterns,
     get_fusible_backbone,
-    get_tensor_consumer_nodes,
     has_const_input,
     has_path_type,
     is_const_input,
@@ -53,6 +52,7 @@ __all__ = [
     "get_layer_info",
     "get_layer_precision_mapping",
     "get_parallel_conv_fusion_tensors",
+    "get_qdq_tensor_groups",
     "get_resize_scales",
     "group_scale_sharing_tensors",
     "merge_qdq_tensor_groups",
@@ -1012,47 +1012,61 @@ def group_scale_sharing_tensors(
     return {tensor_name: find(tensor_name) for tensor_name in parent}
 
 
+def get_qdq_tensor_groups(
+    onnx_model: onnx.ModelProto, nodes_to_quantize: list[str], passes: list[str] | None
+) -> dict[str, set[str]]:
+    """Collect the activation scale groups requested for INT8 or FP8 calibration."""
+    if not passes:
+        return {}
+    groups = {}
+    if "concat_elimination" in passes:
+        groups = get_concat_eliminated_tensors(onnx_model, nodes_to_quantize)
+    if "parallel_conv_fusion" in passes:
+        parallel = get_parallel_conv_fusion_tensors(onnx_model, nodes_to_quantize)
+        if not groups:
+            return parallel
+        merge_qdq_tensor_groups(groups, parallel)
+    return groups
+
+
 def merge_qdq_tensor_groups(
     group_qdq_tensors: dict[str, set[str]],
     new_groups: dict[str, set[str]],
 ) -> None:
-    """Merge tensor groups that should share the same QDQ scale."""
-    for tensor_group in new_groups.values():
-        merged_group = set(tensor_group)
-        for tensor_name, existing_group in list(group_qdq_tensors.items()):
-            if tensor_name in merged_group or merged_group.intersection(existing_group):
-                merged_group.update(existing_group)
-        for tensor_name in merged_group:
-            group_qdq_tensors[tensor_name] = merged_group
+    """Merge overlapping scale groups in place, visiting each group once per pass."""
+    # Each pass maps every member to its full group. Follow overlaps between passes
+    # until the whole connected component has been collected.
+    remaining = (group_qdq_tensors.copy(), new_groups.copy())
+    for start in new_groups:
+        if start not in remaining[1]:
+            continue
+        merged = {start}
+        pending = [start]
+        while pending:
+            name = pending.pop()
+            for groups in remaining:
+                if name not in groups:
+                    continue
+                for member in groups[name]:
+                    del groups[member]
+                    if member not in merged:
+                        merged.add(member)
+                        pending.append(member)
+        for name in merged:
+            group_qdq_tensors[name] = merged
 
 
 def get_parallel_conv_fusion_tensors(
     onnx_model: onnx.ModelProto,
     nodes_to_quantize: list[str],
 ) -> dict[str, set[str]]:
-    """Find output tensors of parallel Conv/ConvTranspose that should share the same QDQ scale.
+    """Group quantized outputs of parallel Conv or ConvTranspose branches for TensorRT.
 
-    This supports TensorRT's parallel convolution fusion optimization. For example:
-
-        input -> conv1 -> q1 -> dq1 -> ...
-          |-  -> conv2 -> q2 -> dq2 -> ...
-
-    If multiple Conv/ConvTranspose nodes have the same input tensor, same convolution
-    attributes, and the same fusible post-conv tail, TensorRT can fuse those parallel
-    convolutions. When the conv outputs are quantized, the Q nodes after those conv
-    branches must use the same scale; otherwise TensorRT cannot safely combine the
-    branches into one fused convolution. This function collects those post-tail tensor
-    names so calibration assigns the same Q/DQ scale to the matching parallel branches.
-
-    Supported fusible tails include Conv/ConvTranspose directly and common TensorRT
-    fusion patterns such as Conv->Relu, Conv->BatchNormalization, and
-    Conv->BatchNormalization->Relu.
-
-    Returns:
-        {tensor_name: set of tensors that should share the same scaling factor}
+    Branches must share an activation input, convolution geometry and fusible tail.
+    Each output maps to all tensors that should use the same Q/DQ scale.
     """
     logger.info("Finding parallel conv fusion tensors")
-    input_name_to_nodes = get_tensor_consumer_nodes(onnx_model.graph)
+    quantized_nodes = set(nodes_to_quantize)
     graph = gs.import_onnx(onnx_model)
 
     CONV_ATTR_KEYS = (  # noqa: N806
@@ -1062,6 +1076,8 @@ def get_parallel_conv_fusion_tensors(
         "dilations",
         "group",
         "auto_pad",
+        "output_padding",
+        "output_shape",
     )
 
     # Define fusible tail patterns (forward direction, starting from Conv)
@@ -1084,7 +1100,11 @@ def get_parallel_conv_fusion_tensors(
     def _extract_conv_signature(node: gs.Node) -> tuple:
         attrs = []
         for key in CONV_ATTR_KEYS:
-            val = node.attrs.get(key, None)
+            val = node.attrs.get(key)
+            if key == "kernel_shape" and val is None and len(node.inputs) > 1:
+                weight_shape = node.inputs[1].shape
+                if weight_shape is not None:
+                    val = tuple(weight_shape[2:])
             if isinstance(val, list):
                 val = tuple(val)
             attrs.append((key, val))
@@ -1127,12 +1147,9 @@ def get_parallel_conv_fusion_tensors(
                 if {node.name for node in current.outputs[0].outputs} != expected_consumers:
                     break
             else:
-                final_tensor_name = path_nodes[-1].outputs[0].name
-
-                # Verify the final tensor feeds into a quantize node
-                consumers = input_name_to_nodes.get(final_tensor_name, [])
-                if any(c.name in nodes_to_quantize for c in consumers):
-                    return (tail_sig, final_tensor_name)
+                output = path_nodes[-1].outputs[0]
+                if any(consumer.name in quantized_nodes for consumer in output.outputs):
+                    return (tail_sig, output.name)
 
         return None
 
