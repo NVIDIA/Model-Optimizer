@@ -741,6 +741,12 @@ def test_expert_bias_converters_map_per_expert_biases_and_reject_unexpanded():
         revert_weight_conversion_quant_aware(
             model, {**sd, "model.layers.0.mlp.experts.gate_up_proj_bias": torch.zeros(2, 16)}
         )
+    weight_only_model = types.SimpleNamespace(_weight_conversions=[conversions[0], conversions[2]])
+    with pytest.raises(QuantConversionUnsupportedError, match="gate_up_proj_bias"):
+        revert_weight_conversion_quant_aware(
+            weight_only_model,
+            {**sd, "model.layers.0.mlp.experts.gate_up_proj_bias": torch.zeros(2, 16)},
+        )
 
 
 def test_build_reverse_rules_orders_prefix_reorder_after_container():

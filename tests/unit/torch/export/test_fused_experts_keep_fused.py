@@ -661,6 +661,20 @@ def test_malformed_fused_expert_bias_is_refused_before_mutating():
     with pytest.raises(ValueError, match="down_proj_bias: incompatible bias shape"):
         split_fused_experts_state_dict(sd)
 
+    # Double-width bias on an unpacked FP8 weight and half-width bias on a row-packed INT4 weight
+    # must both fail closed instead of matching a permissive {rows, 2*rows} check.
+    fp8_double = _fused_state_dict(gated=True)
+    fp8_double[f"{PREFIX}.down_proj_bias"] = torch.zeros(LOCAL_EXPERTS, 12)
+    with pytest.raises(ValueError, match="down_proj_bias: incompatible bias shape"):
+        split_fused_experts_state_dict(fp8_double)
+
+    int4_halved = _fused_state_dict(gated=True)
+    int4_halved[f"{PREFIX}.down_proj"] = torch.zeros(LOCAL_EXPERTS, 3, 4, dtype=torch.uint8)
+    int4_halved[f"{PREFIX}.down_proj_weight_scale"] = torch.ones(LOCAL_EXPERTS, 6, 1)
+    int4_halved[f"{PREFIX}.down_proj_bias"] = torch.zeros(LOCAL_EXPERTS, 3)
+    with pytest.raises(ValueError, match="down_proj_bias: incompatible bias shape"):
+        split_fused_experts_state_dict(int4_halved)
+
 
 # ------------------------------------------------------------------ sharded (DTensor) experts
 

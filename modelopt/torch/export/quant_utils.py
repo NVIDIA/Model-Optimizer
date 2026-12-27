@@ -1485,7 +1485,7 @@ def postprocess_state_dict(
             for key in post_state_dict:
                 if not key.startswith(prefix):
                     continue
-                parts = key[len(prefix) :].split(".")
+                parts = key[len(prefix) :].split(".", 2)
                 if (
                     len(parts) == 3
                     and parts[0].isdigit()

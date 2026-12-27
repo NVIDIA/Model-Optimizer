@@ -536,7 +536,9 @@ def _assert_experts_pre_expanded(
     if not expert_fused_leaves:
         return
     fused = re.compile(
-        r"\.experts\.(?:" + "|".join(re.escape(leaf) for leaf in expert_fused_leaves) + r")(?:\.|$)"
+        r"\.experts\.(?:"
+        + "|".join(re.escape(leaf) for leaf in expert_fused_leaves)
+        + r")(?:_bias)?(?:\.|$)"
     )
     for key, tensor in state_dict.items():
         stacked = _is_stacked_expert_key(key) and getattr(tensor, "ndim", 0) >= 3

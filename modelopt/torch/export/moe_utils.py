@@ -226,6 +226,7 @@ def _export_fused_experts_keep_fused(module: nn.Module, dtype: torch.dtype) -> N
     from modelopt.torch.export.unified_export_hf import _export_quantized_weight
 
     first = getattr(module, "_first_proj_attr", "gate_up_proj")
+    is_gated = getattr(module, "_is_gated", True)
     n = module.num_experts
     # One fused tensor cannot hold quantized and unquantized experts side by side, so a projection
     # is folded only when all its experts are quantized; one with none quantized stays as it is,
@@ -248,10 +249,16 @@ def _export_fused_experts_keep_fused(module: nn.Module, dtype: torch.dtype) -> N
         bias_param = getattr(module, f"{proj}_bias", None)
         if bias_param is not None:
             bdata = bias_param.data
-            if bdata.dim() != 2 or bdata.shape != (wdata.shape[0], wdata.shape[1]):
+            if (
+                bdata.dim() != 2
+                or bdata.shape != (wdata.shape[0], wdata.shape[1])
+                or (is_gated and proj == first and bdata.shape[1] % 2 != 0)
+            ):
                 raise ValueError(
                     f"{type(module).__name__}.{proj}_bias: expected shape "
-                    f"({wdata.shape[0]}, {wdata.shape[1]}), got {tuple(bdata.shape)}."
+                    f"({wdata.shape[0]}, {wdata.shape[1]})"
+                    f"{' with even gated width' if is_gated and proj == first else ''}, "
+                    f"got {tuple(bdata.shape)}."
                 )
             if isinstance(bdata, DTensor) and (
                 not is_dt
@@ -479,14 +486,15 @@ def _export_fused_experts(
 
     # 2-3. Split + export each per-expert projection.
     fused_dim0 = first_proj.shape[1]  # gated: 2 * expert_dim; non-gated: expert_dim
+    expected_first_dim = 2 * expert_dim if is_gated else fused_dim0
     if first_bias is not None and (
         first_bias.dim() != 2
-        or first_bias.shape != (n, fused_dim0)
-        or (is_gated and expert_dim * 2 != fused_dim0)
+        or first_bias.shape != (n, expected_first_dim)
+        or fused_dim0 != expected_first_dim
     ):
         raise ValueError(
-            f"{type(module).__name__}.{first_proj_attr}_bias: expected shape ({n}, {fused_dim0}), "
-            f"got {tuple(first_bias.shape)}."
+            f"{type(module).__name__}.{first_proj_attr}_bias: expected shape "
+            f"({n}, {expected_first_dim}), got {tuple(first_bias.shape)}."
         )
     if down_bias is not None and (down_bias.dim() != 2 or down_bias.shape != (n, down.shape[1])):
         raise ValueError(
@@ -798,22 +806,30 @@ def split_fused_experts_state_dict(state_dict: dict) -> dict:
         down_ws, down_in, down_ws2 = _scales("down_proj")
         first_bias = state_dict.get(f"{prefix}.{first}_bias")
         down_bias = state_dict.get(f"{prefix}.down_proj_bias")
-        for bias_name, bias_tensor, weight_rows, must_halve in (
-            (f"{first}_bias", first_bias, first_w.shape[1], gated),
-            ("down_proj_bias", down_bias, down_w.shape[1], False),
+        for bias_name, bias_tensor, weight_tensor, ws, must_halve in (
+            (f"{first}_bias", first_bias, first_w, first_ws, gated),
+            ("down_proj_bias", down_bias, down_w, down_ws, False),
         ):
             if bias_tensor is None:
                 continue
-            # INT4 packs two output rows per byte along dim 1 while biases stay at full width.
+            weight_rows = weight_tensor.shape[1]
+            # INT4 packs two output rows per uint8 byte along dim 1 while scales and biases stay per row.
+            row_packed = (
+                weight_tensor.dtype == torch.uint8
+                and ws is not None
+                and ws.dim() >= 2
+                and ws.shape[1] == 2 * weight_rows
+            )
+            expected_rows = 2 * weight_rows if row_packed else weight_rows
             if (
                 bias_tensor.dim() != 2
-                or bias_tensor.shape[0] != n_experts
-                or bias_tensor.shape[1] not in (weight_rows, 2 * weight_rows)
-                or (must_halve and bias_tensor.shape[1] % 2 != 0)
+                or bias_tensor.shape != (n_experts, expected_rows)
+                or (must_halve and expected_rows % 2 != 0)
             ):
                 raise ValueError(
-                    f"{prefix}.{bias_name}: incompatible bias shape {tuple(bias_tensor.shape)} "
-                    f"for weight shape ({n_experts}, {weight_rows}, ...)."
+                    f"{prefix}.{bias_name}: incompatible bias shape {tuple(bias_tensor.shape)}; "
+                    f"expected ({n_experts}, {expected_rows}) for weight shape "
+                    f"{tuple(weight_tensor.shape)}."
                 )
 
         def _slice_weight_scale(ws, expert_idx, row_slice, rows):
@@ -1010,17 +1026,27 @@ def _split_local_fused_module(
         f"{prefix}.down_proj": _loc(f"{prefix}.down_proj"),
     }
     for proj in (first, "down_proj"):
+        proj_w = sharded_sd[f"{prefix}.{proj}"]
         bias_key = f"{prefix}.{proj}_bias"
         bias = sharded_sd.get(bias_key)
         if bias is not None:
             if isinstance(bias, DTensor):
+                if (
+                    not isinstance(proj_w, DTensor)
+                    or bias.device_mesh != proj_w.device_mesh
+                    or bias.placements != proj_w.placements
+                ):
+                    raise NotImplementedError(
+                        f"{bias_key}: placements {bias.placements} must match {prefix}.{proj} "
+                        f"placements {proj_w.placements if isinstance(proj_w, DTensor) else ()}."
+                    )
                 bias = bias.to_local()
-            elif bias.dim() != 2 or bias.shape[0] not in (n_local, group_size):
+            elif bias.dim() != 2 or bias.shape[0] != group_size:
                 raise ValueError(
                     f"{bias_key}: {bias.shape[0] if bias.dim() else 0} per-expert biases for a "
                     f"weight of {group_size} experts, {n_local} of them on this rank."
                 )
-            elif bias.shape[0] != n_local:
+            elif group_size != n_local:
                 bias = bias[dp_offset : dp_offset + n_local]
             local_fused[bias_key] = bias
         ws = _loc_scale(f"{prefix}.{proj}_weight_scale")
