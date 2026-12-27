@@ -42,6 +42,17 @@ def _torch_from_numpy_for_fp8(array: np.ndarray) -> torch.Tensor:
     return torch.from_numpy(array)
 
 
+def _is_exclusive_internal_tensor(
+    tensor: gs.Variable, consumer: gs.Node, graph_output_ids: set[int]
+) -> bool:
+    """Return whether ``tensor`` is not a graph output and only feeds ``consumer``."""
+    return (
+        id(tensor) not in graph_output_ids
+        and len(tensor.outputs) == 1
+        and tensor.outputs[0] is consumer
+    )
+
+
 class FP8QuantExporter(ONNXQuantExporter):
     """Exporter for FP8 quantization."""
 
@@ -276,6 +287,7 @@ class FP8QuantExporter(ONNXQuantExporter):
         Handles both ``DQ → Mul → MatMul`` and ``DQ → Transpose → Mul → MatMul`` (K path).
         """
         count = 0
+        graph_output_ids = {id(t) for t in graph.outputs}
         for mul_node in list(graph.nodes):
             if mul_node.op != "Mul":
                 continue
@@ -305,6 +317,12 @@ class FP8QuantExporter(ONNXQuantExporter):
                     dq_node = t_input.inputs[0]
             if dq_node is None:
                 continue
+            if not _is_exclusive_internal_tensor(tensor_input, mul_node, graph_output_ids):
+                continue
+            if transpose_node is not None and not _is_exclusive_internal_tensor(
+                dq_node.outputs[0], transpose_node, graph_output_ids
+            ):
+                continue
 
             q_output = dq_node.inputs[0]
             if (
@@ -317,12 +335,18 @@ class FP8QuantExporter(ONNXQuantExporter):
             q_input = q_node.inputs[0]
             if not isinstance(q_input, gs.Variable):
                 continue
+            if not _is_exclusive_internal_tensor(q_output, dq_node, graph_output_ids):
+                continue
 
             mul_output = mul_node.outputs[0]
             mul_consumers = list(mul_output.outputs)
             # Require every consumer to be MatMul: rewiring all consumers to bypass the Mul
             # would silently drop the scale for any non-MatMul branch.
-            if not mul_consumers or not all(c.op == "MatMul" for c in mul_consumers):
+            if (
+                id(mul_output) in graph_output_ids
+                or not mul_consumers
+                or not all(c.op == "MatMul" for c in mul_consumers)
+            ):
                 continue
 
             new_mul_output = gs.Variable(
@@ -355,6 +379,7 @@ class FP8QuantExporter(ONNXQuantExporter):
     def _move_transpose_before_qdq(graph: gs.Graph) -> int:
         """Move Transpose from ``DQ → Transpose → MatMul`` to ``Transpose → Q → DQ → MatMul`` (K path)."""
         count = 0
+        graph_output_ids = {id(t) for t in graph.outputs}
         for transpose_node in list(graph.nodes):
             if transpose_node.op != "Transpose":
                 continue
@@ -367,6 +392,8 @@ class FP8QuantExporter(ONNXQuantExporter):
             ):
                 continue
             dq_node = t_input.inputs[0]
+            if not _is_exclusive_internal_tensor(t_input, transpose_node, graph_output_ids):
+                continue
 
             dq_input = dq_node.inputs[0]
             if (
@@ -379,15 +406,24 @@ class FP8QuantExporter(ONNXQuantExporter):
             q_input = q_node.inputs[0]
             if not isinstance(q_input, gs.Variable):
                 continue
+            if not _is_exclusive_internal_tensor(dq_input, dq_node, graph_output_ids):
+                continue
 
             t_output = transpose_node.outputs[0]
             t_consumers = list(t_output.outputs)
             # Require every consumer to be MatMul: rewiring to dq_node.outputs[0] would drop
             # the transpose for any non-MatMul branch, producing a wrong-shape tensor.
-            if not t_consumers or not all(c.op == "MatMul" for c in t_consumers):
+            if (
+                id(t_output) in graph_output_ids
+                or not t_consumers
+                or not all(c.op == "MatMul" for c in t_consumers)
+            ):
                 continue
 
-            new_t_output = gs.Variable(q_input.name + "_transposed", dtype=q_input.dtype)
+            t_output_shape = list(t_output.shape) if t_output.shape is not None else None
+            new_t_output = gs.Variable(
+                q_input.name + "_transposed", dtype=q_input.dtype, shape=t_output_shape
+            )
             graph.nodes.append(
                 gs.Node(
                     op="Transpose",
@@ -398,6 +434,8 @@ class FP8QuantExporter(ONNXQuantExporter):
                 )
             )
             q_node.inputs[0] = new_t_output
+            dq_input.shape = list(t_output_shape) if t_output_shape is not None else None
+            t_input.shape = list(t_output_shape) if t_output_shape is not None else None
 
             for consumer in t_consumers:
                 for i, inp in enumerate(consumer.inputs):
