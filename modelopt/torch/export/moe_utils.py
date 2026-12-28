@@ -26,6 +26,7 @@ from torch.distributed.tensor import DTensor, Replicate, Shard
 from modelopt.torch.export.quant_format import GGML_FORMATS
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.prq import is_prq_quantizer
+from modelopt.torch.quantization.prq.pinning import slice_pin
 
 
 def _delete_fused_moe_source_attrs(module: nn.Module) -> None:
@@ -533,6 +534,15 @@ def _export_fused_experts(
             w_quantizer = (
                 copy.deepcopy(w_quantizer_src) if uses_first_proj_quantizers else w_quantizer_src
             )
+            if prq and is_gated and uses_first_proj_quantizers:
+                # The copy carries the fused weight's pin, which no half matches: give it its rows.
+                slice_pin(
+                    w_quantizer_src,
+                    w_quantizer,
+                    first_weight,
+                    fused_start,
+                    fused_start + weight_slice.shape[0],
+                )
 
             for stage in _tensor_quantizers(w_quantizer):
                 # For per-channel amax (dim >= 1), proportionally slice dim-0

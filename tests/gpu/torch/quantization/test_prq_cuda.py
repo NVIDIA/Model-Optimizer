@@ -230,3 +230,81 @@ def test_max_calibration_shares_fused_amax_so_export_reuses_every_pin():
     amax = {n: float(p.weight_quantizer.amax) for n, p in proj.items()}
     assert amax["in_proj_qkv"] == amax["in_proj_z"] == float(proj["in_proj_z"].weight.abs().amax())
     assert amax["in_proj_a"] == amax["in_proj_b"] == float(proj["in_proj_b"].weight.abs().amax())
+
+
+def test_fused_expert_export_packs_gate_and_up_from_the_fused_pin(monkeypatch):
+    pytest.importorskip("transformers")  # the fused-experts quant wrapper is the HF plugin's
+    from _test_utils.torch.quantization.models import ToyFusedExperts, ToyMoE
+
+    from modelopt.torch.export.moe_utils import _export_fused_experts
+    from modelopt.torch.quantization.nn import QuantModuleRegistry
+
+    torch.manual_seed(0)
+    weight_cfg = {"num_bits": "prq3", "backend": "prq", "block_sizes": {-1: 128, "type": "dynamic"}}
+    config = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*experts*weight_quantizer*", "cfg": weight_cfg},
+        ],
+        "algorithm": "max",
+    }
+    x = torch.randn(96, 256, device="cuda", dtype=torch.bfloat16)
+    try:
+        moe = mtq.quantize(ToyMoE().cuda().bfloat16(), config, lambda m: m(x))
+        experts = moe.mlp.experts
+        pins = [
+            prq.pinned_encoding(quantizers, experts.gate_up_proj[idx])
+            for idx, quantizers in enumerate(experts.gate_up_proj_weight_quantizers)
+        ]
+        assert all(pin is not None for pin in pins)
+        pins = [{k: v.clone() for k, v in pin.items()} for pin in pins]
+        searches = []
+        search = prq.quantize._cuda_quantize
+        monkeypatch.setattr(
+            prq.quantize, "_cuda_quantize", lambda *a, **k: searches.append(1) or search(*a, **k)
+        )
+
+        _export_fused_experts(experts, torch.bfloat16)
+    finally:
+        if QuantModuleRegistry.get(ToyFusedExperts) is not None:
+            QuantModuleRegistry.unregister(ToyFusedExperts)
+
+    assert not searches
+    for idx, pin in enumerate(pins):
+        expert = getattr(experts, str(idx))
+        for proj, rows in (
+            (expert.gate_proj, slice(None, 256)),
+            (expert.up_proj, slice(256, None)),
+        ):
+            assert torch.equal(proj.weight, pin["weight"][rows])
+            assert torch.equal(
+                proj.weight_scale.view(torch.uint8), pin["weight_scale"][rows].view(torch.uint8)
+            )
+            assert torch.equal(proj.weight_scale_2.float().reshape(()), pin["weight_scale_2"])
+
+
+@pytest.mark.parametrize(("gate_amax", "up_amax"), [(1.0, 2.0), (1.0, None)])
+def test_max_calibration_keeps_configured_amaxes_out_of_fused_sharing(gate_amax, up_amax):
+    torch.manual_seed(0)
+    weight_cfg = {"num_bits": "prq3", "backend": "prq", "block_sizes": {-1: 128, "type": "dynamic"}}
+    quant_cfg = [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "*weight_quantizer", "cfg": weight_cfg},
+    ]
+    for name, amax in (("gate_proj", gate_amax), ("up_proj", up_amax)):
+        if amax is not None:
+            quant_cfg.append(
+                {
+                    "quantizer_name": f"*{name}.weight_quantizer",
+                    "cfg": {**weight_cfg, "constant_amax": amax},
+                }
+            )
+    x = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
+    model = _GatedMLP().cuda().bfloat16()
+
+    model = mtq.quantize(model, {"quant_cfg": quant_cfg, "algorithm": "max"}, lambda m: m(x))
+
+    for name, amax in (("gate_proj", gate_amax), ("up_proj", up_amax)):
+        linear = getattr(model, name)
+        expected = float(linear.weight.abs().amax()) if amax is None else amax
+        assert float(linear.weight_quantizer.amax) == expected

@@ -345,7 +345,13 @@ class SharedWeightGlobalAmaxState(SharedQuantState):
         if not child_maxes:
             return False
 
-        self.global_amax = torch.max(torch.stack(child_maxes)).clone().detach().to(torch.float32)
+        # A configured ``constant_amax`` stays on the device it was set on, which may not be the
+        # device calibration put its siblings' amaxes on.
+        device = next(
+            (m.device for m in child_maxes if m.device.type != "cpu"), child_maxes[0].device
+        )
+        maxes = torch.stack([m.to(device=device, dtype=torch.float32) for m in child_maxes])
+        self.global_amax = torch.max(maxes).clone().detach()
         return True
 
     def sync(self, parallel_state: ParallelState | None = None) -> None:

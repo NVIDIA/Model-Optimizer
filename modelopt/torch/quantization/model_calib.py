@@ -799,9 +799,17 @@ def max_calibrate_and_encode(model: nn.Module, forward_loop: ForwardLoop | None 
         for handle in handles:
             handle.remove()
     _share_weight_amax(model, names, groups)
-    if encoders:
+    # Encodings are plain quantizer buffers, which FSDP2 does not shard and offloading does not
+    # move off the GPU, so sharded or offloaded weights are not encoded: their fake quantizers
+    # keep searching, as before.
+    resident = [
+        (name, module)
+        for name, module in target_modules
+        if not requires_weight_materialization(module, model, names)
+    ]
+    if encoders and resident:
         encoded = _encode_weights(
-            model, names, target_modules, encoders, lambda w, q: encoders[id(q)].encode(w, q)
+            model, names, resident, encoders, lambda w, q: encoders[id(q)].encode(w, q)
         )
         print_rank_0(f"max: encoded {encoded} weights")
 
@@ -830,7 +838,11 @@ def _shared_input_groups(modules: list[nn.Module]):
 
 
 def _share_weight_amax(model: nn.Module, names, groups: list[list[nn.Module]]) -> None:
-    """Give the weight quantizers of each runtime fusion group their largest amax, as export does."""
+    """Give the weight quantizers of each runtime fusion group their largest amax, as export does.
+
+    Only calibrated amaxes are shared: a quantizer with a configured range (``constant_amax`` or
+    ``use_constant_amax``) keeps it, and does not join its group's maximum either.
+    """
     from .algorithms import runtime_fusion_key  # Local: algorithms imports this module.
 
     for group in groups:
@@ -838,9 +850,16 @@ def _share_weight_amax(model: nn.Module, names, groups: list[list[nn.Module]]) -
         for module in group:
             fused[runtime_fusion_key(model, names.module_to_name[id(module)])].append(module)
         for modules in fused.values():
-            quantizers = [module.weight_quantizer for module in modules]
+            quantizers = [
+                quantizer
+                for module in modules
+                if not (
+                    (quantizer := module.weight_quantizer)._use_constant_amax
+                    or quantizer._constant_amax is not None
+                )
+            ]
             amaxes = [quantizer.amax for quantizer in quantizers]
-            if len(modules) < 2 or any(a is None or a.numel() != 1 for a in amaxes):
+            if len(quantizers) < 2 or any(a is None or a.numel() != 1 for a in amaxes):
                 continue
             shared = max(float(a) for a in amaxes)
             for quantizer, amax in zip(quantizers, amaxes):

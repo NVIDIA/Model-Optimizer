@@ -20,9 +20,11 @@ at, the format, block size and ``sign_scale`` they were searched with, and a has
 the weight's values. The anchor is the fake quantizer's (:func:`~.backend.scale_anchor`), which max
 calibration shares across fused weights as export does, so while the quantizer is handed that same
 weight, in any float dtype holding its values exactly, its forwards decode the pin instead of
-searching and export packs it. Max calibration pins every PRQ weight on a CUDA device. A pin is
-exactly what a fresh search would give, so dropping one, as Megatron checkpoints do, changes no
-output.
+searching and export packs it. Max calibration pins the PRQ weights resident on a CUDA device
+while that device keeps :data:`PIN_HEADROOM` of its memory free (a pin takes at most half a byte
+per weight); sharded and offloaded weights are not pinned. A pin is exactly what a fresh search
+would give, so a weight without one, or a pin dropped as Megatron checkpoints do, changes no
+output, only time.
 
 The pin is a set of integer buffers, so it moves with offloading, is saved by
 ``mto.save``/``restore``, and survives casts of the model such as ``model.bfloat16()``.
@@ -35,9 +37,10 @@ from ..utils.calib_utils import MaxEncoder, register_max_encoder
 from .backend import is_prq_quantizer, scale_anchor
 from .packing import check_packable, encode_weight
 
-__all__ = ["pinned_encoding"]
+__all__ = ["pinned_encoding", "slice_pin"]
 
 PINNED_PREFIX = "_prq_pinned_"
+PIN_HEADROOM = 0.1  # fraction of a device's memory that pinning leaves free
 _TENSORS = ("weight", "weight_scale", "weight_scale_2", "amax", "layout", "sign_scale", "row_keys")
 
 
@@ -132,6 +135,34 @@ def pinned_encoding(
     }
 
 
+def slice_pin(source, target, weight: torch.Tensor, start: int, stop: int) -> None:
+    """Pin rows ``start:stop`` of ``source``'s pin for ``weight`` onto ``target``, if it has one.
+
+    For export, which splits a fused weight (e.g. an expert's gate/up) and quantizes each part with
+    its own copy of the fused quantizer, sharing the fused weight's anchor.
+    """
+    pin = pinned_encoding(source, weight)
+    if pin is None:
+        return
+    rows = weight.reshape(-1, weight.shape[-1])
+    keys = getattr(source, PINNED_PREFIX + "row_keys").reshape(rows.shape[0], -1)
+    sliced = {
+        "weight": pin["weight"].reshape(rows.shape[0], -1)[start:stop],
+        "weight_scale": pin["weight_scale"]
+        .reshape(rows.shape[0], -1)[start:stop]
+        .view(torch.uint8),
+        "row_keys": keys[start:stop].reshape(-1),
+    }
+    for name in _TENSORS:
+        value = sliced.get(name, getattr(source, PINNED_PREFIX + name))
+        target._set_buffer(PINNED_PREFIX + name, value.clone())
+
+
+def _pin_fits(weight: torch.Tensor) -> bool:
+    free, total = torch.cuda.mem_get_info(weight.device)
+    return free - weight.numel() // 2 >= PIN_HEADROOM * total
+
+
 class _PRQMaxEncoder(MaxEncoder):
     """Pins each CUDA PRQ weight after max calibration, so forwards and export skip the search."""
 
@@ -143,7 +174,7 @@ class _PRQMaxEncoder(MaxEncoder):
     def encode(self, weight, quantizer) -> None:
         # A pin only saves time: the CPU reference search is too slow to run ahead, and a weight
         # the packed layout cannot hold keeps being searched by its fake quantizer.
-        if not weight.is_cuda:
+        if not weight.is_cuda or not _pin_fits(weight):
             return
         try:
             check_packable(quantizer.num_bits, weight.shape[-1], quantizer.block_sizes[-1])
