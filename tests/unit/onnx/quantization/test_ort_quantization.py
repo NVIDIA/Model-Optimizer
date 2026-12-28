@@ -15,6 +15,8 @@
 
 """Tests for ONNX Runtime histogram quantization patches."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import onnx
 import onnxruntime as ort
@@ -38,7 +40,11 @@ from modelopt.onnx.quantization.ort_calibration_per_node import (
     _collect_value_histogram_collector_single_node_calibration,
 )
 from modelopt.onnx.quantization.ort_patches import patch_ort_modules
-from modelopt.onnx.quantization.ort_quantization import _compute_scale_zp, _quantize_static
+from modelopt.onnx.quantization.ort_quantization import (
+    _adjust_tensor_ranges,
+    _compute_scale_zp,
+    _quantize_static,
+)
 
 
 def test_patch_composition_uses_capability_owners(monkeypatch):
@@ -244,6 +250,38 @@ def _snapshot_ort_patch_targets(monkeypatch):
             monkeypatch.setattr(owner, attribute, getattr(owner, attribute, None), raising=False)
 
 
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+def test_adjust_tensor_ranges_preserves_dtype(dtype):
+    """Check all replacement bounds and Softmax statistics.
+
+    Args:
+        dtype: Calibrated floating-point type.
+
+    Returns:
+        None.
+
+    Raises:
+        AssertionError: If an adjusted value or dtype is incorrect.
+    """
+    softmax = helper.make_node("Softmax", ["logits"], ["probs"])
+    ranges = {
+        "logits": TensorData(lowest=dtype(np.nan), highest=dtype(2)),
+        "probs": TensorData(lowest=dtype(0.2), highest=dtype(0.8)),
+    }
+    quantizer = SimpleNamespace(
+        model=SimpleNamespace(nodes=lambda: [softmax]), tensors_range=ranges
+    )
+
+    _adjust_tensor_ranges(quantizer)
+
+    probs = ranges["probs"]
+    assert probs.range_value == (0, 1)
+    assert probs.avg_std == (0, 1)
+    assert ranges["logits"].range_value == (0, 448)
+    for value in (*probs.range_value, *probs.avg_std, *ranges["logits"].range_value):
+        assert value.dtype == dtype
+
+
 class _TwoBatchReader(CalibrationDataReader):
     def __init__(self, batches):
         self._batches = batches
@@ -255,6 +293,64 @@ class _TwoBatchReader(CalibrationDataReader):
 
     def rewind(self):
         self._iter = iter(self._batches)
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+@pytest.mark.parametrize("method", [CalibrationMethod.Entropy, CalibrationMethod.MinMax])
+def test_quantize_static_softmax_scale(tmp_path, monkeypatch, dtype, method):
+    """Check that the quantized Softmax output loads and runs on CPU.
+
+    Args:
+        tmp_path: Directory for the quantized model.
+        monkeypatch: Fixture that restores the ORT patches.
+        dtype: Floating-point type of the input model.
+        method: Calibration method.
+
+    Returns:
+        None.
+
+    Raises:
+        AssertionError: If scales have the wrong type or inference is nonfinite.
+    """
+    tensor_type = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
+    graph = helper.make_graph(
+        [
+            helper.make_node("MatMul", ["x", "w1"], ["logits"], name="mm1"),
+            helper.make_node("Softmax", ["logits"], ["probs"], name="softmax"),
+            helper.make_node("MatMul", ["probs", "w2"], ["y"], name="mm2"),
+        ],
+        "softmax_matmul",
+        [helper.make_tensor_value_info("x", tensor_type, [2, 4])],
+        [helper.make_tensor_value_info("y", tensor_type, [2, 4])],
+        [numpy_helper.from_array(np.eye(4, dtype=dtype), name) for name in ("w1", "w2")],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 19)])
+    model.ir_version = 10
+    inputs = {"x": np.arange(8, dtype=dtype).reshape(2, 4)}
+    output_path = tmp_path / "model.quant.onnx"
+    _snapshot_ort_patch_targets(monkeypatch)
+    patch_ort_modules(False)
+    _quantize_static(
+        model,
+        output_path,
+        _TwoBatchReader([inputs]),
+        nodes_to_quantize=["mm1", "mm2"],
+        op_types_to_quantize=["MatMul"],
+        calibrate_method=method,
+        extra_options={"ExecutionProviders": ["CPUExecutionProvider"]},
+    )
+
+    quantized = onnx.load(output_path)
+    assert any(
+        node.op_type == "QuantizeLinear" and node.input[:2] == ["probs", "probs_scale"]
+        for node in quantized.graph.node
+    )
+    scales = {i.name: i.data_type for i in quantized.graph.initializer if i.name.endswith("_scale")}
+    assert scales["probs_scale"] == tensor_type
+    assert set(scales.values()) == {tensor_type}
+    onnx.checker.check_model(quantized, full_check=True)
+    session = ort.InferenceSession(output_path, providers=["CPUExecutionProvider"])
+    assert np.isfinite(session.run(None, inputs)[0]).all()
 
 
 @pytest.mark.parametrize(
