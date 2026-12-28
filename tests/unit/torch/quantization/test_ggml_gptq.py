@@ -42,6 +42,7 @@ from modelopt.torch.quantization.ggml.common import (
     pin_packed_weight,
     pinned_importance,
     pinned_packed_weight,
+    pins_fit,
 )
 from modelopt.torch.quantization.ggml.gptq import compensated_block_hessian, gptq_group_update
 from modelopt.torch.quantization.nn.modules.tensor_quantizer import GroupedQuantizer
@@ -191,6 +192,54 @@ def test_gptq_on_a_ggml_format_pins_the_payload_it_chose():
     assert weighted_error(decoded) < weighted_error(plain.weight_quantizer(plain.weight))
 
 
+def _decoded_in_whole_blocks(ggml_format, payload, weight):
+    """``payload`` decoded over whole blocks, cropped to ``weight``'s columns."""
+    shape = (*weight.shape[:-1], payload.shape[-2] * ggml_format.block_size)
+    decoded = ggml_format.dequantize(payload, torch.tensor(shape), dtype=weight.dtype)
+    return decoded[..., : weight.shape[-1]]
+
+
+@pytest.mark.parametrize("local_hessian_scales", [False, True])
+@pytest.mark.parametrize(("num_bits", "columns"), [("iq1_s", 384), ("iq2_xxs", 384), ("q8_0", 400)])
+def test_gptq_pads_a_partial_last_block(num_bits, columns, local_hessian_scales):
+    ggml_format = GGML_FORMAT_REGISTRY[num_bits]
+    torch.manual_seed(0)
+    original = torch.nn.Linear(columns, 8, bias=False)
+    inputs = _inputs()[:, :columns]
+    algorithm = {
+        **GPTQ,
+        "importance_weighted": True,
+        "local_hessian_scales": local_hessian_scales,
+    }
+    model = copy.deepcopy(original)
+    mtq.quantize(model, _iq_config(algorithm, num_bits), forward_loop=lambda m: m(inputs))
+
+    quantizer = model.weight_quantizer
+    payload = pinned_packed_weight(quantizer, num_bits)
+    decoded = _decoded_in_whole_blocks(ggml_format, payload, model.weight)
+    assert payload.shape == (8, -(-columns // ggml_format.block_size), ggml_format.block_bytes)
+    assert model.weight.shape == original.weight.shape
+    assert torch.equal(quantizer(model.weight), decoded)
+    assert pins_fit(quantizer, model.weight)
+
+    with pytest.raises(ValueError, match=f"divisible by {ggml_format.block_size}"):
+        ggml_format.pack(model.weight, quantizer)
+
+    if num_bits != "q8_0":
+        plain = copy.deepcopy(original)
+        mtq.quantize(plain, _iq_config("max", num_bits), forward_loop=lambda m: m(inputs))
+
+        def output_error(weight):
+            return ((weight - original.weight) @ inputs.T).square().sum()
+
+        assert output_error(decoded) < output_error(plain.weight_quantizer(plain.weight))
+        # A block QAD changes is encoded again; the others, padded ones included, keep their codes.
+        with torch.no_grad():
+            model.weight[0, 0] += 1
+        assert torch.equal(quantizer(model.weight)[1:], decoded[1:])
+        assert torch.equal(quantizer(model.weight)[0, 256:], decoded[0, 256:])
+
+
 def test_a_failed_update_releases_the_ggml_payload_and_working_tensors(monkeypatch):
     """A helper whose update raises after encoding keeps neither its payload nor the full-weight
     unrounded copy alive for as long as the traceback."""
@@ -304,12 +353,17 @@ def _int4_config(algorithm):
 
 # iq2_xxs runs GGMLGPTQHelper and INT4 the base GPTQHelper. At this width a GGML weight is one
 # 256-column group, which GGML GPTQ encodes without the Hessian, so only INT4 checks the routing.
-@pytest.mark.parametrize("num_bits", ["iq2_xxs", 4])
-def test_gptq_quantizes_each_fused_expert_as_a_linear_fed_only_its_tokens(moe, num_bits):
+@pytest.mark.parametrize(
+    ("num_bits", "sizes"),
+    [("iq2_xxs", {}), (4, {}), ("iq2_xxs", {"hidden": 384, "intermediate": 16})],
+    ids=["iq2_xxs", "int4", "iq2_xxs_partial_blocks"],
+)
+def test_gptq_quantizes_each_fused_expert_as_a_linear_fed_only_its_tokens(moe, num_bits, sizes):
     # The expert no token reaches is compared against a linear calibration never reaches.
+    moe = ToyMoE(**sizes) if sizes else moe
     experts = moe.mlp.experts
     original = copy.deepcopy(experts)
-    inputs = _inputs()[:96, :TOY_MOE_HIDDEN]
+    inputs = _inputs()[:96, : sizes.get("hidden", TOY_MOE_HIDDEN)]
     config = _iq_config(GPTQ, num_bits) if num_bits == "iq2_xxs" else _int4_config(GPTQ)
     mtq.quantize(moe, config, forward_loop=lambda m: m(inputs))
 
@@ -930,6 +984,41 @@ def test_auto_quantize_selects_the_codes_calibration_chose(
     )
 
 
+def test_auto_quantize_scores_and_selects_the_codes_gptq_chose_for_a_partial_last_block(
+    monkeypatch,
+):
+    inputs = _inputs()[:, :384]
+    torch.manual_seed(0)
+    source = torch.nn.Sequential(
+        torch.nn.Linear(384, 384, bias=False), torch.nn.Linear(384, 256, bias=False)
+    )
+    model = copy.deepcopy(source)
+    replays = []
+    replay = _AutoQuantizeBaseSearcher._replay_pinned_codes
+
+    def record(hparams):
+        replay(hparams)
+        replays.append(
+            [
+                getattr(quantizer, PIN_OVERRIDES_WEIGHT, False)
+                for hparam in hparams
+                for module in hparam.quant_modules
+                for _, quantizer in module.iter_weights_for_calibration()
+            ]
+        )
+
+    monkeypatch.setattr(_AutoQuantizeBaseSearcher, "_replay_pinned_codes", staticmethod(record))
+    _search(model, inputs, [_recipe(GPTQ, "iq2_xxs")], 3.0)
+
+    assert replays == [[True, True]]  # scoring replays the codes rather than encoding the source
+    for layer, original in zip(model, source):
+        payload = pinned_packed_weight(layer.weight_quantizer, "iq2_xxs")
+        decoded = _decoded_in_whole_blocks(IQ2_XXS, payload, layer.weight)
+        assert torch.equal(layer.weight, decoded)
+        assert torch.equal(layer.weight_quantizer(layer.weight), decoded)
+        assert not torch.equal(layer.weight, original.weight)
+
+
 def _quant_recipe_hparams(model):
     return [h for _, h in named_hparams(model, unique=True) if isinstance(h, QuantRecipeHparam)]
 
@@ -1056,17 +1145,22 @@ def test_auto_quantize_refusal_hands_back_the_unconverted_model(case, request):
 
 
 @pytest.mark.parametrize("case", ["rewrite_then_fail", "algorithm_list_fails_midway"])
-def test_auto_quantize_calibration_failure_hands_back_the_source_weights(case):
+def test_auto_quantize_calibration_failure_hands_back_the_source_weights(monkeypatch, case):
     inputs = _inputs()
+    source = _two_layers()
     if case == "rewrite_then_fail":
-        # GPTQ rewrites the first weight, then cannot encode the second's 640 columns.
-        source = torch.nn.Sequential(
-            torch.nn.Linear(512, 640, bias=False), torch.nn.Linear(640, 256, bias=False)
-        )
+        # GPTQ rewrites the first weight, then fails on the second, which has 256 rows.
+        update = ggml_gptq.GGMLGPTQHelper._blockwise_update
+
+        def fail_on_second(helper, block_size):
+            if helper.weight.shape[0] == 256:
+                raise RuntimeError("second weight")
+            update(helper, block_size)
+
+        monkeypatch.setattr(ggml_gptq.GGMLGPTQHelper, "_blockwise_update", fail_on_second)
         algorithm = GPTQ
     else:
         # GPTQ completes and adds its mode, then layerwise imatrix finds no decoder layers.
-        source = _two_layers()
         algorithm = [GPTQ, {"method": "imatrix", "layerwise": {"enable": True}}]
     model = copy.deepcopy(source)
 

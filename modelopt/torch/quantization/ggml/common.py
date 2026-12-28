@@ -26,6 +26,7 @@ from functools import partial
 from typing import NamedTuple
 
 import torch
+import torch.nn.functional as F
 from torch.optim.optimizer import register_optimizer_step_post_hook
 
 from ..extensions import get_cuda_ext_ggml
@@ -147,6 +148,20 @@ def _same_elements(key: _CacheKey, other: _CacheKey) -> bool:
     )
 
 
+def pad_to_blocks(weight: torch.Tensor, block_size: int) -> torch.Tensor:
+    """``weight`` with its last dimension zero-padded to whole blocks, as TensorQuantizer pads it."""
+    padding = -weight.shape[-1] % block_size
+    return F.pad(weight, (0, padding)) if padding else weight
+
+
+def pad_importance(importance: torch.Tensor, block_size: int) -> torch.Tensor:
+    """A per-input-column vector for :func:`pad_to_blocks`'s weight: padding counts as its minimum."""
+    padded = pad_to_blocks(importance, block_size)
+    if padded is not importance:
+        padded[importance.shape[-1] :] = importance.min()
+    return padded
+
+
 def _matching_cache(
     quantizer, inputs: torch.Tensor, format_name: str, *, any_contiguous_view: bool = False
 ) -> _PackedWeightCache | None:
@@ -214,6 +229,7 @@ def pin_packed_weight(
     source_name = _source_name(format_name)
     if source is not None:
         blocks_shape = packed_weights.shape[:-1]
+        source = pad_to_blocks(source, GGML_BLOCK_SIZE)
         keys = [_block_keys(source, blocks_shape, dtype) for dtype in (None, *_CAST_DTYPES)]
         quantizer._set_buffer(source_name, torch.stack(keys, dim=-1))
     elif hasattr(quantizer, source_name):
@@ -686,8 +702,10 @@ class GGMLFormat:
         Export calls this. A model that ran a forward since quantization already holds each
         weight's payload, and reusing it both skips a second search and exports exactly the
         bytes the evaluated model decoded. Any other tensor is packed afresh, or takes the payload
-        pinned to ``quantizer`` if it is that payload's decoding.
+        pinned to ``quantizer`` if it is that payload's decoding. A weight that fake quant pads to
+        whole blocks is refused: the payload does not record the weight's own width.
         """
+        validate_weight(weight, self.name.upper(), block_size=self.block_size)
         cache = (
             _matching_cache(quantizer, weight, self.name, any_contiguous_view=True)
             if quantizer is not None
@@ -739,12 +757,15 @@ class GGMLFormat:
                         packed = pinned.to(weight.device)
                         return packed.reshape(*weight.shape[:-1], -1, self.block_bytes), shape
                 importance = pinned_importance(quantizer, self.name)
+                if importance is not None:
+                    # Pinned over the weight's own columns, which resharding checks it against.
+                    importance = pad_importance(importance.to(weight.device), self.block_size)
                 scales = self.payload_scales(pinned.reshape(-1, self.block_bytes)).to(weight.device)
                 searched = _pinned_search_scales(quantizer, self.name)
                 packed, _ = self.quantize(
                     weight.reshape(pinned_shape),
                     scales=scales if searched is None else searched.to(weight.device),
-                    importance=None if importance is None else importance.to(weight.device),
+                    importance=importance,
                     **kwargs,
                 )
                 if searched is not None and self.replace_payload_scales is not None:
@@ -862,11 +883,9 @@ class GGMLFormat:
     def full_pin(self, quantizer, weight: torch.Tensor) -> torch.Tensor | None:
         """The payload ``quantizer`` pins for all of ``weight``; None if it pins none or some rows."""
         pinned = pinned_packed_weight(quantizer, self.name)
-        if pinned is None or (
-            pinned.numel() != weight.numel() // self.block_size * self.block_bytes
-        ):
-            return None
-        return pinned
+        # Block quantization pads the last dimension to whole blocks.
+        blocks = math.prod(weight.shape[:-1]) * -(-weight.shape[-1] // self.block_size)
+        return None if pinned is None or pinned.numel() != blocks * self.block_bytes else pinned
 
     def decode_pinned(self, quantizer, weight: torch.Tensor) -> torch.Tensor:
         """``weight`` as its pinned payload decodes, rounded once to its dtype as GPTQ wrote it."""
@@ -875,11 +894,13 @@ class GGMLFormat:
             raise ValueError(
                 f"No {self.name.upper()} payload pinned for a {tuple(weight.shape)} weight"
             )
+        columns = weight.shape[-1]
+        padded = -(-columns // self.block_size) * self.block_size
         return self.dequantize(
             pinned.to(weight.device).reshape(-1, self.block_bytes),
-            torch.tensor(weight.shape),
+            torch.tensor((*weight.shape[:-1], padded)),
             dtype=weight.dtype,
-        )
+        )[..., :columns]
 
 
 def quantize_energy_matched(

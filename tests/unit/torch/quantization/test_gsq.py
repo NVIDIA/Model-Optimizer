@@ -297,6 +297,13 @@ def test_iq_gsq_rejects_expert_weights_before_conversion_or_calibration(layout, 
         assert torch.equal(weight, original[name])
 
 
+def test_iq_gsq_refuses_a_partial_last_block(iq_gsq_config):
+    model = torch.nn.Linear(384, 1, bias=False)
+    inputs = torch.randn(64, 384, generator=torch.Generator().manual_seed(17))
+    with pytest.raises(ValueError, match="requires complete 256-weight blocks"):
+        quantize_iq_gsq(model, iq_gsq_config, lambda m: m(inputs), num_steps=(2,))
+
+
 @pytest.mark.parametrize("algorithm_list", [False, True])
 @pytest.mark.parametrize("typed", [False, True])
 @pytest.mark.parametrize("directory", ["checkpoint_dir", "export_dir"])
