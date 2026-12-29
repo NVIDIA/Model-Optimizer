@@ -56,6 +56,7 @@ or call a checkpoint "best" before evaluation.
 
 Maximize the chosen objective among candidates that pass the evaluator's
 [checkpoint assessment](../modelopt-compare-results/SKILL.md#checkpoint-assessment).
+Near-threshold or noisy regressions require reruns before making a decision.
 
 ## Search Space
 
@@ -139,7 +140,8 @@ Do not collapse the search to one dimension such as numeric format only. Read
 2. Read the evaluator's comparison report. Match checkpoint, baseline, tasks
    and thresholds to the search. Use per-task accuracy, uncertainty and
    verbosity alongside active cost. Leave report generation to the evaluator.
-3. Request missing comparisons or reruns for unresolved results before promotion.
+3. Request reruns for noisy or near-threshold results before labeling a regression.
+   Request missing comparisons or reruns for other unresolved results before promotion.
 4. Decide the next candidate:
    - Verbosity failure: check generation settings and output samples before
      attributing the change to the recipe.
