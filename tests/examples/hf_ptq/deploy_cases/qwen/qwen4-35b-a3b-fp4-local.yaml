@@ -17,7 +17,8 @@
 # Mixed-precision checkpoint (MXFP8 dense/shared-expert weights + W4A16_NVFP4 routed
 # experts + packed NVFP4 PLE ngram_embedding); omit quantization so vLLM auto-detects
 # MIXED_PRECISION from config.json.
-# SGLang omitted until upstream qwen4_exp.py supports packed NVFP4 PLE ngram_embedding.
+# SGLang omitted until upstream qwen4_exp.py supports packed NVFP4 PLE ngram_embedding
+# (https://github.com/sgl-project/sglang/issues/62712).
 test_qwen4:
   - model_id: nvidia/Qwen4-35B-A3B-FP4-Local
     tensor_parallel_size: 1
