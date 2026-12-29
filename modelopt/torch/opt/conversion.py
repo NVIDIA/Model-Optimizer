@@ -442,6 +442,14 @@ def get_mode(model: nn.Module) -> ModeDescriptor | None:
     return None
 
 
+def _validate_checkpoint_state(model: nn.Module) -> None:
+    """Run local module checks without gathering model state."""
+    for module in model.modules():
+        validate = getattr(module, "modelopt_validate_checkpoint", None)
+        if callable(validate):
+            validate()
+
+
 def modelopt_state(model: nn.Module) -> dict[str, Any]:
     """Return the modelopt state dict describing the modifications to the model.
 
@@ -468,6 +476,8 @@ def modelopt_state(model: nn.Module) -> dict[str, Any]:
     """
     # unwrap model
     model = unwrap_model(model, force_unwrap=True)
+
+    _validate_checkpoint_state(model)
 
     # retrieve state manager
     manager = ModeloptStateManager(
