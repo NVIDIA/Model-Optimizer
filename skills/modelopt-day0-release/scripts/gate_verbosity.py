@@ -553,7 +553,7 @@ def main(argv=None):
         ambiguous = {
             s: d["ambiguous_adapters"] for s, d in diag.items() if "ambiguous_adapters" in d
         }
-        adapters = {d.get("adapter") for d in diag.values()} - {None}
+        adapters = {str(d["adapter"]) for d in diag.values() if d.get("adapter") is not None}
         if ambiguous or len(adapters) > 1:
             detail = (
                 f"several tools' results under one root: {ambiguous}"
