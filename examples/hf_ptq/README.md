@@ -1063,19 +1063,25 @@ GPTQ-initialized GSQ supports dense linear weights in a single process. Fused an
 expert weights are unsupported. Calibration uses the GPTQ prefix; refinement preserves
 the native IQ format and stored bit rate.
 
-Run on a CUDA allocation with ModelOpt and the HF PTQ example dependencies available:
+Run from `examples/hf_ptq` on a CUDA allocation, with ModelOpt and the example dependencies
+installed. The GPUs must hold the whole BF16 model (about 54 GB) plus calibration and GSQ working
+memory; the script refuses a model that Accelerate offloaded.
 
 ```bash
-python examples/hf_ptq/gsq_iq.py \
+python gsq_iq.py \
   --model-path /path/to/hub/models--Qwen--Qwen3.8-27B/snapshots/1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0 \
   --model-revision 1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0 \
   --num-steps 200 500 --output-dir /path/to/experiment
 ```
 
-Use `--dry-run` first to verify the official cached snapshot, hash the actual source weights,
-and prepare the fixed data without loading the model. The full command runs all five formats;
-`--formats iq2_s` runs one format. Reusing the same output directory resumes only when verified
-source artifacts, data, settings, and implementation identity match.
+Use `--dry-run` first to check the inputs without loading the model or writing anything. It
+fingerprints the cached snapshot, checks each weight shard against the SHA256 its cache entry is
+named after, and prepares the data. It does not ask the Hub whether those files belong to the
+revision. The full command runs all five formats; `--formats iq2_s` runs one.
+
+Reusing an output directory resumes it, and may add formats. It is refused unless the source files,
+data, settings, recipes, library versions and installed ModelOpt code all match `results.json`.
+Finished formats are left as they are.
 
 Calibration uses 128 packed rows of 2,048 tokens from `cnn_nemotron_v2_mix`, the default mix of
 `hf_ptq.py`, sampled with `--seed`. GPTQ and GSQ are compared by the

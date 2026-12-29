@@ -33,12 +33,12 @@ from modelopt.torch.utils.mlflow import (
     EXPERIMENT_JSON,
     MlflowRunLogger,
     Tool,
-    _git_sha,
     _redact_argv,
     add_mlflow_args,
     command_text,
     default_experiment_name,
     drop_experiment_json,
+    git_commit,
     log_active_run_experiment_json,
     mask_tracking_uri,
     masked_args,
@@ -546,44 +546,45 @@ def test_failure_after_start_run_does_not_orphan_the_run(monkeypatch):
     assert fake.status == "FAILED"
 
 
-def test_git_sha_is_read_without_a_subprocess():
+def test_git_commit_is_read_without_a_subprocess():
     """Bandit forbids the subprocess call this used to make; it reads .git directly now."""
-    sha = _git_sha()
+    sha = git_commit()
 
-    assert sha == "unknown" or (1 <= len(sha) <= 9 and all(c in "0123456789abcdef" for c in sha))
+    assert sha is None or (len(sha) == 40 and all(c in "0123456789abcdef" for c in sha))
     assert "subprocess" not in dir(sys.modules["modelopt.torch.utils.mlflow"])
 
 
-@pytest.mark.parametrize("in_worktree", [False, True])
-def test_git_sha_resolves_in_a_checkout_and_a_worktree(tmp_path, monkeypatch, in_worktree):
+@pytest.mark.parametrize("layout", ["checkout", "worktree", "relative-worktree"])
+def test_git_commit_resolves_in_a_checkout_and_a_worktree(tmp_path, monkeypatch, layout):
     """A worktree's .git is a *file* pointing at the real git dir, and its refs live in the
     main checkout -- a directory-only reader silently reports "unknown" for every worktree."""
     main = tmp_path / "repo" / ".git"
     (main / "refs" / "heads").mkdir(parents=True)
     (main / "refs" / "heads" / "main").write_text("a" * 40 + "\n")
 
-    if in_worktree:
+    if layout != "checkout":
         checkout = tmp_path / "wt"
         wt_git = main / "worktrees" / "wt"
         wt_git.mkdir(parents=True)
         (wt_git / "HEAD").write_text("ref: refs/heads/main\n")
         (wt_git / "commondir").write_text("../..\n")
         checkout.mkdir()
-        (checkout / ".git").write_text(f"gitdir: {wt_git}\n")
+        gitdir = wt_git if layout == "worktree" else "../repo/.git/worktrees/wt"
+        (checkout / ".git").write_text(f"gitdir: {gitdir}\n")
     else:
         checkout = main.parent
         (main / "HEAD").write_text("ref: refs/heads/main\n")
 
-    # _git_sha locates .git relative to the module file, three parents up.
+    # git_commit locates .git relative to the module file, three parents up.
     fake_module = checkout / "modelopt" / "torch" / "utils" / "mlflow.py"
     fake_module.parent.mkdir(parents=True)
     fake_module.touch()
     monkeypatch.setattr("modelopt.torch.utils.mlflow.__file__", str(fake_module))
 
-    assert _git_sha() == "a" * 9
+    assert git_commit() == "a" * 40
 
 
-def test_git_sha_handles_a_detached_head(tmp_path, monkeypatch):
+def test_git_commit_handles_a_detached_head(tmp_path, monkeypatch):
     git_dir = tmp_path / "repo" / ".git"
     git_dir.mkdir(parents=True)
     (git_dir / "HEAD").write_text("b" * 40 + "\n")
@@ -592,7 +593,7 @@ def test_git_sha_handles_a_detached_head(tmp_path, monkeypatch):
     fake_module.touch()
     monkeypatch.setattr("modelopt.torch.utils.mlflow.__file__", str(fake_module))
 
-    assert _git_sha() == "b" * 9
+    assert git_commit() == "b" * 40
 
 
 def test_track_closes_the_run_with_the_right_status(fake_mlflow, monkeypatch):

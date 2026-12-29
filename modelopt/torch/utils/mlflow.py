@@ -60,6 +60,7 @@ __all__ = [
     "default_run_name",
     "describe_run",
     "drop_experiment_json",
+    "git_commit",
     "log_active_run_experiment_json",
     "mask_tracking_uri",
     "masked_args",
@@ -218,8 +219,8 @@ def _sanitize(component: str) -> str:
     return cleaned[:_MAX_COMPONENT_LEN] or "unknown"
 
 
-def _git_sha() -> str:
-    """Short commit of the ModelOpt source, or ``"unknown"`` outside a git checkout.
+def git_commit() -> str | None:
+    """Full commit of the ModelOpt source, or ``None`` outside a git checkout.
 
     Read out of ``.git`` rather than by shelling out to ``git``, which keeps the library
     free of subprocess use. Handles worktrees, where ``.git`` is a file pointing at the
@@ -228,12 +229,13 @@ def _git_sha() -> str:
     try:
         git_path = Path(__file__).resolve().parents[3] / ".git"
         if git_path.is_file():
-            git_dir = Path(git_path.read_text().split("gitdir:", 1)[1].strip())
+            # The path may be relative to the directory that holds the file.
+            git_dir = git_path.parent / git_path.read_text().split("gitdir:", 1)[1].strip()
         else:
             git_dir = git_path
         head = (git_dir / "HEAD").read_text().strip()
         if not head.startswith("ref: "):
-            return head[:9]  # detached HEAD
+            return head  # detached HEAD
         ref = head.removeprefix("ref: ")
         # A worktree keeps HEAD locally but shares refs with the checkout named by commondir.
         bases = [git_dir]
@@ -242,16 +244,16 @@ def _git_sha() -> str:
             bases.append((git_dir / commondir.read_text().strip()).resolve())
         for base in bases:
             if (base / ref).is_file():
-                return (base / ref).read_text().strip()[:9]
+                return (base / ref).read_text().strip()
             packed = base / "packed-refs"
             if packed.is_file():
                 for line in packed.read_text().splitlines():
                     sha, _, name = line.partition(" ")
                     if name.strip() == ref:
-                        return sha[:9]
+                        return sha
     except (OSError, IndexError):
         pass
-    return "unknown"
+    return None
 
 
 def command_text(argv: list[str] | None = None) -> str:
@@ -617,7 +619,7 @@ class MlflowRunLogger:
                 "user": current_user(),
                 "hostname": socket.gethostname(),
                 "modelopt_version": modelopt.__version__,
-                "git_sha": _git_sha(),
+                "git_sha": (git_commit() or "unknown")[:9],
                 **(tags or {}),
             }
         )

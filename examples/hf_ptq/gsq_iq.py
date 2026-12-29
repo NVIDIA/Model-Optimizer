@@ -29,15 +29,22 @@ from pathlib import Path
 import kld_eval
 import torch
 
+import modelopt
 import modelopt.torch.quantization as mtq
 from modelopt.eval import kld
 from modelopt.recipe import load_recipe
 from modelopt.torch.quantization.ggml.gsq import IQGSQResult, quantize_iq_gsq
 from modelopt.torch.quantization.utils import is_quantized_linear
+from modelopt.torch.quantization.utils.core_utils import has_accelerate_offload
 from modelopt.torch.utils.dataset_utils import get_dataset_dataloader
+from modelopt.torch.utils.mlflow import git_commit
+from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
+    indexed_weight_map,
+    resolve_checkpoint_file,
+)
 from modelopt.torch.utils.plugins.model_load_utils import get_model, get_tokenizer
 
-__all__ = ["prepare_data", "source_identity", "source_revision", "token_fingerprint"]
+__all__ = ["prepare_data", "source_identity", "token_fingerprint"]
 
 MODEL_ID = "Qwen/Qwen3.8-27B"
 CALIBRATION_DATASET = "cnn_nemotron_v2_mix"
@@ -46,75 +53,65 @@ SEQUENCE_LENGTH = 2048
 FORMATS = ("iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s")
 
 
-def source_revision(repository: Path) -> str:
-    """Read the checkout commit without requiring Git inside the evaluation container."""
-    metadata = repository / ".git"
-    if metadata.is_file():
-        directive = metadata.read_text().strip()
-        if not directive.startswith("gitdir: "):
-            raise ValueError("Unsupported Git metadata file")
-        metadata = (repository / directive.removeprefix("gitdir: ")).resolve()
-    common = metadata
-    if (metadata / "commondir").is_file():
-        common = (metadata / (metadata / "commondir").read_text().strip()).resolve()
-    revision = (metadata / "HEAD").read_text().strip()
-    if revision.startswith("ref: "):
-        reference = revision.removeprefix("ref: ")
-        revision = ""
-        for directory in (metadata, common):
-            if (directory / reference).is_file():
-                revision = (directory / reference).read_text().strip()
-                break
-        if not revision and (common / "packed-refs").is_file():
-            for line in (common / "packed-refs").read_text().splitlines():
-                candidate, _, name = line.partition(" ")
-                if name == reference:
-                    revision = candidate
-                    break
-    if not re.fullmatch(r"[0-9a-f]{40}", revision):
-        raise ValueError("Git metadata does not resolve to a 40-character source commit")
-    return revision
-
-
 def source_identity(model_path: str | Path, model_revision: str) -> dict:
-    """Verify the official cached snapshot and hash its actual weights and tokenizer artifacts."""
+    """Fingerprint the weights, configuration and tokenizer files of a cached Hub snapshot.
+
+    Each weight shard must match the SHA256 its cache entry is named after, which catches a corrupt
+    or edited cache. The revision is the one the cache path names; the Hub is not asked about it.
+    """
     snapshot = Path(model_path).resolve(strict=True)
     if tuple(snapshot.parts[-3:]) != ("models--Qwen--Qwen3.8-27B", "snapshots", model_revision):
         raise ValueError(
             "Model path must be the official Qwen3.8-27B cached snapshot at the declared revision"
         )
-    index = snapshot / "model.safetensors.index.json"
-    shards = set(json.loads(index.read_text())["weight_map"].values())
-    if not shards or any(
-        Path(name).name != name or not name.endswith(".safetensors") for name in shards
-    ):
-        raise ValueError("The model index must name weight shards inside its snapshot")
-    required = ("config.json", "tokenizer.json", "tokenizer_config.json", index.name)
-    if any(not (snapshot / name).is_file() for name in required):
-        raise ValueError(
-            "The official snapshot is missing a required configuration or tokenizer artifact"
-        )
-    artifacts = shards | {
+    shards = set(indexed_weight_map(snapshot).values())
+    if not shards:
+        raise ValueError("The snapshot has no safetensors weights")
+    required = {"config.json", "tokenizer.json", "tokenizer_config.json"}
+    metadata = {
         path.name
         for path in snapshot.iterdir()
-        if path.is_file() and path.suffix in (".json", ".jinja", ".txt", ".model")
+        if path.suffix in (".json", ".jinja", ".txt", ".model")
     }
     files = {}
-    for name in sorted(artifacts):
-        path = snapshot / name
-        target = path.resolve(strict=True)
-        if name in shards and (
-            not path.is_symlink()
-            or target.parent != snapshot.parents[1] / "blobs"
-            or not re.fullmatch(r"[0-9a-f]{64}", target.name)
-        ):
-            raise ValueError(f"Weight shard {name} must reference an immutable SHA256 cache blob")
-        with path.open("rb") as stream:
+    for name in sorted(shards | required | metadata):
+        target = resolve_checkpoint_file(snapshot, name, max_bytes=None)
+        with target.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if name in shards and digest != target.name:
-            raise ValueError(f"Weight shard {name} does not match its SHA256 cache blob")
+        if name in shards:
+            # The snapshot links to a blob named by hash, which may link on into a shared store.
+            link = snapshot / name
+            if not link.is_symlink() or link.readlink().name != digest:
+                raise ValueError(f"Weight shard {name} does not match its SHA256 cache blob")
         files[name] = {"sha256": digest, "bytes": target.stat().st_size}
     return {"model": MODEL_ID, "revision": model_revision, "files": files}
+
+
+def _implementation_sha256() -> str:
+    """Hash this example and the ModelOpt package it imported, wherever that is installed."""
+    package = Path(modelopt.__file__).parent
+    sources = {path.name: path for path in (Path(__file__), Path(kld_eval.__file__))}
+    sources |= {
+        path.relative_to(package.parent).as_posix(): path
+        for path in package.rglob("*")
+        if path.suffix in (".py", ".cu", ".cuh", ".cpp", ".h")
+    }
+    digest = hashlib.sha256()
+    for name, path in sorted(sources.items()):
+        digest.update(f"{name} {hashlib.sha256(path.read_bytes()).hexdigest()}\n".encode())
+    return digest.hexdigest()
+
+
+def _quantization_config(format_name: str) -> dict:
+    """The format's GPTQ recipe, kept off the vision tower."""
+    config = load_recipe(f"general/ptq/{format_name}").quantize.model_dump(exclude_unset=True)
+    config["quant_cfg"].extend(
+        [
+            {"quantizer_name": "*visual*", "enable": False},
+            {"quantizer_name": "*vision*", "enable": False},
+        ]
+    )
+    return config
 
 
 def token_fingerprint(sequences: list[list[int]]) -> str:
@@ -190,9 +187,8 @@ def main():
     budgets = sorted(set(args.num_steps))
     if budgets[0] != 200:
         parser.error("The 200-update budget is required; 500 is the only optional alternative")
-    verified_source = source_identity(args.model_path, args.model_revision)
-    source_config_bytes = (Path(args.model_path) / "config.json").read_bytes()
-    source_config = json.loads(source_config_bytes)
+    source = source_identity(args.model_path, args.model_revision)
+    source_config = json.loads((Path(args.model_path) / "config.json").read_text())
     text_config = source_config.get("text_config", source_config)
     source_dtype = text_config.get(
         "dtype",
@@ -212,75 +208,56 @@ def main():
         for name in source_config.get("architectures", [])
     ):
         parser.error("Use the official Qwen3.8-27B checkpoint with its Qwen3_5 architecture")
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    report_path = args.output_dir / "results.json"
     tokenizer = get_tokenizer(args.model_path)
     calibration, splits, data_metadata = prepare_data(
         tokenizer, args, text_config.get("max_position_embeddings")
     )
-    report = {
-        "model": MODEL_ID,
-        "model_path": args.model_path,
-        "model_revision": args.model_revision,
-        "source_config_sha256": hashlib.sha256(source_config_bytes).hexdigest(),
-        "verified_source": verified_source,
-        "code_commit": source_revision(Path(__file__).resolve().parents[2]),
-        "hostname": platform.node(),
+    # Everything that can change a result. All five recipes, so a later run can add formats.
+    configs = {name: _quantization_config(name) for name in FORMATS}
+    identity = {
+        "source": source,
+        "implementation_sha256": _implementation_sha256(),
         "versions": {
-            name: importlib.metadata.version(name) for name in ("torch", "transformers", "datasets")
+            name: importlib.metadata.version(name)
+            for name in ("torch", "transformers", "accelerate", "datasets")
         },
         "data": data_metadata,
         "budgets": budgets,
         "validation_tolerance": args.validation_tolerance,
         "float32_matmul_precision": torch.get_float32_matmul_precision(),
-        "formats": {},
+        "quantization_configs": configs,
     }
-    identity = {
-        "code_commit": report["code_commit"],
-        "model_revision": args.model_revision,
-        "verified_source": verified_source,
-        "source_config_sha256": report["source_config_sha256"],
-        "data": data_metadata,
-        "budgets": budgets,
-        "validation_tolerance": args.validation_tolerance,
-        "float32_matmul_precision": report["float32_matmul_precision"],
-        "source_files": {
-            str(path.relative_to(Path(__file__).resolve().parents[2])): hashlib.sha256(
-                path.read_bytes()
-            ).hexdigest()
-            for path in (
-                Path(__file__).resolve(),
-                Path(kld_eval.__file__).resolve(),
-                Path(kld.__file__).resolve(),
-                Path(__file__).resolve().parents[2] / "modelopt/torch/quantization/ggml/gptq.py",
-                *sorted(
-                    (Path(__file__).resolve().parents[2] / "modelopt/torch/quantization/ggml").glob(
-                        "gsq*.py"
-                    )
-                ),
-            )
-        },
-    }
-    identity_path = args.output_dir / "run-identity.json"
-    if identity_path.exists() and json.loads(identity_path.read_text()) != identity:
-        raise ValueError(
-            "Existing experiment outputs belong to different data, settings, or source"
-        )
+    # As results.json holds it (string keys), and detached from the configs quantization is given.
+    identity = json.loads(json.dumps(identity))
+    report_path = args.output_dir / "results.json"
     if report_path.exists():
-        report["formats"] = json.loads(report_path.read_text())["formats"]
-    _write_report(identity_path, identity)
-    _write_report(report_path, report)
-    if args.dry_run:
+        report = json.loads(report_path.read_text())
+        if report != {**identity, "formats": report.get("formats")}:
+            raise ValueError(
+                "Existing experiment outputs belong to different data, settings, or source"
+            )
+    elif any(args.output_dir.glob("*/*.pt")):
+        raise ValueError("Existing checkpoints have no results.json to say what produced them")
+    else:
+        report = {**identity, "formats": {}}
+    pending = [
+        name
+        for name in dict.fromkeys(args.formats)
+        if "improved" not in report["formats"].get(name, {})
+    ]
+    print(f"Inputs verified; formats left to run: {', '.join(pending) or 'none'}")
+    if args.dry_run or not pending:
         return
     if not torch.cuda.is_available():
         raise RuntimeError("Run the quantization experiment on a CUDA GPU allocation")
-    report["gpus"] = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    _write_report(report_path, report)
     references: dict[str, list] = {}
-    for format_name in dict.fromkeys(args.formats):
-        if "improved" in report["formats"].get(format_name, {}):
-            continue
+    for format_name in pending:
         torch.manual_seed(args.seed)
         model = get_model(args.model_path, attn_implementation="eager").eval()
+        if has_accelerate_offload(model):
+            raise RuntimeError("GSQ needs the whole model on the GPUs; allocate more GPU memory")
         if model.get_input_embeddings().weight.dtype != torch.bfloat16 or any(
             module.weight.dtype != torch.bfloat16
             for name, module in model.named_modules()
@@ -308,13 +285,7 @@ def main():
                 for name, prompts in splits.items()
                 if prompts
             }
-        config = load_recipe(f"general/ptq/{format_name}").quantize.model_dump(exclude_unset=True)
-        config["quant_cfg"].extend(
-            [
-                {"quantizer_name": "*visual*", "enable": False},
-                {"quantizer_name": "*vision*", "enable": False},
-            ]
-        )
+        config = configs[format_name]
 
         @torch.no_grad()
         def forward_loop(current_model):
@@ -326,7 +297,9 @@ def main():
         started = time.perf_counter()
         checkpoint_dir = args.output_dir / format_name
         final_checkpoint = checkpoint_dir / "result.pt"
-        if final_checkpoint.exists():
+        resumed = any(checkpoint_dir.glob("*.pt"))
+        restored = final_checkpoint.exists()
+        if restored:
             result = IQGSQResult.load(final_checkpoint)
             mtq.quantize(model, {**config, "algorithm": None}, forward_loop=None)
             result.activate(model, 0)
@@ -349,18 +322,27 @@ def main():
             "mlp" not in name or "visual" in name or "vision" in name for name in quantized_names
         ):
             raise RuntimeError("The experiment requires quantization of language MLPs only")
-        entry = {
-            "recipe": f"general/ptq/{format_name}",
-            "quantization_config": config,
-            "quantization_seconds": time.perf_counter() - started,
-            "peak_allocated_bytes": {
-                str(i): torch.cuda.max_memory_allocated(i) for i in range(torch.cuda.device_count())
-            },
-            "quantized_linears": quantized_names,
-            "model_dtype": str(next(model.parameters()).dtype),
-            "local_reconstruction": result.metrics,
-            "validation_kld": {},
-        }
+        # Restored states keep the measurements of the run that quantized them.
+        entry = report["formats"].get(format_name) if restored else None
+        if entry is None:
+            entry = {
+                "recipe": f"general/ptq/{format_name}",
+                "code_commit": git_commit(),
+                "hostname": platform.node(),
+                "gpus": [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())],
+                # A resumed run did not measure the whole quantization.
+                "quantization_seconds": None if resumed else time.perf_counter() - started,
+                "peak_allocated_bytes": None
+                if resumed
+                else {
+                    str(i): torch.cuda.max_memory_allocated(i)
+                    for i in range(torch.cuda.device_count())
+                },
+                "quantized_linears": quantized_names,
+                "model_dtype": str(next(model.parameters()).dtype),
+                "local_reconstruction": result.metrics,
+            }
+        entry["validation_kld"] = {}
         report["formats"][format_name] = entry
         _write_report(report_path, report)
         selected = budgets[0]
