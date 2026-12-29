@@ -30,7 +30,6 @@ import torch.nn as nn
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from modelopt.torch.quantization import set_quantizer_by_cfg_context
 from modelopt.torch.quantization.qtensor.base_qtensor import QTensorWrapper
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     indexed_weight_map,
@@ -452,13 +451,15 @@ class EagleExporter(SpeculativeDecodingExporter):
 
             with ExitStack() as stack:
                 if self._embed_tokens is not None:
-                    # The adapter isn't exported, so keep it out of the quantization config.
-                    stack.enter_context(
-                        set_quantizer_by_cfg_context(
-                            self.model.eagle_module.input_adapter,
-                            [{"quantizer_name": "*", "enable": False}],
-                        )
-                    )
+                    # The folded adapter isn't exported: a plain Linear in its place has no
+                    # quantizer to convert, describe or pack.
+                    eagle_module = self.model.eagle_module
+                    adapter = eagle_module.input_adapter
+                    stack.callback(setattr, eagle_module, "input_adapter", adapter)
+                    weight = adapter.weight.detach()
+                    plain = nn.Linear(*reversed(weight.shape), bias=False, device="meta")
+                    plain.weight = nn.Parameter(weight, requires_grad=False)
+                    eagle_module.input_adapter = plain
                     # Describe only the shipped draft, by its exported names, not the verifier.
                     # Custom backends convert first, since that can change a layer's format.
                     _convert_custom_backends(self.model)
@@ -477,7 +478,6 @@ class EagleExporter(SpeculativeDecodingExporter):
                     hf_quant_config = None
                 else:
                     exclude_modules = set(quantization.get("exclude_modules", []))
-                    exclude_modules.discard("input_adapter")
                     exclude_modules.add("embed_tokens")
                     quantization["exclude_modules"] = sorted(exclude_modules)
                     hf_quant_config = draft_quant_config
@@ -499,6 +499,9 @@ class EagleExporter(SpeculativeDecodingExporter):
         if hf_quant_config is not None:
             with open(f"{export_dir}/hf_quant_config.json", "w") as file:
                 json.dump(hf_quant_config, file, indent=4)
+        else:
+            # Left by an earlier quantized export to the same directory.
+            (export_dir / "hf_quant_config.json").unlink(missing_ok=True)
 
         # Export LoRA adapter weights separately
         if getattr(self.model, "eagle_base_lora", False):

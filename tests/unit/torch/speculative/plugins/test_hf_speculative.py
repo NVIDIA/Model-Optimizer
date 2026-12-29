@@ -31,6 +31,7 @@ import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 import modelopt.torch.speculative as mtsp
 from modelopt.torch.export.plugins.hf_spec_export import EagleExporter
+from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import (
     TensorQuantizer,
     register_quant_backend,
@@ -261,6 +262,8 @@ class TestEagleDraftWidth:
         quant_cfg["quant_cfg"].append({"quantizer_name": "*eagle_module*", "enable": False})
         model = _eagle_with_width(BASE_HIDDEN // 2)
         mtq.quantize(model, quant_cfg, forward_loop=None)
+        # Left by an earlier export of a quantized draft to the same directory.
+        (tmp_path / "hf_quant_config.json").write_text("{}")
         model.get_exporter().export(tmp_path)
         assert not (tmp_path / "hf_quant_config.json").exists()
         with open(tmp_path / "config.json") as f:
@@ -293,6 +296,40 @@ class TestEagleDraftWidth:
         assert quantization["quant_algo"] == "FP8"
         assert quantization["exclude_modules"] == ["embed_tokens", "fc", "lm_head"]
         assert "fc.weight_scale" not in load_file(str(tmp_path / "model.safetensors"))
+
+    def test_a_converter_that_replaces_quantizers_leaves_the_adapter_out(self, tmp_path):
+        def convert(model):
+            # Replaces disabled quantizers too, with enabled ones.
+            for module in model.modules():
+                quantizer = getattr(module, "weight_quantizer", None)
+                if isinstance(quantizer, TensorQuantizer) and quantizer.backend == "toy_eagle":
+                    module.weight_quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=8))
+                    module.weight_quantizer.amax = module.weight.detach().abs().amax().float()
+
+        # The verifier and the adapter use the backend; the rest of the draft is dense.
+        toy = {"num_bits": 8, "axis": None, "backend": "toy_eagle"}
+        quant_cfg = {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {"quantizer_name": "model.layers.*weight_quantizer", "cfg": toy},
+                {"quantizer_name": "*input_adapter.weight_quantizer", "cfg": toy},
+            ]
+        }
+        register_quant_backend("toy_eagle", lambda inputs, q: inputs, export_converter=convert)
+        try:
+            model = _eagle_with_width(BASE_HIDDEN // 2)
+            mtq.quantize(model, quant_cfg, forward_loop=None)
+            adapter = model.eagle_module.input_adapter
+            weight = adapter.weight.detach().clone()
+            model.get_exporter().export(tmp_path)
+        finally:
+            unregister_quant_backend("toy_eagle")
+        with open(tmp_path / "config.json") as f:
+            assert "quantization_config" not in json.load(f)
+        # Neither converted nor packed.
+        assert model.eagle_module.input_adapter is adapter
+        assert adapter.weight_quantizer.backend == "toy_eagle"
+        assert torch.equal(adapter.weight, weight)
 
     def test_export_rejects_a_compressed_adapter(self, tmp_path):
         model = _eagle_with_width(BASE_HIDDEN // 2)
