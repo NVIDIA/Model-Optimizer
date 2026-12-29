@@ -197,7 +197,10 @@ class OnnxBytes:
     @classmethod
     def from_bytes(cls, onnx_bytes: bytes) -> "OnnxBytes":
         """Returns the OnnxBytes object from the bytes."""
-        data = json.loads(onnx_bytes.decode("utf-8"))
+        try:
+            data = json.loads(onnx_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            raise ValueError(f"Failed to decode OnnxBytes payload: {e}") from e
 
         # Create a new instance without calling __init__ and set the attributes
         instance = cls.__new__(cls)
