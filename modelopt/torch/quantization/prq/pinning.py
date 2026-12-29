@@ -21,8 +21,9 @@ the weight's values. The anchor is the fake quantizer's (:func:`~.backend.scale_
 calibration shares across fused weights as export does, so while the quantizer is handed that same
 weight, in any float dtype holding its values exactly, its forwards decode the pin instead of
 searching and export packs it. Max calibration pins the PRQ weights resident on a CUDA device
-while that device keeps :data:`PIN_HEADROOM` of its memory free (a pin takes at most half a byte
-per weight); sharded and offloaded weights are not pinned. A pin is exactly what a fresh search
+while encoding one (:data:`ENCODE_BYTES_PER_WEIGHT` of working memory, of which a pin keeps under
+half a byte) leaves :data:`PIN_HEADROOM` of the device's memory free; sharded and offloaded weights
+are not pinned. A pin is exactly what a fresh search
 would give, so a weight without one, or a pin dropped as Megatron checkpoints do, changes no
 output, only time.
 
@@ -41,6 +42,8 @@ __all__ = ["pinned_encoding", "slice_pin"]
 
 PINNED_PREFIX = "_prq_pinned_"
 PIN_HEADROOM = 0.1  # fraction of a device's memory that pinning leaves free
+# Peak device memory of encode_weight per weight, measured at 5.6-6.7 bytes for PRQ1-3 on bf16.
+ENCODE_BYTES_PER_WEIGHT = 7
 _TENSORS = ("weight", "weight_scale", "weight_scale_2", "amax", "layout", "sign_scale", "row_keys")
 
 
@@ -48,11 +51,16 @@ def _sign_scale(quantizer) -> bool:
     return (quantizer.backend_extra_args or {}).get("sign_scale", True)
 
 
-def _layout(quantizer, device) -> torch.Tensor:
+def _layout(quantizer, weight: torch.Tensor) -> torch.Tensor:
     # Element counts cannot tell layouts apart: [2, 128] packs to 64 bytes as prq1 in blocks of 256
-    # and as prq2 in blocks of 128.
+    # and as prq2 in blocks of 128. Nor can row hashes tell widths apart that pad to one block, as
+    # all-zero [2, 16] and [2, 32] rows do in blocks of 16: keep the logical width.
     name = quantizer.num_bits.encode()
-    return torch.tensor([*name, quantizer.block_sizes[-1]], dtype=torch.int32, device=device)
+    return torch.tensor(
+        [*name, quantizer.block_sizes[-1], weight.shape[-1]],
+        dtype=torch.int32,
+        device=weight.device,
+    )
 
 
 def _weight_keys(weight: torch.Tensor) -> torch.Tensor:
@@ -89,7 +97,7 @@ def pin_weight(weight: torch.Tensor, quantizer) -> None:
         "weight_scale": packed["weight_scale"].view(torch.uint8),
         "weight_scale_2": _float_bits(float(packed["weight_scale_2"]), device),
         "amax": _float_bits(gmax, device),
-        "layout": _layout(quantizer, device),
+        "layout": _layout(quantizer, weight),
         "sign_scale": torch.tensor([sign_scale], dtype=torch.uint8, device=device),
         "row_keys": _weight_keys(weight),
     }
@@ -116,7 +124,7 @@ def pinned_encoding(
     rows = weight.shape[:-1].numel()
     if keys.numel() != rows or keys.device != weight.device:
         return None
-    if not torch.equal(pin["layout"], _layout(quantizer, weight.device)):
+    if not torch.equal(pin["layout"], _layout(quantizer, weight)):
         return None
     if global_amax is None:
         global_amax = _anchor(quantizer, weight)
@@ -160,7 +168,7 @@ def slice_pin(source, target, weight: torch.Tensor, start: int, stop: int) -> No
 
 def _pin_fits(weight: torch.Tensor) -> bool:
     free, total = torch.cuda.mem_get_info(weight.device)
-    return free - weight.numel() // 2 >= PIN_HEADROOM * total
+    return free - ENCODE_BYTES_PER_WEIGHT * weight.numel() >= PIN_HEADROOM * total
 
 
 class _PRQMaxEncoder(MaxEncoder):

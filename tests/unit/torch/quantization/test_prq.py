@@ -180,3 +180,19 @@ def test_reconfigured_quantizer_searches_instead_of_reusing_its_pin(update):
         assert torch.equal(packed[name], tensor)
     expected = decode_weight(**fresh, fmt=fmt, in_features=128)
     assert torch.equal(quantizer(weight), expected)
+
+
+def test_pin_misses_a_weight_of_another_width():
+    # All-zero rows of 16 and 32 values hash alike and pad to whole blocks of 16 alike.
+    narrow, wide = torch.zeros(2, 16), torch.zeros(2, 32)
+    quantizer = _quantizer("prq3", 16, {}, "dynamic")
+    quantizer.amax = torch.tensor(1.0)
+    pin_weight(narrow, quantizer)
+
+    assert pinned_encoding(quantizer, narrow) is not None
+    assert pinned_encoding(quantizer, wide) is None
+    assert quantizer(wide).shape == wide.shape
+    assert (
+        pack_weight(wide, quantizer)["weight"].shape[-1]
+        > pack_weight(narrow, quantizer)["weight"].shape[-1]
+    )

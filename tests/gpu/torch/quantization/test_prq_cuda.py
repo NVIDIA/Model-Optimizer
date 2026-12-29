@@ -22,7 +22,9 @@ import torch.nn as nn
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
+from modelopt.torch.export.moe_utils import _export_fused_experts
 from modelopt.torch.quantization import prq
+from modelopt.torch.quantization.nn import QuantModuleRegistry
 from modelopt.torch.quantization.prq import PRQ_FORMATS, prq_encode, prq_fake_quant
 from modelopt.torch.quantization.prq.reference import prq_encode_reference, prq_fake_quant_reference
 
@@ -236,9 +238,6 @@ def test_fused_expert_export_packs_gate_and_up_from_the_fused_pin(monkeypatch):
     pytest.importorskip("transformers")  # the fused-experts quant wrapper is the HF plugin's
     from _test_utils.torch.quantization.models import ToyFusedExperts, ToyMoE
 
-    from modelopt.torch.export.moe_utils import _export_fused_experts
-    from modelopt.torch.quantization.nn import QuantModuleRegistry
-
     torch.manual_seed(0)
     weight_cfg = {"num_bits": "prq3", "backend": "prq", "block_sizes": {-1: 128, "type": "dynamic"}}
     config = {
@@ -308,3 +307,29 @@ def test_max_calibration_keeps_configured_amaxes_out_of_fused_sharing(gate_amax,
         linear = getattr(model, name)
         expected = float(linear.weight.abs().amax()) if amax is None else amax
         assert float(linear.weight_quantizer.amax) == expected
+
+
+def test_fused_amax_sharing_does_not_depend_on_the_calibration_forward():
+    # Groups come from module names, so a rank whose batches skip a module, or a weight-only
+    # calibration that skips the forward, shares the same amaxes.
+    weight_cfg = {"num_bits": "prq3", "backend": "prq", "block_sizes": {-1: 128, "type": "dynamic"}}
+    config = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*weight_quantizer", "cfg": weight_cfg},
+        ],
+        "algorithm": "max",
+    }
+    torch.manual_seed(0)
+    reference = _GatedMLP().cuda().bfloat16()
+    x = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
+    without_forward = mtq.quantize(copy.deepcopy(reference), config)
+    with_forward = mtq.quantize(reference, config, lambda m: m(x))
+
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        a = getattr(without_forward, name).weight_quantizer.amax
+        b = getattr(with_forward, name).weight_quantizer.amax
+        assert torch.equal(a, b), name
+    assert float(without_forward.gate_proj.weight_quantizer.amax) == float(
+        without_forward.up_proj.weight.abs().amax()
+    )

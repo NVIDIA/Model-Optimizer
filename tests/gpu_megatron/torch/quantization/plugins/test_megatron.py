@@ -3013,8 +3013,10 @@ def _test_prq_pins_reload_without_warnings(tmp_path, rank, size):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         restore_sharded_modelopt_state([target], tmp_path)
+        allocated = [k for k in target.state_dict() if PRQ_PINNED_PREFIX in k]
         target = load_distributed_checkpoint(tmp_path, target)
 
+    assert not allocated, allocated[:3]
     assert not [w for w in caught if PRQ_PINNED_PREFIX in str(w.message)]
     saved = [k for k in model.sharded_state_dict(prefix="") if PRQ_PINNED_PREFIX in k]
     left = [k for k in target.state_dict() if PRQ_PINNED_PREFIX in k]

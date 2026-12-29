@@ -536,12 +536,9 @@ def _export_fused_experts(
             )
             if prq and is_gated and uses_first_proj_quantizers:
                 # The copy carries the fused weight's pin, which no half matches: give it its rows.
+                start = int(fused_start or 0)
                 slice_pin(
-                    w_quantizer_src,
-                    w_quantizer,
-                    first_weight,
-                    fused_start,
-                    fused_start + weight_slice.shape[0],
+                    w_quantizer_src, w_quantizer, first_weight, start, start + weight_slice.shape[0]
                 )
 
             for stage in _tensor_quantizers(w_quantizer):
