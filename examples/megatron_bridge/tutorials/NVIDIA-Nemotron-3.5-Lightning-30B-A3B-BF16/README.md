@@ -93,7 +93,7 @@ torchrun --nproc_per_node 4 /opt/Model-Optimizer/examples/megatron_bridge/prune_
 
 Non-default arguments:
 
-- `--pp_size 4`: one pipeline stage per GPU. On 8-GPU nodes use `--pp_size 8 --num_layers_in_first_pipeline_stage 5 --num_layers_in_last_pipeline_stage 5` (52 layers).
+- `--pp_size 4`: one pipeline stage per GPU. On 8-GPU nodes use `torchrun --nproc_per_node 8` with `--pp_size 8 --num_layers_in_first_pipeline_stage 5 --num_layers_in_last_pipeline_stage 5` (52 layers).
 - `--calib_batch_size 8` (default 1): faster calibration.
 - `--prune_target_active_params 3e9`: the main constraint for an MoE model. `--prune_target_params 24e9` only caps the total.
 - `--prune_score_func mmlu_10pct_bs32` (default `mmlu_10pct_bs1`): faster candidate scoring.
@@ -162,7 +162,7 @@ Every calibration setting we tried picked this same architecture. The pruning-lo
 
 ### 2. Evaluating the teacher and the pruned model
 
-Evaluate the teacher (`deployment.checkpoint_path` = the downloaded `${TEACHER}` checkpoint) and the pruned checkpoint with [nemo_evaluator.yaml](nemo_evaluator.yaml), as described in [Section 6](#6-evaluation). Two settings in that file exist for the pruned model:
+Evaluate the teacher (`CKPT` = a local copy of `${TEACHER}`) and the pruned checkpoint (`CKPT=${WORKDIR}/Lightning-Pruned-22B-A3B`) with [nemo_evaluator.yaml](nemo_evaluator.yaml), as described in [Section 6](#6-evaluation). Two settings in that file exist for the pruned model:
 
 - `--moe-backend triton`: vLLM's default MoE kernel, FlashInfer TRT-LLM, crashes with an illegal memory access on the pruned expert shapes. FlashInfer CUTLASS (`--moe-backend flashinfer_cutlass`) also works and is faster ([Throughput](#results)); our evaluations used Triton.
 - `max_new_tokens: 98304`: without distillation about a third of the generations loop until they hit the cap, so evals are slow (tens of thousands of tokens per sample) and near chance. Uncapped, they run to the 262K context.
@@ -256,7 +256,7 @@ python -u /opt/Model-Optimizer/examples/megatron_bridge/distill.py \
     --train_iters ${TRAIN_ITERS} \
     --lr 1e-4 --min_lr 1e-5 --lr_warmup_iters 50 \
     --eval_interval 1590 --save_interval 1590 --eval_iters 8 \
-    --checkpoint_keep_last 10 \
+    --checkpoint_keep_last -1 \
     --exit_duration_in_mins 215 \
     --log_interval 10 \
     --output_dir ${OUT} \
@@ -265,7 +265,7 @@ python -u /opt/Model-Optimizer/examples/megatron_bridge/distill.py \
 
 - `TEACHER` and `WORKDIR` must be exported too, since the `srun` body is a new shell.
 - `--data_paths ${DATA_BLEND}` is unquoted on purpose: it must split into `weight path` pairs.
-- `--eval_interval 1590 --save_interval 1590`: a checkpoint about every 10B tokens. `--checkpoint_keep_last 10` keeps all of them for [export](#5-export) and evaluation.
+- `--eval_interval 1590 --save_interval 1590`: a checkpoint about every 10B tokens. `--checkpoint_keep_last -1` keeps all of them for [export](#5-export) and evaluation, plus the one each job saves at its time limit. Each holds weights and optimizer state (about 0.3 TB); to cap storage, set it to at least the number of scheduled saves plus chained jobs.
 - `--hf_export_path`: exports the final checkpoint to Hugging Face, the student for phase 2.
 - `--lr 1e-4 --min_lr 1e-5 --lr_warmup_iters 50` and `--gbs 768` are the defaults, shown for clarity.
 
@@ -305,7 +305,7 @@ python -u /opt/Model-Optimizer/examples/megatron_bridge/distill.py \
     --train_iters ${TRAIN_ITERS} \
     --lr 2e-5 --min_lr 1e-5 --lr_warmup_iters 10 \
     --eval_interval 795 --save_interval 795 --eval_iters 8 \
-    --checkpoint_keep_last 5 \
+    --checkpoint_keep_last -1 \
     --exit_duration_in_mins 215 \
     --log_interval 10 \
     --output_dir ${OUT} \
@@ -398,7 +398,7 @@ Settings that matter (all set in the yaml):
 <details>
 <summary>Evaluation launch steps (click to expand)</summary>
 
-Set `execution.hostname`, `execution.account` and `deployment.checkpoint_path` in the yaml, or override them with `-o <key>=<value>`.
+Set `execution.hostname` and `execution.account` in the yaml, or override them with `-o <key>=<value>`. `CKPT` below selects the checkpoint to evaluate.
 
 ```bash
 pip install "nemo-evaluator-launcher[all]==0.2.6"
@@ -413,6 +413,10 @@ export OMNI_JUDGE_MODEL_ID=<omniscience_judge_model>
 export TAU3_USER_URL=<user_simulator_endpoint_url>
 export TAU3_USER_MODEL_ID=<user_simulator_model>
 
+# Checkpoint to evaluate: a local copy of ${TEACHER} (teacher), ${WORKDIR}/Lightning-Pruned-22B-A3B (pruned),
+# or ${WORKDIR}/distill_phase2_32k/hf_export (final student).
+export CKPT=${WORKDIR}/distill_phase2_32k/hf_export
+
 # The config path is relative: run from this tutorial's directory.
 cd /path/to/Model-Optimizer/examples/megatron_bridge/tutorials/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
 
@@ -420,15 +424,15 @@ cd /path/to/Model-Optimizer/examples/megatron_bridge/tutorials/NVIDIA-Nemotron-3
 # To check the pipeline first, add `-o ++evaluation.nemo_evaluator_config.config.params.limit_samples=8`.
 for task in ns_mmlu_pro ns_gpqa ns_scicode ns_aa_lcr ns_ifbench ns_omniscience; do
     nemo-evaluator-launcher run --config nemo_evaluator.yaml -t ${task} \
-        -o deployment.checkpoint_path=${WORKDIR}/distill_phase2_32k/hf_export
+        -o deployment.checkpoint_path=${CKPT}
 done
 ```
 
 **tau3-bench Banking** has no built-in launcher task. It runs the NeMo Gym recipe `nemotron_recipes/lightning-3.5/instruct/gym/tau3.sh` from the [NeMo Gym repository](https://github.com/NVIDIA-NeMo/Gym) as a `nemo_gym` task. Before launching it:
 
-1. In the `nvcr.io/nvidia/eval-factory/nemo-gym:26.05` container (the image the yaml runs this task in), mount a shared directory `<gym_pin>` at `/gym-pin`, then clone Gym into `/gym-pin/Gym` at commit `e590c4f`. With `UV_CACHE_DIR=/gym-pin/uv-cache` and `UV_PYTHON_INSTALL_DIR=/gym-pin/uv-python` (the paths the yaml uses), create `/gym-pin/Gym/.venv` and run `gym eval prepare --benchmark tau2/configs/banking_bm25_grep_artificial_analysis`, installing the tau2 package version that the recipe pins.
+1. Run [setup_gym_tau3.sh](setup_gym_tau3.sh) once in the `nvcr.io/nvidia/eval-factory/nemo-gym:26.05` container (the image the yaml runs this task in), with a shared directory `<gym_pin>` mounted at `/gym-pin`. It clones Gym at commit `e590c4f` into `/gym-pin/Gym`, installs it into `/gym-pin/Gym/.venv`, pins tau2 as the recipe does and prepares the benchmark data.
 2. Uncomment the `/gym-pin` mount in the yaml and point it at `<gym_pin>`, the directory that contains `Gym/`, not at the checkout itself.
-3. `nemo_gym` is not a listed launcher task, so opt in for this launch: `NEMO_EVALUATOR_TRUST_UNLISTED_TASKS=1 nemo-evaluator-launcher run --config nemo_evaluator.yaml -t nemo_gym -o deployment.checkpoint_path=<checkpoint>`
+3. `nemo_gym` is not a listed launcher task, so opt in for this launch: `NEMO_EVALUATOR_TRUST_UNLISTED_TASKS=1 nemo-evaluator-launcher run --config nemo_evaluator.yaml -t nemo_gym -o deployment.checkpoint_path=${CKPT}`
 
 </details>
 

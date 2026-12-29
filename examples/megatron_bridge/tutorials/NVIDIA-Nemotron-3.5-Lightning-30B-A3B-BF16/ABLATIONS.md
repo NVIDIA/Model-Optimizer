@@ -66,7 +66,7 @@ It is 3.6 points better on AA-LCR than the old 512-sample ds2 arm, which was uns
 ### How well do the cheap signals predict the post-KD result?
 
 **Prune-log MMLU 10% (the score `prune_minitron.py` prints): misleading for picking calibration data.**
-- It ranks ds2 512×2048 first and every 4096-token ds2 arm above every mix, which is the opposite of post-KD AA-LCR.
+- It ranks ds2 512×2048 first and the old-loader 4096-token ds2 arms above every mix, which is the opposite of post-KD AA-LCR.
 - It also ranks the streamed combo low (0.565), even though its KD loss matches the best arm.
 - It is a 0-shot, single-token-answer score on a heavily damaged model. It rewards keeping short-answer knowledge, not long-context or reasoning ability.
 - Use it only for what it is built for: choosing the architecture among candidates within one calibration run.
