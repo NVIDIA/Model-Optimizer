@@ -449,7 +449,12 @@ def run_puzzle(args: DictConfig) -> list[str]:
 
     # Read Metrics and Stats
     if args.gathered_metrics_path is not None:
-        gathered_metrics = json.loads(args.gathered_metrics_path.read_text())
+        try:
+            gathered_metrics = json.loads(args.gathered_metrics_path.read_text())
+        except json.JSONDecodeError as e:
+            raise ValueError(
+                f"Failed to parse gathered metrics JSON at {args.gathered_metrics_path}: {e}"
+            ) from e
     else:
         gathered_metrics = gather_multi_layer_puzzle_metrics(
             args.single_block_replacement_validation_dir
@@ -458,7 +463,12 @@ def run_puzzle(args: DictConfig) -> list[str]:
     if args.metric_overrides is not None:
         gathered_metrics = {**gathered_metrics, **args.metric_overrides}
 
-    subblock_stats = json.loads(args.subblock_stats_path.read_text())
+    try:
+        subblock_stats = json.loads(args.subblock_stats_path.read_text())
+    except json.JSONDecodeError as e:
+        raise ValueError(
+            f"Failed to parse subblock stats JSON at {args.subblock_stats_path}: {e}"
+        ) from e
 
     all_subblock_args = _load_all_subblock_stats_args(args, puzzle_profile)
     all_subblock_output_folders = [
