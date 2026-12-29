@@ -348,13 +348,13 @@ def test_verbosity_no_metrics_is_user_config_error():
 
 
 def test_verbosity_not_comparable_is_surfaced_not_masked():
-    """A passing task must not hide a sibling the gate could not measure."""
+    """A passing task must not carry a sibling the gate could not measure."""
     r = evaluate_verbosity(
         {"ok": [(1000.0, 10)], "skip": [(100.0, 10)]},
         {"ok": [(1005.0, 10)], "skip": [(100.0, 11)]},
     )
-    assert r["pass"] and r["not_comparable"] == ["skip"]
-    assert "NOT MEASURED" in r["detail"]
+    assert not r["pass"] and r["failure_class"] == "SAMPLE_ACCOUNTING_FAILED"
+    assert r["not_comparable"] == ["skip"] and "NOT MEASURED" in r["detail"]
 
 
 def test_verbosity_reports_the_sample_count_compared():
@@ -525,7 +525,8 @@ def test_ptq_note_names_which_waiver_won_when_both_are_set():
 def test_verbosity_detail_names_tasks_dropped_before_comparison():
     """Tasks harvest drops on both sides never reach per_task, so detail must say so."""
     r = evaluate_verbosity({"t": [(1000.0, 10)]}, {"t": [(1005.0, 10)]}, dropped_tasks=["gone"])
-    assert r["pass"] and "DROPPED BEFORE COMPARISON" in r["detail"] and "gone" in r["detail"]
+    assert not r["pass"] and r["failure_class"] == "SAMPLE_ACCOUNTING_FAILED"
+    assert "DROPPED BEFORE COMPARISON" in r["detail"] and "gone" in r["detail"]
 
 
 def test_verbosity_anchors_on_the_largest_matchable_count_not_min_of_maxes():

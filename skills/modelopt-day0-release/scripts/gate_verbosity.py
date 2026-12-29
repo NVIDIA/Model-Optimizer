@@ -51,7 +51,7 @@ _SHORT_OUTPUT_TOKENS = 1000
 
 # Relative tolerance when matching sample counts across sides. Partial sample loss is a
 # normal event (a judge 5xx, one dropped rollout); demanding exact equality would make
-# such a task unmeasurable, and an unmeasured task still passes the gate.
+# such a task unmeasurable, and an unmeasured task fails the gate.
 _SAMPLE_COUNT_TOL = 0.01
 
 
@@ -137,9 +137,8 @@ def evaluate_verbosity(
             continue
 
         # Sample counts must be comparable, not identical. Exact equality is knife-edge:
-        # one 5xx'd judge call (294 vs 293) would make a task unmeasurable, and since an
-        # unmeasured task still passes, the steady state would be a green gate covering a
-        # shrinking subset of the eval set.
+        # one 5xx'd judge call (294 vs 293) would make a task unmeasurable, which fails the
+        # gate on a normal event.
         #
         # Anchor on the LARGEST count both sides can match within tolerance -- not on
         # min(max(b), max(c)), which can name a count neither side pairs at: with
@@ -231,13 +230,12 @@ def evaluate_verbosity(
     if dropped_tasks:
         detail += _coverage_caveat(dropped_tasks)
     if skipped:
-        # Not a failure -- a task can be legitimately incomparable (different sample sets).
-        # But it must not be silently absorbed by a passing sibling: the gate is unmeasured
-        # for these, and the caller has to decide whether that is acceptable.
         detail += f"; {len(skipped)} task(s) NOT MEASURED: {skipped}"
+    # A release pass needs every requested task measured: a passing sibling must not carry an unmeasured one
+    unmeasured = bool(skipped or dropped_tasks)
     return {
-        "pass": True,
-        "failure_class": None,
+        "pass": not unmeasured,
+        "failure_class": "SAMPLE_ACCOUNTING_FAILED" if unmeasured else None,
         "detail": detail,
         "per_task": per_task,
         "not_comparable": skipped,

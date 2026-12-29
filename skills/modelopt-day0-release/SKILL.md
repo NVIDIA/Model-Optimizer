@@ -269,7 +269,8 @@ would make one dropped sample unmeasurable). A task with no such count on both s
 `not_comparable`. When the matched count is below a run
 one side has, the task carries `truncated_comparison`.
 
-Tasks sharing no sample count are `not_comparable`, not a delta. Means under
+Tasks sharing no sample count are `not_comparable`, not a delta; such a task, or one with no usable run,
+fails the gate (`SAMPLE_ACCOUNTING_FAILED`). Means under
 ~1000 tokens carry a `short_output_warning` — read absolute counts there.
 
 ### Step 6 — Closeout
