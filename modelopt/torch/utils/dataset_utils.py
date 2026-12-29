@@ -302,7 +302,7 @@ SUPPORTED_DATASET_CONFIG: dict[str, Any] = {
 
 # HF streaming shuffle buffer used when ``shuffle_seed`` is set.
 _STREAM_SHUFFLE_BUFFER = 2000
-# Under ``pack=True``, skip documents longer than this many rows.
+# Under ``pack=True``, truncate each document to this many rows.
 _PACK_MAX_DOC_ROWS = 4
 
 # Named groups of registered datasets, expanded in ``get_dataset_dataloader``.
@@ -718,9 +718,8 @@ def _pack_documents_into_rows(
     token_stream: list[int] = []
     for s in samples:
         ids = tokenizer.encode(s, add_special_tokens=False)
-        if len(ids) > _PACK_MAX_DOC_ROWS * seq_length:
-            continue  # would span many rows and crowd out other documents
-        token_stream.extend(ids)
+        # Truncate so one long document cannot fill most of the rows.
+        token_stream.extend(ids[: _PACK_MAX_DOC_ROWS * seq_length])
         if has_eos_sep:
             token_stream.append(eos_id)
         if len(token_stream) >= num_rows * seq_length:
@@ -785,24 +784,21 @@ def get_dataset_dataloader(
         tokenizer: Instance of HuggingFace tokenizer.
         batch_size: Batch size of the returned dataloader.
         num_samples: Number of samples from the dataset (interpreted as number of *output
-            rows* in both ``pack=False`` and ``pack=True`` modes — in packed mode each source
-            is packed into its own share of rows, oversampling its raw text 16x to fill them).
+            rows* in both ``pack=False`` and ``pack=True`` modes — in packed mode it is each
+            source's target, which a source short of text may not fill).
         max_sample_length: Maximum length of a sample (or per-row length under ``pack=True``).
         device: Target device for the returned dataloader.
         include_labels: Whether to include labels in the dataloader (ignored when
             ``pack=True``).
         apply_chat_template: Whether to apply the chat template to the samples
             (if supported by the dataset).
-        pack: If True, use global-stream document packing (Megatron-LM pretraining
-            style): all raw samples are concatenated into one EOS-separated token
-            stream and sliced into uniform-length rows. Rows can (and usually do)
-            start mid-document — this matches the distribution Megatron's blended
-            ``.bin``/``.idx`` pretraining uses, so the trained model has seen this
-            pattern extensively. Non-final rows are fully real tokens (no pad); only
-            the trailing partial row (when the stream runs out before reaching
-            ``num_samples`` rows) is padded. Default ``False`` for backwards-compatibility
-            with the prior one-doc-per-row tokenize-and-pad behavior; calibration
-            callers should pass ``True``.
+        pack: If True, use document packing (Megatron-LM pretraining style): each source's
+            raw samples (oversampled 16x, each truncated to four rows) are concatenated into
+            its own EOS-separated token stream and sliced into up to ``num_samples`` full
+            rows, with no pad; rows often start mid-document. Rows of different sources are
+            then interleaved with a fixed seed. Default ``False`` for backwards-compatibility
+            with the prior one-doc-per-row tokenize-and-pad behavior; calibration callers
+            should pass ``True``.
         distributed: If True, shard the dataset across ranks with a ``DistributedSampler``
             (e.g. for data-parallel calibration). ``sampler_kwargs`` supplies ``num_replicas``
             and ``rank``.
@@ -885,17 +881,26 @@ def get_dataset_dataloader(
             if n_rows == 0:
                 continue
             ids, mask = _pack_documents_into_rows(samples, tokenizer, max_sample_length, n_rows)
+            # Keep full rows only: Megatron calibration ignores the mask, so pad would skew it.
+            full = mask.all(dim=1)
+            ids, mask = ids[full], mask[full]
+            if ids.shape[0] == 0:
+                raise ValueError(
+                    f"pack=True: '{ds_name}' has less than one {max_sample_length}-token row of "
+                    "text. Lower `max_sample_length` or use a source with more text."
+                )
             if ids.shape[0] < n_rows:
                 warn_rank_0(
-                    f"pack=True produced {ids.shape[0]} rows out of {n_rows} requested for "
-                    f"'{ds_name}' — raw text exhausted before filling all rows "
-                    f"({sample_multiplier}x oversample of num_samples was insufficient). Shorten "
-                    "`max_sample_length`; increasing `num_samples` only "
-                    "helps if the source can provide additional useful content."
+                    f"pack=True produced {ids.shape[0]} of {n_rows} rows requested for "
+                    f"'{ds_name}': its {len(samples)} sampled documents ran out. Lower "
+                    "`max_sample_length` or request fewer rows."
                 )
             packed.append((ids, mask))
-        input_ids = torch.cat([ids for ids, _ in packed])
-        attention_mask = torch.cat([mask for _, mask in packed])
+        if not packed:  # every source has a zero row quota
+            input_ids = attention_mask = torch.empty((0, max_sample_length), dtype=torch.long)
+        else:
+            input_ids = torch.cat([ids for ids, _ in packed])
+            attention_mask = torch.cat([mask for _, mask in packed])
         if len(packed) > 1:
             # Interleave sources so consecutive batches mix them.
             perm = torch.randperm(input_ids.shape[0], generator=torch.Generator().manual_seed(0))

@@ -863,14 +863,14 @@ def test_pack_documents_into_rows():
     assert mask[1].sum() == 323
 
 
-def test_pack_documents_into_rows_skips_long_docs():
-    """Docs longer than four rows are dropped from the stream entirely."""
-    ids, mask = _pack_documents_into_rows(
-        ["10", "300", "10"], _FakePackTokenizer(), seq_length=22, num_rows=1
+def test_pack_documents_into_rows_truncates_long_docs():
+    """A doc longer than four rows is cut to four rows, so later docs still get rows."""
+    ids, _ = _pack_documents_into_rows(
+        ["10", "300", "10"], _FakePackTokenizer(), seq_length=22, num_rows=5
     )
-    # Only the two 10-token docs (+ EOS each) remain: exactly one full 22-token row.
-    assert ids.shape == (1, 22) and mask.sum() == 22
-    assert ids[0, 10] == 99 and ids[0, 21] == 99
+    flat = ids.flatten()
+    # 10 + EOS, then the 300-token doc cut to 88 + EOS, then the last doc starts.
+    assert flat[10] == 99 and flat[99] == 99 and (flat[100:110] == 50).all()
 
 
 # ---------------------------------------------------------------------------
@@ -972,6 +972,34 @@ def test_multi_source_pack_gives_each_source_its_row_quota(monkeypatch, tiny_tok
     assert sum(is_q) == 4 and all(("Z" in tiny_tokenizer.decode(r)) != q for r, q in zip(ids, is_q))
     # Interleaved: the first four rows are not all from one source.
     assert 0 < sum(is_q[:4]) < 4
+
+
+def test_pack_keeps_full_rows_and_rejects_sources_without_one(monkeypatch, tiny_tokenizer):
+    """Short sources give only full rows (Megatron calibration ignores the mask, so pad would
+    skew it); a source with less than one row of text raises; zero quotas give no rows."""
+    texts = {"long": "Q " * 400, "short": "Z " * 100, "tiny": "Z"}
+    monkeypatch.setattr(
+        dataset_utils, "get_dataset_samples", lambda name, n, **_: [texts[name]] * min(n, 1)
+    )
+
+    def load(names, rows):
+        return get_dataset_dataloader(
+            dataset_name=names,
+            tokenizer=tiny_tokenizer,
+            batch_size=4,
+            num_samples=rows,
+            max_sample_length=64,
+            pack=True,
+        )
+
+    batches = list(load(["long", "short"], [4, 4]))
+    ids = torch.cat([b["input_ids"] for b in batches])
+    assert torch.cat([b["attention_mask"] for b in batches]).all()
+    n_long = sum("Q" in tiny_tokenizer.decode(r) for r in ids)
+    assert n_long == 4 and 1 <= ids.shape[0] - n_long < 4
+    with pytest.raises(ValueError, match="less than one 64-token row"):
+        load(["long", "tiny"], [4, 1])
+    assert len(load(["long"], [0])) == 0
 
 
 class TestDatasetCombosExpansion:
