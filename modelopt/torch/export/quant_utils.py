@@ -1033,41 +1033,16 @@ def pack_int4_in_uint8(weight, weights_scaling_factor, block_size):
     in_dim = weight.shape[-1]
     _validate_int4_block_size(in_dim, block_size)
 
-    # Scale, round, and clamp to the signed 4-bit range [-8..7].
-    int8_tensor = (
-        (weight / weights_scaling_factor[..., :, torch.arange(in_dim) // block_size])
-        .round()
-        .clamp(-8, 7)
-        .to(torch.int8)
-    )
+    # Broadcast the block scales without expanding them to the size of the weight.
+    blocks = in_dim // block_size
+    grouped = weight.unflatten(-1, (blocks, block_size))
+    scales = weights_scaling_factor[..., :, :blocks].unflatten(-1, (blocks, 1))
+    codes = (grouped / scales).round_().clamp_(-8, 7).to(torch.int8).flatten(-2)
 
-    # -- Handle the MoE (3D) case vs. the 2D case --
-    if int8_tensor.dim() == 3:
-        # Dimensions might be (experts, out_dim, in_dim)
-        transpose = int8_tensor.permute(0, 2, 1)  # -> (experts, in_dim, out_dim)
-        # Reshape to group two output channels (out_dim // 2) and keep an extra dimension of size 2
-        transpose = transpose.reshape(-1, in_dim, out_dim // 2, 2)  # (E, in_dim, out_dim//2, 2)
-
-        # Pack two 4-bit values (val0,val1) into a single byte:
-        val0 = transpose[..., 0] & 0x0F
-        val1 = transpose[..., 1] & 0x0F
-        packed_byte = val0 | torch.bitwise_left_shift(val1, 4)
-
-        # Transpose back to the shape (experts, out_dim // 2, in_dim)
-        return packed_byte.permute(0, 2, 1).contiguous().view(torch.uint8)
-
-    else:
-        # 2D weights: shape typically (out_dim, in_dim)
-        # Transpose to (in_dim, out_dim)
-        reshaped = int8_tensor.T.reshape(in_dim, out_dim // 2, 2)
-
-        # Pack two 4-bit values into one byte
-        val0 = reshaped[..., 0] & 0x0F
-        val1 = reshaped[..., 1] & 0x0F
-        packed_byte = val0 | torch.bitwise_left_shift(val1, 4)
-
-        # Return shape (out_dim // 2, in_dim)
-        return packed_byte.T.contiguous().view(torch.uint8)
+    # Pair adjacent output channels in both dense and stacked expert weights.
+    low = codes[..., 0::2, :] & 0x0F
+    high = codes[..., 1::2, :].view(torch.uint8) << 4
+    return (low.view(torch.uint8) | high).contiguous()
 
 
 def to_quantized_weight(
