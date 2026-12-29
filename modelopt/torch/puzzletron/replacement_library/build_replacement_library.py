@@ -521,7 +521,12 @@ def _gather_layer_replacements_from_checkpoints(
     )
     for checkpoint_dir in checkpoint_dirs:
         if (layer_replacements_path := checkpoint_dir / "replacement_library.json").exists():
-            layer_replacements = json.loads(layer_replacements_path.read_text())
+            try:
+                layer_replacements = json.loads(layer_replacements_path.read_text())
+            except json.JSONDecodeError as e:
+                raise ValueError(
+                    f"Failed to parse replacement library JSON at {layer_replacements_path}: {e}"
+                ) from e
             for layer_replacement in layer_replacements:
                 layer_replacement["child_block_configs"] = [
                     BlockConfig(**block_config_dict)
