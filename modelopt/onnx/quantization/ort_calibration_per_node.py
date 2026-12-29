@@ -729,7 +729,7 @@ def _augment_graph_min_max_calibrater_single_node_calibration(calibrater):
         single_node_model_node.append(node)
 
         # Process each input for node
-        for input_name in node.input:
+        for input_name in dict.fromkeys(node.input):
             # Skip empty tensors
             if input_name == "":
                 continue
@@ -838,7 +838,7 @@ def _augment_graph_histogram_calibrater_single_node_calibration(calibrater):
         single_node_model_nodes.append(node)
 
         # Process each input for node
-        for input_name in node.input:
+        for input_name in dict.fromkeys(node.input):
             # Skip empty tensors
             if input_name == "":
                 continue
