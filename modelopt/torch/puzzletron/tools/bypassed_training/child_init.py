@@ -923,7 +923,10 @@ def _parse_model_config_overrides(
         ):  # using os.path.exists, because Path.exists throws an exception on long strings
             model_config_overrides_json = Path(model_config_overrides_json).read_text()
         print(f"I'm json loadsing over here. {model_config_overrides_json=}")
-        model_config_overrides_dict = json.loads(model_config_overrides_json)
+        try:
+            model_config_overrides_dict = json.loads(model_config_overrides_json)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Failed to parse model_config_overrides_json: {e}") from e
 
     # Sanity checks and conversion to list of dictionaries
     layer_wise_overrides = [{} for _ in range(n_layer)]
