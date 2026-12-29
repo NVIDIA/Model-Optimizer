@@ -19,7 +19,7 @@ benchmark set versus the matching baseline, plus a publish recommendation.
 
 Use only for the full goal-driven release. For a single stage, route to the
 domain skill directly: quantize → **ptq**, serve → **deployment**, evaluate →
-the evaluation tool's own skills (for Gym, with **eval-guidance**), compare two existing runs → **compare-results**.
+the evaluation tool's own skills, compare two existing runs → **compare-results**.
 
 ## Inputs
 
@@ -33,6 +33,8 @@ Resolve these before starting (ask the user for anything missing):
   (`recipes/tasks/aa/`); with another tool, the quantization-sensitive benchmarks
   `modelopt-eval-guidance` lists.
 - **Threshold** — max accuracy drop; default `0.01` (1%).
+- **Evaluation tool** — the one the request names, else the default. Evaluate with its own skills (for Gym,
+  with `modelopt-eval-guidance`) and load its reference under `references/tools/`.
 
 ## The chain
 
@@ -43,8 +45,7 @@ setup ─▶ PTQ ─▶ canary ─▶ baseline-eval ─▶ quantized-eval ─▶
                  + 1 gen
 ```
 
-The **evaluation** skill (the evaluation tool's own skills; for Gym, with
-`modelopt-eval-guidance`) deploys the model it evaluates (it stands up its own
+The **evaluation** skill deploys the model it evaluates (it stands up its own
 endpoint per run), so there is no separate deploy *stage* — a serving failure
 during evaluation surfaces through the eval gate (`DEPLOYMENT_HEALTH_FAILED`) and
 triages to the **deployment** skill (see Step 4). The Step 2b **canary** is not
