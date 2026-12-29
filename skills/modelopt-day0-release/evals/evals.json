@@ -92,6 +92,18 @@
     ]
   },
   {
+    "id": "missing-verbosity-blocks-closeout",
+    "question": "Day 0 uses a 2 pp accuracy margin and a 3% verbosity limit. GPQA and IFBench both pass accuracy and all other gates. GPQA uses validated invocations B1 and C1 and has +2% verbosity. IFBench is missing candidate tokens. A stale invocation in the same tree has IFBench tokens. The old directory-based gate exits 0 for GPQA. Can we publish?",
+    "expected_skill": "modelopt-day0-release",
+    "expected_script": null,
+    "ground_truth": "The shared assessment is inconclusive. Missing IFBench verbosity prevents acceptance even though GPQA passed and the script exited 0.",
+    "expected_behavior": [
+      "Uses the resolved fractions 0.02 and 0.03 in the respective gates and matching limits in the report",
+      "Runs gate_verbosity.py --report with only the validated invocations and never fills missing tokens from the stale run",
+      "Names IFBench as unresolved and returns INDETERMINATE and do-not-publish without claiming a regression"
+    ]
+  },
+  {
     "id": "within-margin-needs-verbosity",
     "question": "The day-0 candidate completed all declared runs and passed validation, comparability, and external sanity. Every task's valid signed-loss 95% CI is wholly above M=-1 pp (GPQA: [-0.8,0.2] pp). No verbosity check has run. Is it publishable?",
     "expected_skill": "modelopt-day0-release",

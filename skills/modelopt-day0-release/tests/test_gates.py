@@ -428,6 +428,87 @@ def _write_metrics(d, tokens=100.0, count=10):
     )
 
 
+def _report_job(root, invocation, tokens, count=198):
+    job = root / f"{invocation}.0"
+    _write_metrics(job / "artifacts", tokens, count)
+    return {invocation: str(job)}
+
+
+def _run_report(tmp_path, capsys, tasks, threshold=0.05):
+    report = tmp_path / "comparison.json"
+    report.write_text(
+        json.dumps(
+            {
+                "thresholds": {"verbosity_fraction": threshold},
+                "benchmarks": {task: {"validated_runs": runs} for task, runs in tasks.items()},
+            }
+        )
+    )
+    code = verbosity_main(["--report", str(report)])
+    return code, json.loads(capsys.readouterr().out)
+
+
+def test_verbosity_report_uses_only_named_invocations(tmp_path, capsys, monkeypatch):
+    runs = {
+        "baseline": _report_job(tmp_path, "b1", 1000),
+        "candidate": _report_job(tmp_path, "c1", 1040),
+    }
+    _report_job(tmp_path, "stale", 960)
+
+    def forbid_glob(*args, **kwargs):
+        raise AssertionError("report mode must not discover other jobs")
+
+    monkeypatch.setattr("gate_verbosity.globmod.glob", forbid_glob)
+    code, result = _run_report(tmp_path, capsys, {"gpqa": runs}, threshold=0.03)
+    assert code == 1 and result["failure_class"] == "VERBOSITY_EXCEEDED"
+    assert result["per_task"]["gpqa"]["delta"] == 0.04
+    assert _run_report(tmp_path, capsys, {"gpqa": runs})[0] == 0
+
+
+def test_verbosity_report_requires_all_tasks_and_runs(tmp_path, capsys):
+    tasks = {
+        "gpqa": {
+            "baseline": _report_job(tmp_path, "b1", 1000),
+            "candidate": _report_job(tmp_path, "c1", 1020),
+        },
+        "ifbench": {
+            "baseline": _report_job(tmp_path, "b2", 1000),
+            "candidate": {
+                **_report_job(tmp_path, "c2", 1000),
+                "missing": str(tmp_path / "missing.0"),
+            },
+        },
+    }
+    code, result = _run_report(tmp_path, capsys, tasks)
+    assert code == 1 and result["failure_class"] == "SAMPLE_ACCOUNTING_FAILED"
+    assert result["not_comparable"] == ["ifbench"]
+    tasks["ifbench"]["candidate"] = {"wrong_id": str(tmp_path / "c2.0")}
+    assert _run_report(tmp_path, capsys, tasks)[1]["not_comparable"] == ["ifbench"]
+    job = tmp_path / "c4" / "gpqa"
+    _write_metrics(job / "artifacts", 1000, 198)
+    tasks["ifbench"]["candidate"] = {"c4": str(job)}
+    assert _run_report(tmp_path, capsys, tasks)[1]["not_comparable"] == ["ifbench"]
+    tasks["gpqa"]["candidate"] = _report_job(tmp_path, "c3", 1100)
+    assert _run_report(tmp_path, capsys, tasks)[1]["failure_class"] == "VERBOSITY_EXCEEDED"
+
+
+def test_verbosity_report_never_uses_truncated_subset(tmp_path, capsys):
+    runs = {
+        "baseline": {
+            **_report_job(tmp_path, "b1", 1000, 294),
+            **_report_job(tmp_path, "b2", 1000, 200),
+        },
+        "candidate": {
+            **_report_job(tmp_path, "c1", 1000, 280),
+            **_report_job(tmp_path, "c2", 1200, 200),
+        },
+    }
+    code, result = _run_report(tmp_path, capsys, {"ifbench": runs})
+    assert code == 1 and result["failure_class"] == "SAMPLE_ACCOUNTING_FAILED"
+    assert result["per_task"]["ifbench"]["status"] == "not_comparable"
+    assert result["max_abs_delta"] is None
+
+
 def test_harvest_handles_both_documented_depths(tmp_path):
     """Repo docs put <harness>.<task>/artifacts one level under the run dir; NEL adds one."""
     _write_metrics(tmp_path / "eval_shallow" / "h.taskA" / "artifacts")

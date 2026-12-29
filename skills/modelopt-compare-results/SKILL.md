@@ -56,8 +56,9 @@ For Day 0 and recipe search, check both metrics per benchmark. Unless overridden
   [delta confidence interval](references/assess-results.md). **Within margin**
   passes, **Substantial regression** fails, and other outcomes are inconclusive.
 - **Verbosity** — allow up to ±5% change in mean completion tokens on complete
-  runs with matched reasoning effort. Missing or incompatible data or a zero
-  baseline make this check inconclusive.
+  runs with matched reasoning effort. Apply the tool's coverage rules in
+  `references/tools/`. Missing, truncated or
+  incompatible measurements and zero baselines are inconclusive.
 
 Accept only if every benchmark passes both checks. Reject on any confirmed
 failure. Otherwise report inconclusive.
@@ -109,22 +110,18 @@ must be reported.
 For Day 0 and recipe search, the evaluator writes `comparison.json` and a
 matching `comparison.md` table in the candidate workspace under a directory
 unique to the compared runs. Pass both paths through the parent to recipe
-search when applicable. Record checkpoint and run IDs, baseline precision,
-thresholds, overall verdict and reasons. Key the `benchmarks` object by task.
-Include one row per required task, even when
-evidence is missing (JSON `null` with reason).
+search when applicable. Record the baseline precision, resolved thresholds,
+overall verdict and reasons. Key `benchmarks` by required task, including
+missing results (JSON `null` with reason).
 
-Show each side's mean accuracy ± **2SE** (twice the retry-level SE) and mean
-completion tokens. Include signed accuracy change in pp, its 95% CI, signed
-verbosity change in %, both assessments and reasons. Assess accuracy using the delta CI.
+Identify both checkpoints. Include the following in all comparisons.
 
-All comparisons include baseline and candidate identifiers and the following.
-
-- Per-task metric path, baseline and candidate scores with SEs, signed loss
-  (`Candidate - Baseline` for accuracy; negative is worse), confidence intervals
-  and method, sample/run counts, and an Assessment column.
-  Mark unavailable uncertainty explicitly; keep the assessment concise, not a
-  statistics tutorial.
+- Validated run IDs per side, metric path, sample/run counts, mean accuracy
+  with SE (show ±2SE for Day 0 and recipe search), signed delta (candidate
+  minus baseline, in pp), 95% CI and method.
+  Assess accuracy using the delta CI. Mark unavailable uncertainty explicitly.
+- For Day 0 and recipe search, both mean completion-token counts, signed
+  percentage change, verbosity assessment and reasons for both assessments.
 - Per-task external reference score, source URL, known protocol differences,
   percentage-point difference, and sanity status (`verified`, `failed`, or
   `externally unverified`).

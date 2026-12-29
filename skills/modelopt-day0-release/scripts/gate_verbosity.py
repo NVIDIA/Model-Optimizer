@@ -17,13 +17,15 @@
 
 Decides whether a candidate's average output length is within threshold of its
 baseline. Pure decision logic in ``evaluate_verbosity`` (unit-tested); ``main``
-harvests token counts from NEL eval artifacts.
+reads token counts from NEL eval artifacts. Day 0 and recipe search use
+``--report comparison.json`` to read only the validated jobs listed per benchmark.
+Missing or truncated evidence blocks acceptance.
 
 Read ``response_stats.avg_completion_tokens``. The ``reasoning.*_tokens`` fields
 are always 0 (only the reasoning/content split is missing, not the total) and the
 ``*_words`` siblings are a proxy that can disagree with the gate.
 
-``main`` also attaches ``harvest_diagnostics`` recording anything dropped before the
+Standalone directory mode attaches ``harvest_diagnostics`` recording anything dropped before the
 comparison (excluded run dirs, unreadable artifacts, metrics missing token counts).
 
 Two filters run before averaging: skip run dirs matching ``--exclude`` (opt-in, for a
@@ -35,10 +37,12 @@ when that shared count is below a run one side has, ``truncated_comparison`` say
 import argparse
 import glob as globmod
 import json
+import math
 import os
 import re
 import statistics
 import sys
+from pathlib import Path
 
 # Below this, a few tokens of difference is a large percentage. Flagged, not failed.
 _SHORT_OUTPUT_TOKENS = 1000
@@ -67,6 +71,7 @@ def evaluate_verbosity(
     dropped_tasks=(),
     collapsed_keys=None,
     found_artifacts=False,
+    report_errors=None,
 ):
     """Decide the verbosity gate from harvested per-run token counts.
 
@@ -79,6 +84,8 @@ def evaluate_verbosity(
             reach ``per_task``, so without this the verdict reads as full coverage over a
             silently smaller task set. Artifacts that failed to parse are reported by path
             in ``harvest_diagnostics.unreadable_metrics``, since no task name exists yet.
+        report_errors: in report mode, task-to-error mapping (empty for complete input).
+            Require all validated runs and every task to be measurable.
         found_artifacts: True if harvest located metrics files at all. Distinguishes "the
             eval produced no usable samples" (a failed run) from "you pointed me at the
             wrong place" (a bad invocation), which route to different exit codes.
@@ -89,7 +96,7 @@ def evaluate_verbosity(
     Returns:
         dict ``{pass, failure_class, detail, per_task, not_comparable, max_abs_delta}``.
     """
-    if not baseline or not candidate:
+    if report_errors is None and (not baseline or not candidate):
         # Artifacts present but nothing usable => the eval failed, not the invocation.
         cls = "SAMPLE_ACCOUNTING_FAILED" if found_artifacts else "USER_CONFIG_ERROR"
         return {
@@ -124,6 +131,8 @@ def evaluate_verbosity(
         }
 
     per_task, exceeded, worst = {}, [], 0.0
+    for task, reason in (report_errors or {}).items():
+        per_task[task] = {"status": "not_comparable", "reason": reason}
     for task in sorted(set(baseline) | set(candidate)):
         b_runs, c_runs = baseline.get(task, []), candidate.get(task, [])
         if not b_runs or not c_runs:
@@ -159,6 +168,14 @@ def evaluate_verbosity(
         b = [t for t, n in b_runs if keep(n)]
         c = [t for t, n in c_runs if keep(n)]
         dropped = (len(b_runs) - len(b)) + (len(c_runs) - len(c))
+
+        if report_errors is not None and dropped:
+            per_task[task] = {
+                "status": "not_comparable",
+                "reason": "truncated comparison would omit validated runs",
+                "dropped_mismatched_runs": dropped,
+            }
+            continue
 
         b_mean, c_mean = statistics.mean(b), statistics.mean(c)
         if not b_mean:
@@ -211,6 +228,16 @@ def evaluate_verbosity(
             ],
             "max_abs_delta": round(worst, 4),
         }
+    skipped = [t for t, v in per_task.items() if v.get("status") == "not_comparable"]
+    if report_errors is not None and skipped:
+        return {
+            "pass": False,
+            "failure_class": "SAMPLE_ACCOUNTING_FAILED",
+            "detail": f"inconclusive verbosity for required tasks: {skipped}",
+            "per_task": per_task,
+            "not_comparable": skipped,
+            "max_abs_delta": round(worst, 4) if len(skipped) < len(per_task) else None,
+        }
     if not any(v.get("status") == "compared" for v in per_task.values()):
         return {
             "pass": False,
@@ -221,7 +248,6 @@ def evaluate_verbosity(
             "max_abs_delta": None,
         }
     n_cmp = sum(1 for v in per_task.values() if v.get("status") == "compared")
-    skipped = [t for t, v in per_task.items() if v.get("status") == "not_comparable"]
     detail = f"all {n_cmp} comparable task(s) within threshold {threshold}"
     if dropped_tasks:
         detail += _coverage_caveat(dropped_tasks)
@@ -407,26 +433,92 @@ def harvest(side, glob="eval_*", exclude="", diagnostics=None):
     return out
 
 
+def _report_runs(task, runs):
+    """Read exactly the NEL jobs selected for one task and side, without discovery."""
+    if not isinstance(runs, dict) or not runs:
+        raise ValueError("missing validated invocations")
+    values = []
+    for invocation, directory in runs.items():
+        if not invocation or not isinstance(directory, str):
+            raise ValueError("expected invocation ID and absolute job directory")
+        job = Path(directory).resolve()
+        indexed = re.fullmatch(re.escape(invocation) + r"\.\d+", job.name)
+        if not Path(directory).is_absolute() or not (indexed or job.parent.name == invocation):
+            raise ValueError(f"{directory} does not match invocation {invocation}")
+        declared = _task_from_metadata(job / "artifacts")
+        if (declared and declared != task) or (not indexed and not declared and job.name != task):
+            raise ValueError(f"{directory} does not match task {task}")
+        metrics = job / "artifacts" / "eval_factory_metrics.json"
+        with metrics.open() as f:
+            stats = json.load(f)["response_stats"]
+        tokens, count = stats["avg_completion_tokens"], stats["successful_count"]
+        if (
+            type(tokens) not in (float, int)
+            or not math.isfinite(tokens)
+            or tokens < 0
+            or type(count) is not int
+            or count <= 0
+        ):
+            raise ValueError(f"invalid completion metrics for {invocation}")
+        values.append((tokens, count))
+    return values
+
+
+def _evaluate_report(report):
+    """Require complete evidence for each task, preserving confirmed failures elsewhere."""
+    tasks = report["benchmarks"]
+    threshold = report["thresholds"]["verbosity_fraction"]
+    if not isinstance(tasks, dict) or not tasks:
+        raise ValueError("no required benchmarks")
+    if type(threshold) not in (int, float) or not math.isfinite(threshold) or threshold < 0:
+        raise ValueError("invalid verbosity_fraction")
+
+    baseline, candidate, missing = {}, {}, {}
+    for task, row in tasks.items():
+        try:
+            runs = row["validated_runs"]
+            b = _report_runs(task, runs["baseline"])
+            c = _report_runs(task, runs["candidate"])
+            if runs["baseline"].keys() & runs["candidate"].keys():
+                raise ValueError("baseline and candidate share an invocation")
+            baseline[task], candidate[task] = b, c
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            missing[task] = str(exc)
+    return evaluate_verbosity(baseline, candidate, threshold, report_errors=missing)
+
+
 def main(argv=None):
     """CLI entry point: harvest both sides from eval artifacts and print the verdict."""
     p = argparse.ArgumentParser(description="Day-0 verbosity gate")
-    p.add_argument("--baseline", required=True, help="baseline dir containing eval run dirs")
-    p.add_argument("--candidate", required=True, help="candidate dir containing eval run dirs")
-    p.add_argument("--glob", default="eval_*", help="run-dir glob within each side")
+    p.add_argument("--report", type=Path, help="comparison.json with validated NEL invocations")
+    p.add_argument("--baseline", help="baseline dir containing eval run dirs")
+    p.add_argument("--candidate", help="candidate dir containing eval run dirs")
+    p.add_argument("--glob", help="run-dir glob within each side")
     p.add_argument(
         "--exclude",
-        default="",
         help=(
             "skip run dirs carrying this as whole _-delimited token(s), e.g. '_high' for a "
             "reasoning-effort variant. Empty by default: which tier is canonical is "
             "run-specific, so excluding one is an operator decision"
         ),
     )
-    p.add_argument(
-        "--threshold", type=float, default=0.05, help="max |delta| fraction (default 0.05)"
-    )
+    p.add_argument("--threshold", type=float, help="max |delta| fraction (default 0.05)")
     args = p.parse_args(argv)
 
+    if args.report is not None:
+        if any(v is not None for k, v in vars(args).items() if k != "report"):
+            p.error("--report takes all inputs and the threshold from the report")
+        try:
+            result = _evaluate_report(json.loads(args.report.read_text()))
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            p.error(f"invalid comparison report: {exc}")
+        print(json.dumps(result, indent=2))
+        return 0 if result["pass"] else 1
+
+    if not args.baseline or not args.candidate:
+        p.error("provide --report or both --baseline and --candidate")
+    args.glob = args.glob or "eval_*"
+    args.threshold = 0.05 if args.threshold is None else args.threshold
     diag = {"baseline": {}, "candidate": {}}
     baseline = harvest(args.baseline, args.glob, args.exclude, diag["baseline"])
     candidate = harvest(args.candidate, args.glob, args.exclude, diag["candidate"])
