@@ -19,7 +19,6 @@ from copy import deepcopy
 
 import pytest
 import torch
-from _test_utils.torch.quantization.quantize_common import get_awq_config
 from _test_utils.torch.transformers_models import (
     get_tiny_llama,
     tf_modelopt_state_and_output_tester,
@@ -31,12 +30,6 @@ import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 import modelopt.torch.speculative as mtsp
 from modelopt.torch.export.plugins.hf_spec_export import EagleExporter
-from modelopt.torch.quantization.config import QuantizerAttributeConfig
-from modelopt.torch.quantization.nn import (
-    TensorQuantizer,
-    register_quant_backend,
-    unregister_quant_backend,
-)
 from modelopt.torch.speculative.config import EAGLE3_DEFAULT_CFG
 from modelopt.torch.speculative.plugins.hf_eagle import HFEagleModel
 
@@ -202,7 +195,10 @@ class TestEagleDraftWidth:
         width = BASE_HIDDEN // 2
         model = _eagle_with_width(width)
         adapter = model.eagle_module.input_adapter.weight
+        # Left by an earlier quantized export to the same directory.
+        (tmp_path / "hf_quant_config.json").write_text("{}")
         model.get_exporter().export(tmp_path)
+        assert not (tmp_path / "hf_quant_config.json").exists()
         with open(tmp_path / "config.json") as f:
             cfg = json.load(f)
         assert (cfg["hidden_size"], cfg["target_hidden_size"]) == (width, BASE_HIDDEN)
@@ -214,7 +210,7 @@ class TestEagleDraftWidth:
         assert torch.equal(sd["embed_tokens.weight"], expected.cpu())
         # A large vocabulary is folded in chunks of rows.
         chunked = EagleExporter._fold_input_adapter(
-            model.get_input_embeddings(), model.eagle_module.input_adapter, chunk_rows=3
+            model.get_input_embeddings(), adapter, chunk_rows=3
         )
         assert torch.equal(chunked, expected)
 
@@ -229,115 +225,6 @@ class TestEagleDraftWidth:
         sd = load_file(str(tmp_path / "model.safetensors"))
         assert torch.equal(sd["embed_tokens.weight"], expected.cpu())
 
-    def test_quantized_export_folds_the_unquantized_adapter(self, tmp_path):
-        # The adapter in another format than the rest would make the config mixed-precision.
-        quant_cfg = deepcopy(mtq.FP8_DEFAULT_CFG)
-        quant_cfg["quant_cfg"] += [
-            {
-                "quantizer_name": "*input_adapter.weight_quantizer",
-                "cfg": {"num_bits": 8, "axis": 0},
-            },
-            {"quantizer_name": "*input_adapter.input_quantizer", "enable": False},
-        ]
-        model = _eagle_with_width(BASE_HIDDEN // 2).float()
-        embedding = model.get_input_embeddings().weight
-        adapter = model.eagle_module.input_adapter.weight
-        expected = (embedding @ adapter.T).to(torch.float16)
-        mtq.quantize(model, quant_cfg, forward_loop=None)
-        model.get_exporter().export(tmp_path, dtype=torch.float16)
-        sd = load_file(str(tmp_path / "model.safetensors"))
-        assert not any(key.startswith("input_adapter.") for key in sd)
-        assert torch.equal(sd["embed_tokens.weight"], expected.cpu())
-        for name in ("config.json", "hf_quant_config.json"):
-            with open(tmp_path / name) as f:
-                assert "input_adapter" not in f.read(), name
-        with open(tmp_path / "hf_quant_config.json") as f:
-            quantization = json.load(f)["quantization"]
-        assert quantization["quant_algo"] == "FP8"
-        # The metadata names the shipped draft's modules, not the training model's or verifier's.
-        assert sorted(quantization["exclude_modules"]) == ["embed_tokens", "lm_head"]
-
-    def test_verifier_only_quantization_exports_a_dense_draft(self, tmp_path):
-        quant_cfg = deepcopy(mtq.FP8_DEFAULT_CFG)
-        quant_cfg["quant_cfg"].append({"quantizer_name": "*eagle_module*", "enable": False})
-        model = _eagle_with_width(BASE_HIDDEN // 2)
-        mtq.quantize(model, quant_cfg, forward_loop=None)
-        # Left by an earlier export of a quantized draft to the same directory.
-        (tmp_path / "hf_quant_config.json").write_text("{}")
-        model.get_exporter().export(tmp_path)
-        assert not (tmp_path / "hf_quant_config.json").exists()
-        with open(tmp_path / "config.json") as f:
-            assert "quantization_config" not in json.load(f)
-        sd = load_file(str(tmp_path / "model.safetensors"))
-        assert not any(key.endswith("_scale") for key in sd)
-
-    def test_quant_config_follows_a_custom_backends_converter(self, tmp_path):
-        def convert(model):
-            # A converter may turn a quantizer into a built-in one or disable it.
-            for name, module in model.named_modules():
-                if isinstance(module, TensorQuantizer) and module.backend == "toy_eagle":
-                    module.backend = None
-                    if ".fc." in name:
-                        module.disable()
-
-        quant_cfg = deepcopy(mtq.FP8_DEFAULT_CFG)
-        for entry in quant_cfg["quant_cfg"]:
-            if entry["quantizer_name"] in ("*weight_quantizer", "*input_quantizer"):
-                entry["cfg"]["backend"] = "toy_eagle"
-        register_quant_backend("toy_eagle", lambda inputs, q: inputs, export_converter=convert)
-        try:
-            model = _eagle_with_width(BASE_HIDDEN // 2)
-            mtq.quantize(model, quant_cfg, forward_loop=None)
-            model.get_exporter().export(tmp_path)
-        finally:
-            unregister_quant_backend("toy_eagle")
-        with open(tmp_path / "hf_quant_config.json") as f:
-            quantization = json.load(f)["quantization"]
-        assert quantization["quant_algo"] == "FP8"
-        assert quantization["exclude_modules"] == ["embed_tokens", "fc", "lm_head"]
-        assert "fc.weight_scale" not in load_file(str(tmp_path / "model.safetensors"))
-
-    def test_a_converter_that_replaces_quantizers_leaves_the_adapter_out(self, tmp_path):
-        def convert(model):
-            # Replaces disabled quantizers too, with enabled ones.
-            for module in model.modules():
-                quantizer = getattr(module, "weight_quantizer", None)
-                if isinstance(quantizer, TensorQuantizer) and quantizer.backend == "toy_eagle":
-                    module.weight_quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=8))
-                    module.weight_quantizer.amax = module.weight.detach().abs().amax().float()
-
-        # The verifier and the adapter use the backend; the rest of the draft is dense.
-        toy = {"num_bits": 8, "axis": None, "backend": "toy_eagle"}
-        quant_cfg = {
-            "quant_cfg": [
-                {"quantizer_name": "*", "enable": False},
-                {"quantizer_name": "model.layers.*weight_quantizer", "cfg": toy},
-                {"quantizer_name": "*input_adapter.weight_quantizer", "cfg": toy},
-            ]
-        }
-        register_quant_backend("toy_eagle", lambda inputs, q: inputs, export_converter=convert)
-        try:
-            model = _eagle_with_width(BASE_HIDDEN // 2)
-            mtq.quantize(model, quant_cfg, forward_loop=None)
-            adapter = model.eagle_module.input_adapter
-            weight = adapter.weight.detach().clone()
-            model.get_exporter().export(tmp_path)
-        finally:
-            unregister_quant_backend("toy_eagle")
-        with open(tmp_path / "config.json") as f:
-            assert "quantization_config" not in json.load(f)
-        # Neither converted nor packed.
-        assert model.eagle_module.input_adapter is adapter
-        assert adapter.weight_quantizer.backend == "toy_eagle"
-        assert torch.equal(adapter.weight, weight)
-
-    def test_export_rejects_a_compressed_adapter(self, tmp_path):
-        model = _eagle_with_width(BASE_HIDDEN // 2)
-        mtq.quantize(model, mtq.FP8_DEFAULT_CFG, forward_loop=None)
-        mtq.compress(model)
-        with pytest.raises(ValueError, match="compressed"):
-            model.get_exporter().export(tmp_path)
-
     def test_adapter_trains_with_a_compressed_vocabulary(self):
         model = _eagle_with_width(
             BASE_HIDDEN // 2, has_lm_head=False, draft_vocab_size=BASE_VOCAB // 2
@@ -348,39 +235,27 @@ class TestEagleDraftWidth:
         grad = model.eagle_module.input_adapter.weight.grad
         assert grad is not None and grad.abs().sum() > 0
 
-    @pytest.mark.parametrize("method", ["smoothquant", "svdquant"])
-    def test_calibrated_export_folds_the_dense_adapter(self, tmp_path, method):
-        # SmoothQuant moves a per-channel scale from the adapter's weight to its input; SVDQuant
-        # also moves a low-rank part of the weight to a separate branch.
-        if method == "smoothquant":
-            quant_cfg = mtq.INT8_SMOOTHQUANT_CFG
+    @pytest.mark.parametrize("mode", ["quantize", "auto_quantize"])
+    def test_export_rejects_a_quantized_model(self, tmp_path, mode):
+        if mode == "quantize":
+            model = _eagle_with_width(BASE_HIDDEN // 2)
+            mtq.quantize(model, mtq.FP8_DEFAULT_CFG, forward_loop=None)
         else:
-            quant_cfg = get_awq_config(block_size=8)
-            quant_cfg["algorithm"] = {"method": "svdquant", "lowrank": 8}
-            # Only the adapter: the export doesn't write SVDQuant's low-rank factors of other layers.
-            for entry in quant_cfg["quant_cfg"]:
-                if entry["quantizer_name"] in ("*weight_quantizer", "*input_quantizer"):
-                    entry["quantizer_name"] = "*input_adapter." + entry["quantizer_name"][1:]
-        model = _eagle_with_width(BASE_HIDDEN // 2)
-        embedding = model.get_input_embeddings().weight
-        adapter = model.eagle_module.input_adapter.weight
-        expected = (embedding.float() @ adapter.float().T).to(embedding.dtype)
-        input_ids = torch.randint(0, model.config.vocab_size, (2, 16))
-        model.train()
-        mtq.quantize(
-            model, quant_cfg, forward_loop=lambda m: m(input_ids=input_ids, labels=input_ids)
-        )
-        quantizers = model.eagle_module.input_adapter
-        assert quantizers.input_quantizer.pre_quant_scale is not None
-        if method == "svdquant":
-            assert quantizers.weight_quantizer.svdquant_lora_a is not None
-            assert not model.eagle_module.fc.weight_quantizer.is_enabled
-        model.get_exporter().export(tmp_path)
-        sd = load_file(str(tmp_path / "model.safetensors"))
-        # What calibration moved is stored rounded, so allow rounding error; a fold that drops
-        # it is off by far more.
-        error = (sd["embed_tokens.weight"].float() - expected.float().cpu()).norm()
-        assert error / expected.float().norm() < 1e-2
+            input_ids = torch.randint(0, BASE_VOCAB, (2, 8))
+            base, _ = mtq.auto_quantize(
+                get_tiny_llama(num_hidden_layers=8),
+                constraints={"effective_bits": 11.0},
+                quantization_formats=[mtq.FP8_DEFAULT_CFG],
+                data_loader=[{"input_ids": input_ids, "labels": input_ids}],
+                forward_step=lambda model, batch: model(**batch),
+                loss_func=lambda output, batch: output.loss,
+                num_calib_steps=1,
+                num_score_steps=1,
+            )
+            model = _eagle_with_width(BASE_HIDDEN // 2, model=base)
+        with pytest.raises(NotImplementedError, match="quantize_drafter"):
+            model.get_exporter().export(tmp_path / "export")
+        assert not (tmp_path / "export").exists()
 
     @pytest.mark.parametrize(
         ("width", "arch_config"),
