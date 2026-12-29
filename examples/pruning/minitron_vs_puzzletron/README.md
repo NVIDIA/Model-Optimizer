@@ -132,7 +132,7 @@ chmod -R 777 ${MODELOPT_DIR}
 > **Setup source of truth:** ModelOpt evolves quickly. The instructions below reflect the setup used at the time this guide was written and are provided as a working example. For the most up-to-date container version and installation steps, refer to:
 > [megatron_bridge/README.md](https://github.com/NVIDIA/Model-Optimizer/blob/main/examples/megatron_bridge/README.md)
 
-We use the [NVIDIA NeMo Framework Docker container (26.02)](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo?version=26.02.00), which includes all the libraries needed pre-installed (including [Megatron-Bridge](https://github.com/NVIDIA-Nemo/Megatron-Bridge) — NVIDIA's library that bridges HuggingFace models with the Megatron-core framework, enabling efficient multi-GPU distillation).
+We use the [NVIDIA NeMo Framework Docker container (26.12)](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo?version=26.12), the oldest that the current Model-Optimizer scripts support, which includes all the libraries needed pre-installed (including [Megatron-Bridge](https://github.com/NVIDIA-Nemo/Megatron-Bridge) — NVIDIA's library that bridges HuggingFace models with the Megatron-core framework, enabling efficient multi-GPU distillation).
 
 You need [Docker](https://docs.docker.com/get-docker/) and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html) to enable GPU access inside containers.
 
@@ -147,7 +147,7 @@ docker run \
     --rm -it \
     -v ${MODELOPT_DIR}:/opt/Model-Optimizer \
     -w /workspace \
-    nvcr.io/nvidia/nemo:26.02 bash -c "umask 000 && exec bash"
+    nvcr.io/nvidia/nemo:26.12 bash -c "umask 000 && exec bash"
 ```
 
 ### Install dependencies

@@ -101,6 +101,9 @@ has_mcore = False
 with import_plugin("megatron"):
     from megatron.core.models.gpt import GPTModel
     from megatron.core.models.hybrid.hybrid_model import HybridModel
+    from megatron.core.models.hybrid.layers.hybrid_hyper_connection import (
+        HyperConnectionHybridLayer,
+    )
     from megatron.core.models.multimodal.llava_model import LLaVAModel
     from megatron.core.parallel_state import (
         get_data_parallel_rank,
@@ -119,13 +122,6 @@ with import_plugin("megatron"):
     from megatron.core.transformer.torch_norm import L2Norm
     from megatron.core.transformer.transformer_layer import TransformerLayer
 
-    try:
-        from megatron.core.models.hybrid.layers.hybrid_hyper_connection import (
-            HyperConnectionHybridLayer,
-        )
-    except ImportError:  # older Megatron-Core without mHC
-        HyperConnectionHybridLayer = None
-
     has_mcore = True
 
 __all__ = [
@@ -143,21 +139,8 @@ class _MambaConv1dCompat(torch.nn.Module):
 
 
 def _get_mamba_conv1d(mixer):
-    """Return the mixer's conv as a module.
-
-    nemo:26.06 and earlier keep a ``conv1d`` module; Megatron-LM PR #4899 replaced it with raw
-    ``conv1d_weight`` / ``conv1d_bias`` parameters, which are wrapped to keep the same keys.
-    """
-    conv1d = getattr(mixer, "conv1d", None)
-    if conv1d is not None:
-        return conv1d
-
-    if hasattr(mixer, "conv1d_weight") and hasattr(mixer, "conv1d_bias"):
-        return _MambaConv1dCompat(mixer)
-
-    raise AttributeError(
-        "MambaMixer does not have `conv1d` or `conv1d_weight`/`conv1d_bias` fields."
-    )
+    """Return the mixer's raw ``conv1d_weight`` / ``conv1d_bias`` as a module with Conv1d keys."""
+    return _MambaConv1dCompat(mixer)
 
 
 # TODO: OMNIML-5980 - decide whether to export pre_quant_scale from Megatron; until then refuse it.
@@ -869,7 +852,7 @@ class GPTModelExporter:
         self, layer, layer_id, is_mtp=False, export_hyper_connection=True
     ):
         """Export one decoder layer, unwrapping an mHC ``HyperConnectionHybridLayer`` first."""
-        if HyperConnectionHybridLayer is not None and isinstance(layer, HyperConnectionHybridLayer):
+        if isinstance(layer, HyperConnectionHybridLayer):
             if export_hyper_connection:
                 self._get_hyper_connection_state_dict(layer, layer_id)
             layer = layer.inner_layer
@@ -2835,9 +2818,8 @@ def export_mcore_gpt_to_hf(
         ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` does this and copies the
         source's non-model files. It checks only what Megatron-Bridge can export: otherwise it
         falls back to this function, which exports the checkpoint only within its own limits (see
-        below). ``save_hf_pretrained_modelopt`` needs a Megatron-Bridge newer than the one in
-        ``nemo:26.10``; ModelOpt tests it at the commit ``examples/megatron_bridge/README.md``
-        names. To call it directly, from the quantized model chunks and the local HF source
+        below). ``save_hf_pretrained_modelopt`` needs Megatron-Bridge 0.8 (``nemo:26.12``) or
+        newer. To call it directly, from the quantized model chunks and the local HF source
         checkpoint:
 
         .. code-block:: python
@@ -2861,9 +2843,7 @@ def export_mcore_gpt_to_hf(
         Megatron-Bridge doesn't export these yet:
 
         * models whose Megatron-Bridge bridge post-processes the exported weights (e.g.
-          Nemotron 3.5 Super VL);
-        * KV-cache quantizers, with a Megatron-Bridge older than NVIDIA-NeMo/Megatron-Bridge#7057
-          (including the commit the README names).
+          Nemotron 3.5 Super VL).
 
         This function covers them only for the architectures in its rule tables
         (``modelopt/torch/export/plugins/mcore_*.py``) and at TP=1. A quantized base model also

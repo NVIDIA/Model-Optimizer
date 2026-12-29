@@ -91,7 +91,9 @@ def install_mtp_calibration_forward(model: nn.Module) -> bool:
     Idempotent for a given ``model``. The token ids and attention mask come from the call to ``model`` itself, passed
     positionally or by keyword, because a multimodal wrapper may pass its language model ``inputs_embeds`` only; the
     hidden states are the decoder output of that call (``last_hidden_state`` or the first element of a tuple). The
-    head runs when the call returns, unless the call ran it already. Nested calls, and calls on other threads, keep
+    head runs when the call returns, unless the call ran it already. Its hook goes ahead of the hooks already on
+    ``model``, so on an FSDP2 root it runs before FSDP2 shards the root's own parameters again: the head reads them
+    as the call left them, and no rank changes what is gathered. Nested calls, and calls on other threads, keep
     their own inputs. Installing on the decoder and on a wrapper of it serves calls to either: a call to the wrapper
     still runs the head once.
     """
@@ -151,7 +153,6 @@ def install_mtp_calibration_forward(model: nn.Module) -> bool:
             calls.stack.pop()
 
     model.register_forward_pre_hook(enter, with_kwargs=True, prepend=True)
-    decoder.register_forward_hook(record_hidden_states)
     # a call that runs the head itself, e.g. on request, does not get a second run. A child that the head shares
     # with the rest of the model, such as tied embeddings, runs in every call and says nothing about the head.
     head = set(decoder.mtp.modules())
@@ -161,7 +162,11 @@ def install_mtp_calibration_forward(model: nn.Module) -> bool:
     for module in (decoder.mtp, *decoder.mtp.children()):
         if module is decoder.mtp or module not in shared:
             module.register_forward_pre_hook(mark_mtp_ran)
-    model.register_forward_hook(run_mtp)  # when the call returns
+    # When the call returns, and ahead of FSDP2's own hook on a root: that hook shards the root's parameters again,
+    # and the head reads some of them (the embeddings). The head's own group gathers itself when it is called.
+    model.register_forward_hook(run_mtp, prepend=True)
+    # after ``run_mtp``, to go ahead of it when ``model`` is the decoder itself
+    decoder.register_forward_hook(record_hidden_states, prepend=True)
     model.register_forward_hook(leave, always_call=True)  # when it returns or raises
     setattr(model, _INSTALLED, True)
     return True

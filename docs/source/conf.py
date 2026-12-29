@@ -234,6 +234,15 @@ rediraffe_redirects = {
     ]
 }
 
+rediraffe_redirects.update(
+    {
+        f"announcements/{date}-deepseek-v4-flash-iq2-qad": (
+            "announcements/20261215-deepseek-v4-flash-iq2-qad"
+        )
+        for date in ("20261203", "20261210")
+    }
+)
+
 
 def setup(app: sphinx.application.Sphinx) -> None:
     """Setup according to the Sphinx extension API."""

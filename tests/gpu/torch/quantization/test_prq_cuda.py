@@ -16,8 +16,8 @@
 import pytest
 import torch
 
-from modelopt.torch.quantization.prq import PRQ_FORMATS, prq_fake_quant
-from modelopt.torch.quantization.prq.reference import prq_fake_quant_reference
+from modelopt.torch.quantization.prq import PRQ_FORMATS, prq_encode, prq_fake_quant
+from modelopt.torch.quantization.prq.reference import prq_encode_reference, prq_fake_quant_reference
 
 
 def _weight(dtype, block_size):
@@ -47,6 +47,13 @@ def test_prq_cuda_matches_reference(dtype, fmt, block_size, sign_scale):
     assert not out.view(-1)[:128].any()
     tiny = slice(128, 256)
     assert out.view(-1)[tiny].abs().max() <= weight.view(-1)[tiny].abs().max()
+    # The weight's own anchor, and a fusion group's anchor above it as export passes it.
+    for anchor in (None, 3 * float(weight.abs().max())):
+        for a, b in zip(
+            prq_encode(weight, fmt, global_amax=anchor, **kwargs),
+            prq_encode_reference(weight, fmt, global_amax=anchor, **kwargs),
+        ):
+            assert torch.equal(a, b)
 
 
 def test_prq_cuda_needs_no_host_sync():

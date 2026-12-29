@@ -28,9 +28,21 @@ from contextlib import ExitStack
 from pathlib import Path
 
 if __package__:
-    from .deploy_config import IMAGE_PIPELINE_CLASSES, RESERVED_ENGINE_FIELDS
+    from .deploy_config import (
+        IMAGE_PIPELINE_CLASSES,
+        RESERVED_ENGINE_FIELDS,
+        VIDEO_PIPELINE_CLASSES,
+        VISUAL_QUANT_ALGOS,
+        engine_version_meets_minimum,
+    )
 else:
-    from deploy_config import IMAGE_PIPELINE_CLASSES, RESERVED_ENGINE_FIELDS
+    from deploy_config import (
+        IMAGE_PIPELINE_CLASSES,
+        RESERVED_ENGINE_FIELDS,
+        VIDEO_PIPELINE_CLASSES,
+        VISUAL_QUANT_ALGOS,
+        engine_version_meets_minimum,
+    )
 
 __all__ = ["ImageModelDeployer"]
 
@@ -66,21 +78,32 @@ class ImageModelDeployer:
         chat_kwargs=None,
         input_config=None,
         task="image-generation",
+        quant_algo="NVFP4",
     ):
-        if backend not in {"trtllm", "sglang"} or task != "image-generation":
-            raise ValueError(
-                "Image deployment requires the TRT-LLM or SGLang image-generation task"
-            )
-        if pipeline_class not in IMAGE_PIPELINE_CLASSES:
-            raise ValueError(f"Unsupported image pipeline: {pipeline_class}")
+        if task == "image-generation":
+            if backend not in {"trtllm", "sglang"}:
+                raise ValueError(
+                    "Image deployment requires the TRT-LLM or SGLang image-generation task"
+                )
+            allowed_pipelines = IMAGE_PIPELINE_CLASSES
+        elif task == "video-generation":
+            if backend != "trtllm":
+                raise ValueError("Video deployment requires the TRT-LLM video-generation task")
+            allowed_pipelines = VIDEO_PIPELINE_CLASSES
+        else:
+            raise ValueError(f"Unsupported visual deployment task: {task}")
+        if pipeline_class not in allowed_pipelines:
+            raise ValueError(f"Unsupported {task} pipeline: {pipeline_class}")
+        if quant_algo not in VISUAL_QUANT_ALGOS:
+            raise ValueError(f"Unsupported {task} quant_algo: {quant_algo}")
         if not re.fullmatch(r"[0-9a-f]{40}", revision):
-            raise ValueError("Image deployment requires a complete pinned Hugging Face revision")
+            raise ValueError("Visual deployment requires a complete pinned Hugging Face revision")
         if chat_kwargs:
-            raise ValueError("Image deployment does not accept chat_kwargs")
+            raise ValueError("Visual deployment does not accept chat_kwargs")
         if not input_config or set(input_config) != {"prompt"}:
-            raise ValueError("Image deployment input_config must contain only a text prompt")
+            raise ValueError("Visual deployment input_config must contain only a text prompt")
         if not isinstance(input_config["prompt"], str) or not input_config["prompt"].strip():
-            raise ValueError("Image deployment requires a nonempty text prompt")
+            raise ValueError("Visual deployment requires a nonempty text prompt")
         options = copy.deepcopy(engine_kwargs or {})
         if {"quant_config", "quantization", "component_quantizations"} & options.keys():
             raise ValueError("Load quantization metadata from the published checkpoint")
@@ -102,16 +125,27 @@ class ImageModelDeployer:
         sampling = copy.deepcopy(sampling_kwargs or {})
         count_key = "num_images_per_prompt" if backend == "trtllm" else "num_outputs_per_prompt"
         if sampling.get(count_key) != 1:
-            raise ValueError(f"Image deployment requires {count_key}: 1")
+            raise ValueError(f"{task} deployment requires {count_key}: 1")
         for dimension in ("width", "height"):
-            if not isinstance(sampling.get(dimension), int) or sampling[dimension] < 1:
-                raise ValueError(f"Image deployment requires a positive integer {dimension}")
+            if type(sampling.get(dimension)) is not int or sampling[dimension] < 1:
+                raise ValueError(f"{task} deployment requires a positive integer {dimension}")
+        if task == "video-generation":
+            if type(sampling.get("num_frames")) is not int or sampling["num_frames"] < 1:
+                raise ValueError(
+                    "video-generation deployment requires a positive integer num_frames"
+                )
+            frame_rate = sampling.get("frame_rate")
+            if type(frame_rate) not in (int, float) or frame_rate <= 0:
+                raise ValueError("video-generation deployment requires a positive frame_rate")
+        self.model_id = model_id
+        self.backend = backend
         self.config = {
             "model_id": model_id,
             "backend": backend,
             "task": task,
             "revision": revision,
             "pipeline_class": pipeline_class,
+            "quant_algo": quant_algo,
             "engine_version": engine_version,
             "tensor_parallel_size": tensor_parallel_size,
             "mini_sm": mini_sm,
@@ -140,6 +174,7 @@ class ImageModelDeployer:
                     "revision",
                     "backend",
                     "pipeline_class",
+                    "quant_algo",
                     "engine_version",
                     "tensor_parallel_size",
                     "mini_sm",
@@ -184,6 +219,8 @@ def _record_request(directory, sampling):
     fields = (
         "width",
         "height",
+        "num_frames",
+        "frame_rate",
         "num_inference_steps",
         "guidance_scale",
         "seed",
@@ -220,12 +257,16 @@ def _active_weight_files(component):
     raise FileNotFoundError(f"No safetensors weights or weight index in {component}")
 
 
-# The NVFP4 export format stores E4M3 per-block scales and FP32 global/input scales.
-_SCALE_DTYPES = {"weight_scale": "F8_E4M3", "weight_scale_2": "F32", "input_scale": "F32"}
+# Static per-block NVFP4 and static per-tensor FP8 scale layouts.
+_SCALE_DTYPES_BY_ALGO = {
+    "NVFP4": {"weight_scale": "F8_E4M3", "weight_scale_2": "F32", "input_scale": "F32"},
+    "FP8": {"weight_scale": "F32", "input_scale": "F32"},
+}
+_WEIGHT_DTYPE_BY_ALGO = {"NVFP4": "U8", "FP8": "F8_E4M3"}
 
 
-def _valid_nvfp4_scale(scale, suffix, weight_shape):
-    if suffix == "weight_scale":
+def _valid_static_scale(scale, suffix, weight_shape, quant_algo):
+    if quant_algo == "NVFP4" and suffix == "weight_scale":
         rows, packed_columns = weight_shape
         # One scale covers 16 FP4 values, stored in eight packed bytes.
         blocks, remainder = divmod(packed_columns, 8)
@@ -242,23 +283,31 @@ def _valid_nvfp4_scale(scale, suffix, weight_shape):
     return True
 
 
-def _check_static_nvfp4(snapshot, directory):
-    """Check packed weight metadata and scale values in the active checkpoint files."""
-    # Only the image worker needs safetensors.
+def _check_static_nvfp4(snapshot, directory, expected_quant_algo="NVFP4"):
+    """Check static NVFP4 or FP8 weight metadata and scale values in the active checkpoint files."""
+    # Only the visual worker needs safetensors.
     from safetensors import safe_open
 
+    assert expected_quant_algo in _SCALE_DTYPES_BY_ALGO, (
+        f"Unsupported expected quantization algorithm: {expected_quant_algo}"
+    )
     component = snapshot / "transformer"
     config = json.loads((component / "config.json").read_text(encoding="utf-8"))
     _write_json(directory / "transformer-config.json", config)
     quant = config.get("quantization_config", {})
-    assert quant.get("quant_algo") == "NVFP4", f"Expected published NVFP4 metadata, got {quant}"
+    quant_algo = quant.get("quant_algo")
+    assert quant_algo == expected_quant_algo, (
+        f"Expected published {expected_quant_algo} metadata, got {quant}"
+    )
     groups = quant.get("config_groups", {})
     assert groups and all(
         group.get("targets") == ["Linear"]
         and group.get("weights", {}).get("dynamic") is False
         and group.get("input_activations", {}).get("dynamic") is False
         for group in groups.values()
-    ), "Published NVFP4 must contain static Linear weights and input activations"
+    ), f"Published {quant_algo} must contain static Linear weights and input activations"
+    scale_dtypes = _SCALE_DTYPES_BY_ALGO[quant_algo]
+    weight_dtype = _WEIGHT_DTYPE_BY_ALGO[quant_algo]
     shards = set(component.glob("*.safetensors"))
     weight_map, active_files = _active_weight_files(component)
     with ExitStack() as files:
@@ -283,14 +332,14 @@ def _check_static_nvfp4(snapshot, directory):
             name.removesuffix(".weight")
             for name, shard in entries.items()
             if name.endswith(".weight")
-            and shard.get_slice(name).get_dtype() == "U8"
+            and shard.get_slice(name).get_dtype() == weight_dtype
             and len(shard.get_slice(name).get_shape()) == 2
             and not any(
                 fnmatch.fnmatchcase(name.removesuffix(".weight"), pattern)
                 for pattern in quant.get("ignore", [])
             )
         )
-        missing = {suffix: [] for suffix in _SCALE_DTYPES}
+        missing = {suffix: [] for suffix in scale_dtypes}
         invalid = []
         for prefix in packed:
             weight = f"{prefix}.weight"
@@ -301,22 +350,25 @@ def _check_static_nvfp4(snapshot, directory):
                     missing[suffix].append(prefix)
                     continue
                 scale_slice = entries[key].get_slice(key)
-                if scale_slice.get_dtype() != _SCALE_DTYPES[suffix] or not _valid_nvfp4_scale(
-                    entries[key].get_tensor(key), suffix, shape
+                if scale_slice.get_dtype() != scale_dtypes[suffix] or not _valid_static_scale(
+                    entries[key].get_tensor(key), suffix, shape, quant_algo
                 ):
                     invalid.append(key)
     _write_json(
         directory / "static-activation-scales.json",
         {
+            "quant_algo": quant_algo,
             "packed_modules": packed,
             "missing_scales": missing,
             "invalid_scales": invalid,
             "unreferenced_shards": sorted(path.name for path in shards - active_files),
         },
     )
-    assert packed, "Published checkpoint contains no packed NVFP4 Linear modules"
-    assert not any(missing.values()), f"Published NVFP4 checkpoint is missing scales: {missing}"
-    assert not invalid, f"Published NVFP4 checkpoint has invalid scales: {invalid}"
+    assert packed, f"Published checkpoint contains no static {quant_algo} Linear modules"
+    assert not any(missing.values()), (
+        f"Published {quant_algo} checkpoint is missing scales: {missing}"
+    )
+    assert not invalid, f"Published {quant_algo} checkpoint has invalid scales: {invalid}"
 
 
 def _generate_sglang(config, snapshot, directory):
@@ -367,6 +419,29 @@ def _check_gpu_allocation(cuda, config, required_gpus, gpus):
             )
 
 
+_AUDIO_VIDEO_PIPELINE_CLASSES = frozenset({"MiniMaxH3ModularPipeline"})
+
+
+def _validate_video_output(result, params, pipeline_class):
+    import torch
+
+    assert result.video is not None, "TRT-LLM generated no video"
+    assert result.video.dtype == torch.uint8, (
+        f"Expected uint8 video tensor, got {result.video.dtype}"
+    )
+    expected_shape = (1, params.num_frames, params.height, params.width, 3)
+    assert tuple(result.video.shape) == expected_shape, (
+        f"Expected video shape {expected_shape}, got {result.video.shape}"
+    )
+    if pipeline_class in _AUDIO_VIDEO_PIPELINE_CLASSES:
+        assert result.audio is not None, f"TRT-LLM {pipeline_class} generated no audio"
+    if result.audio is not None:
+        assert result.audio.ndim >= 2 and result.audio.numel() > 0, (
+            f"Expected nonempty audio tensor, got shape {result.audio.shape}"
+        )
+        assert torch.isfinite(result.audio).all(), "Generated audio contains non-finite values"
+
+
 def _deploy(config, directory, evidence):
     # Engine and CUDA imports are confined to the child, keeping collection lightweight.
     import torch
@@ -382,9 +457,15 @@ def _deploy(config, directory, evidence):
     package = "tensorrt_llm" if backend == "trtllm" else "sglang"
     version = importlib.metadata.version(package)
     evidence["engine_version"] = version
-    assert version.split("+")[0] == config["engine_version"], (
-        f"Expected {backend} {config['engine_version']}, got {version}"
-    )
+    task = config["task"]
+    if task == "video-generation":
+        assert engine_version_meets_minimum(
+            version, config["engine_version"], allow_unparseable=False
+        ), f"Expected {backend}>={config['engine_version']}, got {version}"
+    else:
+        assert version.split("+")[0] == config["engine_version"], (
+            f"Expected {backend} {config['engine_version']}, got {version}"
+        )
     if backend == "trtllm":
         # TRT-LLM is optional and must not be imported in a SGLang image.
         from tensorrt_llm import VisualGen, VisualGenArgs
@@ -399,7 +480,6 @@ def _deploy(config, directory, evidence):
         )
 
     from huggingface_hub import snapshot_download
-    from PIL import Image
 
     evidence["stage"] = "download"
     _record_result(directory / "deployment-result.json", evidence)
@@ -408,7 +488,7 @@ def _deploy(config, directory, evidence):
     model_index = json.loads((snapshot / "model_index.json").read_text(encoding="utf-8"))
     _write_json(directory / "model_index.json", model_index)
     assert model_index.get("_class_name") == config["pipeline_class"], model_index
-    _check_static_nvfp4(snapshot, directory)
+    _check_static_nvfp4(snapshot, directory, expected_quant_algo=config["quant_algo"])
     evidence["stage"] = "generation"
     _record_result(directory / "deployment-result.json", evidence)
     if backend == "sglang":
@@ -421,7 +501,7 @@ def _deploy(config, directory, evidence):
                 mode="json", include={"parallel_config": {"tp_size", "cfg_size", "ulysses_size"}}
             ),
         )
-        # No quant_config override: VisualGen loads the checkpoint's static NVFP4 metadata.
+        # No quant_config override: VisualGen loads the checkpoint's static quantization metadata.
         with VisualGen(model=str(snapshot), args=runtime_args) as engine:
             params = engine.default_params
             unknown = config["sampling_kwargs"].keys() - type(params).model_fields.keys()
@@ -432,7 +512,24 @@ def _deploy(config, directory, evidence):
                 setattr(params, name, getattr(validated, name))
             _record_request(directory, params.model_dump(mode="json"))
             result = engine.generate(inputs=config["input_config"]["prompt"], params=params)
-            assert result.error is None, f"TRT-LLM image generation failed: {result.error}"
+            assert result.error is None, f"TRT-LLM {task} failed: {result.error}"
+            if task == "video-generation":
+                _validate_video_output(result, params, config["pipeline_class"])
+                from tensorrt_llm.media.encoding import resolve_video_format
+
+                _, video_ext = resolve_video_format("auto")
+                output_path = result.save(directory / f"output{video_ext}")
+                assert output_path.is_file() and output_path.stat().st_size > 0, (
+                    f"{backend} did not produce a nonempty {output_path}"
+                )
+                evidence.update(
+                    stage="passed",
+                    passed=True,
+                    output=str(output_path),
+                    video_shape=list(result.video.shape),
+                    audio_shape=list(result.audio.shape) if result.audio is not None else None,
+                )
+                return
             assert result.image is not None, "TRT-LLM generated no image"
             expected_shape = (1, params.height, params.width, 3)
             assert tuple(result.image.shape) == expected_shape, (
@@ -440,6 +537,8 @@ def _deploy(config, directory, evidence):
             )
             output_path = result.save(directory / "output.png")
             width, height = params.width, params.height
+    from PIL import Image
+
     assert output_path.is_file(), f"{backend} did not produce {output_path}"
     with Image.open(output_path) as image:
         image.load()

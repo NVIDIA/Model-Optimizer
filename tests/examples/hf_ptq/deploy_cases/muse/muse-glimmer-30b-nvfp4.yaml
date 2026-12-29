@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Source: https://huggingface.co/nvidia/Muse-Glimmer-30B-NVFP4
+# Mixed-precision checkpoint (config.json declares quant_method=modelopt);
+# omit quantization so vLLM and SGLang auto-detect from config.json.
+test_muse_glimmer:
+  - model_id: nvidia/Muse-Glimmer-30B-NVFP4
+    tensor_parallel_size: 1
+    mini_sm: 100
+    backends:
+      vllm:
+        engine_kwargs:
+          trust_remote_code: true
+          enable_prefix_caching: true
+          enable_chunked_prefill: true
+          kv_cache_dtype: auto
+          max_model_len: 4096
+          max_num_seqs: 64
+          gpu_memory_utilization: 0.92
+        sampling_kwargs:
+          temperature: 0.8
+          top_p: 0.9
+      sglang:
+        engine_kwargs:
+          trust_remote_code: true
+          context_length: 4096
+          kv_cache_dtype: fp8_e4m3
+          mem_fraction_static: 0.85

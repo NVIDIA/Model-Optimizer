@@ -58,7 +58,7 @@ Distillation uses the **30% Pretraining (Code 5, General 20, MATH 5) + 70% Post-
 
 ## Steps to Reproduce
 
-**Environment:** Container `nvcr.io/nvidia/nemo:26.02`, ModelOpt 0.44.0. See the [Megatron-Bridge README](../../../megatron_bridge/README.md) for environment setup (including ModelOpt mount path) and container usage.
+**Environment:** Results were produced with container `nvcr.io/nvidia/nemo:26.02` and ModelOpt 0.44.0. Current ModelOpt requires `nvcr.io/nvidia/nemo:26.12` or newer. See the [Megatron-Bridge README](../../../megatron_bridge/README.md) for environment setup (including ModelOpt mount path) and container usage.
 
 ### 1. Data Preparation
 

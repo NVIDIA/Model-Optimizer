@@ -1939,7 +1939,6 @@ def _test_glm5_next_export(source, export_dir, rank, size):
 
 def test_glm5_next_export_matches_source(dist_workers, tmp_path):
     """GLM-5.3-Flash (mHC, KDA, KPool DSA indexer, MTP, VLM) exports to its source's names and values."""
-    pytest.importorskip("transformers.models.glm5_next", reason="needs transformers>=5.16.1")
     source = create_tiny_glm5_next_dir(tmp_path, with_tokenizer=True)
     dist_workers.run(partial(_test_glm5_next_export, source, tmp_path / "export"))
     assert_exported_checkpoint_matches(tmp_path / "export", source)

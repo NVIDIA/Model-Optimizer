@@ -537,7 +537,7 @@ class TestCastFunctions:
             # Zero and negative zero
             (
                 np.array([[0.0], [-0.0]], dtype=np.float32),
-                np.array([[0]], dtype=np.uint8),
+                np.array([[128]], dtype=np.uint8),
             ),
         ],
     )

@@ -139,6 +139,16 @@ class QuantModule(DynamicModule):
         for _, weight_quantizer in self.iter_weights_for_calibration():
             yield weight_quantizer
 
+    def iter_weight_quantizers_calibrated_in_forward(self):
+        """Yield the weight quantizers the forward feeds something other than their calibration weight.
+
+        Max calibration takes a weight quantizer's statistics from the weight that
+        :meth:`iter_weights_for_calibration` yields; the ones yielded here keep collecting through
+        the forward loop as well. LoRA layers, which quantize the base weight plus the adapter
+        delta, override it.
+        """
+        yield from ()
+
     @staticmethod
     def _initialization_members(quantizer):
         if quantizer is None:

@@ -18,11 +18,11 @@
 
 import torch
 
-from ..nn.modules.tensor_quantizer import register_quant_backend
+from ..nn.modules.tensor_quantizer import TensorQuantizer, register_quant_backend
 from .codebook import PRQ_FORMATS
 from .quantize import prq_fake_quant
 
-__all__ = ["prq_backend"]
+__all__ = ["is_prq_quantizer", "prq_backend"]
 
 _EXTRA_ARGS = {"sign_scale"}
 
@@ -43,24 +43,37 @@ def prq_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
     The quantizer's ``block_sizes[-1]`` sets the E4M3 scale block; ``backend_extra_args`` may set
     ``sign_scale``. Scales are anchored at the tensor's own amax, so a weight sharded by tensor or
     FSDP2 parallelism is anchored per shard, as the internal kernels do.
+
+    Rows are zero-padded at their end to whole blocks, as the packed export pads them. With
+    ``"type": "dynamic"`` block sizes, as NVFP4 uses, max calibration records the per-tensor amax
+    that the packed export shares across fused weights; static ones calibrate an amax per block.
     """
     num_bits = getattr(quantizer, "num_bits", None)
     if not isinstance(num_bits, str) or num_bits not in PRQ_FORMATS:
         raise ValueError(f"The prq backend requires num_bits in {sorted(PRQ_FORMATS)}")
     block_sizes = quantizer.block_sizes or {}
     block_size = block_sizes.get(-1)
-    if (
-        block_size is None
-        or set(block_sizes) - {-1, "type"}
-        or block_sizes.get("type", "static") != "static"
-    ):
-        raise ValueError("The prq backend requires static block_sizes {-1: block_size}")
+    if block_size is None or set(block_sizes) - {-1, "type"}:
+        raise ValueError("The prq backend requires block_sizes {-1: block_size}")
     kwargs = dict(quantizer.backend_extra_args or {})
     unknown = set(kwargs) - _EXTRA_ARGS
     if unknown:
         raise ValueError(f"Unsupported prq backend_extra_args: {sorted(unknown)}")
     kwargs.update(fmt=num_bits, block_size=block_size)
-    return _StraightThrough.apply(inputs, kwargs)
+    # Static block sizes hand over whole blocks; dynamic ones whole rows.
+    k = inputs.shape[-1]
+    pad = -k % block_size
+    padded = torch.nn.functional.pad(inputs, (0, pad)) if pad else inputs
+    return _StraightThrough.apply(padded, kwargs)[..., :k]
+
+
+def is_prq_quantizer(quantizer) -> bool:
+    """Whether ``quantizer`` is an enabled quantizer of the ``prq`` backend."""
+    return (
+        isinstance(quantizer, TensorQuantizer)
+        and quantizer.is_enabled
+        and getattr(quantizer, "backend", None) == "prq"
+    )
 
 
 register_quant_backend("prq", prq_backend)
