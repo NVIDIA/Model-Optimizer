@@ -408,8 +408,7 @@ class EagleExporter(SpeculativeDecodingExporter):
         if self._target_hidden_size() is not None and is_quantized(self.model):
             raise NotImplementedError(
                 "Exporting an EAGLE-3 draft at a width other than its target's from a quantized "
-                "model is not supported. Export it unquantized, then quantize the exported draft "
-                "with examples/speculative_decoding/scripts/quantize_drafter.py."
+                "model is not supported. Export it from the unquantized model."
             )
 
         # Make export dir

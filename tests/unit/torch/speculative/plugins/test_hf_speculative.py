@@ -253,7 +253,7 @@ class TestEagleDraftWidth:
                 num_score_steps=1,
             )
             model = _eagle_with_width(BASE_HIDDEN // 2, model=base)
-        with pytest.raises(NotImplementedError, match="quantize_drafter"):
+        with pytest.raises(NotImplementedError, match="from a quantized model"):
             model.get_exporter().export(tmp_path / "export")
         assert not (tmp_path / "export").exists()
 

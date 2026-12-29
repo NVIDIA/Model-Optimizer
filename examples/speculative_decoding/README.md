@@ -432,7 +432,7 @@ own `[vocab, hidden_size]` input embedding, as existing narrow drafts do (for ex
 Instead of training that table, the draft trains a small bias-free `input_adapter` on the base
 model's embedding; the export folds it into the draft's own `embed_tokens` and adds
 `target_hidden_size` to `config.json`, so these frameworks load the checkpoint without changes.
-To quantize a narrow draft, export it unquantized and run `scripts/quantize_drafter.py` on the export.
+Exporting a narrow draft from a quantized model is not supported.
 
 The adapter also opens a path to save memory: once inference frameworks can run `input_adapter`
 on the base model's embedding, the export can keep it unfolded and the draft no longer needs its
