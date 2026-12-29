@@ -56,8 +56,9 @@ Accuracy (Step 5) and verbosity (Step 5b) are **independent gates**; closeout
 requires both.
 
 Run each stage by invoking the domain skill, then run its gate before
-proceeding. **Do not advance past a failed gate.** Copy this checklist and track
-progress:
+proceeding. **Do not advance past a failed gate.** From Step 3 on, gates are per task: a
+failed gate stops that task's comparison only; finish the other requested tasks and decide in
+Step 5 once every planned task is accounted for. Copy this checklist and track progress:
 
 ```text
 - [ ] Step 0: Resolve inputs; confirm threshold and eval set
@@ -152,7 +153,7 @@ guidance; a broken deployment is never fixed by changing the evaluation's limits
 
 **Before submitting: assert baseline/candidate config parity.** The candidate
 config must differ from the baseline's in nothing but checkpoint path and served
-model name. Diff mechanically — an eyeball pass misses this:
+model name (and the checkpoint's serving fields, where the tool's reference allows). Diff mechanically — an eyeball pass misses this:
 
 ```bash
 diff <(grep -vE 'checkpoint_path|served_model_name' baseline.yaml) \
@@ -238,12 +239,9 @@ decision (external sanity failures and implausible scores take precedence):
 `gate_compare.py` does not measure verbosity, so stopping after Step 5 leaves a
 hard gate unmeasured. Step 5's ACCEPT is accuracy-only — Step 6 requires both.
 
-The gate reads each side's token counts either from result directories (`--baseline`/`--candidate`; the invocation
-is in the tool's reference under `references/tools/`) or from MLflow:
-
-To read from MLflow instead of synced result trees (every supported tool exports to the same server),
-give each side a JSON file `{task: [run_id, ...]}` taken from the
-handoff (one run is one benchmark of one submission, so a task can list several):
+Use the tool's reference for directory input (`--baseline`/`--candidate`), or pass each side a
+`{task: [run_id, ...]}` file built from the validated handoff (every supported tool exports to the same MLflow
+server; one run is one benchmark of one submission, so a task can list several):
 
 ```bash
 python "$SKILL_DIR/scripts/gate_verbosity.py" \
@@ -254,13 +252,12 @@ python "$SKILL_DIR/scripts/gate_verbosity.py" \
 The gate uses a run only when its status is `FINISHED` and a token count exists, and lists every
 run it did not use, with the reason, under `harvest_diagnostics.runs_not_used`. Metric names are
 per tool, in its adapter (`scripts/<tool>_adapter.py`) and reference. `--glob` and `--exclude` filter result
-directories only and are rejected with MLflow files: there, list only runs of the required reasoning effort, and
-a `2` points at the run-ID files or `--mlflow-uri`.
+directories only and are rejected with MLflow files: there, list only runs of the required reasoning effort.
 
 Exit codes follow the other gates: `0` pass, `1` the gate failed, `2` it could not read its input.
 A `2` means fix the invocation, not the checkpoint — check `--baseline`/`--candidate`, `--glob`
-(`no_files_matched` lists the patterns each tool adapter tried), and `--exclude`. The tool's reference under
-`references/tools/` explains any other detail.
+(`no_files_matched` lists the patterns each tool adapter tried) and `--exclude`, or the run-ID files and
+`--mlflow-uri`. The tool's reference under `references/tools/` explains any other detail.
 
 The gate is two-sided; a large drop in output length is also a change.
 
