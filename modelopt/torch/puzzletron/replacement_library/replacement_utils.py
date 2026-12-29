@@ -37,7 +37,10 @@ __all__ = [
 
 def parse_layer_replacement(layer_replacement: dict | str) -> dict:
     if isinstance(layer_replacement, str):
-        layer_replacement = json.loads(layer_replacement)
+        try:
+            layer_replacement = json.loads(layer_replacement)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Failed to parse layer_replacement JSON: {e}") from e
     else:
         layer_replacement = deepcopy(layer_replacement)
 
