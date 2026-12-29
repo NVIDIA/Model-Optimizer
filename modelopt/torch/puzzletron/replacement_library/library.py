@@ -61,7 +61,12 @@ class ReplacementLibrary:
 
     @staticmethod
     def _load_replacement_library(replacement_library_path: str | Path) -> list[dict]:
-        replacement_library = json.loads(Path(replacement_library_path).read_text())
+        try:
+            replacement_library = json.loads(Path(replacement_library_path).read_text())
+        except json.JSONDecodeError as e:
+            raise ValueError(
+                f"Failed to parse replacement library JSON at {replacement_library_path}: {e}"
+            ) from e
         replacement_library = [
             parse_layer_replacement(layer_replacement) for layer_replacement in replacement_library
         ]
