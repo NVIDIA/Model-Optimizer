@@ -738,9 +738,10 @@ def _pack_documents_into_rows(
         rows_ids.append(tail)
         rows_masks.append([1] * real_len + [0] * (seq_length - real_len))
 
+    # reshape keeps the (rows, seq_length) shape when no text was sampled.
     return (
-        torch.tensor(rows_ids, dtype=torch.long),
-        torch.tensor(rows_masks, dtype=torch.long),
+        torch.tensor(rows_ids, dtype=torch.long).reshape(-1, seq_length),
+        torch.tensor(rows_masks, dtype=torch.long).reshape(-1, seq_length),
     )
 
 

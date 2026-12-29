@@ -977,9 +977,11 @@ def test_multi_source_pack_gives_each_source_its_row_quota(monkeypatch, tiny_tok
 def test_pack_keeps_full_rows_and_rejects_sources_without_one(monkeypatch, tiny_tokenizer):
     """Short sources give only full rows (Megatron calibration ignores the mask, so pad would
     skew it); a source with less than one row of text raises; zero quotas give no rows."""
-    texts = {"long": "Q " * 400, "short": "Z " * 100, "tiny": "Z"}
+    texts = {"long": "Q " * 400, "short": "Z " * 100, "tiny": "Z", "blank": ""}
     monkeypatch.setattr(
-        dataset_utils, "get_dataset_samples", lambda name, n, **_: [texts[name]] * min(n, 1)
+        dataset_utils,
+        "get_dataset_samples",
+        lambda name, n, **_: [texts[name]][:n] if texts[name] else [],
     )
 
     def load(names, rows):
@@ -997,8 +999,9 @@ def test_pack_keeps_full_rows_and_rejects_sources_without_one(monkeypatch, tiny_
     assert torch.cat([b["attention_mask"] for b in batches]).all()
     n_long = sum("Q" in tiny_tokenizer.decode(r) for r in ids)
     assert n_long == 4 and 1 <= ids.shape[0] - n_long < 4
-    with pytest.raises(ValueError, match="less than one 64-token row"):
-        load(["long", "tiny"], [4, 1])
+    for small in ("tiny", "blank"):
+        with pytest.raises(ValueError, match=f"'{small}' has less than one 64-token row"):
+            load(["long", small], [4, 1])
     assert len(load(["long"], [0])) == 0
 
 
