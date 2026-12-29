@@ -15,8 +15,9 @@
 
 # Source: https://huggingface.co/nvidia/Qwen4-35B-A3B-FP4-Local
 # Mixed-precision checkpoint (MXFP8 dense/shared-expert weights + W4A16_NVFP4 routed
-# experts + NVFP4 n-gram embedding); omit quantization so engines auto-detect
+# experts + packed NVFP4 PLE ngram_embedding); omit quantization so vLLM auto-detects
 # MIXED_PRECISION from config.json.
+# SGLang omitted until upstream qwen4_exp.py supports packed NVFP4 PLE ngram_embedding.
 test_qwen4:
   - model_id: nvidia/Qwen4-35B-A3B-FP4-Local
     tensor_parallel_size: 1
@@ -30,7 +31,3 @@ test_qwen4:
         sampling_kwargs:
           temperature: 0.8
           top_p: 0.9
-      sglang:
-        engine_kwargs:
-          trust_remote_code: true
-          context_length: 4096
