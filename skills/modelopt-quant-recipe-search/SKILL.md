@@ -165,7 +165,9 @@ When the user has authorized QAD, a candidate is a recipe plus the QAD settings
 from the `modelopt-qad` skill's recipe loop. Count a PTQ or exported QAD
 checkpoint as a pass only with an acceptable full-suite `modelopt-compare-results`
 report for that exact checkpoint. A QAD training pass alone is insufficient.
-Request missing or inconclusive evidence before stepping the layout:
+A confirmed failure rules out that checkpoint even if other benchmarks are
+unresolved. If no failure is confirmed, request missing evidence before
+counting a pass. Follow the QAD loop's continuation and clear-miss rules:
 
 - After a pass, add one module group to the passing recipe, in order of
   savings on the success metric; the MTP head is its own group. A group can be

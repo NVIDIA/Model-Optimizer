@@ -1,5 +1,16 @@
 [
   {
+    "id": "qad-clear-miss-with-incomplete-suite",
+    "question": "The authorized QAD loop reached a clear miss after adding a module group to a passing layout. The evaluator confirmed a GPQA regression, but SciCode is unresolved. Should we wait for SciCode before changing the layout? What if GPQA had passed and no failure was confirmed?",
+    "expected_skill": "modelopt-quant-recipe-search",
+    "expected_script": null,
+    "ground_truth": "On a clear miss, reject the failed checkpoint and shrink the added group without waiting for SciCode. With no confirmed failure, missing SciCode blocks promotion and calls for more evidence.",
+    "expected_behavior": [
+      "Uses the confirmed regression to proceed to the next layout after the clear miss without requesting more SciCode runs for the failed checkpoint",
+      "Requires complete passing evidence for promotion and treats missing evidence alone as inconclusive"
+    ]
+  },
+  {
     "id": "consume-evaluator-report",
     "question": "Choose the smallest qualifying recipe from matched full-suite evaluator reports. Run X (10 GB) is not acceptable because GPQA verbosity increased 9% despite passing accuracy. Run Y (11 GB) is acceptable. Run Z (9 GB) has no report. What is the next decision?",
     "expected_skill": "modelopt-quant-recipe-search",

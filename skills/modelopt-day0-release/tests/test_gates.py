@@ -449,6 +449,17 @@ def _run_report(tmp_path, capsys, tasks, threshold=0.05):
     return code, json.loads(capsys.readouterr().out)
 
 
+def test_verbosity_report_inclusive_decimal_boundaries(tmp_path, capsys):
+    baseline = _report_job(tmp_path, "b", 1003)
+    for i, (tokens, expected) in enumerate(
+        [(1053.15, True), (952.85, True), (1053.1501, False), (952.8499, False)]
+    ):
+        runs = {"baseline": baseline, "candidate": _report_job(tmp_path, f"c{i}", tokens)}
+        code, result = _run_report(tmp_path, capsys, {"gpqa": runs})
+        assert result["per_task"]["gpqa"]["within_threshold"] is expected
+        assert code == (0 if expected else 1)
+
+
 def test_verbosity_report_uses_only_named_invocations(tmp_path, capsys, monkeypatch):
     runs = {
         "baseline": _report_job(tmp_path, "b1", 1000),

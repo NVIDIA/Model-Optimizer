@@ -42,6 +42,7 @@ import os
 import re
 import statistics
 import sys
+from fractions import Fraction
 from pathlib import Path
 from textwrap import dedent
 
@@ -178,7 +179,9 @@ def evaluate_verbosity(
             }
             continue
 
-        b_mean, c_mean = statistics.mean(b), statistics.mean(c)
+        # Preserve decimal boundaries through averaging: 1003 -> 1053.15 is exactly +5%.
+        b_mean = statistics.mean(Fraction(str(t)) for t in b)
+        c_mean = statistics.mean(Fraction(str(t)) for t in c)
         if not b_mean:
             # Unreachable via harvest (it gates on a truthy token count), but this is the
             # documented pure entry point and is imported directly by callers and tests.
@@ -188,14 +191,15 @@ def evaluate_verbosity(
             }
             continue
         delta = (c_mean - b_mean) / b_mean
-        within = abs(delta) <= threshold
+        within = abs(delta) <= Fraction(str(threshold))
+        delta = float(delta)
         best = max(n for _, n in b_runs + c_runs)
         compared_ns = sorted({n for _, n in b_runs + c_runs if keep(n)})
         entry = {
             "status": "compared",
             "sample_counts": compared_ns,  # always a list, so consumers need no type-switch
-            "baseline_tokens": round(b_mean, 1),
-            "candidate_tokens": round(c_mean, 1),
+            "baseline_tokens": round(float(b_mean), 1),
+            "candidate_tokens": round(float(c_mean), 1),
             "delta": round(delta, 4),
             "within_threshold": within,
             "runs": [len(b), len(c)],
