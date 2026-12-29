@@ -417,21 +417,29 @@ def _init_attention_biases(
             new_bias_sd[bias_key] = new_state_dict[key]
             bias_sd[bias_key] = original_state_dict[key]
 
-    # maybe unsqueeze all tensors (non-in-place to avoid mutating shared state dict entries)
     for tensor in list(new_bias_sd.values()) + list(bias_sd.values()):
         assert tensor.ndim == 1
-    new_bias_sd = {k: v.unsqueeze(1) for k, v in new_bias_sd.items()}
-    bias_sd = {k: v.unsqueeze(1) for k, v in bias_sd.items()}
+
+    if gqa_init_mode == GQAInitMode.CopyAsIs:
+        for key in bias_sd.keys():
+            assert new_bias_sd[key].shape == bias_sd[key].shape, (
+                f"({new_bias_sd[key].shape=}) != ({bias_sd[key].shape=})"
+            )
+        return bias_sd
+
+    # KV heads index the input columns of o_proj.weight. Its bias belongs to the output channels.
+    if not attention_bias and isinstance(gqa_init_mode, GQAInitMode):
+        return bias_sd
 
     dim1 = 1  # this is the hidden_size in case of matrix weights, and 1 in case of biases
-    if gqa_init_mode in (GQAInitMode.RandomKV, GQAInitMode.RandomBlock) and attention_bias:
+    if gqa_init_mode in (GQAInitMode.RandomKV, GQAInitMode.RandomBlock):
         bias_sd["k"] = torch.zeros(
             new_bias_sd["k"].shape, dtype=bias_sd["k"].dtype, device=bias_sd["k"].device
         )
         bias_sd["v"] = torch.zeros(
             new_bias_sd["v"].shape, dtype=bias_sd["v"].dtype, device=bias_sd["v"].device
         )
-    elif gqa_init_mode in (GQAInitMode.AverageKV, GQAInitMode.FirstKV) and attention_bias:
+    elif gqa_init_mode in (GQAInitMode.AverageKV, GQAInitMode.FirstKV):
         assert n_heads_in_group % orig_n_heads_in_group == 0, (
             f"({n_heads_in_group=}) % ({orig_n_heads_in_group=}) != 0"
         )
@@ -446,13 +454,7 @@ def _init_attention_biases(
         else:
             bias_sd["k"] = bias_sd["k"][:, 0]
             bias_sd["v"] = bias_sd["v"][:, 0]
-    elif gqa_init_mode == GQAInitMode.CopyAsIs:
-        for key in bias_sd.keys():
-            assert new_bias_sd[key].shape == bias_sd[key].shape, (
-                f"({new_bias_sd[key].shape=}) != ({bias_sd[key].shape=})"
-            )
-
-    elif gqa_init_mode == GQAInitMode.Degrouping and attention_bias:
+    elif gqa_init_mode == GQAInitMode.Degrouping:
         assert not is_original_mha, (
             "Degrouping can only be done on original models that are GQA themselves."
         )
@@ -485,74 +487,39 @@ def _init_attention_biases(
         kv_heads_to_remove = kv_heads_sorted_by_importance[num_kv_heads:]
 
         # view as KV groups
-        if attention_bias:
-            bias_sd["k"] = bias_sd["k"].view(orig_num_kv_heads, head_size, dim1)
-            bias_sd["v"] = bias_sd["v"].view(orig_num_kv_heads, head_size, dim1)
-            bias_sd["q"] = bias_sd["q"].view(
-                orig_num_kv_heads, orig_n_heads_in_group, head_size, dim1
-            )
-            # Keep important KV heads and prune the others
-            bias_sd["k"] = bias_sd["k"][kv_heads_to_keep]
-            bias_sd["v"] = bias_sd["v"][kv_heads_to_keep]
-        if o_proj_bias:
-            bias_sd["o"] = bias_sd["o"].view(
-                dim1, orig_num_kv_heads, orig_n_heads_in_group, head_size
-            )
+        bias_sd["k"] = bias_sd["k"].view(orig_num_kv_heads, head_size, dim1)
+        bias_sd["v"] = bias_sd["v"].view(orig_num_kv_heads, head_size, dim1)
+        bias_sd["q"] = bias_sd["q"].view(orig_num_kv_heads, orig_n_heads_in_group, head_size, dim1)
+        # Keep important KV heads and prune the others
+        bias_sd["k"] = bias_sd["k"][kv_heads_to_keep]
+        bias_sd["v"] = bias_sd["v"][kv_heads_to_keep]
 
         reduction_factor = orig_num_kv_heads // num_kv_heads
 
         prune_via_duplication = False
         if prune_via_duplication:
-            if attention_bias:
-                ## Wq option 1 - replicate the query groups to match the total number of attention heads. Queries work with familiar kv heads.
-                bias_sd["q"] = bias_sd["q"][kv_heads_to_keep]
-                bias_sd["q"] = torch.repeat_interleave(
-                    bias_sd["q"], repeats=reduction_factor, dim=0
-                )
-
-            if o_proj_bias:
-                ## Wo option 1 - replicate the groups of the original Wo. Multiple by the reduction factor to mimic pruning of the other groups.
-                ## This makes sense with Wq option 1, but it will not be more expressive than true pruning due to symmetry, unless we add noise.
-                bias_sd["o"] = bias_sd["o"][:, kv_heads_to_keep]
-                bias_sd["o"] = torch.repeat_interleave(
-                    bias_sd["o"], repeats=reduction_factor, dim=1
-                )
-                bias_sd["o"] = bias_sd["o"] / reduction_factor
-
+            # Replicate the query groups to match the total number of attention heads.
+            bias_sd["q"] = bias_sd["q"][kv_heads_to_keep]
+            bias_sd["q"] = torch.repeat_interleave(bias_sd["q"], repeats=reduction_factor, dim=0)
         else:  # prune via zeroing out
             ## Wq option 2 - keep the original queries. At init they will not be used (see the Wo zeroing), during training they can adapt to new kv heads like in variable GQA.
             ## We need to interleave them to keep the matching between queries and kv heads.
             kv_heads_to_keep = kv_heads_to_keep.tolist()
             kv_heads_to_remove = kv_heads_to_remove.tolist()
             kv_head_ordering = []
-            zero_out_mask = []
             for i_head in range(orig_num_kv_heads):
                 if i_head % reduction_factor == 0:
                     kv_head_ordering.append(kv_heads_to_keep.pop(0))
-                    zero_out_mask.append(False)
                 else:
                     kv_head_ordering.append(kv_heads_to_remove.pop(0))
-                    zero_out_mask.append(True)
 
-            if attention_bias:
-                bias_sd["q"] = bias_sd["q"][kv_head_ordering]
-
-            if o_proj_bias:
-                ## Wo option 2 - zero-out the contribution of queries that do not belong to chosen kv heads.
-                ## At initialization it's exactly like pruning, but the extra weights will have the chance to adapt to new kv heads if we train the model.
-                ## Even though the weight is 0 it can still train, like initializing biases to 0 does not prevent them from training.
-                ## Matmul backprop: if Y = AB and dY is the gradient of Y, then dA = dY @ B.T and dB = A.T @ dY, so the gradient of the zeroed-out weights depends on the gradient of what multiplies them.
-                bias_sd["o"] = bias_sd["o"][:, kv_head_ordering]
-                bias_sd["o"][:, zero_out_mask] = 0.0
+            bias_sd["q"] = bias_sd["q"][kv_head_ordering]
 
     else:
         raise ValueError(f"{gqa_init_mode=} not supported")
 
-    if attention_bias:
-        for bias_key in "qkv":
-            bias_sd[bias_key] = bias_sd[bias_key].reshape(-1)
-    if o_proj_bias:
-        bias_sd["o"] = bias_sd["o"].reshape(-1)
+    for bias_key in "qkv":
+        bias_sd[bias_key] = bias_sd[bias_key].reshape(-1)
     return bias_sd
 
 
