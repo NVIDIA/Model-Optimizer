@@ -372,6 +372,16 @@ class TestNormalizeQuantCfgList:
         for e in result:
             assert e["parent_class"] == "nn.Linear"
 
+    def test_legacy_nn_class_sequential_cfg(self):
+        """Legacy nn.* scoped format keeps a list (sequential) cfg, as the unscoped format does."""
+        seq = [{"num_bits": 4, "axis": 0}, {"num_bits": 8, "axis": 0}]
+        (unscoped,) = normalize_quant_cfg_list({"*weight_quantizer": seq})
+        (scoped,) = normalize_quant_cfg_list({"nn.Linear": {"*weight_quantizer": seq}})
+        assert scoped["parent_class"] == "nn.Linear"
+        assert scoped["quantizer_name"] == "*weight_quantizer"
+        assert isinstance(scoped["cfg"], list)
+        assert scoped["cfg"] == unscoped["cfg"]
+
     def test_legacy_nn_class_with_cfg(self):
         """Legacy nn.* scoped format with actual quantizer attributes (not just enable)."""
         raw = [{"nn.Linear": {"*weight_quantizer": {"num_bits": 4, "axis": 0}}}]

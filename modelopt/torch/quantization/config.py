@@ -1612,9 +1612,12 @@ def normalize_quant_cfg_list(
             # Support multi-key nn.*-scoped dicts by emitting one entry per sub-key.
             entries: list[dict[str, Any]] = []
             for q_path, sub_cfg in value.items():
-                sub_cfg = dict(sub_cfg)
-                enable = sub_cfg.pop("enable", None)
-                cfg = sub_cfg or None
+                if isinstance(sub_cfg, Mapping):
+                    sub_cfg = dict(sub_cfg)
+                    enable = sub_cfg.pop("enable", None)
+                    cfg = sub_cfg or None
+                else:  # list of attribute dicts (sequential quantizer), as in the unscoped form
+                    cfg, enable = sub_cfg, None
                 entry: dict[str, Any] = {
                     "parent_class": key,
                     "quantizer_name": q_path,
