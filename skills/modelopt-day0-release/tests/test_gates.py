@@ -460,6 +460,15 @@ def test_verbosity_report_inclusive_decimal_boundaries(tmp_path, capsys):
         assert code == (0 if expected else 1)
 
 
+def test_verbosity_report_percentage_override(tmp_path, capsys):
+    runs = {
+        "baseline": _report_job(tmp_path, "b", 1000),
+        "candidate": _report_job(tmp_path, "c", 1041),
+    }
+    code, result = _run_report(tmp_path, capsys, {"gpqa": runs}, threshold=4.1 / 100)
+    assert code == 0 and result["per_task"]["gpqa"]["within_threshold"]
+
+
 def test_verbosity_report_uses_only_named_invocations(tmp_path, capsys, monkeypatch):
     runs = {
         "baseline": _report_job(tmp_path, "b1", 1000),
