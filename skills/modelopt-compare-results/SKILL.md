@@ -44,9 +44,23 @@ change is being measured, typically a further quantized version of the baseline.
 7. Follow [Assess results](references/assess-results.md) to compute deltas and
    uncertainty; mark unavailable uncertainty explicitly.
 8. Report comparability, external baseline sanity, and quantized-feasibility
-   verdicts before interpreting the delta as model quality. If the user did not
-   provide an acceptance threshold, report feasibility as inconclusive instead
-   of inventing one.
+   verdicts before interpreting the delta as model quality. For Day 0 and recipe search, apply the
+   [checkpoint assessment](#checkpoint-assessment). For standalone comparisons
+   without a supplied threshold, report feasibility as inconclusive.
+
+## Checkpoint assessment
+
+For Day 0 and recipe search, check both metrics per benchmark. Unless overridden:
+
+- **Accuracy** — allow a 1 percentage point drop from BF16/FP16. Use the
+  [delta confidence interval](references/assess-results.md). **Within margin**
+  passes, **Substantial regression** fails, and other outcomes are inconclusive.
+- **Verbosity** — allow up to ±5% change in mean completion tokens on complete
+  runs with matched reasoning effort. Missing or incompatible data or a zero
+  baseline make this check inconclusive.
+
+Accept only if every benchmark passes both checks. Reject on any confirmed
+failure. Otherwise report inconclusive.
 
 ## Comparability Checklist
 
@@ -92,9 +106,20 @@ must be reported.
 
 ## Report Format
 
-Include:
+For Day 0 and recipe search, the evaluator writes `comparison.json` and a
+matching `comparison.md` table in the candidate workspace under a directory
+unique to the compared runs. Pass both paths through the parent to recipe
+search when applicable. Record checkpoint and run IDs, baseline precision,
+thresholds, overall verdict and reasons. Key the `benchmarks` object by task.
+Include one row per required task, even when
+evidence is missing (JSON `null` with reason).
 
-- Baseline and candidate identifiers.
+Show each side's mean accuracy ± **2SE** (twice the retry-level SE) and mean
+completion tokens. Include signed accuracy change in pp, its 95% CI, signed
+verbosity change in %, both assessments and reasons. Assess accuracy using the delta CI.
+
+All comparisons include baseline and candidate identifiers and the following.
+
 - Per-task metric path, baseline and candidate scores with SEs, signed loss
   (`Candidate - Baseline` for accuracy; negative is worse), confidence intervals
   and method, sample/run counts, and an Assessment column.

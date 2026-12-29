@@ -54,9 +54,8 @@ Required inputs before planning candidates:
 If any of these are missing, ask for them. Do not silently default to FP8/W8A8
 or call a checkpoint "best" before evaluation.
 
-Default success rule: maximize the chosen performance objective while keeping
-each benchmark within 1 percentage point of the matching BF16/FP16 baseline.
-Near-threshold or noisy regressions require reruns before making a decision.
+Maximize the chosen objective among candidates that pass the evaluator's
+[checkpoint assessment](../modelopt-compare-results/SKILL.md#checkpoint-assessment).
 
 ## Search Space
 
@@ -136,13 +135,18 @@ Do not collapse the search to one dimension such as numeric format only. Read
 
 ## Iteration Loop
 
-1. Run cheap screen evals for every candidate that passes the gates.
-2. Compare accuracy, verbosity/token usage, and active cost against baselines.
-3. Rerun noisy or near-threshold results before labeling a regression.
+1. Request cheap screening evaluations for candidates that pass checkpoint validation.
+2. Read the evaluator's comparison report. Match checkpoint, baseline, tasks
+   and thresholds to the search. Use per-task accuracy, uncertainty and
+   verbosity alongside active cost. Leave report generation to the evaluator.
+3. Request missing comparisons or reruns for unresolved results before promotion.
 4. Decide the next candidate:
-   - Accuracy drop: protect or ablate sensitive module families, try MSE/GPTQ,
-     use AutoQuant sensitivity to choose overrides, or test first/last-layer
-     BF16 exclusions when evidence points to boundary sensitivity.
+   - Verbosity failure: check generation settings and output samples before
+     attributing the change to the recipe.
+   - Accuracy drop or verbosity increase: protect or ablate sensitive module
+     families, try MSE/GPTQ, use AutoQuant sensitivity to choose overrides,
+     or test first/last-layer BF16 exclusions when evidence points to boundary
+     sensitivity.
    - Poor performance/cost: quantize the next high-cost active family, adjust
      active-cost objective, or try a more aggressive format.
    - AutoQuant underperforms manual recipes: inspect sensitivity reports,
@@ -152,9 +156,8 @@ Do not collapse the search to one dimension such as numeric format only. Read
      support from checkpoint quality.
    - Repeated AutoQuant recipes: inspect achieved bits and recipe hashes, then
      adjust constraints before launching a larger sweep.
-5. Promote only when `modelopt-compare-results` shows no failed external sanity check,
-   the candidate is comparable to the validated measured baseline, and the
-   user-defined goal is met. An externally unverified baseline is non-blocking.
+5. Promote only when the full-suite report is acceptable and the candidate
+   meets the user's performance objective. Cite the report and explain the decision.
 
 When the user has authorized QAD, a candidate is a recipe plus the QAD settings
 from the `modelopt-qad` skill's recipe loop, which ends each recipe with a pass or a
