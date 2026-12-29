@@ -428,9 +428,10 @@ def _write_metrics(d, tokens=100.0, count=10):
     )
 
 
-def _report_job(root, invocation, tokens, count=198):
+def _report_job(root, invocation, tokens, count=198, task="gpqa"):
     job = root / f"{invocation}.0"
     _write_metrics(job / "artifacts", tokens, count)
+    (job / "artifacts" / "run_config.yml").write_text(f"config:\n  type: {task}\n")
     return {invocation: str(job)}
 
 
@@ -465,6 +466,62 @@ def test_verbosity_report_uses_only_named_invocations(tmp_path, capsys, monkeypa
     assert _run_report(tmp_path, capsys, {"gpqa": runs})[0] == 0
 
 
+def test_verbosity_report_timestamped_launcher_paths(tmp_path, capsys):
+    runs = {}
+    for side, invocation in (("baseline", "b123"), ("candidate", "c456")):
+        job = tmp_path / f"2026-12-29_120000-{invocation}" / "simple_evals.gpqa"
+        _write_metrics(job / "artifacts", 1000, 198)
+        runs[side] = {invocation: str(job)}
+    tasks = {"simple_evals.gpqa": runs}
+    assert _run_report(tmp_path, capsys, tasks)[0] == 0
+
+    runs["candidate"] = {"456": str(job)}
+    code, result = _run_report(tmp_path, capsys, tasks)
+    assert code == 1 and result["not_comparable"] == ["simple_evals.gpqa"]
+
+
+def test_verbosity_report_multitask_job_identity(tmp_path, capsys):
+    runs = {}
+    for side, invocation in (("baseline", "b123"), ("candidate", "c456")):
+        job = tmp_path / f"20261215_051742-{invocation}" / "ns_gpqa.0"
+        artifacts = job / "artifacts"
+        _write_metrics(artifacts, 1000, 3168)
+        (artifacts / "config.yml").write_text("tasks:\n- name: ns_gpqa\n- name: ns_mmmu_pro\n")
+        runs[side] = {invocation: str(job)}
+    tasks = {"ns_gpqa": runs}
+    assert _run_report(tmp_path, capsys, tasks)[0] == 0
+
+    # A copied job loses the benchmark name. Its invocation config names both tasks.
+    indexed = tmp_path / "c456.0"
+    job.rename(indexed)
+    runs["candidate"] = {"c456": str(indexed)}
+    code, result = _run_report(tmp_path, capsys, tasks)
+    assert code == 1 and result["not_comparable"] == ["ns_gpqa"]
+
+    config = indexed / "artifacts" / "run_config.yml"
+    config.write_text("config:\n  type: ns_gpqa\ntarget:\n  type: chat\n")
+    assert _run_report(tmp_path, capsys, tasks)[0] == 0
+    config.write_text("config:\n  type: ns_mmmu_pro\n")
+    assert _run_report(tmp_path, capsys, tasks)[0] == 1
+
+
+def test_verbosity_report_rejects_unverified_indexed_jobs(tmp_path, capsys):
+    runs = {}
+    for side, invocation in (("baseline", "b123"), ("candidate", "c456")):
+        job = tmp_path / f"{invocation}.0"
+        _write_metrics(job / "artifacts", 1000, 198)
+        runs[side] = {invocation: str(job)}
+    tasks = {"gpqa": runs, "ifbench": runs}
+    code, result = _run_report(tmp_path, capsys, tasks)
+    assert code == 1 and set(result["not_comparable"]) == set(tasks)
+
+    for path in runs.values():
+        artifacts = Path(next(iter(path.values()))) / "artifacts"
+        (artifacts / "config.yml").write_text("tasks:\n- name: gpqa\n")
+    code, result = _run_report(tmp_path, capsys, tasks)
+    assert code == 1 and result["not_comparable"] == ["ifbench"]
+
+
 def test_verbosity_report_requires_all_tasks_and_runs(tmp_path, capsys):
     tasks = {
         "gpqa": {
@@ -472,9 +529,9 @@ def test_verbosity_report_requires_all_tasks_and_runs(tmp_path, capsys):
             "candidate": _report_job(tmp_path, "c1", 1020),
         },
         "ifbench": {
-            "baseline": _report_job(tmp_path, "b2", 1000),
+            "baseline": _report_job(tmp_path, "b2", 1000, task="ifbench"),
             "candidate": {
-                **_report_job(tmp_path, "c2", 1000),
+                **_report_job(tmp_path, "c2", 1000, task="ifbench"),
                 "missing": str(tmp_path / "missing.0"),
             },
         },
@@ -495,12 +552,12 @@ def test_verbosity_report_requires_all_tasks_and_runs(tmp_path, capsys):
 def test_verbosity_report_never_uses_truncated_subset(tmp_path, capsys):
     runs = {
         "baseline": {
-            **_report_job(tmp_path, "b1", 1000, 294),
-            **_report_job(tmp_path, "b2", 1000, 200),
+            **_report_job(tmp_path, "b1", 1000, 294, task="ifbench"),
+            **_report_job(tmp_path, "b2", 1000, 200, task="ifbench"),
         },
         "candidate": {
-            **_report_job(tmp_path, "c1", 1000, 280),
-            **_report_job(tmp_path, "c2", 1200, 200),
+            **_report_job(tmp_path, "c1", 1000, 280, task="ifbench"),
+            **_report_job(tmp_path, "c2", 1200, 200, task="ifbench"),
         },
     }
     code, result = _run_report(tmp_path, capsys, {"ifbench": runs})

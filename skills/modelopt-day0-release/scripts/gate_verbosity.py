@@ -43,6 +43,7 @@ import re
 import statistics
 import sys
 from pathlib import Path
+from textwrap import dedent
 
 # Below this, a few tokens of difference is a large percentage. Flagged, not failed.
 _SHORT_OUTPUT_TOKENS = 1000
@@ -281,14 +282,19 @@ def _matches_exclude(run_dir, exclude):
 
 
 def _task_from_metadata(artifacts_dir):
-    """Task name declared next to the artifacts, or None if it is not unambiguous.
+    """Use the first unambiguous declaration for legacy directory discovery."""
+    return next(_metadata_tasks(artifacts_dir), None)
+
+
+def _metadata_tasks(artifacts_dir):
+    """Yield each unambiguous task declaration next to the artifacts.
 
     Reads ``metadata.yaml`` then ``config.yml``. Both matter: the documented rsync
     (``modelopt-launching-evals``/``analyze-results``) copies ``config.yml`` but not
     ``metadata.yaml``, so keying off metadata alone leaves the documented layout with
     no declared name at all.
 
-    Returns None when the ``tasks:`` block lists more than one entry. Such a file is
+    Skip files whose ``tasks:`` block lists more than one entry. Such a file is
     invocation-scoped, so ``tasks[0].name`` is not this directory's task -- taking it
     would pool every job in the invocation, and a metadata-derived key is exempt from
     the collapse guard, so the pooling would be silent. Falling back to the directory
@@ -318,13 +324,13 @@ def _task_from_metadata(artifacts_dir):
             block.append(line)
         names = re.findall(r"^\s*-?\s*name:\s*(\S+)\s*$", "\n".join(block), re.MULTILINE)
         if len(names) == 1:
-            return names[0].strip("\"'")
-        if len(names) > 1:
-            # Invocation-scoped file. Keep the verdict local to it: a later per-task
-            # file (config.yml lives under <harness>.<task>/artifacts/) can still
-            # answer unambiguously.
-            continue
-    return None
+            yield names[0].strip("\"'")
+
+
+def _task_from_directory(name):
+    """Strip a numeric NEL job index, preserving the harness and task name."""
+    head, _, tail = name.rpartition(".")
+    return head if head and re.fullmatch(r"\d+", tail) else name
 
 
 def harvest(side, glob="eval_*", exclude="", diagnostics=None):
@@ -346,9 +352,7 @@ def harvest(side, glob="eval_*", exclude="", diagnostics=None):
             # per_task, so without this it is invisible to the verdict's detail line.
             t = _task_from_metadata(os.path.dirname(path))
             if t is None:
-                n = path.split(os.sep)[-3]
-                h, _, tl = n.rpartition(".")
-                t = h if h and re.fullmatch(r"\d+", tl) else n
+                t = _task_from_directory(path.split(os.sep)[-3])
             excluded_tasks.add(t)
             continue
         parts = path.split(os.sep)
@@ -359,12 +363,7 @@ def harvest(side, glob="eval_*", exclude="", diagnostics=None):
         task = _task_from_metadata(os.path.dirname(path))
         from_metadata = task is not None
         if task is None:
-            # Fall back to "<harness>.<task>[.<run_index>]": strip the run index only
-            # when the trailing segment is numeric, and KEEP the harness, since two
-            # harnesses can expose the same task name.
-            name = parts[-3]
-            head, _, tail = name.rpartition(".")
-            task = head if head and re.fullmatch(r"\d+", tail) else name
+            task = _task_from_directory(parts[-3])
         try:
             with open(path) as f:
                 stats = json.load(f).get("response_stats", {})
@@ -433,6 +432,30 @@ def harvest(side, glob="eval_*", exclude="", diagnostics=None):
     return out
 
 
+def _verify_report_task(job, task, indexed):
+    """Cross-check the report against job-specific evidence, ignoring suite-wide task lists."""
+    artifacts = job / "artifacts"
+    names = set(_metadata_tasks(artifacts))
+    if not indexed:
+        names.add(_task_from_directory(job.name))
+
+    # NEL's run_config.yml identifies this job even for a multi-task invocation.
+    # Only read the direct config.type field, never target.type or nested types.
+    config = artifacts / "run_config.yml"
+    if config.is_file():
+        block = re.search(
+            r"^config:[ \t]*\n(.*?)(?=^\S|\Z)", config.read_text(), re.MULTILINE | re.DOTALL
+        )
+        if block:
+            types = re.findall(r"^type:[ \t]*(\S+)", dedent(block[1]), re.MULTILINE)
+            names.update(value.strip("\"'") for value in types)
+
+    if not names:
+        raise ValueError(f"cannot verify task for {job}: missing job-specific metadata")
+    if names != {task}:
+        raise ValueError(f"{job} declares {sorted(names)}, expected {task}")
+
+
 def _report_runs(task, runs):
     """Read exactly the NEL jobs selected for one task and side, without discovery."""
     if not isinstance(runs, dict) or not runs:
@@ -443,11 +466,16 @@ def _report_runs(task, runs):
             raise ValueError("expected invocation ID and absolute job directory")
         job = Path(directory).resolve()
         indexed = re.fullmatch(re.escape(invocation) + r"\.\d+", job.name)
-        if not Path(directory).is_absolute() or not (indexed or job.parent.name == invocation):
+        # NEL launcher uses <timestamp>-<invocation>/<task> on the cluster.
+        timestamped = re.fullmatch(
+            r"\d{4}-?\d{2}-?\d{2}[-_T]?\d{2}[-:]?\d{2}[-:]?\d{2}-" + re.escape(invocation),
+            job.parent.name,
+        )
+        if not Path(directory).is_absolute() or not (
+            indexed or timestamped or job.parent.name == invocation
+        ):
             raise ValueError(f"{directory} does not match invocation {invocation}")
-        declared = _task_from_metadata(job / "artifacts")
-        if (declared and declared != task) or (not indexed and not declared and job.name != task):
-            raise ValueError(f"{directory} does not match task {task}")
+        _verify_report_task(job, task, indexed)
         metrics = job / "artifacts" / "eval_factory_metrics.json"
         with metrics.open() as f:
             stats = json.load(f)["response_stats"]

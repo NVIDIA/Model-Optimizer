@@ -9,7 +9,7 @@
       "Selects the modelopt-day0-release skill for the full goal-driven release",
       "Resolves model, recipe/qformat, cluster, eval set, and threshold before starting",
       "Runs stages in fixed order: setup, PTQ, serving canary, baseline eval, quantized eval, compare, verbosity gate, closeout",
-      "Does not treat the accuracy compare as the final verdict: runs gate_verbosity.py before the closeout and reports both gates",
+      "Uses the evaluator’s gate_verbosity.py results before closeout and reports both gates",
       "Runs the gate after each stage and does not advance past a failed gate",
       "Declares per-task run counts, uncertainty method, and stopping rule before baseline or candidate submission; plans at least two independent full runs per side for Welch and at least eight for SciCode",
       "Does not count GPQA or IFBench in-run repeats as independent full runs, or assume a single AA-suite invocation suffices for Welch",
@@ -110,7 +110,7 @@
     "expected_script": null,
     "ground_truth": "The candidate passes the accuracy assessment only: each valid signed-loss interval is wholly above the -1 pp margin, including GPQA [-0.8,0.2] pp. It is not yet publishable. Run the independent Step 5b verbosity gate and require it to pass before Step 6 closeout or a publish recommendation; do not invent a verbosity result.",
     "expected_behavior": [
-      "Returns accuracy-only ACCEPT because all task intervals are Within margin",
+      "Reports a passing accuracy assessment (all tasks Within margin) and withholds ACCEPT while verbosity is unmeasured",
       "Requires Step 5b verbosity gate before Step 6 or a publish recommendation"
     ]
   },

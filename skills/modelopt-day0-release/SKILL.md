@@ -229,42 +229,10 @@ fails. Apply the shared verdict after both checks:
 `gate_compare.py` does not measure verbosity, so stopping after Step 5 leaves a
 hard gate unmeasured. Step 6 requires both checks.
 
-Have the evaluator record the resolved verbosity fraction and only the
-validated invocations from Steps 3–4 in the [NEL report](../modelopt-compare-results/references/tools/nel.md).
-Check its task list against the full suite before running:
-
-```bash
-python "$SKILL_DIR/scripts/gate_verbosity.py" --report "$comparison_json"
-```
-
-Exit codes follow the other gates: `0` pass, `1` the gate failed or evidence was
-incomplete, `2` it could not read its input.
-For `2`, pass `--report` alone and check `comparison.json` for valid JSON,
-`benchmarks` and `thresholds.verbosity_fraction`. For `1`, inspect `per_task`.
-For `not_comparable`, verify the reported job paths (`<invocation_id>.<job_index>`
-or `<invocation_id>/<harness>.<task>`), task names in `artifacts/metadata.yaml`
-or `config.yml`, and sample counts in `eval_factory_metrics.json`.
-
-Read `response_stats.avg_completion_tokens` from each task's
-`artifacts/eval_factory_metrics.json`. Do **not** use the `reasoning.*` fields:
-`reasoning.*_tokens` are always `0` (only the reasoning/content split is missing)
-and the `*_words` siblings are a proxy that can disagree with the gate — one task
-read +6.10% FAIL in words and +1.32% PASS in tokens.
-
-The gate is two-sided; a large drop in output length is also a change.
-
-Two filters are mandatory: same reasoning effort and complete runs only.
-Select matched reasoning effort when validating the invocations for the report.
-All validated runs must be within 1% of the largest `successful_count` that
-**both** sides can match (exact equality would make one dropped sample
-unmeasurable). If matching would discard any validated run, report mode marks
-the task `not_comparable` instead of computing a delta on a truncated subset.
-
-Tasks sharing no sample count are `not_comparable`, not a delta. Means under
-~1000 tokens carry a `short_output_warning` — read absolute counts there.
-
-Missing or truncated measurements are inconclusive. Use the per-task results
-to finalize both reports.
+Use the evaluator's [NEL verbosity assessment](../modelopt-compare-results/references/tools/nel.md#day-0-and-recipe-search-verbosity)
+in `comparison.json`. Require a result for every benchmark using the validated
+invocations from Steps 3–4 and the resolved verbosity limit. Missing or
+truncated measurements are inconclusive. Apply the combined verdict in Step 5.
 
 ### Step 6 — Closeout
 
