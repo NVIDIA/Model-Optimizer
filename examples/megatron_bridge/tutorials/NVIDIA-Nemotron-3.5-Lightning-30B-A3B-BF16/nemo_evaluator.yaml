@@ -18,7 +18,8 @@
 # environment. Use https:// URLs. Keep the judges fixed across compared models.
 #
 # tau3-bench Banking has no built-in launcher task; it runs the NeMo Gym recipe as a `nemo_gym` task (see
-# the tutorial README). Uncomment the `/gym-pin` mount below before running it.
+# the tutorial README). Uncomment the `/gym-pin` mount below and set NEMO_EVALUATOR_TRUST_UNLISTED_TASKS=1
+# for that launch.
 #
 # Usage:
 #   pip install "nemo-evaluator-launcher[all]==0.2.6"
@@ -41,7 +42,7 @@ execution:
   num_nodes: 1
   ntasks_per_node: 1
   gpus_per_node: 4
-  gres: "gpu:4"
+  gres:        # GPUs come from gpus_per_node; the slurm default sets gpu:8
   walltime: 04:00:00
   output_dir: ${oc.env:SLURM_JOB_DIR}
   mode: sequential
@@ -131,7 +132,7 @@ evaluation:
         config:
           params:
             extra:
-              num_repeats: 8
+              num_repeats: 16
               args: "++prompt_config=eval/aai/mcq-4choices"
 
     # SciCode, 65-problem test split, with background
@@ -141,7 +142,7 @@ evaluation:
           params:
             parallelism: 32
             extra:
-              num_repeats: 8
+              num_repeats: 4
               args: "++prompt_config=eval/scicode/default ++with_background=true --split=test"
 
     # AA-LCR (judge: Qwen3-235B-A22B-Instruct-2507 class model, as in the Gym recipe)
@@ -226,7 +227,7 @@ evaluation:
                     --split benchmark \
                     --resume \
                     --output {{config.output_dir}}/evaluator_rollouts.jsonl \
-                    --model-url http://127.0.0.1:8000/v1 \
+                    --model-url http://127.0.0.1:${deployment.port}/v1 \
                     --model-api-key dummy \
                     --model {{target.api_endpoint.model_id}} \
                     --temperature {{config.params.temperature}} \

@@ -4,7 +4,7 @@ Minitron Pruning + Distillation Results for Nemotron Nano 2 and Nemotron 3 Nano
 ################################################################################
 
 :Author: Model Optimizer Team
-:Date: December 28, 2026
+:Date: June 16, 2026
 :Tags: pruning, minitron, distillation, megatron-bridge, nemotron
 
 Two earlier Model Optimizer tutorials pruned Nemotron models with Minitron and recovered their

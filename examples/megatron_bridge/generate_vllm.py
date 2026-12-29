@@ -50,7 +50,12 @@ def main():
     parser.add_argument("--tensor_parallel_size", type=int, default=1)
     parser.add_argument("--gpu_memory_utilization", type=float, default=0.8)
     parser.add_argument("--trust_remote_code", action="store_true")
+    parser.add_argument(
+        "--moe_backend", help="vLLM MoE backend, e.g. triton (default: vLLM's choice)."
+    )
     args = parser.parse_args()
+    # Pass only when set, so vLLM versions without the option still work.
+    extra = {"moe_backend": args.moe_backend} if args.moe_backend else {}
 
     llm = vllm.LLM(
         model=args.model,
@@ -60,6 +65,7 @@ def main():
         dtype="bfloat16",
         trust_remote_code=args.trust_remote_code,
         enforce_eager=True,
+        **extra,
     )
     sampling = vllm.SamplingParams(temperature=0.0, max_tokens=args.max_tokens)
 

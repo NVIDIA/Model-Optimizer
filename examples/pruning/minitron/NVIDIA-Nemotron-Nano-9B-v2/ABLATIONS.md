@@ -1,7 +1,7 @@
 # Ablations: Nemotron-Nano-9B-v2
 
 > [!WARNING]
-> This tutorial is deprecated and will be removed in ModelOpt 0.51. Its results and findings are kept in [this announcement](https://nvidia.github.io/Model-Optimizer/announcements/20261228-minitron-nemotron-nano.html). The maintained prune + distill recipe is the [Nemotron-3.5-Lightning-30B-A3B tutorial](../../../megatron_bridge/tutorials/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/README.md).
+> This tutorial is deprecated and will be removed in ModelOpt 0.51. Its results and findings are kept in [this announcement](https://nvidia.github.io/Model-Optimizer/announcements/20260616-minitron-nemotron-nano.html). The maintained prune + distill recipe is the [Nemotron-3.5-Lightning-30B-A3B tutorial](../../../megatron_bridge/tutorials/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/README.md).
 
 ## Distillation
 

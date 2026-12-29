@@ -38,12 +38,6 @@ Release notes, technical updates, examples, and deployment stories from the Mode
      </div>
 
    <div class="announcement-grid" id="announcement-grid">
-     <article class="announcement-card" data-date="2026-12-28" data-title="Minitron Pruning + Distillation Results for Nemotron Nano 2 and Nemotron 3 Nano" data-summary="Results and findings of the retired Nemotron-Nano-9B-v2 and Nemotron-3-Nano-30B-A3B prune + distill tutorials. The Nemotron-3.5-Lightning tutorial now carries the recipe." data-tags="pruning distillation megatron-bridge">
-       <div class="announcement-card-meta">December 28, 2026 &middot; Model Optimizer Team</div>
-       <h2><a href="announcements/20261228-minitron-nemotron-nano.html">Minitron Pruning + Distillation Results for Nemotron Nano 2 and Nemotron 3 Nano</a></h2>
-       <p>Results and findings of the retired Nemotron-Nano-9B-v2 and Nemotron-3-Nano-30B-A3B prune + distill tutorials. The Nemotron-3.5-Lightning tutorial now carries the recipe.</p>
-       <div class="announcement-card-tags"><span>pruning</span><span>distillation</span><span>megatron-bridge</span></div>
-     </article>
      <article class="announcement-card" data-date="2026-12-15" data-title="DeepSeek-V4-Flash at 2 Bits: IQ2_XXS PTQ Recipes and QAD" data-summary="IQ2_XXS routed experts reduce checkpoint tensor storage by 45.4%, from 166.88 GB to 91.13 GB. Explore GPTQ initialization and a 32-node QAD case study." data-tags="quantization ggml iq2 gptq qad megatron-bridge">
        <div class="announcement-card-meta">December 15, 2026 &middot; Model Optimizer Team</div>
        <h2><a href="announcements/20261215-deepseek-v4-flash-iq2-qad.html">DeepSeek-V4-Flash at 2 Bits: IQ2_XXS PTQ Recipes and QAD</a></h2>
@@ -126,6 +120,12 @@ Release notes, technical updates, examples, and deployment stories from the Mode
        <h2><a href="announcements/20260713-dspark-vs-domino.html">DSpark vs Domino: Same DFlash Backbone, Different Correction Heads</a></h2>
        <p>DSpark and Domino share a DFlash backbone but make different correction-head tradeoffs: ModelOpt's <code>vanilla</code> Markov head versus a GRU.</p>
        <div class="announcement-card-tags"><span>speculative-decoding</span><span>dflash</span><span>dspark</span><span>domino</span><span>architecture</span></div>
+     </article>
+     <article class="announcement-card" data-date="2026-06-16" data-title="Minitron Pruning + Distillation Results for Nemotron Nano 2 and Nemotron 3 Nano" data-summary="Results and findings of the retired Nemotron-Nano-9B-v2 and Nemotron-3-Nano-30B-A3B prune + distill tutorials. The Nemotron-3.5-Lightning tutorial now carries the recipe." data-tags="pruning distillation megatron-bridge">
+       <div class="announcement-card-meta">June 16, 2026 &middot; Model Optimizer Team</div>
+       <h2><a href="announcements/20260616-minitron-nemotron-nano.html">Minitron Pruning + Distillation Results for Nemotron Nano 2 and Nemotron 3 Nano</a></h2>
+       <p>Results and findings of the retired Nemotron-Nano-9B-v2 and Nemotron-3-Nano-30B-A3B prune + distill tutorials. The Nemotron-3.5-Lightning tutorial now carries the recipe.</p>
+       <div class="announcement-card-tags"><span>pruning</span><span>distillation</span><span>megatron-bridge</span></div>
      </article>
    </div>
 
