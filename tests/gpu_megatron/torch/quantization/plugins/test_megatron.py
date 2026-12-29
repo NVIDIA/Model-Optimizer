@@ -4512,6 +4512,75 @@ def test_sparse_attention_replicated_calibration(
     )
 
 
+@torch.no_grad()
+def _test_sparse_attention_awq_checkpoint(tmp_path, rank, size):
+    initialize_for_megatron(seed=SEED)
+    device = torch.device("cuda", torch.cuda.current_device())
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=16,
+        num_attention_heads=1,
+        use_cpu_initialization=True,
+        params_dtype=torch.bfloat16,
+    )
+
+    class SparseAttentionCore(MegatronModule):
+        def __init__(self):
+            super().__init__(config)
+            self.device = device
+            self.dtype = config.params_dtype
+
+        def forward(self, query, key, value):
+            return query + key + value
+
+    class Model(MegatronModule):
+        def __init__(self):
+            super().__init__(config)
+            self.projection = ColumnParallelLinear(
+                16, 16, config=config, init_method=config.init_method, bias=False
+            ).to(device)
+            self.attention = SparseAttentionCore()
+
+        def forward(self, hidden):
+            projected, _ = self.projection(hidden)
+            return projected + self.attention(hidden, hidden, hidden)
+
+    QuantModuleRegistry.register({SparseAttentionCore: "test_sparse_attention_awq"})(
+        _QuantSimplifiedSparseAttentionCore
+    )
+    try:
+        sample = torch.linspace(0.0, 3.0 * (rank + 1), 32, device=device).reshape(2, 16)
+        probe = torch.linspace(0.11, 6.0, 32, device=device).reshape(2, 16)
+        sample, probe = sample.to(config.params_dtype), probe.to(config.params_dtype)
+        quantize_config = mtq.update_quant_cfg_with_kv_cache_quant(
+            mtq.NVFP4_AWQ_CLIP_CFG, mtq.FP8_KV_CFG["quant_cfg"]
+        )
+        model = mtq.quantize(Model(), quantize_config, lambda module: module(sample)).eval()
+        expected = model(probe)
+
+        save_distributed_checkpoint(tmp_path, model)
+        save_sharded_modelopt_state_with_hooks(model, tmp_path)
+        restored = [Model()]
+        megatron_hooks.restore_sharded(restored, tmp_path)
+        try:
+            loaded = load_distributed_checkpoint(tmp_path, restored[0]).eval()
+        finally:
+            megatron_hooks.forget_checkpoint_layout(restored)
+
+        assert model.projection.weight_quantizer.is_enabled
+        for handle in ("k_bmm_quantizer", "v_bmm_quantizer"):
+            before = model.attention.get_submodule(handle).amax
+            assert before.item() == 6.0
+            torch.testing.assert_close(loaded.attention.get_submodule(handle).amax, before)
+        torch.testing.assert_close(loaded(probe), expected, rtol=0, atol=0)
+    finally:
+        QuantModuleRegistry.unregister(SparseAttentionCore)
+
+
+def test_sparse_attention_awq_checkpoint(dist_workers_size_2, tmp_path):
+    dist_workers_size_2.run(partial(_test_sparse_attention_awq_checkpoint, tmp_path))
+
+
 def _test_kv_cache_amax_sync_helper(config, rank, size, tensor_model_parallel_size=1):
     """Helper function for testing KV cache quantizer amax sync across distributed world."""
     # Use rank in seed to produce different amax values across ranks
