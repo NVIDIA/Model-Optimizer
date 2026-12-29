@@ -21,6 +21,7 @@ Release notes, technical updates, examples, and deployment stories from the Mode
          <button class="announcement-tag" type="button" data-tag="iq2" aria-pressed="false">IQ2</button>
          <button class="announcement-tag" type="button" data-tag="gptq" aria-pressed="false">GPTQ</button>
          <button class="announcement-tag" type="button" data-tag="megatron-bridge" aria-pressed="false">Megatron-Bridge</button>
+         <button class="announcement-tag" type="button" data-tag="pruning" aria-pressed="false">Pruning</button>
          <button class="announcement-tag" type="button" data-tag="nvfp4" aria-pressed="false">NVFP4</button>
          <button class="announcement-tag" type="button" data-tag="qad" aria-pressed="false">QAD</button>
          <button class="announcement-tag" type="button" data-tag="scale-learning" aria-pressed="false">Scale learning</button>
@@ -37,6 +38,12 @@ Release notes, technical updates, examples, and deployment stories from the Mode
      </div>
 
    <div class="announcement-grid" id="announcement-grid">
+     <article class="announcement-card" data-date="2026-12-28" data-title="Minitron Pruning + Distillation Results for Nemotron Nano 2 and Nemotron 3 Nano" data-summary="Results and findings of the retired Nemotron-Nano-9B-v2 and Nemotron-3-Nano-30B-A3B prune + distill tutorials. The Nemotron-3.5-Lightning tutorial now carries the recipe." data-tags="pruning distillation megatron-bridge">
+       <div class="announcement-card-meta">December 28, 2026 &middot; Model Optimizer Team</div>
+       <h2><a href="announcements/20261228-minitron-nemotron-nano.html">Minitron Pruning + Distillation Results for Nemotron Nano 2 and Nemotron 3 Nano</a></h2>
+       <p>Results and findings of the retired Nemotron-Nano-9B-v2 and Nemotron-3-Nano-30B-A3B prune + distill tutorials. The Nemotron-3.5-Lightning tutorial now carries the recipe.</p>
+       <div class="announcement-card-tags"><span>pruning</span><span>distillation</span><span>megatron-bridge</span></div>
+     </article>
      <article class="announcement-card" data-date="2026-12-15" data-title="DeepSeek-V4-Flash at 2 Bits: IQ2_XXS PTQ Recipes and QAD" data-summary="IQ2_XXS routed experts reduce checkpoint tensor storage by 45.4%, from 166.88 GB to 91.13 GB. Explore GPTQ initialization and a 32-node QAD case study." data-tags="quantization ggml iq2 gptq qad megatron-bridge">
        <div class="announcement-card-meta">December 15, 2026 &middot; Model Optimizer Team</div>
        <h2><a href="announcements/20261215-deepseek-v4-flash-iq2-qad.html">DeepSeek-V4-Flash at 2 Bits: IQ2_XXS PTQ Recipes and QAD</a></h2>

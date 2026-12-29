@@ -77,7 +77,7 @@ as well as specific JSONL files stored in a Hugging Face dataset repository.
 
 Define the tokenizer, output directory, and source weights in YAML. Set the optional `target_tokens` field to
 prepare a weighted subset, or omit it to prepare every source in full. This example scales the
-[Nemotron 3 Nano distillation blend](../megatron_bridge/tutorials/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16/README.md#1-data-preparation)
+[Nemotron 3.5 Lightning distillation blend](../megatron_bridge/tutorials/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/README.md#3-data-preparation)
 down to one billion tokens while preserving its source weights:
 
 > [!IMPORTANT]
@@ -87,18 +87,13 @@ down to one billion tokens while preserving its source weights:
 > approximate buffer shuffle.
 
 ```yaml
-# Nemotron 3 models share this tokenizer, so the tokenized blend can be reused across the family.
-tokenizer: nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
-output_dir: /path/to/nemotron_3_distillation_blend_1b
+# Nemotron 3 and 3.5 models share this tokenizer, so the tokenized blend can be reused across the family.
+tokenizer: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+output_dir: /path/to/nemotron_distillation_blend_1b
 # Optional; omit this field to prepare every source in full.
 target_tokens: 1_000_000_000
 sources:
-  - hf_dataset: nvidia/Nemotron-Pretraining-SFT-v1
-    config: Nemotron-SFT-Code
-    split: train
-    max_samples: 10_000_000
-    content_field: text
-    weight: 5
+  # General / pretraining-style SFT text
   - hf_dataset: nvidia/Nemotron-Pretraining-SFT-v1
     config: Nemotron-SFT-General
     split: train
@@ -106,61 +101,72 @@ sources:
     content_field: text
     weight: 20
   - hf_dataset: nvidia/Nemotron-Pretraining-SFT-v1
+    config: Nemotron-SFT-Code
+    split: train
+    max_samples: 10_000_000
+    content_field: text
+    weight: 6.67
+  - hf_dataset: nvidia/Nemotron-Pretraining-SFT-v1
     config: Nemotron-SFT-MATH
     split: train
     max_samples: 10_000_000
     content_field: text
-    weight: 5
-  - hf_dataset: nvidia/Nemotron-Math-v2
-    split: high_part00
-    content_field: messages
     weight: 10
-  - hf_dataset: nvidia/Nemotron-SFT-Math-v3
-    files:
-      - data/train.jsonl
+  # Math
+  - hf_dataset: nvidia/Nemotron-SFT-Math-v4
+    config: default
+    split: train
     content_field: messages
-    weight: 17
+    weight: 20
+  # Competitive programming
   - hf_dataset: nvidia/Nemotron-SFT-Competitive-Programming-v2
     files:
       - data/competitive_programming_python_00.jsonl
     content_field: messages
-    weight: 15
+    weight: 13.4
   - hf_dataset: nvidia/Nemotron-SFT-Competitive-Programming-v2
     files:
       - data/competitive_programming_cpp_00.jsonl
     content_field: messages
-    weight: 5
-  - hf_dataset: nvidia/Nemotron-Post-Training-Dataset-v1
-    config: default
-    split: stem
-    max_samples: 5_000_000
-    content_field: messages
-    weight: 8
-  - hf_dataset: nvidia/Nemotron-Science-v1
-    files:
-      - data/MCQ.jsonl
+    weight: 6.66
+  # Science
+  - hf_dataset: nvidia/Nemotron-SFT-Science-v2
+    config: rqa
+    split: train
     content_field: messages
     weight: 3
-  - hf_dataset: nvidia/Nemotron-Science-v1
-    files:
-      - data/RQA.jsonl
+  - hf_dataset: nvidia/Nemotron-SFT-Science-v2
+    config: so
+    split: train
     content_field: messages
-    weight: 2
-  - hf_dataset: nvidia/Nemotron-SFT-Instruction-Following-Chat-v2
+    weight: 7
+  - hf_dataset: nvidia/Nemotron-SFT-Science-v2
+    config: syn_mcq
+    split: train
+    content_field: messages
+    weight: 0.4
+  - hf_dataset: nvidia/Nemotron-SFT-Science-v2
+    config: vendor
+    split: train
+    content_field: messages
+    weight: 1
+  # Instruction following
+  - hf_dataset: nvidia/Nemotron-SFT-Instruction-Following-Chat-v4
     files:
-      - data/reasoning_on.jsonl
+      - data/chat.jsonl
+    content_field: messages
+    weight: 4
+  - hf_dataset: nvidia/Nemotron-SFT-Instruction-Following-Chat-v4
+    files:
+      - data/multi_turn_instruction_following.jsonl
     content_field: messages
     weight: 3
-  - hf_dataset: nvidia/Nemotron-SFT-Instruction-Following-Chat-v2
-    files:
-      - data/reasoning_off.jsonl
-    content_field: messages
-    weight: 2
-  - hf_dataset: nvidia/Nemotron-Agentic-v1
+  # Tool calling
+  - hf_dataset: nvidia/Nemotron-SFT-Agentic-v4
     files:
       - data/tool_calling.jsonl
     content_field: messages
-    weight: 5
+    weight: 6
 ```
 
 With ModelOpt installed, run:

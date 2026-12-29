@@ -1,5 +1,8 @@
 # Ablations: Nemotron-3-Nano-30B-A3B-BF16
 
+> [!WARNING]
+> This tutorial is deprecated and will be removed in ModelOpt 0.51. Its results and findings are kept in [this announcement](https://nvidia.github.io/Model-Optimizer/announcements/20261228-minitron-nemotron-nano.html). The maintained prune + distill recipe is the [Nemotron-3.5-Lightning-30B-A3B tutorial](../NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/README.md).
+
 > [!NOTE]
 > Every benchmark table in this document is from evaluations run **without** eval-time tool calling (no Python sandbox). The [main README](README.md#results) reports both with-tools and no-tools numbers for GPQA and AIME. Consequently, the gains attributed to the `tool_calling` training data in the [data-blend ablation](#effect-of-data-blend-tool_calling) reflect **training-time** exposure to agentic/function-call reasoning, not tools invoked during evaluation.
 

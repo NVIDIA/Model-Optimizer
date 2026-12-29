@@ -1,0 +1,417 @@
+# Nemotron-3.5-Lightning-30B-A3B: Prune + Distill
+
+Compress [NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16) (31.6B total / 3.6B active) to a **22.3B total / 3.0B active** student with Minitron structured pruning, then recover accuracy with Megatron-Bridge knowledge distillation (100B tokens). This document covers:
+
+1. **[Pruning](#1-pruning)**: Minitron pruning with `prune_minitron.py`
+2. **[Evaluating the teacher and the pruned model](#2-evaluating-the-teacher-and-the-pruned-model)**
+3. **[Data Preparation](#3-data-preparation)**: tokenizing the distillation blend from [data_blend.yaml](data_blend.yaml)
+4. **[Distillation](#4-distillation)**: 80B tokens at 8K, then 20B tokens at 32K, with `distill.py`
+5. **[Export](#5-export)**: Megatron checkpoints to Hugging Face
+6. **[Evaluation](#6-evaluation)**: NeMo Evaluator with [nemo_evaluator.yaml](nemo_evaluator.yaml)
+
+The studies behind each choice (calibration data, KD loss, sequence-length schedule, data blend, learning rate and batch size) are in [ABLATIONS.md](ABLATIONS.md). To quantize the distilled model, follow the PTQ and QAD steps of the [Qwen3.6-35B-A3B tutorial](../Qwen3.6-35B-A3B/README.md).
+
+## Results
+
+All models are served and evaluated with the same [setup](#6-evaluation). Values are `mean ± SE` across in-run repeats.
+
+| Model | MMLU-Pro | GPQA Diamond | SciCode (Subtask, test) | AA-LCR |
+| --- | --- | --- | --- | --- |
+| Nemotron-3.5-Lightning-30B-A3B (model card) | 81.94 | 75.44 | 32.60 | 52.00 |
+| Nemotron-3.5-Lightning-30B-A3B (ours, 31.6B/A3.6B) | 81.64 ± 0.07 | 74.27 ± 0.52 | 34.81 ± 1.07 | 56.75 ± 1.93 |
+| Pruned 22.3B/A3.0B, no distillation<sup>1</sup> | 45.85 | 21.59 | – | – |
+| Distilled, end of phase 1 (80B tokens @ 8K)<sup>2</sup> | 78.70 | 71.91 | 31.16 ± 0.59 | 43.88 |
+| **Distilled, end of phase 2 (+20B tokens @ 32K)** | **79.81** | **72.13 ± 0.51** | **33.94 ± 0.74** | **54.00 ± 1.68** |
+
+| Model | IFBench (prompt-loose) | AA-Omniscience (accuracy) | tau3-bench Banking |
+| --- | --- | --- | --- |
+| Nemotron-3.5-Lightning-30B-A3B (model card) | 71.88 | 17.50 | 9.28 |
+| Nemotron-3.5-Lightning-30B-A3B (ours) | 70.42 ± 0.75 | 17.88 ± 0.32 | 9.99 ± 0.50 |
+| **Distilled, end of phase 2** | **68.71 ± 0.72** | **14.68 ± 0.27** | **7.22 ± 0.35** |
+
+Teacher repeats: MMLU-Pro ×2, GPQA ×16, SciCode ×4, AA-LCR ×4, IFBench ×8, AA-Omniscience ×10, tau3-bench ×16. Students use the repeat counts in [Section 6](#6-evaluation).
+
+<sup>1</sup> The exact checkpoint from Section 1 that phase 1 starts from. MMLU-Pro on a fixed random 2,000-question subset, GPQA ×8. 24% (MMLU-Pro) and 46% (GPQA) of its generations loop until the 98,304-token cap, and GPQA is below chance. SciCode and AA-LCR were not run.
+
+<sup>2</sup> MMLU-Pro on the 2,000-question subset, GPQA ×8, SciCode ×4, AA-LCR ×8. The phase-2 row uses full MMLU-Pro ×1, GPQA ×16, SciCode ×4 and AA-LCR ×8. See [ABLATIONS.md](ABLATIONS.md#final-recipe) for the learning curve.
+
+> [!NOTE]
+> Our teacher numbers are within 1.5 points of the model card except SciCode (+2.2) and AA-LCR (+4.8). The card uses the NeMo Gym harness; we use NeMo Skills tasks through NeMo Evaluator, so compare models only within one setup.
+
+**Compute.** Pruning takes about 20 minutes on one 4× GB300 node. Distillation ran on 96 GB300 nodes (384 GPUs). Measured on 8 nodes, phase 1 trains at about 16.2K tokens/s/GPU and phase 2 at about 12.5K, so 100B tokens take roughly 1,800 GB300 GPU-hours plus startup and validation. On 96 nodes we measured about 14.2K tokens/s/GPU in phase 1 and 10.5K in phase 2. The final run took 5.0 h (phase 1) + 1.75 h (phase 2) of wall-clock including startup, validation and HF export, about 2,600 GB300 GPU-hours.
+
+**Throughput.** vLLM 0.28.0 on one GB300 GPU, BF16, 1,000 requests with 32,768 input and 1,024 output tokens ([command](#5-export)):
+
+| Checkpoint | Weights + runtime memory | MoE kernel | Output tokens/s | vs teacher (same kernel) |
+| --- | --- | --- | --- | --- |
+| Teacher, 31.6B/A3.6B | 62.2 GiB | FlashInfer (default) | 3,566 | – |
+| Teacher, 31.6B/A3.6B | 61.0 GiB | Triton | 2,965 | 1.00× |
+| Distilled, 22.3B/A3.0B | 43.5 GiB | Triton | 3,499 | 1.18× |
+
+Pruning cuts memory by 29% and, on the same MoE kernel, raises throughput by 18%, in line with the 17% fewer active parameters. The student cannot yet use vLLM's default FlashInfer MoE kernel, which crashes on its pruned expert shapes, so against the teacher on its default kernel it is about even (0.98×). A GB300 has enough memory that the teacher's KV cache is not the limit here; the gain from the smaller footprint grows on GPUs with less memory.
+
+---
+
+## Steps to Reproduce
+
+**Environment:** container `nvcr.io/nvidia/nemo:26.12` on GB300 (4 GPUs per node, aarch64), with this repository mounted at `/opt/Model-Optimizer` as in the [Megatron-Bridge README](../../README.md#pre-requisites). `nemo:26.12` has no vLLM: serve and evaluate in a vLLM environment. Evaluation uses `nemo-evaluator-launcher` 0.2.6 and vLLM 0.28.0.
+
+The commands use these placeholders:
+
+```bash
+export WORKDIR=/path/to/shared/workdir   # visible from every node
+export TEACHER=nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+```
+
+### 1. Pruning
+
+Prune the teacher to 3.0B active parameters. The output is a pruned Hugging Face checkpoint, the student for distillation.
+
+Run on **1 node with 4× GB300** (about 20 minutes).
+
+```bash
+torchrun --nproc_per_node 4 /opt/Model-Optimizer/examples/megatron_bridge/prune_minitron.py \
+    --hf_model_name_or_path ${TEACHER} \
+    --trust_remote_code \
+    --pp_size 4 \
+    --calib_num_samples 1024 \
+    --seq_length 4096 \
+    --calib_batch_size 8 \
+    --prune_target_active_params 3e9 \
+    --prune_target_params 24e9 \
+    --prune_score_func mmlu_10pct_bs32 \
+    --max_width_pruning 0.30 \
+    --max_depth_pruning 0.15 \
+    --hparams_to_skip num_attention_heads \
+    --top_k 10 \
+    --output_hf_path ${WORKDIR}/Lightning-Pruned-22B-A3B
+```
+
+**Calibration data:** the default, [`nemotron-post-training-dataset-v2`](https://huggingface.co/datasets/nvidia/Nemotron-Post-Training-Dataset-v2), 1,024 samples × 4,096 tokens (both defaults, shown for clarity). The loader shuffles each split with a fixed seed, truncates documents to four rows (16K tokens here), and packs each source into its own rows. Our run used an earlier version of the loader that skipped longer documents instead of truncating them. Several diverse calibration mixes tied with this default after a short KD, so the tutorial keeps it ([ABLATIONS.md](ABLATIONS.md#pruning-calibration-dataset-samples-seq-length)).
+
+Non-default arguments:
+
+- `--pp_size 4`: one pipeline stage per GPU. On 8-GPU nodes use `--pp_size 8 --num_layers_in_first_pipeline_stage 5 --num_layers_in_last_pipeline_stage 5` (52 layers).
+- `--calib_batch_size 8` (default 1): faster calibration.
+- `--prune_target_active_params 3e9`: the main constraint for an MoE model. `--prune_target_params 24e9` only caps the total.
+- `--prune_score_func mmlu_10pct_bs32` (default `mmlu_10pct_bs1`): faster candidate scoring.
+- `--max_width_pruning 0.30 --max_depth_pruning 0.15` (defaults 0.40 / 0.20) and `--hparams_to_skip num_attention_heads`: a narrower search space than the defaults, so no candidate removes more than 30% of any width or 15% of the layers.
+
+The pruned checkpoint has no MTP head: `prune_minitron.py` drops MTP. Autoregressive inference is unaffected.
+
+<details>
+<summary>Pruning log: search space, top 10 candidates and best subnet (click to expand)</summary>
+
+```text
+                   (≤30% width / ≤15% depth pruning)
+┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ Hyperparameter                      ┃ Choices                        ┃
+┡━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
+│ num_layers                          │ [46, 48, 50, 52]               │
+│ hidden_size                         │ [2048, 2304, 2560, 2688]       │
+│ mamba_num_heads                     │ [48, 56, 64]                   │
+│ mamba_head_dim                      │ [48, 56, 64]                   │
+│ num_moe_experts                     │ [96, 104, 112, 120, 128]       │
+│ moe_ffn_hidden_size                 │ [1536, 1792, 1856]             │
+│ moe_shared_expert_intermediate_size │ [2816, 3072, 3328, 3584, 3712] │
+├─────────────────────────────────────┼────────────────────────────────┤
+│ Search space size                   │ 10800                          │
+└─────────────────────────────────────┴────────────────────────────────┘
+
+┏━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━┓
+┃  # ┃ export_config                                                                                                         ┃ active_params ┃ params ┃  score ┃
+┡━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━━┩
+│  1 │ {'num_layers': 46, 'hidden_size': 2688, 'mamba_num_heads': 56, 'mamba_head_dim': 56, 'num_moe_experts': 96,           │         3.00B │ 21.21B │ 0.4322 │
+│    │ 'moe_ffn_hidden_size': 1792, 'moe_shared_expert_intermediate_size': 3072}                                             │               │        │        │
+│  2 │ {'num_layers': 52, 'hidden_size': 2688, 'mamba_num_heads': 56, 'mamba_head_dim': 48, 'num_moe_experts': 96,           │         3.00B │ 20.09B │ 0.2664 │
+│    │ 'moe_ffn_hidden_size': 1536, 'moe_shared_expert_intermediate_size': 3072}                                             │               │        │        │
+│  3 │ {'num_layers': 52, 'hidden_size': 2688, 'mamba_num_heads': 48, 'mamba_head_dim': 56, 'num_moe_experts': 104,          │         3.00B │ 21.61B │ 0.2448 │
+│    │ 'moe_ffn_hidden_size': 1536, 'moe_shared_expert_intermediate_size': 3072}                                             │               │        │        │
+│  4 │ {'num_layers': 52, 'hidden_size': 2560, 'mamba_num_heads': 48, 'mamba_head_dim': 64, 'num_moe_experts': 96,           │         3.00B │ 19.28B │ 0.4427 │
+│    │ 'moe_ffn_hidden_size': 1536, 'moe_shared_expert_intermediate_size': 3712}                                             │               │        │        │
+│  5 │ {'num_layers': 52, 'hidden_size': 2304, 'mamba_num_heads': 64, 'mamba_head_dim': 64, 'num_moe_experts': 104,          │         3.00B │ 22.28B │ 0.5811 │
+│    │ 'moe_ffn_hidden_size': 1856, 'moe_shared_expert_intermediate_size': 3072}                                             │               │        │        │
+│  6 │ {'num_layers': 52, 'hidden_size': 2560, 'mamba_num_heads': 48, 'mamba_head_dim': 48, 'num_moe_experts': 96,           │         3.00B │ 21.99B │ 0.2490 │
+│    │ 'moe_ffn_hidden_size': 1792, 'moe_shared_expert_intermediate_size': 3328}                                             │               │        │        │
+│  7 │ {'num_layers': 48, 'hidden_size': 2560, 'mamba_num_heads': 56, 'mamba_head_dim': 56, 'num_moe_experts': 104,          │         3.00B │ 23.68B │ 0.4699 │
+│    │ 'moe_ffn_hidden_size': 1792, 'moe_shared_expert_intermediate_size': 3072}                                             │               │        │        │
+│  8 │ {'num_layers': 52, 'hidden_size': 2688, 'mamba_num_heads': 48, 'mamba_head_dim': 56, 'num_moe_experts': 96,           │         3.00B │ 20.09B │ 0.2706 │
+│    │ 'moe_ffn_hidden_size': 1536, 'moe_shared_expert_intermediate_size': 3072}                                             │               │        │        │
+│  9 │ {'num_layers': 52, 'hidden_size': 2304, 'mamba_num_heads': 64, 'mamba_head_dim': 64, 'num_moe_experts': 96,           │         3.00B │ 20.70B │ 0.5769 │
+│    │ 'moe_ffn_hidden_size': 1856, 'moe_shared_expert_intermediate_size': 3072}                                             │               │        │        │
+│ 10 │ {'num_layers': 50, 'hidden_size': 2560, 'mamba_num_heads': 48, 'mamba_head_dim': 48, 'num_moe_experts': 104,          │         3.00B │ 23.68B │ 0.2483 │
+│    │ 'moe_ffn_hidden_size': 1792, 'moe_shared_expert_intermediate_size': 3712}                                             │               │        │        │
+└────┴───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┴───────────────┴────────┴────────┘
+
+╭──────────────────────────────────────────────────────────────────────── Best Subnet ─────────────────────────────────────────────────────────────────────────╮
+│ export_config  {'num_layers': 52, 'hidden_size': 2304, 'mamba_num_heads': 64, 'mamba_head_dim': 64, 'num_moe_experts': 104, 'moe_ffn_hidden_size': 1856,     │
+│                'moe_shared_expert_intermediate_size': 3072}                                                                                                  │
+│ active_params  3.00B                                                                                                                                         │
+│ params         22.28B                                                                                                                                        │
+│ score          0.5811                                                                                                                                        │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+</details>
+
+Every calibration setting we tried picked this same architecture. The pruning-log MMLU score is useful for choosing among candidates within one run, but not for comparing calibration datasets: for that, compare the iteration-0 KD loss (`distill.py --validate_only`) and then a short KD ([ABLATIONS.md](ABLATIONS.md#how-well-do-the-cheap-signals-predict-the-post-kd-result)).
+
+---
+
+### 2. Evaluating the teacher and the pruned model
+
+Evaluate the teacher (`deployment.checkpoint_path` = the downloaded `${TEACHER}` checkpoint) and the pruned checkpoint with [nemo_evaluator.yaml](nemo_evaluator.yaml), as described in [Section 6](#6-evaluation). Two settings in that file exist for the pruned model:
+
+- `--moe-backend triton`: vLLM's default FlashInfer MoE kernel crashes with an illegal memory access on the pruned expert shapes.
+- `max_new_tokens: 98304`: without distillation about a third of the generations loop until they hit the cap, so evals are slow (tens of thousands of tokens per sample) and near chance. Uncapped, they run to the 262K context.
+
+Neither setting moves the teacher's scores. For a quick pre-distillation check, run GPQA with 4 repeats (`-o evaluation.tasks.1.nemo_evaluator_config.config.params.extra.num_repeats=4`) and skip SciCode and AA-LCR.
+
+---
+
+### 3. Data Preparation
+
+The blend in [data_blend.yaml](data_blend.yaml) mixes 30% pretraining-style text with math, code, science, instruction-following and tool-calling post-training data. It uses the newer Math-v4, Science-v2, Instruction-Following-Chat-v4 and Agentic-v4 datasets, which beat their older Nemotron 3 counterparts on all four benchmarks in a 5B-token study ([ABLATIONS.md](ABLATIONS.md#data-blend)). Several of those sources have fewer unique tokens than a 100B run would draw at the study weights, so each weight below is the billions of tokens the source contributes to 100B, chosen so no source repeats more than about 3 epochs.
+
+| Dataset | Weight | Unique tokens (our run) | Epochs in 100B |
+| --- | --- | --- | --- |
+| Nemotron-Pretraining-SFT-v1 / General (10M docs) | 20 | 16B | 1.2 |
+| Nemotron-Pretraining-SFT-v1 / Code (10M docs) | 6.67 | 7B | 0.9 |
+| Nemotron-Pretraining-SFT-v1 / MATH (10M docs) | 10 | 13B | 0.8 |
+| Nemotron-SFT-Math-v4 | 20 | 6.7B | 2.9 |
+| Nemotron-SFT-Competitive-Programming-v2 / python_00 | 13.4 | 7B | 1.9 |
+| Nemotron-SFT-Competitive-Programming-v2 / cpp_00 | 6.66 | 7B | 0.9 |
+| Nemotron-SFT-Science-v2 / rqa | 3 | 3.0B | 1.0 |
+| Nemotron-SFT-Science-v2 / so | 7 | 3.8B | 1.8 |
+| Nemotron-SFT-Science-v2 / syn_mcq | 0.4 | 0.13B | 3.0 |
+| Nemotron-SFT-Science-v2 / vendor | 1 | 1.0B | 1.0 |
+| Nemotron-SFT-Instruction-Following-Chat-v4 / chat | 4 | 3.0B | 1.3 |
+| Nemotron-SFT-Instruction-Following-Chat-v4 / multi_turn | 3 | 2.0B | 1.5 |
+| Nemotron-SFT-Agentic-v4 / tool_calling | 6 | 3.1B | 1.9 |
+
+Categories: math 30, code 26.7, general 20, science 11.4, instruction following 7, tool calling 6; about 70B unique tokens in all.
+
+Set `output_dir` in [data_blend.yaml](data_blend.yaml), then tokenize with the [token-budgeted blend workflow](../../../dataset/MEGATRON_DATA_PREP.md#prepare-token-budgeted-data-blends) (CPU only, several hours for the full blend):
+
+```bash
+python -m modelopt.torch.utils.plugins.prepare_megatron_data_blend \
+    --config /opt/Model-Optimizer/examples/megatron_bridge/tutorials/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/data_blend.yaml
+```
+
+The output directory has the `.bin`/`.idx` files and a `data_blend.txt` with the weighted paths that `distill.py --data_paths` takes.
+
+> [!TIP]
+> Nemotron 3 and Nemotron 3.5 Lightning share the tokenizer (same vocabulary and chat template), so data already tokenized for a Nemotron 3 model can be reused for the pretraining and competitive-programming sources.
+
+---
+
+### 4. Distillation
+
+Distillation runs in two phases, launched as separate runs: 80B tokens at 8K sequence length from the pruned model, then 20B tokens at 32K from the Hugging Face export of phase 1. Phase 2 changes `seq_length`, `gbs` and `cp_size`, which Megatron's checkpoint resume does not handle mid-run. In the final run, AA-LCR climbed slowly during phase 1, to 43.9 at 80B tokens. The 32K phase added about 10 points in its first 10B tokens, to 54.0. The other benchmarks plateau well before the end of phase 1. See the learning curve in [ABLATIONS.md](ABLATIONS.md#final-recipe).
+
+Both phases use full-vocabulary logit KL (the default; no `--logit_kl_top_k`), which beat top-k on GPQA ([ABLATIONS.md](ABLATIONS.md#kd-loss-full-vocab-vs-top-k--top-p)).
+
+| Phase | Tokens | Student | Parallelism | seq × gbs | Iterations | LR (cosine) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 80B | Pruned model | TP1 EP4, mbs 2 | 8,192 × 768 | 12,716 | 1e-4 → 1e-5, 50 warmup |
+| 2 | 20B | Phase 1 HF export | TP1 CP2 EP4, mbs 1 | 32,768 × 192 | 3,179 | 2e-5 → 1e-5, 10 warmup |
+
+Both phases fit on one 4× GB300 node; more nodes add data parallelism. `gbs` must be a multiple of data-parallel size × `mbs` (at 96 nodes, 384 × 2 = 768 in phase 1 and 192 × 1 = 192 in phase 2). With fewer nodes, the same `gbs` is reached with gradient accumulation. The batch size and learning rate come from a grid over gbs {768, 3072} × lr {1e-4, 2e-4} ([ABLATIONS.md](ABLATIONS.md#learning-rate-and-batch-size)).
+
+Each phase runs as a chain of 4-hour Slurm jobs. `--exit_duration_in_mins` makes a job save and exit before its time limit, and the next job resumes from `<output_dir>/checkpoints`.
+
+<details>
+<summary>Phase 1 Slurm script: 80B tokens @ 8K (click to expand)</summary>
+
+Add the container options your cluster needs (image `nvcr.io/nvidia/nemo:26.12`, mounts as in the Environment note) to `srun`. With `srun`, launch `python -u` directly, one task per GPU (see [Slurm usage](../../README.md#slurm-usage)).
+
+```bash
+#!/bin/bash
+#SBATCH --nodes=96 --ntasks-per-node=4 --gpus-per-node=4 --exclusive --time=04:00:00
+#SBATCH --account=<your_account> --partition=<your_partition> --job-name=lightning-kd-phase1
+
+OUT=${WORKDIR}/distill_phase1_8k
+TRAIN_ITERS=12716   # 80B tokens / (768 x 8192)
+# Skip if an earlier job in the chain already finished and exported this phase.
+[ "$(cat ${OUT}/checkpoints/latest_checkpointed_iteration.txt 2>/dev/null)" = "${TRAIN_ITERS}" ] \
+    && [ -f ${OUT}/hf_export/model.safetensors.index.json ] && exit 0
+DATA_BLEND=$(cat /path/to/tokenized_lightning_blend/data_blend.txt)
+
+srun <container options> python -u /opt/Model-Optimizer/examples/megatron_bridge/distill.py \
+    --teacher_hf_path ${TEACHER} \
+    --student_hf_path ${WORKDIR}/Lightning-Pruned-22B-A3B \
+    --trust_remote_code \
+    --tp_size 1 --pp_size 1 --cp_size 1 --ep_size 4 \
+    --data_paths ${DATA_BLEND} \
+    --data_path_to_cache ${WORKDIR}/data_cache \
+    --seq_length 8192 \
+    --mbs 2 \
+    --gbs 768 \
+    --train_iters ${TRAIN_ITERS} \
+    --lr 1e-4 --min_lr 1e-5 --lr_warmup_iters 50 \
+    --eval_interval 1590 --save_interval 1590 --eval_iters 8 \
+    --checkpoint_keep_last 10 \
+    --exit_duration_in_mins 215 \
+    --log_interval 10 \
+    --output_dir ${OUT} \
+    --hf_export_path ${OUT}/hf_export
+```
+
+- `--data_paths ${DATA_BLEND}` is unquoted on purpose: it must split into `weight path` pairs.
+- `--eval_interval 1590 --save_interval 1590`: a checkpoint about every 10B tokens. `--checkpoint_keep_last 10` keeps all of them for [export](#5-export) and evaluation.
+- `--hf_export_path`: exports the final checkpoint to Hugging Face, the student for phase 2.
+- `--lr 1e-4 --min_lr 1e-5 --lr_warmup_iters 50` and `--gbs 768` are the defaults, shown for clarity.
+
+Submit the chain; `afterok` stops it if a job fails:
+
+```bash
+J=$(sbatch --parsable phase1.sbatch)
+for i in 2 3; do J=$(sbatch --parsable --dependency=afterok:${J} phase1.sbatch); done
+```
+
+</details>
+
+<details>
+<summary>Phase 2 Slurm script: 20B tokens @ 32K (click to expand)</summary>
+
+Same script as phase 1, with these lines changed:
+
+```bash
+OUT=${WORKDIR}/distill_phase2_32k
+TRAIN_ITERS=3179    # 20B tokens / (192 x 32768)
+...
+srun <container options> python -u /opt/Model-Optimizer/examples/megatron_bridge/distill.py \
+    --teacher_hf_path ${TEACHER} \
+    --student_hf_path ${WORKDIR}/distill_phase1_8k/hf_export \
+    --trust_remote_code \
+    --tp_size 1 --pp_size 1 --cp_size 2 --ep_size 4 \
+    --seed 5678 \
+    --data_paths ${DATA_BLEND} \
+    --data_path_to_cache ${WORKDIR}/data_cache \
+    --seq_length 32768 \
+    --mbs 1 \
+    --gbs 192 \
+    --train_iters ${TRAIN_ITERS} \
+    --lr 2e-5 --min_lr 1e-5 --lr_warmup_iters 10 \
+    --eval_interval 795 --save_interval 795 --eval_iters 8 \
+    --checkpoint_keep_last 5 \
+    --exit_duration_in_mins 215 \
+    --log_interval 10 \
+    --output_dir ${OUT} \
+    --hf_export_path ${OUT}/hf_export
+```
+
+Changes from phase 1:
+
+- `--student_hf_path`: the phase 1 Hugging Face export. `--output_dir` must be a new directory, or the run resumes phase 1's checkpoints.
+- `--cp_size 2 --seq_length 32768 --mbs 1 --gbs 192`: context parallelism for 32K; tokens per iteration are unchanged (6.3M).
+- `--lr 2e-5 --min_lr 1e-5 --lr_warmup_iters 10`: phase 1 ends at 1e-5; the short warmup rebuilds the optimizer state, which restarts from zero.
+- `--seed 5678` (default 1234): reshuffles the blend so phase 2 does not repeat phase 1's first samples.
+- Checkpoint about every 5B tokens.
+
+Start the phase 2 chain after the phase 1 chain (`--dependency=afterok:<last phase 1 job>`).
+
+</details>
+
+> [!NOTE]
+> We did not add a 64K phase: 1B extra tokens at 64K did not improve AA-LCR over the same tokens at 32K, cost about 19% more time per token, and its end-of-training validation crashed ([ABLATIONS.md](ABLATIONS.md#sequence-length-direct-32k-vs-8k32k-64k-phase)).
+
+---
+
+### 5. Export
+
+`--hf_export_path` already writes the final checkpoint of each phase to Hugging Face format. To evaluate the intermediate checkpoints, export them with `export_distilled_megatron_to_hf.py` (one Hugging Face checkpoint per `iter_*` directory):
+
+```bash
+torchrun --nproc_per_node 1 /opt/Model-Optimizer/examples/megatron_bridge/export_distilled_megatron_to_hf.py \
+    --student_hf_path ${WORKDIR}/Lightning-Pruned-22B-A3B \
+    --megatron_path ${WORKDIR}/distill_phase1_8k/checkpoints \
+    --hf_export_path ${WORKDIR}/distill_phase1_8k/hf_iters \
+    --export_iterations all \
+    --trust_remote_code
+```
+
+Use `--export_iterations 3180 6360` to export selected iterations, or pass a single `iter_*` directory as `--megatron_path` without `--export_iterations`. For phase 2 checkpoints, set `--student_hf_path` to the phase 1 export.
+
+Sanity-check a checkpoint in a vLLM environment:
+
+```bash
+python3 /opt/Model-Optimizer/examples/megatron_bridge/generate_vllm.py \
+    --model ${WORKDIR}/distill_phase2_32k/hf_export \
+    --trust_remote_code
+```
+
+When serving the pruned or distilled model with vLLM yourself, add `--moe-backend triton` (see [Section 2](#2-evaluating-the-teacher-and-the-pruned-model)).
+
+Measure throughput on one GPU (the numbers in [Results](#results)):
+
+```bash
+vllm bench throughput \
+    --model ${WORKDIR}/distill_phase2_32k/hf_export \
+    --random-input-len 32768 \
+    --random-output-len 1024 \
+    --trust-remote-code \
+    --mamba_ssm_cache_dtype float32 \
+    --load-format safetensors \
+    --moe-backend triton
+```
+
+---
+
+### 6. Evaluation
+
+[nemo_evaluator.yaml](nemo_evaluator.yaml) is a Slurm config for the [NeMo Evaluator Launcher](https://github.com/NVIDIA-NeMo/evaluator): it serves the checkpoint with vLLM on one 4-GPU node and runs the benchmarks against it. The same file serves the teacher, the pruned model and the distilled checkpoints.
+
+| Benchmark | Task | Repeats | Metric |
+| --- | --- | --- | --- |
+| MMLU-Pro | `ns_mmlu_pro` | 1 | `mmlu-pro_pass_at_1_symbolic_correct` |
+| GPQA Diamond (no tools) | `ns_gpqa` | 8 | `gpqa_pass_at_1_avg-of-8_symbolic_correct` |
+| SciCode (Subtask), test split | `ns_scicode` | 8 | `scicode_pass_at_1_avg-of-8_subtask_accuracy` |
+| AA-LCR | `ns_aa_lcr` | 8 | `aalcr_pass_at_1_avg-of-8_judge_correct` |
+| IFBench | `ns_ifbench` | 8 | `ifbench_pass_at_1_avg-of-8_prompt_loose_accuracy` |
+| AA-Omniscience | `ns_omniscience` | 10 | `omniscience_pass_at_1_avg-of-10_judge_correct` |
+| tau3-bench Banking | `nemo_gym` | 16 | `.../banking_knowledge/reward` (× 100) |
+
+Settings that matter (all set in the yaml):
+
+- Reasoning on, `temperature 1.0`, `top_p 0.95` as on the model card; AA-LCR uses `top_p 1.0` as in the Gym recipe.
+- Output cap of 98,304 tokens and `--moe-backend triton` for every model ([Section 2](#2-evaluating-the-teacher-and-the-pruned-model)).
+- SciCode on the 65-problem test split (`--split=test`), as on the model card. The default split adds 15 easier validation problems and scores about 3.5 points higher.
+- Response caching off, so repeats are independent samples. Repeat counts come from the standard error versus the number of repeats on the teacher; with 4 repeats, AA-LCR swings of 3 to 5 points between models were noise ([ABLATIONS.md](ABLATIONS.md#pruning-calibration-dataset-samples-seq-length)).
+- Judges: AA-LCR uses a Qwen3-235B-A22B-Instruct-2507 class model, AA-Omniscience uses Gemini 3 Flash (T=0), and the tau3-bench user simulator is GPT-5.4-mini.
+
+<details>
+<summary>Evaluation launch steps (click to expand)</summary>
+
+Set `execution.hostname`, `execution.account` and `deployment.checkpoint_path` in the yaml, or override them with `-o <key>=<value>`.
+
+```bash
+pip install "nemo-evaluator-launcher[all]==0.2.6"
+
+export HF_TOKEN=<your_huggingface_token>
+export SLURM_JOB_DIR=<path_to_slurm_job_output_dir>
+# Judges (AA-LCR, AA-Omniscience) and the tau3-bench user simulator:
+export INFERENCE_API_KEY=<key_for_those_endpoints>
+export NS_JUDGE_URL=<judge_endpoint_url>
+export LCR_JUDGE_MODEL_ID=<aa_lcr_judge_model>
+export OMNI_JUDGE_MODEL_ID=<omniscience_judge_model>
+export TAU3_USER_URL=<user_simulator_endpoint_url>
+export TAU3_USER_MODEL_ID=<user_simulator_model>
+
+# One task per launch, so each gets its own job and walltime.
+# To check the pipeline first, add `-o ++evaluation.nemo_evaluator_config.config.params.limit_samples=8`.
+for task in ns_mmlu_pro ns_gpqa ns_scicode ns_aa_lcr ns_ifbench ns_omniscience; do
+    nemo-evaluator-launcher run --config nemo_evaluator.yaml -t ${task} \
+        -o deployment.checkpoint_path=${WORKDIR}/distill_phase2_32k/hf_export
+done
+```
+
+**tau3-bench Banking** has no built-in launcher task. It runs the NeMo Gym recipe `nemotron_recipes/lightning-3.5/instruct/gym/tau3.sh` from the [NeMo Gym repository](https://github.com/NVIDIA-NeMo/Gym) as a `nemo_gym` task. Before launching it:
+
+1. In the `nvcr.io/nvidia/eval-factory/nemo-gym:26.05` container (the image the yaml runs this task in), clone Gym into a shared directory at commit `e590c4f`, create its environment, and run `gym eval prepare --benchmark tau2/configs/banking_bm25_grep_artificial_analysis`, installing the tau2 package version that the recipe pins.
+2. Uncomment the `/gym-pin` mount in the yaml and point it at that directory.
+3. `nemo-evaluator-launcher run --config nemo_evaluator.yaml -t nemo_gym -o deployment.checkpoint_path=<checkpoint>`
+
+</details>
+
+For more details on NeMo Evaluator, see the [GitHub repository](https://github.com/NVIDIA-NeMo/evaluator) and [documentation](https://docs.nvidia.com/nemo/evaluator/latest/).
