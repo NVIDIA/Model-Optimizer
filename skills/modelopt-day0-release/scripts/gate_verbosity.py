@@ -35,6 +35,7 @@ when that shared count is below a run one side has, ``truncated_comparison`` say
 """
 
 import argparse
+import base64
 import json
 import os
 import statistics
@@ -323,11 +324,9 @@ class _TokenStaysOnOrigin(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        # The JSON decides the verdict: an http hop after https could rewrite it in transit
-        if new is not None and req.type == "https" != new.type:
-            raise urllib.error.HTTPError(
-                newurl, code, "refused https to http redirect", headers, fp
-            )
+        # The JSON decides the verdict: an http hop after https, or to another host, could rewrite it
+        if new is not None and (req.type == "https" != new.type or not _readable(new.full_url)):
+            raise urllib.error.HTTPError(newurl, code, "refused redirect off https", headers, fp)
         if new is not None and (
             _origin(new.full_url) is None or _origin(new.full_url) != _origin(req.full_url)
         ):
@@ -340,15 +339,28 @@ _OPENER = urllib.request.build_opener(_TokenStaysOnOrigin)
 _LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 
 
+def _readable(url):
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in _LOOPBACK)
+
+
 def _mlflow_http(uri):
     """Return ``(get_run, get_artifact)`` bound to an MLflow tracking server (read-only)."""
     base = uri.rstrip("/")
     headers = {}
+    # The same variables the MLflow client reads: a token, else a username and password
     token = os.environ.get("MLFLOW_TRACKING_TOKEN")
-    if token and urllib.parse.urlsplit(base).scheme == "https":
-        headers["Authorization"] = f"Bearer {token}"
-    elif token:
-        print("warning: MLFLOW_TRACKING_TOKEN is not sent over http://", file=sys.stderr)
+    user, password = (os.environ.get(f"MLFLOW_TRACKING_{k}") for k in ("USERNAME", "PASSWORD"))
+    if token:
+        auth = f"Bearer {token}"
+    elif user and password:
+        auth = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+    else:
+        auth = None
+    if auth and urllib.parse.urlsplit(base).scheme == "https":
+        headers["Authorization"] = auth
+    elif auth:
+        print("warning: MLflow credentials are not sent over http://", file=sys.stderr)
 
     def _get(path):
         req = urllib.request.Request(base + path, headers=headers)
@@ -519,8 +531,7 @@ def main(argv=None):
                 )
             )
             return 2
-        uri = urllib.parse.urlsplit(args.mlflow_uri)
-        if not (uri.scheme == "https" or (uri.scheme == "http" and uri.hostname in _LOOPBACK)):
+        if not _readable(args.mlflow_uri):
             print(
                 json.dumps(
                     {

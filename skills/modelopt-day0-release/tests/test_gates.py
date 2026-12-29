@@ -1208,6 +1208,11 @@ def test_mlflow_http_builds_encoded_urls_and_sends_the_token(monkeypatch):
     assert run_headers["Authorization"] == "Bearer secret-token"
     gate_verbosity._mlflow_http("http://mlflow.invalid/")[0]("abc")
     assert "Authorization" not in seen[-1][1]
+    monkeypatch.delenv("MLFLOW_TRACKING_TOKEN")
+    monkeypatch.setenv("MLFLOW_TRACKING_USERNAME", "u")
+    monkeypatch.setenv("MLFLOW_TRACKING_PASSWORD", "p")
+    gate_verbosity._mlflow_http("https://mlflow.invalid/")[0]("abc")
+    assert seen[-1][1]["Authorization"] == "Basic dTpw"
 
 
 @pytest.mark.parametrize(
@@ -1221,6 +1226,7 @@ def test_mlflow_http_builds_encoded_urls_and_sends_the_token(monkeypatch):
         ("https://mlflow.invalid:99999/", False),
         ("http://mlflow.invalid/api/other", None),
         ("http://mlflow.invalid:443/api/other", None),
+        ("http://localhost:5000/api/other", None),
     ],
 )
 def test_mlflow_redirect_keeps_the_token_on_its_origin(target, kept):
@@ -1235,6 +1241,14 @@ def test_mlflow_redirect_keeps_the_token_on_its_origin(target, kept):
     assert (
         handler.redirect_request(req, None, 302, "", {}, target).has_header("Authorization") is kept
     )
+
+
+def test_mlflow_redirect_from_loopback_stays_on_https_or_loopback():
+    req = urllib.request.Request("http://localhost:5000/api/x")
+    handler = gate_verbosity._TokenStaysOnOrigin()
+    assert handler.redirect_request(req, None, 302, "", {}, "http://127.0.0.1:5000/y") is not None
+    with pytest.raises(urllib.error.HTTPError):
+        handler.redirect_request(req, None, 302, "", {}, "http://mlflow.invalid/y")
 
 
 # ── Gym result directories ────────────────────────────────────────────
