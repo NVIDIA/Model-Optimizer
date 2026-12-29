@@ -15,6 +15,7 @@
 
 """Base Class for Real Quantized Tensor."""
 
+import copy
 import enum
 from typing import Any
 
@@ -128,6 +129,18 @@ class QTensorWrapper(torch.nn.Parameter):
             instance.metadata = metadata
         return instance
 
+    def __deepcopy__(self, memo):
+        """Copy the packed parameter and its metadata without dequantizing it."""
+        if id(self) in memo:
+            return memo[id(self)]
+        result = type(self)(
+            self.detach().clone(memory_format=torch.preserve_format),
+            metadata=copy.deepcopy(self.metadata, memo),
+        )
+        result.requires_grad_(self.requires_grad)
+        memo[id(self)] = result
+        return result
+
     def dim(self):
         """Return the number of dimensions of the meta_tensor."""
         return len(self.metadata["shape"])
@@ -182,8 +195,8 @@ class QFSDPParam(FSDPParam):
 
 # Function to dynamically override load_state_dict
 def dynamically_update_state_methods(module):
-    # Original method
-    original_load_from_state_dict = module._load_from_state_dict
+    # A deepcopy shares this closure, so keep the override unbound until load time.
+    original_load_from_state_dict = module._load_from_state_dict.__func__
 
     def custom_load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         """Override _load_from_state_dict to handle custom parameters dynamically."""
@@ -208,7 +221,7 @@ def dynamically_update_state_methods(module):
             args_list[1] = False
         else:
             kwargs = {"strict": False}
-        original_load_from_state_dict(state_dict, prefix, *args_list, **kwargs)
+        original_load_from_state_dict(self, state_dict, prefix, *args_list, **kwargs)
         state_dict.update(**deleted_stat_dict)
 
     module._load_from_state_dict = custom_load_from_state_dict.__get__(module, type(module))
