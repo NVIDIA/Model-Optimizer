@@ -29,7 +29,7 @@ import os
 import re
 import sys
 
-from _metric_util import _matches_exclude, positive
+from _metric_util import _matches_exclude, nonnegative, positive
 
 # Run dirs the directory mode looks at when ``--glob`` is not given: any, since Gym names its job dirs
 # ``gym-job-<time>-<id>`` and callers often keep them under their own run labels.
@@ -50,7 +50,8 @@ def tokens_from_run(metrics, tags, load_artifact=None):
     key = next(iter(gym.values()))
     count_key = next((k for k in _COUNT_KEYS if k in metrics), _COUNT_KEYS[0])
     count = metrics.get(count_key)
-    if not positive(metrics[key]) or not positive(count):
+    # A zero mean is a measured outcome (clean empty answers are scored), not missing telemetry
+    if not nonnegative(metrics[key]) or not positive(count):
         return None, f"{key}={metrics[key]!r} {count_key}={count!r}"
     return (metrics[key], count), None
 
@@ -71,7 +72,7 @@ def _tokens_from_aggregate(entries):
     tokens = entry["agent_metrics"]["mean/output_tokens"]
     counts = [r.get("sample_count") for r in entry.get("repeat_level_metrics") or []]
     count = sum(counts) if counts and all(positive(c) for c in counts) else None
-    if not positive(tokens) or not positive(count):
+    if not nonnegative(tokens) or not positive(count):
         return None, f"mean/output_tokens={tokens!r} scored={count!r}"
     return (tokens, count), None
 

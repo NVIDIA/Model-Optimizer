@@ -168,8 +168,7 @@ def evaluate_verbosity(
 
         b_mean, c_mean = statistics.mean(b), statistics.mean(c)
         if not b_mean:
-            # Unreachable via harvest (it gates on a truthy token count), but this is the
-            # documented pure entry point and is imported directly by callers and tests.
+            # A zero candidate against a positive baseline is a -100% change and is compared below
             per_task[task] = {
                 "status": "not_comparable",
                 "reason": "baseline mean is zero, so a relative delta is undefined",
@@ -382,19 +381,27 @@ def harvest_dirs(side, glob=None, exclude="", diagnostics=None):
     """Collect ``{task: [(avg_completion_tokens, successful_count), ...]}`` from a side's result directories.
 
     Each adapter looks for its own files under ``side`` (``glob`` defaults to the adapter's own run-dir
-    pattern); the first that finds any reads the side, and ``diagnostics["adapter"]`` names it. When none
-    does, ``no_files_matched`` lists every pattern tried, so a wrong root reads as one.
+    pattern); the one that finds any reads the side, and ``diagnostics["adapter"]`` names it. A side where
+    several adapters find files is not read: ``ambiguous_adapters`` names them. When none does,
+    ``no_files_matched`` lists every pattern tried, so a wrong root reads as one.
     """
-    tried = []
+    tried, found = [], []
     for adapter in _ADAPTERS:
         diag = {}
         out = adapter.harvest(side, glob or adapter.DEFAULT_GLOB, exclude, diag)
         if diag.get("found_metrics_files"):
-            if diagnostics is not None:
-                diagnostics.update(diag)
-                diagnostics["adapter"] = adapter.__name__
-            return out
+            found.append((adapter.__name__, out, diag))
         tried.append(diag.get("no_files_matched"))
+    if len(found) > 1:
+        if diagnostics is not None:
+            diagnostics["ambiguous_adapters"] = [name for name, _, _ in found]
+        return {}
+    if found:
+        name, out, diag = found[0]
+        if diagnostics is not None:
+            diagnostics.update(diag)
+            diagnostics["adapter"] = name
+        return out
     if diagnostics is not None:
         diagnostics.update(diag)
         diagnostics["no_files_matched"] = tried
@@ -494,6 +501,26 @@ def main(argv=None):
                     )
                 )
                 return 2
+        # A run listed twice weights its mean twice; one listed on both sides forces a zero delta
+        seen, repeated = {}, []
+        for side, runs in (("baseline", base_runs), ("candidate", cand_runs)):
+            for task, ids in runs.items():
+                for rid in ids:
+                    where = f"{side}:{task}"
+                    if rid in seen:
+                        repeated.append(f"{rid} ({seen[rid]}, {where})")
+                    seen.setdefault(rid, where)
+        if repeated:
+            print(
+                json.dumps(
+                    {
+                        "pass": False,
+                        "failure_class": "USER_CONFIG_ERROR",
+                        "detail": f"run id(s) listed more than once: {repeated}",
+                    }
+                )
+            )
+            return 2
         uri = urllib.parse.urlsplit(args.mlflow_uri)
         if not (uri.scheme == "https" or (uri.scheme == "http" and uri.hostname in _LOOPBACK)):
             print(
@@ -513,6 +540,28 @@ def main(argv=None):
     else:
         baseline = harvest_dirs(args.baseline, args.glob, args.exclude, diag["baseline"])
         candidate = harvest_dirs(args.candidate, args.glob, args.exclude, diag["candidate"])
+        # One tool's results per root, and the same tool on both sides: token fields differ by tool
+        ambiguous = {
+            s: d["ambiguous_adapters"] for s, d in diag.items() if "ambiguous_adapters" in d
+        }
+        adapters = {d.get("adapter") for d in diag.values()} - {None}
+        if ambiguous or len(adapters) > 1:
+            detail = (
+                f"several tools' results under one root: {ambiguous}"
+                if ambiguous
+                else f"the sides hold different tools' results: {sorted(adapters)}"
+            )
+            print(
+                json.dumps(
+                    {
+                        "pass": False,
+                        "failure_class": "USER_CONFIG_ERROR",
+                        "detail": detail + "; point each side at one tool's runs",
+                        "harvest_diagnostics": diag,
+                    }
+                )
+            )
+            return 2
     # Tasks present on neither side because harvest dropped every run for them --
     # via --exclude, or because no run had a usable token count. (unreadable_metrics
     # is keyed by path, so a task name is not recoverable from it.)

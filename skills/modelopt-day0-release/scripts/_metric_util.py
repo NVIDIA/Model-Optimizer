@@ -32,6 +32,11 @@ def _matches_exclude(run_dir, exclude):
     return any(toks[i : i + len(want)] == want for i in range(len(toks) - len(want) + 1))
 
 
+def nonnegative(x):
+    """True for a finite number at or above zero (NaN, infinity, None, strings and booleans are not)."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x >= 0
+
+
 def positive(x):
     """True for a finite number above zero (NaN, infinity, None, strings and booleans are not)."""
-    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x > 0
+    return nonnegative(x) and x > 0

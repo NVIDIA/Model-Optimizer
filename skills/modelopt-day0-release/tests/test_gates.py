@@ -1024,12 +1024,13 @@ def test_verbosity_cli_opens_only_https_or_loopback_mlflow_uris(
     tmp_path, monkeypatch, uri, allowed
 ):
     (tmp_path / "b.json").write_text(json.dumps({"t": ["run1"]}))
+    (tmp_path / "c.json").write_text(json.dumps({"t": ["run2"]}))
     opened = []
     monkeypatch.setattr(
         gate_verbosity._OPENER, "open", lambda req, timeout=None: opened.append(req)
     )
-    b = str(tmp_path / "b.json")
-    code = verbosity_main(["--baseline-mlflow", b, "--candidate-mlflow", b, "--mlflow-uri", uri])
+    b, c = str(tmp_path / "b.json"), str(tmp_path / "c.json")
+    code = verbosity_main(["--baseline-mlflow", b, "--candidate-mlflow", c, "--mlflow-uri", uri])
     assert bool(opened) is allowed
     if not allowed:
         assert code == 2
@@ -1298,6 +1299,42 @@ def test_dirs_mode_still_reads_the_other_tool_and_names_every_pattern_on_a_miss(
     diag = {}
     assert harvest_dirs(str(tmp_path / "empty"), diagnostics=diag) == {}
     assert len(diag["no_files_matched"]) == 2 and diag["found_metrics_files"] is False
+
+
+def test_dirs_mode_refuses_mixed_tools_in_a_root_or_across_sides(tmp_path, capsys):
+    gym = _gym_side(tmp_path / "gym", _RELEASE_BASELINE[:1])
+    _write_metrics(tmp_path / "mixed" / "eval_x" / "inv" / "h.t" / "artifacts")
+    _gym_side(tmp_path / "mixed", _RELEASE_BASELINE[:1])
+    _write_metrics(tmp_path / "nel" / "eval_x" / "inv" / "h.t" / "artifacts")
+    for b, c in ((gym, str(tmp_path / "mixed")), (gym, str(tmp_path / "nel"))):
+        assert verbosity_main(["--baseline", b, "--candidate", c]) == 2
+        assert json.loads(capsys.readouterr().out)["failure_class"] == "USER_CONFIG_ERROR"
+
+
+@pytest.mark.parametrize(
+    ("base", "cand"),
+    [({"t": ["a", "a"]}, {"t": ["b"]}), ({"t": ["a"]}, {"t": ["a"]})],
+    ids=["repeated-within-a-side", "on-both-sides"],
+)
+def test_mlflow_run_id_listed_twice_is_refused(tmp_path, capsys, base, cand):
+    (tmp_path / "b.json").write_text(json.dumps(base))
+    (tmp_path / "c.json").write_text(json.dumps(cand))
+    argv = [
+        "--baseline-mlflow",
+        str(tmp_path / "b.json"),
+        "--candidate-mlflow",
+        str(tmp_path / "c.json"),
+    ]
+    assert verbosity_main([*argv, "--mlflow-uri", "https://mlflow.invalid"]) == 2
+    assert "listed more than once" in json.loads(capsys.readouterr().out)["detail"]
+
+
+def test_gym_zero_output_tokens_is_measured_not_dropped(tmp_path, capsys):
+    # one candidate run answered empty: it must pull the mean down, not vanish from the comparison
+    b = _gym_side(tmp_path / "b", (8000.0, 8000.0))
+    c = _gym_side(tmp_path / "c", (8000.0, 0.0))
+    assert verbosity_main(["--baseline", b, "--candidate", c]) == 1
+    assert json.loads(capsys.readouterr().out)["per_task"]["ifbench"]["delta"] == -0.5
 
 
 if __name__ == "__main__":
