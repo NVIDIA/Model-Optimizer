@@ -14,42 +14,52 @@
 # limitations under the License.
 
 import json
-import math
-from types import SimpleNamespace
+import sys
+from argparse import Namespace
+from pathlib import Path
 
 import pytest
-import torch
-import torch.nn.functional as F
+from _test_utils.torch.transformers_models import get_tiny_tokenizer
 
-from examples.hf_ptq.gsq_iq import evaluate_perplexity, source_identity, source_revision
+_HF_PTQ_DIR = Path(__file__).resolve().parents[3] / "examples" / "hf_ptq"
+if str(_HF_PTQ_DIR) not in sys.path:
+    sys.path.insert(0, str(_HF_PTQ_DIR))
 
+import gsq_iq
+from gsq_iq import prepare_data, source_identity, source_revision
 
-class _ToyLanguageModel(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.register_buffer("table", torch.tensor([[0.0, 1.0], [2.0, 0.0]]))
-        self.windows = []
-
-    def forward(self, input_ids, labels, use_cache):
-        assert not use_cache
-        self.windows.append(input_ids.cpu().flatten().tolist())
-        logits = self.table[input_ids]
-        loss = F.cross_entropy(logits[:, :-1].flatten(0, 1), labels[:, 1:].flatten())
-        return SimpleNamespace(loss=loss)
+from modelopt.eval.kld import load_prompts
 
 
-@pytest.mark.parametrize("token_count", [2048, 2049, 4095, 4100])
-def test_perplexity_scores_every_target_once_including_final_tail(token_count):
-    tokens = (torch.arange(token_count) % 3 == 0).long()
-    model = _ToyLanguageModel()
-    result = evaluate_perplexity(model, tokens, device="cpu")
+def _write_jsonl(path, rows):
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
-    expected_nll = F.cross_entropy(model.table[tokens[:-1]], tokens[1:], reduction="sum").item()
-    assert result["scored_tokens"] == token_count - 1
-    assert result["negative_log_likelihood"] == pytest.approx(expected_nll, rel=1e-6)
-    assert result["perplexity"] == pytest.approx(math.exp(expected_nll / (token_count - 1)))
-    assert all(len(window) <= 2048 for window in model.windows)
-    assert [target for window in model.windows for target in window[1:]] == tokens[1:].tolist()
+
+def test_validation_prompts_are_disjoint_from_the_test_prompts(tmp_path, monkeypatch):
+    calibration = tmp_path / "calibration.jsonl"
+    _write_jsonl(calibration, [{"text": f"calibration document {i} " * 8} for i in range(64)])
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    rows = [{"messages": [{"role": "user", "content": f"question {i}"}]} for i in range(5)]
+    _write_jsonl(prompts / "test.jsonl", rows)
+    monkeypatch.setattr(gsq_iq, "CALIBRATION_DATASET", str(calibration))
+    monkeypatch.setattr(gsq_iq, "CALIBRATION_SEQUENCES", 4)
+    monkeypatch.setattr(gsq_iq, "SEQUENCE_LENGTH", 16)
+    tokenizer = get_tiny_tokenizer()
+    options = {"kld_dataset": str(prompts), "kld_num_examples": 2, "kld_max_new_tokens": 8}
+    args = Namespace(seed=42, num_steps=[200, 500], **options)
+
+    data, splits, metadata = prepare_data(tokenizer, args)
+    expected = load_prompts(tokenizer, str(prompts), 4, 8)
+    assert splits == {"test": expected[:2], "validation": expected[2:]}
+    assert data.shape == (4, 16)
+
+    # One budget leaves nothing to choose; another seed draws other calibration rows.
+    _, single, reseeded = prepare_data(
+        tokenizer, Namespace(**{**vars(args), "num_steps": [200], "seed": 43})
+    )
+    assert single == {"test": expected[:2], "validation": []}
+    assert reseeded["calibration_sha256"] != metadata["calibration_sha256"]
 
 
 def test_source_identity_verifies_revision_weight_bytes_and_tokenizer(tmp_path):

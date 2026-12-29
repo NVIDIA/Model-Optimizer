@@ -1069,7 +1069,6 @@ Run on a CUDA allocation with ModelOpt and the HF PTQ example dependencies avail
 python examples/hf_ptq/gsq_iq.py \
   --model-path /path/to/hub/models--Qwen--Qwen3.8-27B/snapshots/1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0 \
   --model-revision 1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0 \
-  --dataset-revision b08601e04326c79dfdd32d625aee71d232d685c3 \
   --num-steps 200 500 --output-dir /path/to/experiment
 ```
 
@@ -1077,6 +1076,13 @@ Use `--dry-run` first to verify the official cached snapshot, hash the actual so
 and prepare the fixed data without loading the model. The full command runs all five formats;
 `--formats iq2_s` runs one format. Reusing the same output directory resumes only when verified
 source artifacts, data, settings, and implementation identity match.
+
+Calibration uses 128 packed rows of 2,048 tokens from `cnn_nemotron_v2_mix`, the default mix of
+`hf_ptq.py`, sampled with `--seed`. GPTQ and GSQ are compared by the
+[conditional top-k KL](#conditional-top-k-kl-before-export) to the original model on the first
+`--kld_num_examples` (300) prompts of `--kld_dataset`; lower is better. With both update budgets,
+the next 300 prompts choose between them. These are benchmark prompts, so do not calibrate on them.
+Both `nvidia/Nemotron-Post-Training-Dataset-v2` and the default prompts need Hugging Face access.
 
 The library entrypoint is `modelopt.torch.quantization.ggml.gsq.quantize_iq_gsq`. It uses an
 existing IQ GPTQ recipe, returns native states for each requested budget, and leaves the model

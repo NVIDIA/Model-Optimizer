@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Paired IQ GPTQ/GSQ WikiText-2 experiment for Qwen3.8-27B."""
+"""Paired IQ GPTQ/GSQ experiment for Qwen3.8-27B, scored by conditional top-k KL."""
 
 import argparse
 import gc
@@ -26,25 +26,22 @@ import re
 import time
 from pathlib import Path
 
+import kld_eval
 import torch
 
-try:
-    from datasets import load_dataset
-except ImportError:
-    load_dataset = None
+import modelopt.torch.quantization as mtq
+from modelopt.eval import kld
+from modelopt.recipe import load_recipe
+from modelopt.torch.quantization.ggml.gsq import IQGSQResult, quantize_iq_gsq
+from modelopt.torch.quantization.utils import is_quantized_linear
+from modelopt.torch.utils.dataset_utils import get_dataset_dataloader
+from modelopt.torch.utils.plugins.model_load_utils import get_model, get_tokenizer
 
-__all__ = [
-    "calibration_windows",
-    "evaluate_perplexity",
-    "prepare_data",
-    "source_identity",
-    "source_revision",
-    "token_fingerprint",
-]
+__all__ = ["prepare_data", "source_identity", "source_revision", "token_fingerprint"]
 
 MODEL_ID = "Qwen/Qwen3.8-27B"
-DATASET_ID = "Salesforce/wikitext"
-DATASET_CONFIG = "wikitext-2-raw-v1"
+CALIBRATION_DATASET = "cnn_nemotron_v2_mix"
+CALIBRATION_SEQUENCES = 128
 SEQUENCE_LENGTH = 2048
 FORMATS = ("iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s")
 
@@ -120,88 +117,50 @@ def source_identity(model_path: str | Path, model_revision: str) -> dict:
     return {"model": MODEL_ID, "revision": model_revision, "files": files}
 
 
-def token_fingerprint(tokens: torch.Tensor) -> str:
-    """Hash canonical int64 token IDs for reproducible data accounting."""
-    return hashlib.sha256(tokens.detach().cpu().to(torch.int64).numpy().tobytes()).hexdigest()
+def token_fingerprint(sequences: list[list[int]]) -> str:
+    """Hash token IDs and sequence boundaries for reproducible data accounting."""
+    return hashlib.sha256(json.dumps(sequences).encode()).hexdigest()
 
 
-def calibration_windows(tokens: torch.Tensor, seed: int = 42) -> torch.Tensor:
-    """Draw the fixed 128 full-length calibration sequences from training tokens."""
-    if tokens.ndim != 1 or len(tokens) < SEQUENCE_LENGTH + 127:
-        raise ValueError("Calibration needs a flat training token stream with 128 full windows")
-    generator = torch.Generator().manual_seed(seed)
-    starts = torch.randperm(len(tokens) - SEQUENCE_LENGTH + 1, generator=generator)[:128]
-    return torch.stack([tokens[start : start + SEQUENCE_LENGTH] for start in starts.tolist()])
+def prepare_data(tokenizer, args, context_limit=None):
+    """Return calibration rows, the test and validation prompts, and their fingerprints.
 
-
-def prepare_data(tokenizer, dataset_revision: str, seed: int = 42):
-    """Tokenize raw WikiText-2 splits without chat templates or special tokens."""
-    if load_dataset is None:
-        raise ImportError("Install the datasets package to run the WikiText-2 experiment")
-    dataset = load_dataset(DATASET_ID, DATASET_CONFIG, revision=dataset_revision)
-    splits = {
-        name: torch.tensor(
-            tokenizer(
-                "\n\n".join(dataset[name]["text"]),
-                add_special_tokens=False,
-                truncation=False,
-            )["input_ids"],
-            dtype=torch.long,
-        )
-        for name in ("train", "validation", "test")
-    }
-    calibration = calibration_windows(splits["train"], seed)
+    The test prompts are the ones ``hf_ptq.py --kld_eval`` scores. The validation prompts, the rows
+    after them, choose between budgets and are loaded only when there is more than one.
+    """
+    loader = get_dataset_dataloader(
+        CALIBRATION_DATASET,
+        tokenizer,
+        num_samples=CALIBRATION_SEQUENCES,
+        max_sample_length=SEQUENCE_LENGTH,
+        apply_chat_template=True,
+        pack=True,
+        shuffle_seed=args.seed,
+    )
+    calibration = torch.cat([batch["input_ids"] for batch in loader])
+    if len(calibration) != CALIBRATION_SEQUENCES:
+        raise ValueError(f"Calibration needs {CALIBRATION_SEQUENCES} rows, got {len(calibration)}")
+    count = args.kld_num_examples
+    prompts = kld.load_prompts(
+        tokenizer,
+        args.kld_dataset,
+        2 * count if len(set(args.num_steps)) > 1 else count,
+        args.kld_max_new_tokens,
+        context_limit,
+    )
+    splits = {"test": prompts[:count], "validation": prompts[count:]}
     metadata = {
-        "dataset": DATASET_ID,
-        "dataset_config": DATASET_CONFIG,
-        "dataset_revision": dataset_revision,
-        "seed": seed,
-        "calibration_sequences": 128,
-        "calibration_sequence_length": SEQUENCE_LENGTH,
-        "calibration_tokens": calibration.numel(),
-        "calibration_sha256": token_fingerprint(calibration),
-        "splits": {
-            name: {
-                "dataset_fingerprint": dataset[name]._fingerprint,
-                "tokens": tokens.numel(),
-                "token_sha256": token_fingerprint(tokens),
-            }
-            for name, tokens in splits.items()
+        "seed": args.seed,
+        "calibration_dataset": CALIBRATION_DATASET,
+        "calibration_shape": list(calibration.shape),
+        "calibration_sha256": token_fingerprint(calibration.tolist()),
+        "kld_options": {k: v for k, v in vars(args).items() if k.startswith("kld_")},
+        "prompts": {
+            name: {"count": len(rows), "token_sha256": token_fingerprint(rows)}
+            for name, rows in splits.items()
         },
     }
     return calibration, splits, metadata
-
-
-@torch.inference_mode()
-def evaluate_perplexity(model, tokens: torch.Tensor, device) -> dict:
-    """Score every next-token target, including the tail, in windows up to 2,048 tokens."""
-    if tokens.ndim != 1 or len(tokens) < 2:
-        raise ValueError("Perplexity needs a flat token stream containing at least two tokens")
-    model.eval()
-    negative_log_likelihood = 0.0
-    scored_tokens = 0
-    window_count = 0
-    for start in range(0, len(tokens) - 1, SEQUENCE_LENGTH - 1):
-        window = tokens[start : start + SEQUENCE_LENGTH].unsqueeze(0).to(device)
-        targets = window.numel() - 1
-        loss = model(window, labels=window, use_cache=False).loss.double().item()
-        if not math.isfinite(loss):
-            raise RuntimeError("Nonfinite teacher-forced token loss")
-        negative_log_likelihood += loss * targets
-        scored_tokens += targets
-        window_count += 1
-    return {
-        "perplexity": math.exp(negative_log_likelihood / scored_tokens),
-        "negative_log_likelihood": negative_log_likelihood,
-        "scored_tokens": scored_tokens,
-        "windows": window_count,
-        "token_sha256": token_fingerprint(tokens),
-        "window_length": SEQUENCE_LENGTH,
-        "window_stride": SEQUENCE_LENGTH - 1,
-        "final_window_tokens": window.numel(),
-        "generation_requests": 0,
-        "autoregressive_repeats": 0,
-    }
 
 
 def _write_report(path, report):
@@ -212,29 +171,20 @@ def _write_report(path, report):
 
 def main():
     """Run the fixed five-format comparison, selecting budgets on validation only."""
-    # The experiment's optional model-loading dependencies are not needed by PPL accounting tests.
-    import modelopt.torch.quantization as mtq
-    from modelopt.recipe import load_recipe
-    from modelopt.torch.quantization.ggml.gsq import IQGSQResult, quantize_iq_gsq
-    from modelopt.torch.quantization.utils import is_quantized_linear
-    from modelopt.torch.utils.plugins.model_load_utils import get_model, get_tokenizer
-
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-path", required=True)
     parser.add_argument("--model-revision", required=True)
-    parser.add_argument("--dataset-revision", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--formats", nargs="+", choices=FORMATS, default=list(FORMATS))
     parser.add_argument("--num-steps", nargs="+", type=int, choices=(200, 500), default=[200])
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--validation-tolerance", type=float, default=1e-6)
     parser.add_argument("--dry-run", action="store_true")
+    kld.add_options(parser.add_argument_group("Conditional top-k KL"))
     args = parser.parse_args()
-    if any(
-        not re.fullmatch(r"[0-9a-f]{40}", revision)
-        for revision in (args.model_revision, args.dataset_revision)
-    ):
-        parser.error("Model and dataset revisions must be immutable 40-character commit hashes")
+    kld.check_options(args, parser)
+    if not re.fullmatch(r"[0-9a-f]{40}", args.model_revision):
+        parser.error("The model revision must be an immutable 40-character commit hash")
     if args.validation_tolerance < 0 or not math.isfinite(args.validation_tolerance):
         parser.error("Validation tolerance must be finite and nonnegative")
     budgets = sorted(set(args.num_steps))
@@ -265,7 +215,9 @@ def main():
     args.output_dir.mkdir(parents=True, exist_ok=True)
     report_path = args.output_dir / "results.json"
     tokenizer = get_tokenizer(args.model_path)
-    calibration, splits, data_metadata = prepare_data(tokenizer, args.dataset_revision, args.seed)
+    calibration, splits, data_metadata = prepare_data(
+        tokenizer, args, text_config.get("max_position_embeddings")
+    )
     report = {
         "model": MODEL_ID,
         "model_path": args.model_path,
@@ -282,8 +234,6 @@ def main():
         "validation_tolerance": args.validation_tolerance,
         "float32_matmul_precision": torch.get_float32_matmul_precision(),
         "formats": {},
-        "generation_requests": 0,
-        "autoregressive_repeats": 0,
     }
     identity = {
         "code_commit": report["code_commit"],
@@ -300,6 +250,8 @@ def main():
             ).hexdigest()
             for path in (
                 Path(__file__).resolve(),
+                Path(kld_eval.__file__).resolve(),
+                Path(kld.__file__).resolve(),
                 Path(__file__).resolve().parents[2] / "modelopt/torch/quantization/ggml/gptq.py",
                 *sorted(
                     (Path(__file__).resolve().parents[2] / "modelopt/torch/quantization/ggml").glob(
@@ -323,6 +275,7 @@ def main():
     if not torch.cuda.is_available():
         raise RuntimeError("Run the quantization experiment on a CUDA GPU allocation")
     report["gpus"] = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
+    references: dict[str, list] = {}
     for format_name in dict.fromkeys(args.formats):
         if "improved" in report["formats"].get(format_name, {}):
             continue
@@ -338,6 +291,23 @@ def main():
         ):
             raise ValueError("The loaded language model must have BF16 embeddings and MLP weights")
         device = model.get_input_embeddings().weight.device
+        if not references:  # The original model's answers are the same for every format.
+            references = {
+                name: kld_eval.collect_reference(
+                    model,
+                    prompts,
+                    pad_token_id=tokenizer.eos_token_id
+                    if tokenizer.pad_token_id is None
+                    else tokenizer.pad_token_id,
+                    max_new_tokens=args.kld_max_new_tokens,
+                    generation_batch_size=args.kld_generation_batch_size,
+                    top_k=args.kld_top_k,
+                    score_tokens=args.kld_score_tokens,
+                    seed=args.kld_seed,
+                )
+                for name, prompts in splits.items()
+                if prompts
+            }
         config = load_recipe(f"general/ptq/{format_name}").quantize.model_dump(exclude_unset=True)
         config["quant_cfg"].extend(
             [
@@ -389,34 +359,28 @@ def main():
             "quantized_linears": quantized_names,
             "model_dtype": str(next(model.parameters()).dtype),
             "local_reconstruction": result.metrics,
-            "validation": {},
+            "validation_kld": {},
         }
         report["formats"][format_name] = entry
         _write_report(report_path, report)
-        for budget in (0, *budgets):
-            result.activate(model, budget)
-            entry["validation"][str(budget)] = evaluate_perplexity(
-                model, splits["validation"], device
-            )
-            _write_report(report_path, report)
         selected = budgets[0]
-        for budget in budgets[1:]:
-            if entry["validation"][str(budget)]["perplexity"] < (
-                entry["validation"][str(selected)]["perplexity"] - args.validation_tolerance
-            ):
-                selected = budget
+        if len(budgets) > 1:
+            validation = entry["validation_kld"]
+            for budget in (0, *budgets):
+                result.activate(model, budget)
+                validation[str(budget)] = kld_eval.score(model, references["validation"])
+                _write_report(report_path, report)
+            for budget in budgets[1:]:
+                if validation[str(budget)] < validation[str(selected)] - args.validation_tolerance:
+                    selected = budget
         entry["selected_updates"] = selected
-        entry["test"] = {}
+        entry["test_kld"] = {}
         for label, budget in (("gptq", 0), ("gsq", selected)):
             result.activate(model, budget)
-            started = time.perf_counter()
-            entry["test"][label] = evaluate_perplexity(model, splits["test"], device)
-            entry["test"][label]["seconds"] = time.perf_counter() - started
+            entry["test_kld"][label] = kld_eval.score(model, references["test"])
             _write_report(report_path, report)
-        baseline = entry["test"]["gptq"]["perplexity"]
-        refined = entry["test"]["gsq"]["perplexity"]
-        entry["perplexity_difference"] = refined - baseline
-        entry["improved"] = refined < baseline
+        entry["kld_difference"] = entry["test_kld"]["gsq"] - entry["test_kld"]["gptq"]
+        entry["improved"] = entry["kld_difference"] < 0
         _write_report(report_path, report)
         del result, model
         gc.collect()
