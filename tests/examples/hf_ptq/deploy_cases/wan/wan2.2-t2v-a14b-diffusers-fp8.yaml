@@ -40,6 +40,11 @@ test_wan2_2_t2v_a14b_diffusers_fp8:
             ulysses_size: 1
           cuda_graph_config:
             enable: false
+          # Disable torch.compile until TRT-LLM guards _static_quantize_e4m3_per_tensor with
+          # torch.compiler.is_compiling() (Inductor fails compiling _fp8_static_quant_kernel
+          # with NameError: tldevice is not defined on static-FP8 activations >= 2^23 elements).
+          torch_compile_config:
+            enable: false
           compilation_config:
             skip_warmup: true
         sampling_kwargs:
