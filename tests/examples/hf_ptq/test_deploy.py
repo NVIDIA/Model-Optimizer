@@ -345,12 +345,14 @@ def test_nvidia_nemotron_3_ultra_550b_a55b_nvfp4(command):
     command.run()
 
 
-def test_wan2_2_t2v_a14b_diffusers_nvfp4(command):
-    command.run()
+def test_wan2_2_t2v_a14b_diffusers_nvfp4(command, tmp_path):
+    _skip_if_engine_older(command, {command.backend: command.config["engine_version"]})
+    command.run(tmp_path)
 
 
-def test_wan2_2_t2v_a14b_diffusers_fp8(command):
-    command.run()
+def test_wan2_2_t2v_a14b_diffusers_fp8(command, tmp_path):
+    _skip_if_engine_older(command, {command.backend: command.config["engine_version"]})
+    command.run(tmp_path)
 
 
 def test_diffusiongemma_26b_a4b_it_nvfp4(command):
