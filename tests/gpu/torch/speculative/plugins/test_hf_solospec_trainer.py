@@ -201,20 +201,6 @@ def test_resume_checks_corpus_tokens(workspace, straight_run, tmp_path, changed_
             trainer._load_from_checkpoint(checkpoint)
 
 
-def test_resume_takes_a_field_newer_than_the_checkpoint_at_its_default(
-    workspace, straight_run, tmp_path
-):
-    """A checkpoint saved before a mode-config field existed trained as its default (0) does."""
-    checkpoint = shutil.copytree(straight_run.out / "checkpoint-2", tmp_path / "checkpoint-2")
-    identity = json.loads((checkpoint / RUN_IDENTITY_NAME).read_text())
-    del identity["modes"]["solospec"]["solospec_anchor_weight"]
-    (checkpoint / RUN_IDENTITY_NAME).write_text(json.dumps(identity))
-    solospec_trainer(workspace, tmp_path / "zero")._load_from_checkpoint(str(checkpoint))
-    trainer = solospec_trainer(workspace, tmp_path / "other", {"solospec_anchor_weight": 0.1})
-    with pytest.raises(ValueError, match=r"another modes\.solospec\.solospec_anchor_weight\. "):
-        trainer._load_from_checkpoint(str(checkpoint))
-
-
 def test_resume_needs_the_whole_state(workspace, straight_run, tmp_path):
     """Without any one of these files, HF would resume without that state silently. A checkpoint
     holds the adapter, not a copy of the base model."""

@@ -239,7 +239,6 @@ class SoloSpecTrainer(Trainer):
             )
         saved = json.loads((checkpoint / RUN_IDENTITY_NAME).read_text())
         current = self._run_identity()
-        _default_new_fields(saved, current)
         changed = _changed_keys(saved, current)
         if changed:
             raise ValueError(
@@ -336,11 +335,6 @@ def _check_setup(args: TrainingArguments) -> None:
             "ACCELERATE_USE_DEEPSPEED=false (no FSDP or DeepSpeed in the accelerate config) and "
             "launch one process per GPU."
         )
-    if args.train_sampling_strategy != "random":
-        raise ValueError(
-            "SoloSpec draws records in proportion to their anchor positions, not by "
-            f"{args.train_sampling_strategy!r}: leave training.train_sampling_strategy random."
-        )
     if args.ignore_data_skip:
         raise ValueError(
             "One epoch of draws spans a SoloSpec run, so a resumed run must skip the draws it "
@@ -389,19 +383,11 @@ def _check_setup(args: TrainingArguments) -> None:
         )
 
 
-def _default_new_fields(saved: dict, current: dict) -> None:
-    # A checkpoint saved before a mode-config field existed trained as its default does.
-    for name, config in saved.get("modes", {}).items():
-        new = current["modes"].get(name, {}).keys() - config.keys()
-        if new:
-            default = mto.ModeloptStateManager.get_config_class(name, {}).model_dump()
-            config.update(json.loads(json.dumps({key: default[key] for key in new})))
-
-
 def _changed_keys(saved: dict, current: dict, prefix: str = "") -> list[str]:
     changed = []
+    missing = object()
     for key in sorted(saved.keys() | current.keys()):
-        old, new = saved.get(key), current.get(key)
+        old, new = saved.get(key, missing), current.get(key, missing)
         if isinstance(old, dict) and isinstance(new, dict):
             changed += _changed_keys(old, new, f"{prefix}{key}.")
         elif old != new:

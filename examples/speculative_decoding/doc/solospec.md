@@ -18,15 +18,14 @@ Training runs through `examples/speculative_decoding/main.py` with the recipe
 
 ## Environment
 
-SoloSpec needs `peft` and transformers 5.18, whose decoders take a mask per layer type and whose
-recurrent mixers (NemotronH's Mamba) scan a block of rows from a cached state. Converting refuses an
-older transformers, and a newer one is not validated, as draft mode relies on transformers
-internals. Install `requirements-solospec.txt` (transformers 5.18.x) on top of ModelOpt instead of
-`requirements.txt`, which pins an older transformers:
+SoloSpec needs `peft` and transformers 5.18 or newer. Draft mode uses per-layer-type masks
+and scans a block of rows from a cached recurrent state (NemotronH's Mamba). Install ModelOpt
+with its `hf` extra and `requirements-solospec.txt` together so the resolver applies ModelOpt's
+transformers upper bound:
 
 ```bash
 cd examples/speculative_decoding
-pip install -r requirements-solospec.txt
+pip install 'nvidia-modelopt[hf]' -r requirements-solospec.txt
 ```
 
 NemotronH's Mamba layers run the `mamba-ssm` and `causal-conv1d` kernels when both are installed,
@@ -76,9 +75,9 @@ minutes of. Tokenizing chats is much slower: build the cache of a large chat cor
 `load_solospec_records` from `modelopt.torch.speculative.solospec.data` and the same tokenizer and
 template.
 
-Each sequence of an update is a draw from the corpus (`LengthWeightedRandomSampler` in
-`modelopt.torch.utils.plugins.transformers_dataset`) with probability proportional to its anchor
-positions: the completion positions with at least `solospec_min_remaining` tokens left in the
+SoloSpec always draws training sequences with `LengthWeightedRandomSampler` in
+`modelopt.torch.utils.plugins.transformers_dataset`, regardless of `training.train_sampling_strategy`.
+The draw probability of each record is proportional to its anchor positions: the completion positions with at least `solospec_min_remaining` tokens left in the
 capped completion, none in a record without a prompt. The draw then picks up to
 `solospec_windows_per_seq` of them uniformly, so every anchor position is equally likely to start a
 window, except in records with fewer of them than `solospec_windows_per_seq`, where each is less
@@ -156,9 +155,8 @@ seed, the SoloSpec config, the sequences per update (and `per_device_train_batch
 Restarting with the same `training.output_dir` resumes from the newest complete checkpoint, one
 whose `trainer_state.json` (written last) is whole, and skips the draws it trained on, so
 `training.ignore_data_skip` is refused. It refuses a checkpoint whose `solospec_run.json` differs
-from the recipe and names the settings; a SoloSpec config field that the checkpoint predates counts
-as unchanged at its default. Resume using the same base model weights. The number of processes
-and `per_device_train_batch_size` (except with `solospec_pool_windows`), with
+from the recipe and names the settings that differ. Resume using the same base model weights.
+The number of processes and `per_device_train_batch_size` (except with `solospec_pool_windows`), with
 `gradient_accumulation_steps` keeping the sequences per update, and `stop_step` may change between
 jobs. The logging and saving cadence comes from the checkpoint; to change it, train into a new
 output directory. For development checkpoints that record only corpus lengths, use

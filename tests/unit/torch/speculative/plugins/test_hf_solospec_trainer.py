@@ -65,7 +65,7 @@ def test_data_settings_reach_the_dataset_and_the_sampler(model_and_data, workspa
         solospec_block_len=7,
     )
     data_args = solospec_data_args(workspace, sample_size=10)
-    args = training_args(tmp_path, data_seed=7)
+    args = training_args(tmp_path, data_seed=7, train_sampling_strategy="sequential")
     module = make_solospec_data_module(data_args, config, args)
     dataset = module["train_dataset"]
     assert (dataset.windows, dataset.min_remaining, dataset.reach) == (5, 3, 14)

@@ -608,11 +608,11 @@ with the adapter off, so the adapter is all that is trained. It supports Nemotro
 
 ### Quick Start
 
-SoloSpec needs transformers 5.18, which `requirements.txt` does not allow, so it has its own
+SoloSpec needs transformers 5.18 or newer, which `requirements.txt` does not allow, so it has its own
 requirements file:
 
 ```bash
-pip install -r requirements-solospec.txt
+pip install 'nvidia-modelopt[hf]' -r requirements-solospec.txt
 MIXED_PRECISION=no ./launch_train.sh \
     --config ../../modelopt_recipes/models/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/speculative_decoding/solospec.yaml \
     model.model_name_or_path=<NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 dequantized to BF16> \
