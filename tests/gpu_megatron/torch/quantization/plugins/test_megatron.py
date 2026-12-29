@@ -4145,15 +4145,22 @@ def test_dsa_kv_cache_quant(dist_workers_size_1, tmp_path):
 
 
 @pytest.mark.skipif(not HAS_TE, reason="SSA requires Transformer Engine projections")
-@pytest.mark.usefixtures("cuda_capability")
+@pytest.mark.parametrize(
+    "native_kernel",
+    [pytest.param(False, id="fp8-capture"), pytest.param(True, id="nvfp4-kernel")],
+)
 @torch.no_grad()
-def test_native_sparse_attention_operand_checkpoint(request, tmp_path, monkeypatch):
-    """Calibrate real SSA operands and round-trip its native indexer and quantizer shards."""
+def test_native_sparse_attention_operand_checkpoint(
+    request, tmp_path, monkeypatch, cuda_capability, native_kernel
+):
+    """Check SSA operand placement, native checkpoint keys, and restored attention output."""
     ssa = pytest.importorskip(
         "megatron.core.transformer.experimental_attention_variant.simplified_sparse_attention",
         exc_type=ImportError,
     )
     kernels = pytest.importorskip("simplified_sparse_attention", exc_type=ImportError)
+    if native_kernel and cuda_capability != (10, 3):
+        pytest.skip("The SSA CuTe kernel requires SM103")
     # Set up NCCL only after checking the optional backend.
     request.getfixturevalue("distributed_setup_size_1")
 
@@ -4165,7 +4172,7 @@ def test_native_sparse_attention_operand_checkpoint(request, tmp_path, monkeypat
         num_query_groups=1,
         kv_channels=256,
         experimental_attention_variant="ssa",
-        dsa_indexer_topk=2048,
+        dsa_indexer_topk=512,
         dsa_indexer_loss_coeff=0.0,
         attention_dropout=0.0,
         add_bias_linear=False,
@@ -4190,11 +4197,16 @@ def test_native_sparse_attention_operand_checkpoint(request, tmp_path, monkeypat
             .eval()
         )
 
-    hidden = torch.randn(8, 1, config.hidden_size, device="cuda", dtype=config.params_dtype)
+    # Use more tokens than top-k in the native case to exercise sparse selection.
+    seq_len = 1024 if native_kernel else 8
+    hidden = torch.randn(seq_len, 1, config.hidden_size, device="cuda", dtype=config.params_dtype)
     operands = []
+    sparse_attention = kernels.sparse_attention
 
-    def capture_sparse_attention(query, key, value, *_args, **_kwargs):
+    def capture_sparse_attention(query, key, value, *args, **kwargs):
         operands.append(tuple(tensor.clone() for tensor in (query, key, value)))
+        if native_kernel:
+            return sparse_attention(query, key, value, *args, **kwargs)
         return query, None
 
     monkeypatch.setattr(kernels, "sparse_attention", capture_sparse_attention)
@@ -4205,11 +4217,14 @@ def test_native_sparse_attention_operand_checkpoint(request, tmp_path, monkeypat
         "core_attention.indexer.linear_k.weight",
     )
     quantizer_names = ("q_bmm_quantizer", "k_bmm_quantizer", "v_bmm_quantizer")
+    calibrated_names = quantizer_names[1:] if native_kernel else quantizer_names
+    operand_cfg = (
+        mtq.NVFP4_KV_CFG["quant_cfg"]
+        if native_kernel
+        else [{"quantizer_name": "*[qkv]_bmm_quantizer", "cfg": {"num_bits": (4, 3), "axis": None}}]
+    )
     quantize_config = {
-        "quant_cfg": [
-            {"quantizer_name": "*", "enable": False},
-            {"quantizer_name": "*[qkv]_bmm_quantizer", "cfg": {"num_bits": (4, 3), "axis": None}},
-        ],
+        "quant_cfg": [{"quantizer_name": "*", "enable": False}, *operand_cfg],
         "algorithm": "max",
     }
     model = mtq.quantize(model, quantize_config, lambda module: module(hidden, attention_mask=None))
@@ -4220,14 +4235,16 @@ def test_native_sparse_attention_operand_checkpoint(request, tmp_path, monkeypat
     quantized_operands = operands[-1]
     for name, raw, quantized in zip(quantizer_names, calibration_operands, quantized_operands):
         quantizer = getattr(model.core_attention, name)
-        assert quantizer.is_enabled
-        torch.testing.assert_close(quantizer.amax.reshape(()).float(), raw.abs().amax().float())
-        assert not torch.equal(quantized, raw)
+        assert quantizer.is_enabled == (name in calibrated_names)
+        if quantizer.is_enabled:
+            assert quantizer.is_nvfp4_fp8_upcast == native_kernel
+            torch.testing.assert_close(quantizer.amax.reshape(()).float(), raw.abs().amax().float())
+            assert not torch.equal(quantized, raw)
         torch.testing.assert_close(quantized, quantizer(raw), rtol=0, atol=0)
 
     state = model.sharded_state_dict()
     assert "core_attention._extra_state" in state
-    amax_keys = {f"core_attention.{name}._amax" for name in quantizer_names}
+    amax_keys = {f"core_attention.{name}._amax" for name in calibrated_names}
     assert amax_keys <= state.keys()
     for name in indexer_keys:
         native, quantized = native_state[name], state[name]
@@ -4250,10 +4267,17 @@ def test_native_sparse_attention_operand_checkpoint(request, tmp_path, monkeypat
 
     for name in quantizer_names:
         actual = getattr(loaded.core_attention, name)
-        assert actual.is_enabled
-        torch.testing.assert_close(actual.amax, getattr(model.core_attention, name).amax)
+        expected = getattr(model.core_attention, name)
+        assert actual.is_enabled == expected.is_enabled
+        torch.testing.assert_close(actual.amax, expected.amax)
     for name in indexer_keys:
         torch.testing.assert_close(loaded.get_parameter(name), model.get_parameter(name))
+    operands.clear()
+    loaded_output, _ = loaded(hidden, attention_mask=None)
+    (loaded_operands,) = operands
+    for actual, expected in zip(loaded_operands, quantized_operands):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(loaded_output, output)
 
 
 @pytest.mark.parametrize(
@@ -4579,6 +4603,52 @@ def _test_sparse_attention_awq_checkpoint(tmp_path, rank, size):
 
 def test_sparse_attention_awq_checkpoint(dist_workers_size_2, tmp_path):
     dist_workers_size_2.run(partial(_test_sparse_attention_awq_checkpoint, tmp_path))
+
+
+@pytest.mark.parametrize("algorithm", ["awq_lite", "awq_clip", "awq_full"])
+def test_sparse_attention_awq_rejects_later_operand_calibration(
+    distributed_setup_size_1, algorithm
+):
+    initialize_for_megatron(seed=SEED)
+    config = TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=1)
+
+    class SparseAttentionCore(MegatronModule):
+        def __init__(self):
+            super().__init__(config)
+
+        def forward(self, query, key, value):
+            return query + key + value
+
+    def unexpected_calibration(model):
+        pytest.fail("AWQ must reject the second SSA operand stage before calibration")
+
+    quant_cfg = [
+        {"quantizer_name": "*", "enable": False},
+        {
+            "quantizer_name": "*k_bmm_quantizer",
+            "cfg": [{"num_bits": (4, 3), "axis": None}, {"num_bits": 8, "axis": None}],
+        },
+    ]
+    QuantModuleRegistry.register({SparseAttentionCore: "test_sparse_attention_awq_stages"})(
+        _QuantSimplifiedSparseAttentionCore
+    )
+    try:
+        core = SparseAttentionCore()
+        with pytest.raises(NotImplementedError, match=r"AWQ cannot calibrate .*k_bmm_quantizer"):
+            mtq.quantize(
+                core, {"quant_cfg": quant_cfg, "algorithm": algorithm}, unexpected_calibration
+            )
+        assert type(core) is SparseAttentionCore
+        assert not mto.ModeloptStateManager.is_converted(core)
+
+        core = mtq.quantize(core, {"quant_cfg": quant_cfg, "algorithm": None})
+        stages = core.k_bmm_quantizer
+        with pytest.raises(NotImplementedError, match=r"AWQ cannot calibrate .*k_bmm_quantizer"):
+            mtq.calibrate(core, algorithm, unexpected_calibration)
+        assert core.k_bmm_quantizer is stages
+        assert all(stage.amax is None for stage in stages)
+    finally:
+        QuantModuleRegistry.unregister(SparseAttentionCore)
 
 
 def _test_kv_cache_amax_sync_helper(config, rank, size, tensor_model_parallel_size=1):

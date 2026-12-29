@@ -31,6 +31,8 @@ from modelopt.torch.opt.mode import ConvertReturnType, MetadataDict
 from modelopt.torch.utils import get_unwrapped_name
 
 from .config import (
+    AWQClipCalibConfig,
+    AWQLiteCalibConfig,
     QuantizeAlgoCfgType,
     QuantizeConfig,
     QuantizerAttributeConfig,
@@ -330,13 +332,15 @@ def _validate_quantizer_calibration(
     from .mode import _iter_calibration_configs
 
     rank_local = []
+    uses_awq = False
     for _, config in _iter_calibration_configs(algorithm):
+        uses_awq |= isinstance(config, (AWQLiteCalibConfig, AWQClipCalibConfig))
         # A later rank-local weight refinement can still start with a synced activation pass.
         distributed_sync = getattr(config, "distributed_sync", True)
         if not distributed_sync:
             rank_local.append(f"{config.method} with distributed_sync={distributed_sync}")
     for validate, parent in validators:
-        validate(parent, rank_local=rank_local)
+        validate(parent, rank_local=rank_local, uses_awq=uses_awq)
 
 
 def quantizer_state(model: nn.Module) -> dict[str, Any]:

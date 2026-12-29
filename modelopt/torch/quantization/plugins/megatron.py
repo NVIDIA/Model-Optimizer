@@ -2040,12 +2040,14 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
         return tuple(getattr(self, name) for name in self.modelopt_calibration_quantizer_names)
 
     @classmethod
-    def modelopt_validate_calibration(cls, preview, *, rank_local):
-        """Reject operand statistics that the checkpoint cannot preserve."""
+    def modelopt_validate_calibration(cls, preview, *, rank_local, uses_awq):
+        """Reject operand statistics that calibration or checkpointing cannot preserve."""
         replicas = get_pg_size(_core_attention_data_parallel_group()) if rank_local else 1
         for name in cls.modelopt_calibration_quantizer_names:
-            for quantizer in getattr(preview, name).modules():
-                if not isinstance(quantizer, TensorQuantizer) or not quantizer.is_enabled:
+            operand = getattr(preview, name)
+            stages = operand if isinstance(operand, SequentialQuantizer) else (operand,)
+            for index, quantizer in enumerate(stages):
+                if not quantizer.is_enabled:
                     continue
                 static_bias = quantizer.bias_type == "static"
                 if static_bias and any(isinstance(axis, int) for axis in quantizer.bias):
@@ -2053,13 +2055,16 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
                         f"Sparse attention {name} does not support axis-based static affine bias. "
                         "Use a scalar KV-cache recipe such as nvfp4."
                     )
-                if (
-                    replicas <= 1
-                    or quantizer._use_constant_amax
-                    or quantizer._constant_amax is not None
-                ):
+                if quantizer._use_constant_amax or quantizer._constant_amax is not None:
                     continue
-                if not quantizer._dynamic and not quantizer.is_mx_format:
+                needs_amax = not quantizer._dynamic and not quantizer.is_mx_format
+                # AWQ temporarily keeps only stage 0 and revisits sequential weights afterward.
+                if uses_awq and index > 0 and (needs_amax or static_bias):
+                    raise NotImplementedError(
+                        f"AWQ cannot calibrate sparse attention {name} stage {index + 1}. "
+                        "Use max calibration or keep data-driven operand calibration in stage 1."
+                    )
+                if replicas > 1 and needs_amax:
                     raise NotImplementedError(
                         f"Sparse attention {name} requires shared amax across its {replicas} DP/CP "
                         f"replicas, but {', '.join(rank_local)} keeps local statistics. "
