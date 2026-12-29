@@ -364,7 +364,8 @@ def _mlflow_http(uri):
 
     def _get(path):
         req = urllib.request.Request(base + path, headers=headers)
-        # main() admits only https:// and loopback http:// tracking URIs, so no file: or custom scheme
+        # main() admits only https:// and loopback http:// tracking URIs, and _OPENER keeps every redirect
+        # on them, so no file: or custom scheme
         with _OPENER.open(req, timeout=30) as r:  # nosec B310
             return json.load(r)
 
