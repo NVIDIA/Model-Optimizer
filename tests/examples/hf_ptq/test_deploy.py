@@ -22,10 +22,14 @@ from pathlib import Path
 
 import pytest
 import yaml
-from _test_utils.deploy_config import load_deploy_cases, load_deploy_config, resolve_deploy_config
+from _test_utils.deploy_config import (
+    engine_version_meets_minimum,
+    load_deploy_cases,
+    load_deploy_config,
+    resolve_deploy_config,
+)
 from _test_utils.deploy_utils import ModelDeployer, get_available_backends
 from _test_utils.image_deploy_utils import ImageModelDeployer
-from packaging.version import InvalidVersion, Version
 
 pytestmark = pytest.mark.release
 
@@ -39,17 +43,9 @@ def _skip_if_engine_older(command, min_versions: dict[str, str]) -> None:
         return
     try:
         raw = importlib.metadata.version(_BACKEND_PACKAGES[command.backend])
-        installed = Version(raw)
-    except (importlib.metadata.PackageNotFoundError, InvalidVersion, TypeError):
+    except importlib.metadata.PackageNotFoundError:
         return
-    minimum = Version(required)
-    same_or_newer_dev = (
-        installed.is_devrelease
-        and installed.epoch == minimum.epoch
-        and installed.release == minimum.release
-        and (minimum.pre is None or (installed.pre is not None and installed.pre >= minimum.pre))
-    )
-    if installed < minimum and not same_or_newer_dev:
+    if not engine_version_meets_minimum(raw, required, allow_unparseable=True):
         pytest.skip(f"{command.model_id} requires {command.backend}>={required}, found {raw}")
 
 
@@ -218,7 +214,11 @@ def command(request, _deployment_cache, monkeypatch):
     params = resolve_deploy_config(
         case, backend, overrides, tensor_parallel_size=request.config.getoption("--deploy-tp")
     )
-    deployer = ImageModelDeployer if case.get("task") == "image-generation" else ModelDeployer
+    deployer = (
+        ImageModelDeployer
+        if case.get("task") in {"image-generation", "video-generation"}
+        else ModelDeployer
+    )
     instance = deployer(**params)
     # Workers start from tests/: resolve every inherited path variable to absolute so
     # cache and credential locations (including the HF_TOKEN_PATH token override)
@@ -410,3 +410,8 @@ def test_step3_7_flash(command):
 
 def test_k_exaone(command):
     command.run()
+
+
+def test_minimax_h3(command, tmp_path):
+    _skip_if_engine_older(command, {command.backend: command.config["engine_version"]})
+    command.run(tmp_path)

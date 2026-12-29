@@ -104,6 +104,7 @@ Changelog
 - The launcher's data synthesis (``tools/launcher/common/query.py``) no longer saves rows whose response stopped at ``--max-tokens`` or that got no response; pass ``--keep-length-limited`` to keep the former. ``common/vllm/query.sh`` now passes the server's ``--max-model-len`` to ``query.py`` as ``--max-total-length`` (default 8192) unless one is given after ``--``.
 - ModelOpt's Megatron-Bridge examples and Megatron-Core integrations now need the ``nvcr.io/nvidia/nemo:26.12`` container (Megatron-Bridge 0.8, Megatron-Core 0.21) or newer; support for older containers such as ``nemo:26.10`` was removed.
 - On Linux aarch64 (including WSL), the ``onnx`` and ``all`` extras now install ONNX Runtime GPU 1.32.x and ``cupy-cuda13x`` instead of CPU-only ONNX Runtime 1.24.x, and need glibc 2.34 or later. Uninstall ``onnxruntime`` before you upgrade an existing environment.
+- ``get_dataset_dataloader`` and ``get_dataset_samples`` now take a seeded random sample of each dataset split instead of its first rows, so calibration data and PTQ or pruning results change slightly; ``shuffle_seed=None`` restores first-row selection only. With ``pack=True`` (``examples/megatron_bridge/prune_minitron.py`` and ``quantize.py``), each dataset is packed into its own stream of up to ``num_samples`` full, unpadded rows instead of one pooled stream that weighted datasets by mean document length; documents are truncated to four rows, and a dataset with less than one row of text raises an error.
 
 **Deprecations**
 
@@ -141,6 +142,7 @@ Changelog
 - Fix ``examples/vllm_serve/vllm_serve_fakequant.py`` calibration failing with a CUDA illegal memory access on vLLM 0.34.0 and later by committing extensible KV-cache blocks before executing calibration steps.
 - Quantized Hugging Face exports (including Megatron-Bridge's and ``export_mcore_gpt_to_hf``) now warn when a MoE layer's routed experts aren't all quantized in one format, e.g. NVFP4 ``gate_proj`` with FP8 ``down_proj`` or some experts left unquantized: vLLM, TensorRT-LLM and SGLang apply one format to a layer's whole experts module, so such a checkpoint does not load correctly in them. Experts quantized with a GGML format are exempt. An expert-parallel export of fused experts now refuses, on every rank, a projection whose experts differ in format, which it cannot pack.
 - Static NVFP4 weight calibration with the FP8 scale sweep (``mse`` with ``fp8_scale_sweep`` since 0.45.0, ``local_hessian`` since 0.46.0) now finds the right block scales for a weight of more than ``2**31`` elements, such as a large embedding table; the blocks past the first ``2**31`` elements of such a weight were calibrated on the wrong values. Re-quantize affected checkpoints.
+- Hugging Face export now shares the global weight scale across compatible Q, K and V projections in skipped multi-token prediction (MTP) heads for NVFP4, W4A8 AWQ and PRQ. Re-export affected checkpoints for engines that fuse these projections.
 
 
 *ONNX*
