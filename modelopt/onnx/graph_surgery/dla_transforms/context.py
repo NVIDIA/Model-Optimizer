@@ -18,18 +18,22 @@
 from onnxscript import ir
 from onnxscript.rewriter import pattern
 
-from .common import initializer_factory
+from .common import initializer_factory, static_shape
+from .layout.passes import snapshot
 
 __all__ = ["DlaGraph"]
 
 
 class DlaGraph:
-    """Keep one live IR model and share graph access across DLA rewrites."""
+    """Keep one live IR model and capture native layouts at layout-phase entry."""
 
     def __init__(self, model: ir.Model):
         """Bind live graph access and initializer naming to this conversion only."""
         self.model = model
         self.add_initializer = initializer_factory(model.graph)
+        self.native_shapes = {}
+        self.planned_shapes = {}
+        self.public_outputs = []
 
     @property
     def initializers(self):
@@ -40,6 +44,24 @@ class DlaGraph:
     def inputs(self):
         """Return current public input values."""
         return self.model.graph.inputs
+
+    @property
+    def outputs(self):
+        """Return current public output values."""
+        return self.model.graph.outputs
+
+    def begin_layout(self) -> None:
+        """Capture the original shapes after preceding rewrites have finished."""
+        self.public_outputs = [
+            (value.name, static_shape(value), value.type) for value in self.outputs
+        ]
+        self.native_shapes, self.planned_shapes = snapshot(self.model)
+
+    def end_layout(self) -> None:
+        """Release phase snapshots before later precision conversion allocates new tensors."""
+        self.native_shapes.clear()
+        self.planned_shapes.clear()
+        self.public_outputs.clear()
 
     def apply_patterns(self, rules: list[pattern.RewriteRule]) -> int:
         """Apply one ordered SDK rewrite batch."""
