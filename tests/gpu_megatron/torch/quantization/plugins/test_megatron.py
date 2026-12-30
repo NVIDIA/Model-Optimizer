@@ -3024,9 +3024,14 @@ def _test_prq_pins_reload_without_warnings(tmp_path, rank, size):
     assert not [w for w in caught if PRQ_PINNED_PREFIX in str(w.message)]
     assert torch.equal(forward(target), logits)
 
+    pinned = _gpt_model_provider(size)
+    mtq.quantize(pinned, _PRQ_PIN_CONFIG, forward)
+    restore_sharded_modelopt_state([pinned], tmp_path)
+    assert torch.equal(forward(load_distributed_checkpoint(tmp_path, pinned)), logits)
+
 
 def test_prq_pins_reload_without_warnings(dist_workers_size_2, tmp_path):
-    """Megatron checkpoints leave PRQ pins out; the reload searches again, silently and exactly."""
+    """Megatron checkpoints leave PRQ pins out; a reload, also into a pinned model, searches again."""
     dist_workers_size_2.run(partial(_test_prq_pins_reload_without_warnings, tmp_path))
 
 

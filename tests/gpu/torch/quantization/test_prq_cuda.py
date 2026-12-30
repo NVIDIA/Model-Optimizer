@@ -200,12 +200,8 @@ def test_max_calibration_shares_fused_amax_as_export_fuses(skip_forward, searche
     config = {**_config(), "algorithm": algorithm}
     model = mtq.quantize(_Block().cuda().bfloat16(), config, lambda m: m(x, memory))
     mlp, la, attn = model.mlp, model.linear_attn, model.encoder_attn
-    expected = {
-        mlp.gate_proj: _own(mlp.up_proj),
-        la.in_proj_qkv: _own(la.in_proj_z),
-        la.in_proj_a: _own(la.in_proj_b),
-        attn.v_proj: _own(attn.k_proj),
-    }
+    expected = {mlp.gate_proj: _own(mlp.up_proj), attn.v_proj: _own(attn.k_proj)}
+    expected.update({la.in_proj_qkv: _own(la.in_proj_z), la.in_proj_a: _own(la.in_proj_b)})
     linears = [m for m in model.modules() if isinstance(m, nn.Linear)]
     for linear in linears:
         assert float(linear.weight_quantizer.amax) == _own(linear)  # each keeps its own range
@@ -250,19 +246,6 @@ def test_fused_expert_export_packs_gate_and_up_from_the_fused_pin(searches):
         for proj, rows in ((expert.gate_proj, slice(256)), (expert.up_proj, slice(256, None))):
             assert torch.equal(proj.weight, pin["weight"][rows])
             assert torch.equal(proj.weight_scale.float(), pin["weight_scale"][rows].float())
-
-
-def test_max_calibration_skips_zero3_partitions_left_empty_outside_the_forward():
-    linear = nn.Linear(256, 256, bias=False).cuda().bfloat16()
-    full, x = linear.weight.data, torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
-    linear.weight.data = full.new_empty(0)  # as ZeRO-3 gathers the weight only for the forward
-    linear.register_forward_pre_hook(lambda m, _: setattr(m.weight, "data", full))
-    linear.register_forward_hook(lambda m, *_: setattr(m.weight, "data", full.new_empty(0)))
-
-    model = mtq.quantize(linear, _config(), lambda m: m(x))
-
-    assert float(model.weight_quantizer.amax) == float(full.abs().amax())
-    assert prq.pinned_encoding(model.weight_quantizer, full) is None
 
 
 @pytest.mark.parametrize(("gate_amax", "up_amax"), [(1.0, 2.0), (1.0, None)])

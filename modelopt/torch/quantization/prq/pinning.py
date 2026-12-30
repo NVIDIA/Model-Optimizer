@@ -15,10 +15,9 @@
 
 """Pinned PRQ encodings: a weight's searched seeds and scales, cached on its weight quantizer.
 
-A pin holds one weight's :func:`~.packing.encode_weight` tensors, its anchor, format, block size,
-``sign_scale`` and a hash of each row. While the quantizer sees those values, forwards decode the
-pin and export packs it instead of searching; a missing pin costs only time. Max calibration pins
-CUDA-resident PRQ weights while :data:`PIN_HEADROOM` of the device stays free.
+A pin holds one weight's :func:`~.packing.encode_weight` tensors, anchor, format, block size,
+``sign_scale`` and row hashes. While the quantizer sees those values, forwards decode the pin and
+export packs it instead of searching; a missing pin costs only time.
 """
 
 import torch
@@ -45,9 +44,8 @@ def _sign_scale(quantizer) -> bool:
 
 
 def _layout(quantizer, weight: torch.Tensor) -> torch.Tensor:
-    # Element counts cannot tell layouts apart: [2, 128] packs to 64 bytes as prq1 in blocks of 256
-    # and as prq2 in blocks of 128. Nor can row hashes tell widths apart that pad to one block, as
-    # all-zero [2, 16] and [2, 32] rows do in blocks of 16: keep the logical width.
+    # Sizes cannot tell layouts apart ([2, 128] packs to 64 bytes as prq1/256 and prq2/128), nor row
+    # hashes widths that pad to one block (all-zero [2, 16] and [2, 32] in blocks of 16).
     name = quantizer.num_bits.encode()
     return torch.tensor(
         [*name, quantizer.block_sizes[-1], weight.shape[-1]],
@@ -156,8 +154,7 @@ class _PRQMaxEncoder(MaxEncoder):
         return is_prq_quantizer(quantizer)
 
     def encode(self, weight, quantizer) -> None:
-        # A pin only saves time: skip CPU weights, whose reference search is too slow to run ahead,
-        # ZeRO-3 partitions, empty outside the forward, and weights the packed layout cannot hold.
+        # Pins only save time: skip CPU weights, ZeRO-3's empty partitions and unpackable shapes.
         if not weight.is_cuda or weight.numel() == 0 or not _pin_fits(weight):
             return
         try:

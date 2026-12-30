@@ -197,6 +197,19 @@ def test_pin_misses_a_weight_of_another_width():
     )
 
 
+def test_strict_load_without_pins_drops_them_and_with_pins_restores_them():
+    weight = torch.randn(2, 128, generator=torch.Generator().manual_seed(0))
+    quantizer = _quantizer("prq3", 16, {}, "dynamic")
+    quantizer.amax = weight.abs().amax()
+    pin_weight(weight, quantizer)
+    full = {k: v.clone() for k, v in quantizer.state_dict().items()}
+
+    quantizer.load_state_dict({k: v for k, v in full.items() if "_prq_pinned_" not in k})
+    assert pinned_encoding(quantizer, weight) is None
+    quantizer.load_state_dict(full)
+    assert pinned_encoding(quantizer, weight) is not None
+
+
 def test_decode_and_row_keys_are_chunk_size_independent(monkeypatch):
     torch.manual_seed(0)
     weight = torch.randn(2, 9, 64, dtype=torch.bfloat16)

@@ -85,7 +85,7 @@ _STATE_DICT_ONLY_BUFFER_PREFIXES: list[str] = []
 
 
 def register_state_dict_only_buffers(prefix: str) -> None:
-    """Save buffers named ``prefix*`` in the state dict only; a restore allocates those it loads."""
+    """Save buffers named ``prefix*`` in the state dict only; a load keeps exactly those it has."""
     if prefix not in _STATE_DICT_ONLY_BUFFER_PREFIXES:
         _STATE_DICT_ONLY_BUFFER_PREFIXES.append(prefix)
 
@@ -1479,15 +1479,15 @@ class TensorQuantizer(nn.Module):
         return metadata
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        # Allocate the state-dict-only buffers the state dict has, on the restored state's device.
+        # Keep exactly the state-dict-only buffers the state dict has, on the restored state's device.
+        only = tuple(_STATE_DICT_ONLY_BUFFER_PREFIXES)
         device = next((b.device for b in self._buffers.values() if b is not None), None)
+        stale = [b for b in self._buffers if b.startswith(only) and prefix + b not in state_dict]
+        for name in stale:
+            del self._buffers[name]
         for key, value in state_dict.items():
             name = key.removeprefix(prefix)
-            if (
-                key.startswith(prefix)
-                and name.startswith(tuple(_STATE_DICT_ONLY_BUFFER_PREFIXES))
-                and name not in self._buffers
-            ):
+            if key.startswith(prefix) and name.startswith(only) and name not in self._buffers:
                 self.register_buffer(name, torch.empty_like(value, device=device or value.device))
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 

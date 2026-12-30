@@ -727,12 +727,9 @@ class _WeightEncoder:
 
 
 class MaxEncoder(_WeightEncoder):
-    """Encodes a weight once after max calibration and keeps the encoding on its quantizer.
+    """Encodes a weight once after max calibration and keeps the encoding on its quantizer."""
 
-    With ``share_fused_amax``, fused weights (q/k/v, gate/up) first get their group's largest amax.
-    """
-
-    share_fused_amax = False
+    share_fused_amax = False  # True: fused weights (q/k/v, gate/up) first share their largest amax
 
     def encode(self, weight: torch.Tensor, quantizer) -> None:
         """Encode ``weight`` as ``quantizer`` quantizes it and keep the encoding on ``quantizer``."""

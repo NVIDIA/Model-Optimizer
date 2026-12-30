@@ -781,8 +781,7 @@ def max_calibrate(
 def max_calibrate_and_encode(model: nn.Module, forward_loop: ForwardLoop | None = None, **kwargs):
     """The ``max`` algorithm: :func:`max_calibrate`, then encode the weights a max encoder accepts.
 
-    A :class:`~modelopt.torch.quantization.utils.calib_utils.MaxEncoder` keeps each weight's codes
-    on its quantizer for later forwards and export, for formats that search them on every forward.
+    A :class:`~modelopt.torch.quantization.utils.calib_utils.MaxEncoder` keeps the codes it encodes.
     """
     names = module_name_maps(model)
     target_modules, encoders = _encoder_target_modules(names, _MAX_ENCODER_REGISTRY)
@@ -804,8 +803,7 @@ def max_calibrate_and_encode(model: nn.Module, forward_loop: ForwardLoop | None 
         print_rank_0(f"max: encoded {encoded} weights")
 
 
-# Qwen's linear attention feeds one input to in_proj_qkv/in_proj_z and in_proj_a/in_proj_b, which
-# vLLM fuses as two groups; ``SHARED_PATTERNS`` names the q/k/v, MLA down and gate/up groups.
+# vLLM fuses Qwen linear attention's in_proj_qkv/in_proj_z and in_proj_a/in_proj_b (shared inputs).
 _LINEAR_ATTN_FUSED_PATTERNS = (
     r"(?:(.*)\.)?(?:in_proj_qkv|in_proj_z)",
     r"(?:(.*)\.)?(?:in_proj_a|in_proj_b)",
@@ -818,11 +816,10 @@ _CROSS_ATTN_FUSED_PATTERNS = (_CROSS_ATTN + r"\.(?:k_proj|v_proj)", _CROSS_ATTN 
 def _share_weight_amax(model: nn.Module, encoders, shared_states=None) -> None:
     """Record each fused group's largest weight amax as its quantizers' ``_fused_amax``.
 
-    For encoders with ``share_fused_amax``; each quantizer keeps its own ``amax`` and earlier values
-    are dropped. Groups come from module names (the NVFP4 global amax's ``SHARED_PATTERNS`` or the
-    ``shared_states`` override; the defaults add Qwen's linear attention and keep cross-attention q
-    apart, as export does), so the calibration forward, routing and rank do not change them.
-    Configured ranges keep out of the maximum.
+    For encoders with ``share_fused_amax``; each quantizer keeps its own ``amax``, and configured
+    ranges keep out of the maximum. Groups come from module names only (``SHARED_PATTERNS`` or the
+    ``shared_states`` override; the defaults add Qwen linear attention and keep cross-attention q
+    apart, as export does), so neither the calibration forward, routing nor rank changes them.
     """
     for module in model.modules():
         if isinstance(module, TensorQuantizer) and id(module) in encoders:
@@ -3267,11 +3264,10 @@ imatrix_calibrate.check_before_calibration = _refuse_packed_imatrix_weights
 def _encode_weights(model, names, target_modules, targets, encode) -> int:
     """Call ``encode(weight, quantizer)`` on every weight of ``target_modules`` in ``targets``.
 
-    Modules whose weights are readable as they stand are grouped by device and encoded by one thread
-    per GPU: a model that device_map spreads over GPUs would otherwise keep all but one of them idle.
-    Each thread reads a module's weights only when it encodes them, so weights a module computes on
-    access (e.g. dequantized FP8 experts) are held one at a time. Offloaded or sharded weights are
-    encoded in turn, each inside its materialization window. Returns how many weights were encoded.
+    Modules whose weights are readable as they stand are encoded by one thread per GPU, each reading
+    a module's weights only when it encodes them, so weights computed on access (e.g. dequantized FP8
+    experts) are held one at a time. Offloaded or sharded weights are encoded in turn, each inside
+    its materialization window. Returns how many weights were encoded.
     """
     encoded = []
 
