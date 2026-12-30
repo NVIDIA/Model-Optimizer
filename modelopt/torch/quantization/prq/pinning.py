@@ -28,7 +28,7 @@ from ..utils.calib_utils import MaxEncoder, register_max_encoder
 from .backend import is_prq_quantizer, scale_anchor
 from .packing import check_packable, encode_weight
 
-__all__ = ["pinned_encoding", "slice_pin"]
+__all__ = ["pinned_encoding"]
 
 PINNED_PREFIX = "_prq_pinned_"
 register_state_dict_only_buffers(PINNED_PREFIX)
@@ -75,7 +75,9 @@ def _bits_float(bits: torch.Tensor) -> float:
 
 def _anchor(quantizer, weight: torch.Tensor) -> float:
     anchor = scale_anchor(quantizer, weight)
-    return float(weight.detach().abs().amax().float() if anchor is None else anchor)
+    return float(
+        torch.linalg.vector_norm(weight.detach(), float("inf")) if anchor is None else anchor
+    )
 
 
 def pin_weight(weight: torch.Tensor, quantizer) -> None:
@@ -102,42 +104,31 @@ def pinned_encoding(
 ) -> dict[str, torch.Tensor] | None:
     """The :func:`~.packing.encode_weight` tensors pinned to ``quantizer`` for ``weight``, if any.
 
-    ``None`` unless ``weight`` has the values the pin was encoded from, ``global_amax``, by default
-    the fake quantizer's anchor, is the amax it is anchored at, and the quantizer's format, block
-    size and ``sign_scale`` are the ones it was searched with.
+    ``None`` unless ``weight`` has the values the pin was encoded from, or a block of its rows (an
+    expert or gate/up half as export and vLLM fold them), ``global_amax`` (by default the fake
+    quantizer's anchor) is the pin's, and format, block size and ``sign_scale`` are unchanged.
     """
     pin = {name: getattr(quantizer, PINNED_PREFIX + name, None) for name in _TENSORS}
-    keys = pin["row_keys"]
-    if any(v is None for v in pin.values()) or keys.numel() != weight.shape[:-1].numel():
+    keys, rows = pin["row_keys"], weight.shape[:-1].numel()
+    if any(v is None for v in pin.values()) or not rows or keys.numel() % rows:
         return None
     if keys.device != weight.device or not torch.equal(pin["layout"], _layout(quantizer, weight)):
         return None
     anchor = _anchor(quantizer, weight) if global_amax is None else float(global_amax)
     if anchor != _bits_float(pin["amax"]) or bool(pin["sign_scale"]) != _sign_scale(quantizer):
         return None
-    if not torch.equal(keys, _weight_keys(weight).reshape(keys.shape)):
+    match = (keys.reshape(-1, rows) == _weight_keys(weight)).all(dim=1).nonzero()
+    if not match.numel():
         return None
+    block = slice(int(match[0]) * rows, (int(match[0]) + 1) * rows)
+    weight_scale = pin["weight_scale"].view(torch.float8_e4m3fn)
     return {
-        "weight": pin["weight"].reshape(*weight.shape[:-1], -1),
-        "weight_scale": pin["weight_scale"]
-        .view(torch.float8_e4m3fn)
-        .reshape(*weight.shape[:-1], -1),
+        "weight": pin["weight"].reshape(keys.numel(), -1)[block].reshape(*weight.shape[:-1], -1),
+        "weight_scale": weight_scale.reshape(keys.numel(), -1)[block].reshape(
+            *weight.shape[:-1], -1
+        ),
         "weight_scale_2": pin["weight_scale_2"].view(torch.float32).reshape(()),
     }
-
-
-def slice_pin(source, target, weight: torch.Tensor, start: int, stop: int) -> None:
-    """Give ``target`` rows ``start:stop`` of ``source``'s pin for ``weight``, if that pin is valid.
-
-    For export, which packs each part of a fused weight (an expert's gate/up) with a quantizer copy.
-    """
-    if pinned_encoding(source, weight) is None:
-        return
-    for name in _TENSORS:
-        value = getattr(source, PINNED_PREFIX + name)
-        if name in ("weight", "weight_scale", "row_keys"):
-            value = value.reshape(weight.shape[:-1].numel(), -1)[start:stop]
-        target._set_buffer(PINNED_PREFIX + name, value.clone())
 
 
 def _pin_fits(weight: torch.Tensor) -> bool:

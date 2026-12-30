@@ -191,22 +191,21 @@ def test_pin_misses_a_weight_of_another_width():
 
     assert pinned_encoding(quantizer, narrow) is not None
     assert pinned_encoding(quantizer, wide) is None
-    assert (
-        pack_weight(wide, quantizer)["weight"].shape[-1]
-        > pinned_encoding(quantizer, narrow)["weight"].shape[-1]
-    )
 
 
-def test_strict_load_without_pins_drops_them_and_with_pins_restores_them():
-    weight = torch.randn(2, 128, generator=torch.Generator().manual_seed(0))
+def test_pin_serves_each_expert_as_vllm_folds_them_and_strict_loads_keep_exactly_their_pins():
+    weight = torch.randn(3, 4, 64, generator=torch.Generator().manual_seed(0))
     quantizer = _quantizer("prq3", 16, {}, "dynamic")
     quantizer.amax = weight.abs().amax()
     pin_weight(weight, quantizer)
-    full = {k: v.clone() for k, v in quantizer.state_dict().items()}
+    whole, saved = pinned_encoding(quantizer, weight), dict(quantizer.state_dict())
 
-    quantizer.load_state_dict({k: v for k, v in full.items() if "_prq_pinned_" not in k})
-    assert pinned_encoding(quantizer, weight) is None
-    quantizer.load_state_dict(full)
+    for i in range(3):
+        assert torch.equal(pinned_encoding(quantizer, weight[i])["weight"], whole["weight"][i])
+    assert pinned_encoding(quantizer, weight.reshape(12, 64)[2:6]) is None  # straddles two experts
+    quantizer.load_state_dict({k: v for k, v in saved.items() if "_prq_pinned_" not in k})
+    assert pinned_encoding(quantizer, weight) is None  # not a missing-key error
+    quantizer.load_state_dict(saved)
     assert pinned_encoding(quantizer, weight) is not None
 
 

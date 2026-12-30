@@ -787,14 +787,18 @@ def max_calibrate_and_encode(model: nn.Module, forward_loop: ForwardLoop | None 
     target_modules, encoders = _encoder_target_modules(names, _MAX_ENCODER_REGISTRY)
     max_calibrate(model, forward_loop, **kwargs)
     _share_weight_amax(model, encoders, kwargs.get("shared_states"))
-    # Encodings are plain buffers that FSDP2 would not shard nor offloading move: skip such weights,
-    # also inside a materialization window, as layerwise calibration opens, where they read as plain.
+    # Encodings are plain buffers that FSDP2 would not shard nor offloading move, also inside
+    # layerwise calibration's materialization window; torch DDP broadcasts them each step, failing if
+    # ranks pinned apart, so multi-rank jobs pin only Megatron parallel linears, whose DDP does not.
+    multi_rank = dist_is_initialized() and dist_size() > 1
     resident = [
         (name, module)
         for name, module in target_modules
         if not requires_weight_materialization(module, model, names)
         and _get_enclosing_fsdp_module(module, model, names) is None
         and not has_accelerate_offload(module, include_suspended=True)
+        and not getattr(module, "_skip_max_encode", False)
+        and (not multi_rank or is_quantized_parallel_linear(module))
     ]
     if encoders and resident:
         encoded = _encode_weights(
