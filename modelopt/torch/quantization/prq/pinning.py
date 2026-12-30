@@ -28,7 +28,7 @@ from ..utils.calib_utils import MaxEncoder, register_max_encoder
 from .backend import is_prq_quantizer, scale_anchor
 from .packing import check_packable, encode_weight
 
-__all__ = ["pinned_encoding"]
+__all__ = ["pin_encoding", "pinned_encoding"]
 
 PINNED_PREFIX = "_prq_pinned_"
 register_state_dict_only_buffers(PINNED_PREFIX)
@@ -85,14 +85,25 @@ def pin_weight(weight: torch.Tensor, quantizer) -> None:
     gmax, sign_scale = _anchor(quantizer, weight), _sign_scale(quantizer)
     fmt, block = quantizer.num_bits, quantizer.block_sizes[-1]
     packed = encode_weight(weight, fmt, block, sign_scale=sign_scale, global_amax=gmax)
+    pin_encoding(quantizer, weight, packed, gmax)
+
+
+def pin_encoding(
+    quantizer, weight: torch.Tensor, packed: dict[str, torch.Tensor], global_amax: float
+) -> None:
+    """Pin ``packed``, :func:`~.packing.encode_weight` tensors anchored at ``global_amax``, for ``weight``.
+
+    For encodings chosen by other than the fake quantizer's search, such as GPTQ's, whose
+    ``weight`` is their decoding: forwards and export then use them instead of searching again.
+    """
     device = weight.device
     pin = {
         "weight": packed["weight"],
         "weight_scale": packed["weight_scale"].view(torch.uint8),
         "weight_scale_2": _float_bits(float(packed["weight_scale_2"]), device),
-        "amax": _float_bits(gmax, device),
+        "amax": _float_bits(global_amax, device),
         "layout": _layout(quantizer, weight),
-        "sign_scale": torch.tensor([sign_scale], dtype=torch.uint8, device=device),
+        "sign_scale": torch.tensor([_sign_scale(quantizer)], dtype=torch.uint8, device=device),
         "row_keys": _weight_keys(weight),
     }
     for name, value in pin.items():
