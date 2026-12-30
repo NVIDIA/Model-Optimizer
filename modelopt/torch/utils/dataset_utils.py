@@ -698,7 +698,12 @@ class _CustomDataset(torch.utils.data.Dataset):
 
 
 def _pack_documents_into_rows(
-    samples: list[str], tokenizer: "PreTrainedTokenizerBase", seq_length: int, num_rows: int
+    samples: list[str],
+    tokenizer: "PreTrainedTokenizerBase",
+    seq_length: int,
+    num_rows: int,
+    *,
+    drop_partial: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Global-stream document packing (Megatron-LM pretraining style).
 
@@ -710,10 +715,9 @@ def _pack_documents_into_rows(
     Returns ``(input_ids, attention_mask)`` tensors of shape ``(num_rows, seq_length)``.
     Non-final rows are fully real tokens (mask=1 throughout). The final partial row
     (when the stream runs out before reaching ``num_rows``) has mask=1 over the real
-    tail and mask=0 over trailing pad.
+    tail and mask=0 over trailing pad, unless ``drop_partial=True``.
     """
     eos_id = tokenizer.eos_token_id
-    pad_id = tokenizer.pad_token_id
     has_eos_sep = eos_id is not None
     token_stream: list[int] = []
     for s in samples:
@@ -731,10 +735,10 @@ def _pack_documents_into_rows(
     ]
     rows_masks: list[list[int]] = [[1] * seq_length for _ in range(n_full)]
     # Trailing partial row (if any remain in the num_rows budget).
-    if n_full < num_rows and len(token_stream) > n_full * seq_length:
+    if not drop_partial and n_full < num_rows and len(token_stream) > n_full * seq_length:
         tail = token_stream[n_full * seq_length :]
         real_len = len(tail)
-        tail.extend([pad_id] * (seq_length - real_len))
+        tail.extend([tokenizer.pad_token_id] * (seq_length - real_len))
         rows_ids.append(tail)
         rows_masks.append([1] * real_len + [0] * (seq_length - real_len))
 
@@ -881,10 +885,10 @@ def get_dataset_dataloader(
         for ds_name, samples, n_rows in zip(dataset_name, samples_per_source, num_samples):
             if n_rows == 0:
                 continue
-            ids, mask = _pack_documents_into_rows(samples, tokenizer, max_sample_length, n_rows)
             # Keep full rows only: Megatron calibration ignores the mask, so pad would skew it.
-            full = mask.all(dim=1)
-            ids, mask = ids[full], mask[full]
+            ids, mask = _pack_documents_into_rows(
+                samples, tokenizer, max_sample_length, n_rows, drop_partial=True
+            )
             if ids.shape[0] == 0:
                 raise ValueError(
                     f"pack=True: '{ds_name}' has less than one {max_sample_length}-token row of "

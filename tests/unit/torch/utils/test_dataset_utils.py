@@ -863,6 +863,23 @@ def test_pack_documents_into_rows():
     assert mask[1].sum() == 323
 
 
+def test_pack_drops_partial_rows_without_pad_token(monkeypatch):
+    """Packing full rows must not require the tokenizer to define a padding token."""
+    tokenizer = _FakePackTokenizer()
+    tokenizer.padding_side = "left"
+    tokenizer.pad_token_id = None
+    monkeypatch.setattr(dataset_utils, "get_dataset_samples", lambda *args, **kwargs: ["6"])
+
+    with pytest.warns(UserWarning, match="produced 1 of 2 rows requested"):
+        loader = get_dataset_dataloader(
+            tokenizer=tokenizer, num_samples=2, max_sample_length=4, pack=True
+        )
+    batch = next(iter(loader))
+    assert len(loader.dataset) == 1
+    assert batch["input_ids"].tolist() == [[50, 50, 50, 50]]
+    assert batch["attention_mask"].tolist() == [[1, 1, 1, 1]]
+
+
 def test_pack_documents_into_rows_truncates_long_docs():
     """A doc longer than four rows is cut to four rows, so later docs still get rows."""
     ids, _ = _pack_documents_into_rows(
