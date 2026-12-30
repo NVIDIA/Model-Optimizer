@@ -33,13 +33,13 @@ The following configuration has been tested. These versions are not minimum requ
    * - LLVM
      - 22.1.8 Windows ARM64
    * - CUDA and CuPy
-     - CUDA 13.4 and ``cupy-cuda13x`` 14.2.0
+     - CUDA 13.4 and ``cupy-cuda13x`` 14.3.0
    * - PyArrow
      - 26.0.0 development source build
    * - ONNX Runtime and TensorRT RTX ABI EP
-     - 1.24.4 and 0.4.0
+     - 1.32.0 and 0.5.1
    * - ModelOpt
-     - 0.47.0 development tree
+     - 0.49.0 development tree
 
 Prerequisites
 =============

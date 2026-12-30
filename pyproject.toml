@@ -77,7 +77,7 @@ onnx = [
     # the ORT 1.32 C API at run time, although its wheel accepts older ORT.
     "cupy-cuda13x>=14.2.0; platform_system == 'Windows' and platform_machine == 'ARM64'",
     "onnxruntime~=1.32.0; platform_system == 'Windows' and platform_machine == 'ARM64'",
-    "onnxruntime-ep-nv-tensorrt-rtx-cu13==0.4.0; platform_system == 'Windows' and platform_machine == 'ARM64'",
+    "onnxruntime-ep-nv-tensorrt-rtx-cu13==0.5.1; platform_system == 'Windows' and platform_machine == 'ARM64'",
 ]
 hf = [
     "accelerate>=1.6.0",
