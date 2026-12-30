@@ -69,7 +69,7 @@ class MXFP4QTensor(BaseQuantizedTensor):
 
         original_shape = input.shape
         original_dtype = input.dtype
-        # ponytail: pad the last dim up to a block_size multiple like the other block-quantized
+        # Pad the last dim up to a block_size multiple like the other block-quantized
         # QTensor types (INT4QTensor, NVFP4QTensor, MXFP8QTensor) instead of assuming the caller
         # already guarantees divisibility -- this used to crash on the view() below for shapes
         # (e.g. MoE/TP-sharded weights) whose last dim isn't a multiple of block_size.
