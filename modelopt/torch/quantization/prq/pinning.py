@@ -135,11 +135,10 @@ def slice_pin(source, target, weight: torch.Tensor, start: int, stop: int) -> No
     """
     if pinned_encoding(source, weight) is None:
         return
-    rows = weight.shape[:-1].numel()
     for name in _TENSORS:
         value = getattr(source, PINNED_PREFIX + name)
         if name in ("weight", "weight_scale", "row_keys"):
-            value = value.reshape(rows, -1)[start:stop]
+            value = value.reshape(weight.shape[:-1].numel(), -1)[start:stop]
         target._set_buffer(PINNED_PREFIX + name, value.clone())
 
 
@@ -157,9 +156,9 @@ class _PRQMaxEncoder(MaxEncoder):
         return is_prq_quantizer(quantizer)
 
     def encode(self, weight, quantizer) -> None:
-        # A pin only saves time: the CPU reference search is too slow to run ahead, and a weight
-        # the packed layout cannot hold keeps being searched by its fake quantizer.
-        if not weight.is_cuda or not _pin_fits(weight):
+        # A pin only saves time: skip CPU weights, whose reference search is too slow to run ahead,
+        # ZeRO-3 partitions, empty outside the forward, and weights the packed layout cannot hold.
+        if not weight.is_cuda or weight.numel() == 0 or not _pin_fits(weight):
             return
         try:
             check_packable(quantizer.num_bits, weight.shape[-1], quantizer.block_sizes[-1])

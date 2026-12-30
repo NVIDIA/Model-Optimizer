@@ -147,16 +147,14 @@ def test_max_calibration_pins_codes_that_forwards_and_export_reuse(fmt, searches
     assert prq.pinned_encoding(quantizer, linear.weight, 2 * amax) is None
 
     model.float().bfloat16()
-    buffer = io.BytesIO()
-    mto.save(model, buffer)
+    mto.save(model, buffer := io.BytesIO())
     buffer.seek(0)
     searches.clear()
     assert torch.equal(mto.restore(net(), buffer)(x), pinned_out)
     assert not searches  # the restore loaded the pins rather than searching again
 
-    with torch.no_grad():
-        linear.weight.mul_(1.01)
-        searched[0].weight.mul_(1.01)
+    linear.weight.data.mul_(1.01)
+    searched[0].weight.data.mul_(1.01)
     assert prq.pinned_encoding(quantizer, linear.weight) is None
     assert torch.equal(model(x), searched(x))
     assert searches
@@ -198,10 +196,8 @@ class _Block(nn.Module):
 def test_max_calibration_shares_fused_amax_as_export_fuses(skip_forward, searches):
     torch.manual_seed(0)
     x, memory = (torch.randn(4, 256, device="cuda", dtype=torch.bfloat16) for _ in range(2))
-    config = {
-        **_config(),
-        "algorithm": {"method": "max", "skip_forward_without_activation_calib": skip_forward},
-    }
+    algorithm = {"method": "max", "skip_forward_without_activation_calib": skip_forward}
+    config = {**_config(), "algorithm": algorithm}
     model = mtq.quantize(_Block().cuda().bfloat16(), config, lambda m: m(x, memory))
     mlp, la, attn = model.mlp, model.linear_attn, model.encoder_attn
     expected = {
@@ -219,14 +215,8 @@ def test_max_calibration_shares_fused_amax_as_export_fuses(skip_forward, searche
     searches.clear()
     for group in ([mlp.gate_proj, mlp.up_proj], [attn.k_proj, attn.v_proj]):
         preprocess_linear_fusion(group)
-    for linear in (
-        mlp.gate_proj,
-        mlp.up_proj,
-        mlp.down_proj,
-        attn.q_proj,
-        attn.k_proj,
-        attn.v_proj,
-    ):
+    exported = (mlp.gate_proj, mlp.up_proj, mlp.down_proj, attn.q_proj, attn.k_proj, attn.v_proj)
+    for linear in exported:
         packed = prq.pack_weight(linear.weight, linear.weight_quantizer)
         decoded = prq.decode_weight(
             **packed, fmt="prq3", in_features=linear.in_features, dtype=torch.bfloat16
@@ -260,6 +250,19 @@ def test_fused_expert_export_packs_gate_and_up_from_the_fused_pin(searches):
         for proj, rows in ((expert.gate_proj, slice(256)), (expert.up_proj, slice(256, None))):
             assert torch.equal(proj.weight, pin["weight"][rows])
             assert torch.equal(proj.weight_scale.float(), pin["weight_scale"][rows].float())
+
+
+def test_max_calibration_skips_zero3_partitions_left_empty_outside_the_forward():
+    linear = nn.Linear(256, 256, bias=False).cuda().bfloat16()
+    full, x = linear.weight.data, torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
+    linear.weight.data = full.new_empty(0)  # as ZeRO-3 gathers the weight only for the forward
+    linear.register_forward_pre_hook(lambda m, _: setattr(m.weight, "data", full))
+    linear.register_forward_hook(lambda m, *_: setattr(m.weight, "data", full.new_empty(0)))
+
+    model = mtq.quantize(linear, _config(), lambda m: m(x))
+
+    assert float(model.weight_quantizer.amax) == float(full.abs().amax())
+    assert prq.pinned_encoding(model.weight_quantizer, full) is None
 
 
 @pytest.mark.parametrize(("gate_amax", "up_amax"), [(1.0, 2.0), (1.0, None)])

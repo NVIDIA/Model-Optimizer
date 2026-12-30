@@ -910,9 +910,7 @@ class _MegatronParallelLinear(_ParallelLinear):
                 return super().sharded_state_dict(prefix, sharded_offsets, metadata)
 
         quantizer_state_dict = {}
-        for k, v in self.state_dict(prefix="", keep_vars=True).items():
-            if PRQ_PINNED_PREFIX in k:
-                continue  # Not saved: the restored model searches its PRQ codes again.
+        for k, v in _without_prq_pins(self.state_dict(prefix="", keep_vars=True)).items():
             if "_quantizer" in k and "_amax" in k:
                 self._process_quantizer_amax(k, v, quantizer_state_dict)
             elif k == "input_quantizer._pre_quant_scale":
@@ -1838,9 +1836,7 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
 
         # Collect the quantizer buffers exactly like _MegatronParallelLinear.sharded_state_dict.
         quantizer_state_dict = {}
-        for k, v in self.state_dict(prefix="", keep_vars=True).items():
-            if PRQ_PINNED_PREFIX in k:
-                continue  # Not saved: the restored model searches its PRQ codes again.
+        for k, v in _without_prq_pins(self.state_dict(prefix="", keep_vars=True)).items():
             if "_quantizer" in k and "_amax" in k:
                 self._process_quantizer_amax(k, v, quantizer_state_dict)
             elif k == "input_quantizer._pre_quant_scale":
