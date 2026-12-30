@@ -35,6 +35,7 @@ import copy
 import math
 import os
 import platform
+import re
 import shutil
 import tempfile
 from collections.abc import Callable, Sequence
@@ -56,6 +57,7 @@ from modelopt.onnx.quantization.calib_utils import (
     RandomDataProvider,
 )
 from modelopt.onnx.quantization.fp8 import quantize as quantize_fp8
+from modelopt.onnx.quantization.graph_indexing import expand_node_names_from_patterns
 from modelopt.onnx.quantization.graph_rewrites import cast_custom_ops, remove_redundant_cast_nodes
 from modelopt.onnx.quantization.graph_selection import (
     find_nodes_from_mha_to_exclude,
@@ -943,6 +945,16 @@ def quantize(
         )
 
     elif "int4" in quantize_mode:
+        if nodes_to_quantize or op_types_to_quantize or op_types_to_exclude:
+            # quantize_int4 only takes exclusions
+            selected = expand_node_names_from_patterns(onnx_model.graph, nodes_to_quantize)
+            nodes_to_exclude = nodes_to_exclude + [
+                f"{re.escape(n.name)}$"
+                for n in onnx_model.graph.node
+                if (nodes_to_quantize and n.name not in selected)
+                or (op_types_to_quantize and n.op_type not in op_types_to_quantize)
+                or n.op_type in (op_types_to_exclude or [])
+            ]
         onnx_model = quantize_int4(
             onnx_path=onnx_path,
             calibration_method=calibration_method or "awq_clip",
