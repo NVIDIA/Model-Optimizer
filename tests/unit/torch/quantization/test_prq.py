@@ -204,6 +204,7 @@ def test_pin_serves_each_expert_as_vllm_folds_them_unseen_by_state_and_dropped_b
         assert torch.equal(pinned_encoding(quantizer, weight[i])["weight"], whole["weight"][i])
     assert pinned_encoding(quantizer, weight.reshape(12, 64)[2:6]) is None  # straddles two experts
     assert state.keys() == quantizer.state_dict().keys()
+    assert "row_keys" not in str(quantizer.get_modelopt_state())  # nor in Megatron extra state
     quantizer.float()
     assert pinned_encoding(quantizer, weight) is None
 

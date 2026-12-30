@@ -131,7 +131,7 @@ def test_first_forward_pins_codes_that_later_forwards_and_export_reuse(fmt, sear
     model = mtq.quantize(net(), _config(fmt), lambda m: m(x))
     searched = copy.deepcopy(model)
     for module in searched.modules():
-        module._prq_cacheable = False
+        module._quantizer_cache = None
     linear, quantizer = model[0], model[0].weight_quantizer
     amax = float(quantizer.amax)
 
@@ -153,8 +153,7 @@ def test_first_forward_pins_codes_that_later_forwards_and_export_reuse(fmt, sear
     assert prq.pinned_encoding(quantizer, linear.weight, 2 * amax) is None
 
     mto.save(model, buffer := io.BytesIO())
-    buffer.seek(0)
-    assert not [k for k in torch.load(buffer, weights_only=False)["model_state_dict"] if "pin" in k]
+    assert b"_PRQCache" not in buffer.getvalue() and b"row_keys" not in buffer.getvalue()
     buffer.seek(0)
     assert torch.equal(mto.restore(net(), buffer)(x), pinned_out)
     model.float().bfloat16()  # a transform drops the pins

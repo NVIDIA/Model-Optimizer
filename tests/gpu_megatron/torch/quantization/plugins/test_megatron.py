@@ -120,6 +120,7 @@ from modelopt.torch.quantization.plugins.megatron_indexer import (
     _QuantMegatronIndexer,
     rotate_activation,
 )
+from modelopt.torch.quantization.prq.pinning import _PRQCache
 from modelopt.torch.quantization.qtensor import QTensorWrapper
 from modelopt.torch.quantization.utils import is_quantized_linear
 from modelopt.torch.quantization.utils.calib_utils import GPTQHelper
@@ -3007,7 +3008,11 @@ def _test_prq_pins_stay_out_of_checkpoints(tmp_path, rank, size):
     mtq.quantize(model, _PRQ_PIN_CONFIG, forward)
     forward(model)
     logits = forward(model)
-    assert any("weight" in vars(m).get("_prq_pin", {}) for m in model.modules())
+    assert any(
+        isinstance(m._quantizer_cache, _PRQCache)
+        for m in model.modules()
+        if hasattr(m, "_quantizer_cache")
+    )
     _save(tmp_path, model)
 
     target = _gpt_model_provider(size)
@@ -3015,6 +3020,8 @@ def _test_prq_pins_stay_out_of_checkpoints(tmp_path, rank, size):
     target = load_distributed_checkpoint(tmp_path, target)
 
     assert not [k for k in model.sharded_state_dict(prefix="") if "pin" in k]
+    files = [p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()]  # incl. the extra state
+    assert not any(b"_PRQCache" in f or b"row_keys" in f for f in files)
     assert torch.equal(forward(target), logits)
 
 

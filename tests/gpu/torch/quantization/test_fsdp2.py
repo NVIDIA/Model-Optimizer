@@ -297,6 +297,8 @@ def _test_layerwise_prq_max_leaves_fsdp2_weights_unpinned(rank, size):
     """A PRQ pin is not sharded, so forwards pin only the weights FSDP2 does not own."""
     from unittest.mock import patch
 
+    from modelopt.torch.quantization.prq.pinning import _entry
+
     torch.manual_seed(1)
     model = _SimpleTransformerModel(n_layers=2, dim=32).cuda()
     inputs = torch.randn(2, 2, 32).cuda()
@@ -312,8 +314,8 @@ def _test_layerwise_prq_max_leaves_fsdp2_weights_unpinned(rank, size):
         model = mtq.quantize(fully_shard(model), config, lambda m: m(inputs))
     outputs = [(model(inputs), reference(inputs)) for _ in range(2)]
 
-    assert any("weight" in vars(m).get("_prq_pin", {}) for m in reference.modules())
-    assert not any("_prq_pin" in vars(m) for m in model.modules())
+    assert any("weight" in (_entry(m) or {}) for m in reference.modules())
+    assert not any(_entry(m) for m in model.modules())
     assert all(torch.equal(out, ref) for out, ref in outputs)
 
 

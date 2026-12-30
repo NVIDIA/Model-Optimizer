@@ -19,10 +19,13 @@ A pin holds one weight's :func:`~.packing.encode_weight` tensors with the anchor
 size, ``sign_scale`` and row hashes they were searched under. While the quantizer sees those values,
 forwards decode the pin and export packs it instead of searching; a missing pin costs only time.
 
-A pin is a cache, so it lives only in the process: a plain attribute, never a buffer or state-dict
-entry, which DDP, FSDP2, ZeRO, offloading and checkpoints therefore never see. Any module transform
-(``.to()``, casts, wrapping) drops it. It is filled lazily, by forwards of a weight whose quantizer
-max calibration found resident, so it holds what a consumer asked for, in its layout.
+A pin is a cache, so it lives only in the process, in the quantizer's ``_quantizer_cache`` slot for
+custom backends: never a buffer, state-dict entry or ModelOpt state, so DDP, FSDP2, ZeRO,
+checkpoints and Megatron's extra state never see it; offload hooks and module transforms (``.to()``,
+casts) drop it. It is filled lazily, by forwards of a weight whose quantizer max calibration found
+resident, so it holds what a consumer asked for, in its layout. Unlike GGML's cache, which matches
+the very parameter it packed, it matches values: consumers hand over float32 copies, experts of a
+fused weight, or the weight of a copied quantizer.
 """
 
 import torch
@@ -34,11 +37,26 @@ from .packing import check_packable, encode_weight
 
 __all__ = ["pin_weight", "pinned_encoding"]
 
-PIN_ATTR = "_prq_pin"
 PIN_HEADROOM = 0.1  # fraction of a device's memory that pinning leaves free
 # Peak device memory of encode_weight per weight, measured at 5.6-6.7 bytes for PRQ1-3 on bf16.
 ENCODE_BYTES_PER_WEIGHT = 7
 _KEY_CHUNK = 1 << 24  # weight values hashed at a time, bounding their float32 copy
+
+
+class _PRQCache:
+    """A quantizer's ``_quantizer_cache``: its pin, or the values its weight last had."""
+
+    def __init__(self, enabled: bool):
+        self.enabled = enabled  # whether forwards may pin; set by max calibration
+        self.entry: dict | None = None
+
+    def invalidate(self) -> None:
+        self.entry = None
+
+
+def _entry(quantizer) -> dict | None:
+    cache = getattr(quantizer, "_quantizer_cache", None)
+    return cache.entry if isinstance(cache, _PRQCache) else None
 
 
 def _sign_scale(quantizer) -> bool:
@@ -75,7 +93,9 @@ def pin_weight(weight: torch.Tensor, quantizer, keys: torch.Tensor | None = None
     fmt, block = quantizer.num_bits, quantizer.block_sizes[-1]
     packed = encode_weight(weight, fmt, block, sign_scale=_sign_scale(quantizer), global_amax=amax)
     keys = _weight_keys(weight) if keys is None else keys
-    setattr(quantizer, PIN_ATTR, {**packed, **_seen(quantizer, weight, keys, amax)})
+    if not isinstance(quantizer._quantizer_cache, _PRQCache):
+        quantizer._quantizer_cache = _PRQCache(enabled=False)
+    quantizer._quantizer_cache.entry = {**packed, **_seen(quantizer, weight, keys, amax)}
     return packed
 
 
@@ -92,7 +112,7 @@ def pinned_encoding(
     expert or gate/up half as export and vLLM fold them), ``global_amax`` (by default the fake
     quantizer's anchor) is the pin's, and format, block size and ``sign_scale`` are unchanged.
     """
-    pin = quantizer.__dict__.get(PIN_ATTR)
+    pin = _entry(quantizer)
     rows = weight.shape[:-1].numel()
     if pin is None or "weight" not in pin or not rows or pin["row_keys"].numel() % rows:
         return None
@@ -120,17 +140,18 @@ def cached_encoding(quantizer, weight: torch.Tensor) -> dict[str, torch.Tensor] 
     that forward runs anyway; one that changes each step, as in QAT, is never pinned. A weight that
     would leave its device short of memory is searched without pinning.
     """
-    if not getattr(quantizer, "_prq_cacheable", False) or not weight.is_cuda:
+    cache = getattr(quantizer, "_quantizer_cache", None)
+    if not (isinstance(cache, _PRQCache) and cache.enabled and weight.is_cuda):
         return pinned_encoding(quantizer, weight)
     keys = _weight_keys(weight)
     pinned = pinned_encoding(quantizer, weight, keys=keys)
     if pinned is not None:
         return pinned
-    seen = quantizer.__dict__.get(PIN_ATTR)
+    seen = cache.entry
     now = _seen(quantizer, weight, keys, _anchor(quantizer, weight))
     stable = seen is not None and seen["layout"] == now["layout"] and seen["amax"] == now["amax"]
     if not (stable and torch.equal(seen["row_keys"], keys)):
-        setattr(quantizer, PIN_ATTR, now)  # also frees a pin of values this weight no longer has
+        cache.entry = now  # also frees a pin of values this weight no longer has
         return None
     free, total = torch.cuda.mem_get_info(weight.device)
     if free - ENCODE_BYTES_PER_WEIGHT * weight.numel() < PIN_HEADROOM * total:
@@ -151,8 +172,7 @@ class _PRQMaxEncoder(MaxEncoder):
         return is_prq_quantizer(quantizer)
 
     def enable_cache(self, quantizer, enabled: bool) -> None:
-        quantizer.__dict__.pop(PIN_ATTR, None)
-        quantizer._prq_cacheable = enabled
+        quantizer._quantizer_cache = _PRQCache(enabled)
 
 
 register_max_encoder("prq", _PRQMaxEncoder())
