@@ -55,7 +55,7 @@ def check_learning_path(cfg):
         if role.get("logprob_chunk_size") and not role["megatron_cfg"].get("defer_fp32_logits"):
             raise ValueError("Chunked log-probabilities require defer_fp32_logits for both roles")
     if not policy["quant_cfg"]:
-        raise ValueError("The student must use the embedded ModelOpt recipe")
+        raise ValueError("Provide a ModelOpt quantization recipe for the student")
     if not policy.get("pretrained_checkpoint") or policy["quant_calib_size"] != 0:
         raise ValueError("Prepare a PTQ student checkpoint first; training must skip calibration")
     if generation.get("real_quant"):
@@ -115,65 +115,10 @@ def write_config(directory, name, contents):
     return path
 
 
-def prepare_ptq(cfg, ptq, quant_config):
-    """Calibrate with ModelOpt and save trainable weights using Megatron Bridge."""
-    # PTQ runs in the optional Megatron worker environment under torchrun.
-    import torch
-    from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
-    from transformers import set_seed
-
-    import modelopt.torch.quantization as mtq
-    from modelopt.torch.utils import distributed as dist
-    from modelopt.torch.utils.plugins.mbridge import get_language_model, load_mbridge_model_from_hf
-    from modelopt.torch.utils.plugins.megatron_calibration import (
-        get_megatron_calibration_forward_loop,
-    )
-
-    dist.setup()
-    try:
-        bridge, _, model, unwrapped_model, tokenizer = load_mbridge_model_from_hf(
-            hf_model_name_or_path=cfg["policy"]["model_name"],
-            trust_remote_code=cfg["policy"]["tokenizer"].get("trust_remote_code", False),
-            provider_overrides={**ptq["model_overrides"], "pipeline_dtype": torch.bfloat16},
-            moe_grouped_gemm=None,
-        )
-        seed = cfg["distillation"]["seed"]
-        set_seed(seed)
-        model_parallel_cuda_manual_seed(seed)
-        language_model, _ = get_language_model(unwrapped_model)
-        calibrate = get_megatron_calibration_forward_loop(
-            tokenizer,
-            dataset_name=ptq["calibration_data"],
-            num_samples=ptq["num_samples"],
-            batch_size=ptq["batch_size"],
-            seq_length=ptq["sequence_length"],
-            apply_chat_template=False,
-            pack=True,
-        )
-        # Text calibration bypasses the VLM's media processing. Quantization and
-        # checkpointing still use the full model, including protected BF16 modules.
-        with torch.no_grad():
-            mtq.quantize(unwrapped_model, quant_config, lambda _: calibrate(language_model))
-        bridge.save_megatron_model(
-            model,
-            ptq["checkpoint_dir"],
-            hf_tokenizer_path=cfg["policy"]["model_name"],
-        )
-    except BaseException:
-        dist.abort()
-    finally:
-        dist.cleanup()
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nemo-rl-home", type=Path, default=os.environ.get("NEMO_RL_HOME"))
     parser.add_argument("--config", type=Path, required=True, help="Model recipe YAML path")
-    parser.add_argument(
-        "--prepare-ptq",
-        action="store_true",
-        help="Generate the native PTQ student checkpoint under torchrun before training",
-    )
     parser.add_argument(
         "--validate-only",
         action="store_true",
@@ -200,34 +145,23 @@ def main():
         register_omegaconf_resolvers,
     )
     from nemo_rl.utils.outdated_config_checks import check_outdated_config
-    from omegaconf import OmegaConf, open_dict
+    from omegaconf import OmegaConf
 
     register_omegaconf_resolvers()
     cfg = parse_hydra_overrides(load_config(config), overrides)
-    ptq = OmegaConf.to_container(cfg.ptq, resolve=True)
-    for key in ("num_samples", "batch_size", "sequence_length"):
-        if not isinstance(ptq[key], int) or isinstance(ptq[key], bool) or ptq[key] < 1:
-            parser.error(f"ptq.{key} must be a positive integer")
+    quant_source = Path(cfg.policy.quant_cfg).expanduser()
+    if not quant_source.is_absolute():
+        quant_source = config.parent / quant_source
+    quantization = OmegaConf.load(quant_source)
     if cfg.policy.generation.real_quant and any(
         rule.quantizer_name.endswith("_bmm_quantizer") and rule.get("enable", True)
-        for rule in cfg.quantization_recipe.quantize.quant_cfg
+        for rule in quantization.quantize.quant_cfg
     ):
         parser.error("Native real export cannot carry attention BMM quantizers; keep them disabled")
-    if cfg.policy.quant_cfg != "embedded" or cfg.policy.generation.quant_cfg is not None:
-        parser.error("Edit quantization_recipe; the entrypoint supplies native quant_cfg paths")
-    # Native workers require a recipe path; derive it from the embedded YAML.
-    recipe = OmegaConf.to_yaml(cfg.quantization_recipe, resolve=True)
-    if args.prepare_ptq:
-        # ModelOpt's optional Megatron dependencies live in the PTQ worker environment.
-        from modelopt.recipe import load_recipe
-
-        with tempfile.TemporaryDirectory() as temporary:
-            recipe_file = Path(temporary) / "quantization.yaml"
-            recipe_file.write_text(recipe)
-            quant_config = load_recipe(recipe_file).quantize.model_dump()
-    with open_dict(cfg):
-        del cfg.quantization_recipe
-        del cfg.ptq
+    if cfg.policy.generation.quant_cfg is not None:
+        parser.error("The entrypoint supplies the rollout quant_cfg from policy.quant_cfg")
+    # Freeze the shared PTQ recipe for native workers and checkpoint recovery.
+    recipe = OmegaConf.to_yaml(quantization, resolve=True)
     generated = Path(os.environ["QAOPD_OUTPUT_DIR"]) / "config"
     quant_path = config_path(generated, "quantization", recipe)
     cfg.policy.quant_cfg = str(quant_path)
@@ -243,21 +177,6 @@ def main():
     if args.validate_only:
         print("PASS: native MasterConfig; no Ray or GPU execution")
         return
-    if args.prepare_ptq:
-        if not Path(ptq["calibration_data"]).is_file():
-            parser.error("Prepare ptq.calibration_data first")
-        if Path(ptq["checkpoint_dir"]).exists():
-            parser.error("PTQ output already exists; choose a new QAOPD_PTQ_CHECKPOINT directory")
-        if not Path(resolved["policy"]["model_name"]).is_dir():
-            parser.error("Stage the BF16 student model before PTQ")
-        prepare_ptq(resolved, ptq, quant_config)
-        return
-    checkpoint = Path(resolved["policy"]["pretrained_checkpoint"]["path"])
-    if (
-        not (checkpoint / "run_config.yaml").is_file()
-        or not (checkpoint / "modelopt_state").is_dir()
-    ):
-        parser.error("Prepare the native PTQ checkpoint first with --prepare-ptq")
     data_path = Path(resolved["data"]["train"]["data_path"])
     if not data_path.is_file():
         parser.error(f"Prepare data first: missing {data_path}")
