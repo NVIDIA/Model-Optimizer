@@ -788,8 +788,17 @@ def max_calibrate_and_encode(model: nn.Module, forward_loop: ForwardLoop | None 
     """
     names = module_name_maps(model)
     target_modules, encoders = _encoder_target_modules(names, _MAX_ENCODER_REGISTRY)
-    max_calibrate(model, forward_loop, **kwargs)
-    _share_weight_amax(model, encoders, kwargs.get("shared_states"))
+    sharing = [
+        module
+        for _, module in target_modules
+        if any(
+            getattr(encoders.get(id(q)), "share_fused_amax", False)
+            for q in module.iter_weight_quantizers_for_calibration()
+        )
+    ]
+    with _record_first_inputs(sharing) as inputs:
+        max_calibrate(model, forward_loop, **kwargs)
+    _share_weight_amax(model, encoders, kwargs.get("shared_states"), inputs)
     # Encodings are plain quantizer buffers, which FSDP2 does not shard and offloading does not
     # move off the GPU, so sharded or offloaded weights are not encoded: their fake quantizers
     # keep searching, as before.
@@ -826,36 +835,98 @@ _LINEAR_ATTN_FUSED_PATTERNS = (
 )
 
 
-def _share_weight_amax(model: nn.Module, encoders, shared_states=None) -> None:
+@contextmanager
+def _record_first_inputs(modules: list[nn.Module]):
+    """Yield ``{id(module): fingerprint}`` of the first input each module gets while open.
+
+    The fingerprint is the input's shape and float32 sum and absolute sum, so modules handed one
+    tensor (q/k/v of self-attention) match and modules handed different ones (Whisper's cross-
+    attention q next to k/v) do not.
+    """
+    fingerprints: dict[int, tuple] = {}
+
+    def hook(module, args, kwargs):
+        x = args[0] if args else next(iter(kwargs.values()), None)
+        if id(module) not in fingerprints and isinstance(x, torch.Tensor):
+            sums = torch.stack([x.sum(dtype=torch.float32), x.abs().sum(dtype=torch.float32)])
+            fingerprints[id(module)] = (tuple(x.shape), sums)
+
+    handles = [m.register_forward_pre_hook(hook, with_kwargs=True) for m in modules]
+    try:
+        yield fingerprints
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
+def _split_by_input(members: list[nn.Module], inputs: dict[int, tuple]) -> list[list[nn.Module]]:
+    """Split a name group into the members that got the same input in the calibration forward.
+
+    A member that got none (an expert no token reached, or a calibration without a forward) joins
+    the others when they all got one input, and stays alone otherwise, so every rank splits alike.
+    """
+    groups: list[list[nn.Module]] = []
+    keys: list[tuple] = []
+    unseen = []
+    for member in members:
+        key = inputs.get(id(member))
+        if key is None:
+            unseen.append(member)
+            continue
+        for group, (shape, sums) in zip(groups, keys):
+            if shape == key[0] and torch.equal(sums, key[1].to(sums.device)):
+                group.append(member)
+                break
+        else:
+            keys.append(key)
+            groups.append([member])
+    if len(groups) <= 1:
+        return [[*(groups[0] if groups else []), *unseen]]
+    return [*groups, *([member] for member in unseen)]
+
+
+def _share_weight_amax(
+    model: nn.Module, encoders, shared_states=None, inputs: dict[int, tuple] | None = None
+) -> None:
     """Record each fused group's largest weight amax as its quantizers' ``_fused_amax``.
 
     Each quantizer keeps its own calibrated ``amax``; its encoder anchors at the shared one, as
-    export gives a serving engine's fused weights one scale.
+    export gives a serving engine's fused weights one scale. For the quantizers whose max encoder
+    asks for it (``share_fused_amax``); values from an earlier calibration are dropped first.
 
-    For the quantizers whose max encoder asks for it (``share_fused_amax``). Groups come from module
-    names, the same ``SHARED_PATTERNS`` (or ``shared_states`` override) the NVFP4 global amax uses,
-    so they do not depend on the calibration forward, routing or rank: each rank shares the
-    max-synced amaxes the same way. Only calibrated amaxes are shared: a quantizer with a configured
-    range (``constant_amax`` or ``use_constant_amax``) keeps it and does not join the maximum.
+    Groups come from module names, the same ``SHARED_PATTERNS`` (or ``shared_states`` override) the
+    NVFP4 global amax uses, plus Qwen's linear-attention groups with the default patterns. Each is
+    split by the ``inputs`` its members got in the calibration forward (:func:`_split_by_input`), as
+    export splits them, so routing and rank do not change the groups. Only calibrated amaxes are
+    shared: a quantizer with a configured range (``constant_amax`` or ``use_constant_amax``) keeps
+    it and does not join the maximum.
     """
-    patterns = [
-        *SharedWeightGlobalAmaxState.resolve_patterns(shared_states=shared_states),
-        *_LINEAR_ATTN_FUSED_PATTERNS,
-    ]
-    for _, members in find_shared_input_groups(model, patterns=patterns):
-        quantizers = [
-            quantizer
-            for member in members
-            if isinstance(quantizer := getattr(member, "weight_quantizer", None), TensorQuantizer)
-            and getattr(encoders.get(id(quantizer)), "share_fused_amax", False)
-            and not (quantizer._use_constant_amax or quantizer._constant_amax is not None)
-        ]
-        amaxes = [quantizer.amax for quantizer in quantizers]
-        if len(quantizers) < 2 or any(a is None or a.numel() != 1 for a in amaxes):
-            continue
-        shared = max(float(a) for a in amaxes)
-        for quantizer, amax in zip(quantizers, amaxes):
-            quantizer._set_buffer("_fused_amax", torch.full_like(amax, shared, dtype=torch.float32))
+    for module in model.modules():
+        if isinstance(module, TensorQuantizer) and id(module) in encoders:
+            module._buffers.pop("_fused_amax", None)
+    patterns = SharedWeightGlobalAmaxState.resolve_patterns(shared_states=shared_states)
+    if patterns == list(SharedWeightGlobalAmaxState.default_patterns):
+        patterns += _LINEAR_ATTN_FUSED_PATTERNS
+    name_groups = find_shared_input_groups(model, patterns=patterns) if patterns else []
+    for _, name_group in name_groups:
+        for members in _split_by_input(name_group, inputs or {}):
+            quantizers = [
+                quantizer
+                for member in members
+                if isinstance(
+                    quantizer := getattr(member, "weight_quantizer", None), TensorQuantizer
+                )
+                and getattr(encoders.get(id(quantizer)), "share_fused_amax", False)
+                and not (quantizer._use_constant_amax or quantizer._constant_amax is not None)
+            ]
+            amaxes = [quantizer.amax for quantizer in quantizers]
+            if len(quantizers) < 2 or any(a is None or a.numel() != 1 for a in amaxes):
+                continue
+            shared = max(float(a) for a in amaxes)
+            for quantizer, amax in zip(quantizers, amaxes):
+                quantizer._set_buffer(
+                    "_fused_amax", torch.full_like(amax, shared, dtype=torch.float32)
+                )
 
 
 def _is_nvfp4_dynamic_activation_quantizer(module: nn.Module) -> bool:

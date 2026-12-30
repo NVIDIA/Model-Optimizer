@@ -23,6 +23,7 @@ import torch.nn as nn
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 from modelopt.torch.export.moe_utils import _export_fused_experts
+from modelopt.torch.export.quant_utils import preprocess_linear_fusion
 from modelopt.torch.quantization import prq
 from modelopt.torch.quantization.nn import QuantModuleRegistry
 from modelopt.torch.quantization.prq import PRQ_FORMATS, prq_encode, prq_fake_quant
@@ -223,6 +224,13 @@ def test_max_calibration_shares_fused_amax_so_export_reuses_every_pin():
     assert not torch.equal(
         gate.weight_quantizer(gate.weight), prq_fake_quant(gate.weight, "prq3", block_size=128)
     )
+    preprocess_linear_fusion([gate, up])  # as export fuses them
+    for linear in (gate, up, down):
+        quantizer = linear.weight_quantizer
+        assert torch.equal(
+            prq.pack_weight(linear.weight, quantizer)["weight"],
+            prq.pinned_encoding(quantizer, linear.weight)["weight"],
+        )
 
     # Qwen's linear attention: one input, but vLLM fuses qkv+z and a+b as separate groups.
     model = nn.Sequential(nn.Module()).cuda()
@@ -311,6 +319,15 @@ def test_max_calibration_keeps_configured_amaxes_out_of_fused_sharing(gate_amax,
         expected = float(linear.weight.abs().amax()) if amax is None else amax
         assert float(linear.weight_quantizer.amax) == expected
 
+    # Export fuses the pair at its largest range, on whichever devices the ranges sit.
+    fused = max(float(m.weight_quantizer.amax) for m in (model.gate_proj, model.up_proj))
+    preprocess_linear_fusion([model.gate_proj, model.up_proj])
+    for linear in (model.gate_proj, model.up_proj):
+        packed = prq.pack_weight(linear.weight, linear.weight_quantizer)
+        assert float(packed["weight_scale_2"]) == float(
+            prq.encode_weight(linear.weight, "prq3", 128, global_amax=fused)["weight_scale_2"]
+        )
+
 
 def test_fused_amax_sharing_does_not_depend_on_the_calibration_forward():
     # Groups come from module names, so a rank whose batches skip a module, or a weight-only
@@ -336,3 +353,57 @@ def test_fused_amax_sharing_does_not_depend_on_the_calibration_forward():
     assert float(prq.fused_amax(without_forward.gate_proj.weight_quantizer)) == float(
         without_forward.up_proj.weight.abs().amax()
     )
+
+
+class _CrossAttention(nn.Module):
+    """Whisper's decoder cross-attention: q reads decoder states, k/v read encoder states."""
+
+    def __init__(self):
+        super().__init__()
+        self.q_proj, self.k_proj, self.v_proj = (nn.Linear(256, 256) for _ in range(3))
+        with torch.no_grad():
+            self.k_proj.weight.mul_(3)
+
+    def forward(self, x, memory):
+        return self.q_proj(x) + self.k_proj(memory) + self.v_proj(memory)
+
+
+def test_fused_amax_follows_the_inputs_and_recalibration(monkeypatch):
+    torch.manual_seed(0)
+    weight_cfg = {"num_bits": "prq3", "backend": "prq", "block_sizes": {-1: 128, "type": "dynamic"}}
+    quant_cfg = [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "*weight_quantizer", "cfg": weight_cfg},
+    ]
+    x, memory = (torch.randn(4, 256, device="cuda", dtype=torch.bfloat16) for _ in range(2))
+    model = nn.Sequential(nn.Module()).cuda()
+    model[0].encoder_attn = _CrossAttention()
+    model[0].linear_attn = _LinearAttn()
+
+    def forward_loop(m):
+        m[0].encoder_attn(x, memory)
+        m[0].linear_attn(x)
+
+    model = mtq.quantize(
+        model.cuda().bfloat16(), {"quant_cfg": quant_cfg, "algorithm": "max"}, forward_loop
+    )
+    attn = model[0].encoder_attn
+    own = {n: float(getattr(attn, n).weight.abs().amax()) for n in ("q_proj", "k_proj", "v_proj")}
+
+    assert float(prq.fused_amax(attn.q_proj.weight_quantizer)) == own["q_proj"]
+    assert float(prq.fused_amax(attn.v_proj.weight_quantizer)) == own["k_proj"]
+    searches = []
+    search = prq.quantize._cuda_quantize
+    monkeypatch.setattr(
+        prq.quantize, "_cuda_quantize", lambda *a, **k: searches.append(1) or search(*a, **k)
+    )
+    preprocess_linear_fusion([attn.k_proj, attn.v_proj])  # export keeps q apart, as here
+    for name in ("q_proj", "k_proj", "v_proj"):
+        assert prq.pack_weight(getattr(attn, name).weight, getattr(attn, name).weight_quantizer)
+    assert not searches
+
+    no_sharing = {"method": "max", "shared_states": {"weight_global_amax": {"patterns": []}}}
+    mtq.calibrate(model, no_sharing, forward_loop)
+
+    for module in model.modules():
+        assert "_fused_amax" not in getattr(module, "_buffers", {})
