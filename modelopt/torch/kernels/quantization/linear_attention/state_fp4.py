@@ -55,7 +55,8 @@ def _state_qdq(x, Seed, offsets, ZBSR: tl.constexpr):
         is_pure=True,
         pack=1,
     )
-    a = tl.minimum(a, 6.0)
+    # A corrupted state must stay visible instead of becoming the top level.
+    a = tl.minimum(a, 6.0, propagate_nan=tl.PropagateNan.ALL)
     # E2M1 spacing doubles at 2 and 4. Midpoints belong to the upper half.
     width = tl.where(a < 2.0, 0.5, tl.where(a < 4.0, 1.0, 2.0))
     low = tl.floor(a / width) * width

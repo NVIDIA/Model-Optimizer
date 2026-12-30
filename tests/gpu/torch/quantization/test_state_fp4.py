@@ -15,6 +15,7 @@
 
 """Independent checks of the two recurrent-state rounding policies."""
 
+import pytest
 import torch
 
 from modelopt.torch.kernels.quantization.linear_attention.state_fp4 import state_fp4_cache_qdq_
@@ -118,3 +119,15 @@ def test_norm_cache_preserves_extreme_finite_rows():
     torch.testing.assert_close(
         cache[1].double().norm(dim=-1), original[1].double().norm(dim=-1), rtol=2e-6, atol=0
     )
+
+
+@pytest.mark.parametrize("rounding", ["rne_norm", "zbsr"])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_cache_keeps_corrupted_states_visible(rounding, bad):
+    cache = torch.randn(2, 2, 16, 128, device="cuda")
+    cache[1, 0, 3, 5] = bad
+    state_fp4_cache_qdq_(cache, torch.tensor([1], device="cuda"), rounding)
+    assert not cache[1, 0, 3, 5].isfinite()
+    # Other rows have their own scale and stay valid.
+    cache[1, 0, 3] = 0
+    assert cache.isfinite().all()
