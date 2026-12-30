@@ -66,8 +66,9 @@ def test_cpu_integer_carrier_strict_capture_preserves_custom_op(num_bits):
     torch.testing.assert_close(exported.module()(inputs, amax), expected)
 
 
-def test_cpu_fp8_quantizer_strict_capture_preserves_custom_op():
-    quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=(4, 3), narrow_range=False))
+@pytest.mark.parametrize("num_bits", [8, (4, 3)])
+def test_cpu_quantizer_strict_capture_preserves_custom_op(num_bits):
+    quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=num_bits, narrow_range=False))
     quantizer.amax = torch.tensor(1.0)
     inputs = (torch.randn(4, 32),)
 
@@ -666,6 +667,72 @@ def test_preserve_quantizer_attributes_context_restores_type_and_properties():
         quantizer.get_modelopt_state(properties_only=True) for quantizer in model.weight_quantizer
     ]
     assert restored_states == original_states
+
+
+def test_set_quantizer_by_cfg_exact_names_match_the_full_walk():
+    def make_model():
+        model = torch.nn.Sequential(
+            *(QuantModuleRegistry.convert(torch.nn.Linear(4, 4)) for _ in range(2))
+        )
+        # A fused-experts quantizer list, whose members the singular name also matches.
+        model.add_module("experts", torch.nn.Module())
+        model.experts.gate_up_proj_weight_quantizers = torch.nn.ModuleList(
+            TensorQuantizer() for _ in range(2)
+        )
+        return model
+
+    def states(model):
+        return [
+            (
+                name,
+                type(module).__name__,
+                module.get_modelopt_state(properties_only=True)
+                if isinstance(module, TensorQuantizer)
+                else None,
+            )
+            for name, module in model.named_modules()
+        ]
+
+    quant_cfg = [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "0.weight_quantizer", "cfg": {"num_bits": 4, "axis": 0}},
+        # Replaces the quantizer with a SequentialQuantizer, whose members the next entry names.
+        {"quantizer_name": "0.input_quantizer", "cfg": [{"num_bits": 4}, {"num_bits": 8}]},
+        {"quantizer_name": "0.input_quantizer.1", "cfg": {"num_bits": (4, 3)}},
+        {
+            "quantizer_name": "1.weight_quantizer",
+            "cfg": {"num_bits": 8},
+            "parent_class": "nn.Linear",
+        },
+        {"quantizer_name": "1.input_quantizer", "enable": True},
+        {"quantizer_name": "experts.gate_up_proj_weight_quantizer", "cfg": {"num_bits": 4}},
+        {"quantizer_name": "experts.gate_up_proj_weight_quantizers.1", "enable": False},
+        # Replaces the SequentialQuantizer with a TensorQuantizer again.
+        {"quantizer_name": "0.input_quantizer", "cfg": {"num_bits": 8}},
+        {"quantizer_name": "missing.weight_quantizer", "cfg": {"num_bits": 4}},
+    ]
+    # A one-character class makes a name a wildcard, which walks the whole model.
+    walked_cfg = [
+        {
+            **entry,
+            "quantizer_name": f"{entry['quantizer_name'][:-1]}[{entry['quantizer_name'][-1]}]",
+        }
+        if entry["quantizer_name"] != "*"
+        else entry
+        for entry in quant_cfg
+    ]
+    model, walked = make_model(), make_model()
+    mtq.set_quantizer_by_cfg(model, quant_cfg)
+    mtq.set_quantizer_by_cfg(walked, walked_cfg)
+    assert states(model) == states(walked) != states(make_model())
+
+    # A call walks the model once, not once per exact entry.
+    walks = []
+    walk = model.named_modules
+    model.named_modules = lambda *args, **kwargs: walks.append(None) or walk(*args, **kwargs)
+    names = [name for name, module in walk() if isinstance(module, TensorQuantizer)]
+    mtq.set_quantizer_by_cfg(model, [{"quantizer_name": n, "enable": True} for n in names])
+    assert len(walks) == 1
 
 
 @pytest.mark.parametrize(

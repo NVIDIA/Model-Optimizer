@@ -59,6 +59,8 @@ class DataArguments(BaseModel):
     mode: Literal["online", "offline", "streaming", "sparse"] | None = None
     data_path: str | None = None
     offline_data_path: str | None = None
+    # Dump-key -> model feature-name mapping; defaults to the EAGLE schema.
+    offline_feature_key_mapping: dict[str, str] | None = None
     # Dumped top-k teacher deployment policy (external draft mode); see sparse_data.py.
     sparse_data_path: str | None = None
     # Oversample sources by their ``source`` field, e.g. {"cnn": 5.0}. Weight by tokens,
@@ -68,6 +70,8 @@ class DataArguments(BaseModel):
     # which fails when the dump lives on a read-only mount -- the normal case for a shared
     # corpus -- and leaves concurrent runs over the same shards fighting over one cache.
     sparse_cache_dir: str | None = None
+    # Share of the sparse-policy records held out as the trainer's eval set. 0 disables it.
+    sparse_eval_fraction: float = 0.0
     lazy_preprocess: bool = True
     draft_vocab_cache: str | None = None
     chat_template: str | None = None
@@ -81,6 +85,18 @@ class DataArguments(BaseModel):
     # vLLM captures each layer once, so there is no distinct extra plane for the base hidden
     # and the final plane must serve both roles.
     final_aux_is_base_hidden: bool = False
+
+    @field_validator("offline_feature_key_mapping")
+    @classmethod
+    def _check_feature_targets(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        reserved = {"input_ids", "attention_mask", "loss_mask", "labels", "base_hidden_prenorm"}
+        if value and len(set(value.values())) != len(value):
+            raise ValueError("offline_feature_key_mapping must have unique destinations")
+        if value and (conflicts := reserved.intersection(value.values())):
+            raise ValueError(
+                f"offline_feature_key_mapping cannot overwrite batch fields: {sorted(conflicts)}"
+            )
+        return value
 
     @field_validator("sample_size")
     @classmethod
@@ -111,6 +127,10 @@ class DataArguments(BaseModel):
             if has_streaming
             else "online"
         )
+        if not 0.0 <= self.sparse_eval_fraction < 1.0:
+            raise ValueError("data.sparse_eval_fraction must be in [0, 1)")
+        if self.sparse_eval_fraction and self.mode != "sparse":
+            raise ValueError("data.sparse_eval_fraction needs data.sparse_data_path")
         if self.mode == "streaming" and not self.streaming_model_name:
             raise ValueError(
                 "data.mode='streaming' requires data.streaming_server_url and "
@@ -139,3 +159,5 @@ class TrainingArguments(BaseModel):
     # CP and full_determinism force it on. Mirrors HF's field (transformers>=5.15) so older
     # versions accept it.
     dataloader_in_order: bool = False
+    # Stop (and save) at this step, 0 for never; max_steps stays the learning-rate schedule length.
+    stop_step: int = 0

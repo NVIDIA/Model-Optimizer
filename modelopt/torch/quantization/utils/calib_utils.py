@@ -167,7 +167,6 @@ def update_expert_weights(work, block_size, perc_damp):
     def update(item, device):
         helper, weight = item
         helper.update_weights(block_size, perc_damp, weight, device=device)
-        helper.free()
 
     moved = {id(helper) for helper, _ in movable}
     for item in work:
@@ -322,8 +321,9 @@ def compute_hessian_inverse(hessian, weight, perc_damp):
 
     Returns:
         Upper-triangular Cholesky factor of the damped inverse Hessian
-        ``[in_features, in_features]``.  Falls back to the identity matrix
-        when the Hessian is not positive definite.
+        ``[in_features, in_features]``. A Hessian that does not factor at ``perc_damp`` is retried
+        at 10x and 100x the damping, if damping can change it, then falls back to the identity
+        matrix.
     """
     h = hessian.clone()
     # Masks rather than indices, and a factorization that reports failure rather than raises:
@@ -333,17 +333,57 @@ def compute_hessian_inverse(hessian, weight, perc_damp):
     h.masked_fill_(dead[None, :], 0)
     diagonal = h.diagonal()
     diagonal.masked_fill_(dead, 1)
-    diagonal.add_(perc_damp * diagonal.mean())
+    mean = diagonal.mean()
+    diagonal.add_(perc_damp * mean)
 
-    # One factorization rather than three: with P the reversal, P H P = L L^T makes R = P L P
-    # upper triangular with H = R R^T, so inv(R) is the upper Cholesky factor of inv(H).
-    factor, info = torch.linalg.cholesky_ex(h.flip(0, 1))
-    eye = torch.eye(h.shape[0], device=h.device, dtype=h.dtype)
-    if bool(info != 0):
-        print_rank_0("Warning: Hessian is not positive definite, using identity matrix")
-        return eye
+    # A float32 Cholesky can fail on a Hessian a few outlier channels dominate; the identity would
+    # leave that weight to plain rounding, so first retry at 10x and 100x the damping. Damping
+    # scales perc_damp by the diagonal's mean, so it cannot change a Hessian when either is zero,
+    # as a never-routed expert's diagonal is.
+    for attempt in range(3):
+        # One factorization rather than three: with P the reversal, P H P = L L^T makes R = P L P
+        # upper triangular with H = R R^T, so inv(R) is the upper Cholesky factor of inv(H).
+        factor, info = torch.linalg.cholesky_ex(h.flip(0, 1))
+        if not bool(info != 0):
+            break
+        factor = None  # Free it before the next attempt allocates another.
+        if attempt == 2 or not bool(perc_damp * mean > 0):
+            print_rank_0("Warning: Hessian is not positive definite, using identity matrix")
+            return torch.eye(h.shape[0], device=h.device, dtype=h.dtype)
+        diagonal.add_(9 * perc_damp * 10**attempt * mean)
+    if attempt:
+        print_rank_0(f"Hessian factored with damping {perc_damp * 10**attempt:g}")
+    # Free the damped Hessian before the inverse needs two more matrices of its size.
+    del h, diagonal
     factor = factor.flip(0, 1)
+    eye = torch.eye(factor.shape[0], device=factor.device, dtype=factor.dtype)
     return torch.linalg.solve_triangular(factor, eye, upper=True)
+
+
+def forward_and_gemm_input(module, forward, input, *args, **kwargs):
+    """Run ``forward(input, *args, **kwargs)``; return its output and the input ``module``'s GEMM read.
+
+    A quantized linear's GEMM reads its forward argument, except in linears with a fused input
+    normalization (``_fused_input_norm``, such as Transformer Engine's ``LayerNormLinear``), whose
+    GEMM reads the normalized argument. Calibration statistics of those must come from that
+    tensor, which is what their input quantizer receives first in the forward.
+    """
+    if not getattr(module, "_fused_input_norm", False):
+        return forward(input, *args, **kwargs), input
+    gemm_inputs = []
+    handle = module.input_quantizer.register_forward_pre_hook(
+        lambda _quantizer, quantizer_args: gemm_inputs.append(quantizer_args[0])
+    )
+    try:
+        out = forward(input, *args, **kwargs)
+    finally:
+        handle.remove()
+    if not gemm_inputs:
+        raise RuntimeError(
+            f"{type(module).__name__} has a fused input normalization, but its forward never "
+            "called its input quantizer, so its GEMM input is unknown."
+        )
+    return out, gemm_inputs[0]
 
 
 class GPTQHelper:
@@ -355,7 +395,7 @@ class GPTQHelper:
     Instance attributes set during ``__init__``:
         module, name, hessian, n_samples
 
-    Instance attributes set during ``update_weights``:
+    Instance attributes set during ``update_weights``, which frees them when it returns:
         weight: float working copy of module weights (mutated in-place by update methods)
         h_inv: upper-triangular Cholesky factor of the damped inverse Hessian
     """
@@ -405,6 +445,7 @@ class GPTQHelper:
         # Set by update_weights(); listed here for documentation.
         self.weight: torch.Tensor | None = None
         self.h_inv: torch.Tensor | None = None
+        self._patched = False
 
     @property
     def weight_quantizer(self):
@@ -418,17 +459,20 @@ class GPTQHelper:
         gptq_helper = self
 
         def hessian_forward(self, input, *args, **kwargs):
-            inp = input.to_local() if hasattr(input, "to_local") else input
+            out, inp = forward_and_gemm_input(
+                self, self._forward_no_gptq_hessian, input, *args, **kwargs
+            )
+            inp = inp.to_local() if hasattr(inp, "to_local") else inp
             if self.input_quantizer is not None and self.input_quantizer.is_enabled:
                 hessian_input = self.input_quantizer(inp)
             else:
                 hessian_input = inp
             gptq_helper.accumulate(hessian_input)
 
-            out = self._forward_no_gptq_hessian(input, *args, **kwargs)
-
             return out
 
+        # Marked first, so an interruption anywhere in the bind still leaves it to cleanup().
+        self._patched = True
         bind_forward_method(self.module, hessian_forward, self.CACHE_NAME)
 
     def accumulate(self, inputs):
@@ -439,8 +483,13 @@ class GPTQHelper:
         )
 
     def cleanup(self):
-        """Unpatch the module's forward method."""
-        unpatch_forward_method(self.module, self.CACHE_NAME)
+        """Unpatch the module's forward method, if this helper's :meth:`setup` patched it.
+
+        Safe to repeat after an interrupted bind or unpatch: only a cached forward is restored.
+        """
+        if self._patched and hasattr(self.module, self.CACHE_NAME):
+            unpatch_forward_method(self.module, self.CACHE_NAME)
+        self._patched = False
 
     def sync_hessian_across_dp(self):
         """Merge the Hessians of this module's data-parallel replicas, which saw different data."""
@@ -480,14 +529,20 @@ class GPTQHelper:
         return 0
 
     def update_weights(self, block_size, perc_damp, weight=None, device=None):
-        """Run GPTQ blockwise weight update on this helper's weight.
+        """Run GPTQ blockwise weight update on this helper's weight, then :meth:`free` the helper.
 
-        Populates ``self.weight`` and ``self.h_inv``, runs the blockwise update, logs MSE, and
-        overwrites ``weight`` (default ``module.weight``) in place, so an expert's slice of a
+        Overwrites ``weight`` (default ``module.weight``) in place, so an expert's slice of a
         fused 3-D parameter is written back into that parameter. The update runs on ``device``,
         by default the weight's; only a helper whose :meth:`updates_on_any_device` is true may
-        pass another.
+        pass another. The helper is freed whether or not the update succeeds.
         """
+        try:
+            self._update_weights(block_size, perc_damp, weight, device)
+        finally:
+            self.free()
+
+    def _update_weights(self, block_size, perc_damp, weight, device):
+        """Populate ``self.weight`` and ``self.h_inv``, run the blockwise update and log MSE."""
         weight = self.module.weight if weight is None else weight
         device = weight.device if device is None else device
         hessian = self.hessian.to(device)
@@ -527,8 +582,9 @@ class GPTQHelper:
             out_features, num_cols = self.weight.shape
             # A width the group size does not divide carries a scale for its padded last group.
             n_blocks = -(-num_cols // quant_block_size)
-            # The quantizer's own FP8 scales, so the fused update rounds onto the same grid. Their FP8
-            # extension launches on the current GPU, which need not hold a layer device_map placed.
+            # The quantizer's own FP8 scales, so the fused update rounds onto the same grid. The FP8
+            # extension guards its launches, but its first call builds it for the current GPU's
+            # architecture, which should be the weight's GPU.
             with torch.cuda.device(self.weight.device):
                 block_scale = triton_kernel.compute_fp4_scales(
                     quantizer.amax, quantizer.global_amax
@@ -653,6 +709,8 @@ def register_gptq_helper(backend: str, factory: type[GPTQHelper]) -> None:
     When :func:`modelopt.torch.quantization.model_calib.gptq` encounters a
     module whose ``weight_quantizer.backend`` matches ``backend``, it will
     construct ``factory`` instead of the default ``GPTQHelper``.
+    A subclass customizes the update by overriding ``_update_weights``;
+    ``update_weights`` wraps it and frees the helper when it returns or raises.
     """
     _GPTQ_HELPER_REGISTRY[backend] = factory
 

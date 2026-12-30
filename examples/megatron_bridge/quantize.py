@@ -136,8 +136,9 @@ def get_args() -> argparse.Namespace:
         action="store_true",
         help=(
             "Force SequentialMLP for MoE experts instead of the fused TEGroupedMLP (grouped GEMM). "
-            "By default grouped GEMM is used unless the architecture cannot export it to "
-            "HuggingFace, in which case SequentialMLP is selected automatically."
+            "By default ModelOpt uses grouped GEMM when its export mapping supports it. "
+            "Architectures without a mapping keep the Megatron-Bridge provider default "
+            "unless LoRA targets may include routed experts."
         ),
     )
     parser.add_argument(
@@ -351,6 +352,7 @@ def main(args: argparse.Namespace):
         args.local_checkpoint_path,
         trust_remote_code=trust_remote_code,
         force_sequential=args.no_moe_grouped_gemm,
+        lora_target_modules=args.lora_target_modules if args.lora_rank else None,
     )
 
     bridge, _provider, model, unwrapped_model, tokenizer = load_mbridge_model_from_hf(

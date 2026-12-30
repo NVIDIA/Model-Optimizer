@@ -45,7 +45,10 @@ from modelopt.torch.quantization.utils import get_quantizer_state_dict
 from modelopt.torch.quantization.utils.core_utils import (
     ModuleNames,
     enable_weight_access_and_writeback,
+    has_accelerate_offload,
     module_name_maps,
+    requires_weight_materialization,
+    weight_attr_names,
 )
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
 from modelopt.torch.utils import get_unwrapped_name, safe_save
@@ -54,6 +57,7 @@ from modelopt.torch.utils.plugins.hf_checkpoint_utils import copy_off_index_safe
 from ..layer_utils import get_experts_list
 from ..quant_utils import get_quantization_format
 from ..unified_export_hf import (
+    _check_export_offload,
     _copy_non_model_files_from_source,
     _source_checkpoint,
     collect_shared_input_modules,
@@ -396,7 +400,8 @@ def _enable_writeback_for_group(
     """
     with ExitStack() as stack:
         for m in group:
-            stack.enter_context(enable_weight_access_and_writeback(m, root_model, names))
+            if has_accelerate_offload(m) or requires_weight_materialization(m, root_model, names):
+                stack.enter_context(enable_weight_access_and_writeback(m, root_model, names))
         yield
 
 
@@ -428,8 +433,12 @@ def _resmooth_experts_for_export(
     """
     if not inplace and state_dict is None:
         raise ValueError("state_dict is required when inplace=False")
-    qfmt = get_quantization_format(model)
-    if qfmt is None or "awq" not in qfmt.lower():
+    # Any AWQ layer, not only the first quantized one, which may use another format.
+    if not any(
+        "awq" in (get_quantization_format(m) or "").lower()
+        for m in model.modules()
+        if next(weight_attr_names(m), None)
+    ):
         return {}, set()
 
     names = module_name_maps(model) if inplace else None
@@ -656,6 +665,7 @@ def export_hf_vllm_fq_checkpoint(
             dict materialization. This is destructive — model weights are permanently
             modified and weight quantizers are not re-enabled after export.
     """
+    _check_export_offload(model)
     export_dir = Path(export_dir)
     export_dir.mkdir(parents=True, exist_ok=True)
 
@@ -701,6 +711,8 @@ def export_hf_vllm_fq_checkpoint(
             # Default path: fakequant into the resmoothed state_dict copy (do not refresh
             # from model.state_dict() or resmooth is lost).
             for module_name, module in model.named_modules():
+                if not isinstance(module, QuantModule):
+                    continue
                 with enable_weight_access_and_writeback(module, model):
                     _fakequant_module_weights(
                         module,

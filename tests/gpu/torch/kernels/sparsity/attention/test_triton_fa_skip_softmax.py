@@ -161,6 +161,42 @@ class TestSkipSoftmax:
         )
         torch.testing.assert_close(out_skip, out_dense, rtol=5e-2, atol=5e-2)
 
+    def test_new_threshold_reuses_compiled_kernels(self):
+        """Calibrated thresholds (scale_factor / seq_k) change every call; none may recompile."""
+        import modelopt.torch.kernels.common.attention.triton_fa as tfa
+
+        jit_fns = (tfa._attn_fwd.fn, tfa._attn_bwd_dq, tfa._attn_bwd_dkdv)
+
+        def num_binaries():
+            return sum(len(c[0]) for fn in jit_fns for c in fn.device_caches.values())
+
+        q, k, v, locs, lens = self._make_inputs(batch=1)
+        q.requires_grad_(True)
+        one = torch.ones(1, device="cuda", dtype=torch.int32)
+
+        def run(threshold):
+            for measure in (False, True):  # serving and calibration-counter launches
+                attention(
+                    q[:1].detach(),
+                    k,
+                    v,
+                    locs,
+                    one,
+                    1,
+                    b_start_loc_k=locs,
+                    b_seq_len_k=lens,
+                    max_input_len_k=256,
+                    skip_softmax_threshold=threshold,
+                    measure_sparsity=measure,
+                )
+            attention(q, k, v, locs, lens, 256, skip_softmax_threshold=threshold).sum().backward()
+
+        run(0.1 / 256)
+        compiled = num_binaries()
+        for threshold in (0.1 / 257, 0.2 / 300):
+            run(threshold)
+        assert num_binaries() == compiled
+
 
 @pytest.mark.skipif(not TRITON_KERNEL_AVAILABLE, reason="Need CUDA + triton")
 class TestSkipSoftmaxVsPytorchRef:

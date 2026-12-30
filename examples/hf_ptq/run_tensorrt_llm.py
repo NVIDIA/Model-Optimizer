@@ -18,10 +18,10 @@
 import argparse
 
 import torch
-from example_utils import get_tokenizer
 from transformers import PreTrainedTokenizerBase
 
 from modelopt.deploy.llm import LLM
+from modelopt.torch.utils.plugins.model_load_utils import get_tokenizer
 
 
 def parse_arguments():

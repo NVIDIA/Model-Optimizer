@@ -59,18 +59,30 @@ def convert_to_eagle_model(model: nn.Module, config: EagleConfig) -> ConvertRetu
             )
     config.eagle_architecture_config = arch_config
 
+    # Check first: convert modifies the model in place.
+    EagleDMRegistry[type(model)].check_config(model, config)
+
     eagle_model = EagleDMRegistry.convert(model)
     eagle_model.modify(config)
 
-    # no metadata, all specified via config.
-    metadata = {}
+    # Record only a width other than the base model's: older ModelOpt expects empty metadata.
+    eagle_config = eagle_model.eagle_config
+    draft_hidden_size = getattr(eagle_config, "hidden_size", None)
+    target_hidden_size = getattr(eagle_config, "target_hidden_size", draft_hidden_size)
+    metadata = (
+        {"draft_hidden_size": draft_hidden_size} if draft_hidden_size != target_hidden_size else {}
+    )
 
     return eagle_model, metadata
 
 
 def restore_eagle_model(model: nn.Module, config: EagleConfig, metadata: MetadataDict) -> nn.Module:
     """Function for restoring a previously convert model to a eagle model."""
-    # the metadata should be empty
-    assert not metadata, "No metadata expected!"
+    assert set(metadata) <= {"draft_hidden_size"}, f"Unexpected metadata: {metadata}"
+    if "draft_hidden_size" not in metadata:
+        # Saved at the base model's width (older checkpoints ignored hidden_size).
+        config.eagle_architecture_config = {
+            k: v for k, v in config.eagle_architecture_config.items() if k != "hidden_size"
+        }
 
     return convert_to_eagle_model(model, config)[0]

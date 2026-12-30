@@ -73,6 +73,19 @@ def init_process(rank, size, job=None, backend="gloo", port=None):
         job(rank, size)
 
 
+@contextmanager
+def distributed_size_1():
+    """A one-rank NCCL process group; Megatron groups made inside go with it, even on failure."""
+    init_process(rank=0, size=1, backend="nccl")
+    with ExitStack() as cleanup:  # LIFO: the group goes even if Megatron cleanup raises
+        cleanup.callback(dist.destroy_process_group)
+        with contextlib.suppress(ImportError):  # Megatron is optional for these tests
+            from megatron.core.parallel_state import destroy_model_parallel
+
+            cleanup.callback(destroy_model_parallel)
+        yield
+
+
 def spawn_multiprocess_job(size, job, backend="gloo"):
     port = get_free_port()
     ctx = mp.get_context("spawn")
@@ -102,10 +115,18 @@ def get_live_pool(pools, key, make_pool):
 
 
 _BASELINE_TORCH_FLAGS = {}
+_BASELINE_NVTE_ATTN_ENV = {}
+
+
+def _nvte_attn_env():
+    # Megatron-Core records a model's attention backend in these and asserts later models agree.
+    return {k: v for k, v in os.environ.items() if k.startswith("NVTE_") and "ATTN" in k}
 
 
 def _capture_baseline_torch_flags():
     """Remember the torch settings a freshly spawned worker starts with."""
+    _BASELINE_NVTE_ATTN_ENV.clear()
+    _BASELINE_NVTE_ATTN_ENV.update(_nvte_attn_env())
     _BASELINE_TORCH_FLAGS.update(
         cudnn_deterministic=torch.backends.cudnn.deterministic,
         cudnn_benchmark=torch.backends.cudnn.benchmark,
@@ -126,6 +147,9 @@ def reset_worker_state(rank, world_size):
     torch.backends.cudnn.allow_tf32 = _BASELINE_TORCH_FLAGS["cudnn_tf32"]
     torch.backends.cuda.matmul.allow_tf32 = _BASELINE_TORCH_FLAGS["matmul_tf32"]
     torch.use_deterministic_algorithms(_BASELINE_TORCH_FLAGS["deterministic_algorithms"])
+    for name in _nvte_attn_env():
+        os.environ.pop(name)
+    os.environ.update(_BASELINE_NVTE_ATTN_ENV)
     torch.manual_seed(1234)
     gc.collect()
     torch.cuda.empty_cache()
@@ -166,16 +190,24 @@ def _on_group(collective, bound, /, *args, **kwargs):
 
 # The real barrier: a job may have replaced dist.barrier by the time it enters bounded_collectives.
 _barrier = dist.barrier
+_all_gather = dist.all_gather
+
+
+def _all_gather_on_group(bound, tensor_list, tensor, group=None, async_op=False):
+    """``dist.all_gather`` on ``bound`` unless the caller named a group, also by position as
+    modelopt's ``allgather`` does."""
+    return _all_gather(tensor_list, tensor, bound if group is None else group, async_op)
 
 
 @contextmanager
 def bounded_collectives(seconds: float = 10):
     """Run the object collectives on a new group that gives up after ``seconds``, within the block.
 
-    For a pooled job driving code that runs ``broadcast_object_list``, ``all_gather_object`` or
-    ``barrier`` on the default group: a rank left waiting in one its peer never joins then raises in
-    seconds instead of hanging for the default group's timeout, and the default group, which the
-    workers keep for the next job, stays in step. Every rank of the job must enter it.
+    For a pooled job driving code that runs ``broadcast_object_list``, ``all_gather_object``,
+    ``all_gather`` or ``barrier`` on the default group: a rank left waiting in one its peer never
+    joins then raises in seconds instead of hanging for the default group's timeout, and the default
+    group, which the workers keep for the next job, stays in step. Every rank of the job must enter
+    it.
     """
     group = dist.new_group(timeout=timedelta(seconds=seconds))
     try:
@@ -187,6 +219,9 @@ def bounded_collectives(seconds: float = 10):
             for name in ("broadcast_object_list", "all_gather_object", "barrier"):
                 collective = partial(_on_group, getattr(dist, name), group)
                 stack.enter_context(mock.patch.object(dist, name, collective))
+            stack.enter_context(
+                mock.patch.object(dist, "all_gather", partial(_all_gather_on_group, group))
+            )
             yield
     finally:
         # The workers outlive the job, and would keep the group and its connections. Destroying it

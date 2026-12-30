@@ -21,11 +21,13 @@ GPU-dependent tests (training forward, module forward) are in tests/gpu/.
 import json
 import logging
 import os
+import warnings
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import torch.nn.functional as F
 from _test_utils.torch.speculative.dflash import get_dflash_config
 from _test_utils.torch.transformers_models import (
     get_tiny_llama,
@@ -39,7 +41,13 @@ import modelopt.torch.opt as mto
 import modelopt.torch.speculative as mtsp
 import modelopt.torch.speculative.plugins.dflash_flex_attention as dflash_flex_attention
 import modelopt.torch.speculative.plugins.hf_dflash as hf_dflash
-from modelopt.torch.speculative.plugins.dflash_losses import DraftLogits, _block_targets
+from modelopt.torch.speculative.plugins.dflash_losses import (
+    DraftLogits,
+    _block_position_weights,
+    _block_targets,
+    _tvd_per_token,
+    objective_term,
+)
 from modelopt.torch.speculative.plugins.hf_dflash import (
     DFlashAttention,
     DFlashBaseModelOutput,
@@ -205,6 +213,22 @@ class TestDPaceConvert:
         assert any("dflash_loss_decay_factor" in r.message for r in caplog.records)
 
 
+def _legacy_term_loss(name, flat_logits, flat_targets, flat_teacher, flat_weights):
+    """Verbatim copy of the divergences' pre-refactor reductions, kept as the semantic reference."""
+    valid_count = flat_weights.sum() + 1e-6
+    if name == "kd":
+        target_soft = torch.softmax(flat_teacher, dim=-1)
+        draft_logsoft = torch.log_softmax(flat_logits, dim=-1)
+        per_token = -(target_soft * draft_logsoft).sum(dim=-1)
+    elif name == "tvd":
+        per_token = _tvd_per_token(flat_logits, flat_teacher)
+    else:
+        per_token = F.cross_entropy(flat_logits, flat_targets, reduction="none")
+        if name == "tv":
+            per_token = 1.0 - torch.exp(-per_token)
+    return (per_token * flat_weights).sum() / valid_count
+
+
 class TestDPaceLossIntegration:
     """Exercise the _compute_loss block-weighting branches on CPU."""
 
@@ -258,6 +282,30 @@ class TestDPaceLossIntegration:
         model = self._converted_model("dpace")
         with pytest.raises(ValueError, match="base model's distribution"):
             _compute_loss(model, *self._make_inputs(), base_outputs=DFlashBaseModelOutput(None))
+
+    @pytest.mark.parametrize("name", ["ce", "kd", "tvd", "tv"])
+    def test_each_term_reduces_as_before(self, name):
+        """Under non-uniform position weights, each divergence is bitwise its legacy reduction."""
+        vocab = 32
+        model = self._converted_model("decay", dflash_loss_decay_factor=4.0)
+        model._objective = [objective_term(name, 1.0)]
+        logits, input_ids, anchors, keep, loss_mask = self._make_inputs(vocab=vocab)
+        base_outputs = DFlashBaseModelOutput(None, logits=torch.randn(1, SEQ_LEN, vocab))
+        loss, _ = _compute_loss(model, logits, input_ids, anchors, keep, loss_mask, base_outputs)
+
+        targets = _block_targets(input_ids, anchors, keep, loss_mask, BLOCK_SIZE, 0)
+        weights = _block_position_weights(
+            targets.mask, "decay", 1, decay_factor=4.0, dpace_alpha=model.dflash_dpace_alpha
+        )
+        teacher = model._teacher_logits(base_outputs, label_positions=targets.positions)
+        legacy = _legacy_term_loss(
+            name,
+            logits.view(-1, vocab),
+            targets.token_ids.view(-1),
+            teacher.reshape(-1, vocab),
+            weights.view(-1),
+        )
+        assert torch.equal(loss, legacy)
 
 
 class TestDFlashSaveRestore:
@@ -846,6 +894,109 @@ class TestDFlashExporter:
         assert any("fc.weight" in k for k in sd)
         assert any("norm.weight" in k for k in sd)
         assert any("layers.0" in k for k in sd)
+
+
+BASE_HIDDEN = 32  # get_tiny_llama's hidden_size
+
+
+def _converted_with_width(hidden_size):
+    """A tiny DFlash model whose draft runs at ``hidden_size`` (None: the base's)."""
+    model = get_tiny_llama(num_hidden_layers=4)
+    mtsp.convert(model, [("dflash", get_dflash_config(hidden_size=hidden_size))])
+    return model
+
+
+class TestDFlashDraftWidth:
+    """A plain DFlash draft may run at a width other than the target's."""
+
+    @pytest.mark.parametrize("width", [None, BASE_HIDDEN])
+    def test_equal_width_is_unchanged(self, width, tmp_path):
+        model = _converted_with_width(width)
+        assert isinstance(model.dflash_module.input_adapter, torch.nn.Identity)
+        assert isinstance(model.dflash_module.output_adapter, torch.nn.Identity)
+        # Empty metadata, as older ModelOpt versions require to restore the checkpoint.
+        assert mto.modelopt_state(model)["modelopt_state_dict"][-1][1]["metadata"] == {}
+        model.get_exporter().export(tmp_path)
+        with open(tmp_path / "config.json") as f:
+            assert "target_hidden_size" not in json.load(f)
+
+    @pytest.mark.parametrize("width", [BASE_HIDDEN // 2, BASE_HIDDEN * 3 // 2])
+    def test_export_writes_the_target_width_and_adapters(self, width, tmp_path):
+        from safetensors.torch import load_file
+
+        exporter = _converted_with_width(width).get_exporter()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(UserWarning, match="target_hidden_size"):
+                exporter.export(tmp_path)
+        assert not any(tmp_path.iterdir())  # the warning comes before any file is written
+        with pytest.warns(UserWarning, match="target_hidden_size"):
+            exporter.export(tmp_path)
+        with open(tmp_path / "config.json") as f:
+            cfg = json.load(f)
+        assert cfg["hidden_size"] == width
+        assert cfg["target_hidden_size"] == BASE_HIDDEN
+        sd = load_file(str(tmp_path / "model.safetensors"))
+        assert sd["input_adapter.weight"].shape == (width, BASE_HIDDEN)
+        assert sd["output_adapter.weight"].shape == (BASE_HIDDEN, width)
+        assert sd["fc.weight"].shape == (width, NUM_DRAFT_LAYERS * BASE_HIDDEN)
+        assert "input_adapter.bias" not in sd and "output_adapter.bias" not in sd
+
+    def test_training_step_trains_the_adapters(self):
+        model = _converted_with_width(BASE_HIDDEN // 2)
+        model.train()
+        loss = model(**_dflash_batch(model.dflash_config.vocab_size)).loss
+        assert torch.isfinite(loss)
+        loss.backward()
+        for name in ("input_adapter", "output_adapter", "fc"):
+            grad = getattr(model.dflash_module, name).weight.grad
+            assert grad is not None and grad.abs().sum() > 0, name
+
+    def test_variants_require_the_target_width(self):
+        config = get_dflash_config(hidden_size=BASE_HIDDEN // 2)
+        config["dflash_architecture_config"].update(projector_type="dspark", markov_rank=4)
+        model = get_tiny_llama(num_hidden_layers=4)
+        model_cls = type(model)
+        with pytest.raises(ValueError, match="Only the plain DFlash draft"):
+            mtsp.convert(model, [("dflash", config)])
+        assert type(model) is model_cls  # rejected before the in-place conversion
+
+    @pytest.mark.parametrize(
+        "field", ["num_attention_heads", "num_key_value_heads", "head_dim", "intermediate_size"]
+    )
+    def test_other_width_requires_the_sizes(self, field):
+        config = get_dflash_config(hidden_size=BASE_HIDDEN // 2)
+        del config["dflash_architecture_config"][field]
+        model = get_tiny_llama(num_hidden_layers=4)
+        model_cls = type(model)
+        with pytest.raises(ValueError, match=field):
+            mtsp.convert(model, [("dflash", config)])
+        assert type(model) is model_cls  # rejected before the in-place conversion
+
+    def test_restore_keeps_the_width_of_an_older_checkpoint(self):
+        # Before drafts could set their own width, a hidden_size in the config was ignored and
+        # the draft built at the base width, and the mode saved no metadata.
+        model_ref = _converted_with_width(BASE_HIDDEN)
+        state = mto.modelopt_state(model_ref)
+        mode_state = state["modelopt_state_dict"][-1][1]
+        mode_state["config"]["dflash_architecture_config"]["hidden_size"] = BASE_HIDDEN // 2
+        mode_state["metadata"] = {}
+        model_test = mto.restore_from_modelopt_state(get_tiny_llama(num_hidden_layers=4), state)
+        assert isinstance(model_test.dflash_module.input_adapter, torch.nn.Identity)
+        model_test.dflash_module.load_state_dict(model_ref.dflash_module.state_dict())
+
+    def test_save_and_restore(self, tmp_path):
+        mto.enable_huggingface_checkpointing()
+        model_ref = _converted_with_width(BASE_HIDDEN // 2)
+        model_ref.save_pretrained(tmp_path / "modelopt_model")
+        model_test = AutoModelForCausalLM.from_pretrained(tmp_path / "modelopt_model")
+        # Eval forward skips dflash_module, so compare its weights, adapters included, directly.
+        ref_sd = model_ref.dflash_module.state_dict()
+        test_sd = model_test.dflash_module.state_dict()
+        assert ref_sd.keys() == test_sd.keys() and "input_adapter.weight" in ref_sd
+        for name, tensor in ref_sd.items():
+            assert torch.equal(tensor, test_sd[name]), name
+        tf_modelopt_state_and_output_tester(model_ref, model_test)
 
 
 class TestEnsureGenerationTags:
@@ -1727,3 +1878,58 @@ class TestTeacherLogits:
         ).loss.backward()
         assert len(seen) == 2, seen  # the draft's logits, then the KD teacher rows
         assert (bsz, SEQ_LEN, hidden) not in seen, seen
+
+
+def test_frozen_base_forward_builds_no_graph():
+    """The default frozen base stays cheap: no autograd graph through it."""
+    model = get_tiny_llama(num_hidden_layers=4)
+    config = get_dflash_config()
+    config["dflash_freeze_base_model"] = True
+    mtsp.convert(model, [("dflash", config)])
+
+    out = model(input_ids=torch.ones(1, SEQ_LEN, dtype=torch.long))
+
+    assert out.logits.grad_fn is None
+
+
+_BASE_FORWARD_HEADS = {
+    "dflash": {},
+    "dspark": {"projector_type": "dspark", "markov_rank": 4},
+    "domino": {"projector_type": "domino", "emb_dim": 8, "gru_hidden_dim": 8},
+}
+
+
+@pytest.mark.parametrize("freeze", [True, False], ids=["frozen", "trainable"])
+@pytest.mark.parametrize("head", list(_BASE_FORWARD_HEADS))
+def test_base_layers_train_only_when_unfrozen(head, freeze):
+    """dflash_freeze_base_model=False must let the draft loss reach the base layers.
+
+    The base forward used to run under an unconditional no_grad, so the flag left the base
+    at its initial weights while its parameters still reported requires_grad=True.
+    """
+    model = get_tiny_llama(num_hidden_layers=4)
+    config = get_dflash_config()
+    config["dflash_architecture_config"].update(_BASE_FORWARD_HEADS[head])
+    config["dflash_freeze_base_model"] = freeze
+    mtsp.convert(model, [("dflash", config)])
+    model.train()
+
+    input_ids = torch.randint(1, model.config.vocab_size, (2, SEQ_LEN))
+    out = model(
+        input_ids=input_ids,
+        attention_mask=torch.ones_like(input_ids),
+        loss_mask=torch.ones(2, SEQ_LEN),
+    )
+    out.loss.backward()
+
+    # Decoder layers only: the embeddings are shared with the draft, so they receive
+    # gradient through the draft even when the base forward builds no graph.
+    layer_params = [
+        p for n, p in model.named_parameters() if "dflash_module" not in n and ".layers." in n
+    ]
+    assert layer_params
+    graded = [p for p in layer_params if p.grad is not None and p.grad.abs().sum() > 0]
+    if freeze:
+        assert not graded
+    else:
+        assert graded, "no gradient reached the base layers with dflash_freeze_base_model=False"

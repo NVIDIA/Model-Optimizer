@@ -44,8 +44,10 @@ The draft architecture is independent of the target model.
 from dataclasses import dataclass
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.qwen3.modeling_qwen3 import Qwen3MLP as _MLP_CLS  # noqa: N814
@@ -166,6 +168,26 @@ def apply_rotary_pos_emb(q, k, cos, sin):
     return q_embed, k_embed
 
 
+class _GatherContext(torch.autograd.Function):
+    """All-gather each rank's slice of the context along the sequence dimension.
+
+    Every rank attends over the same gathered tensor and so receives the same gradient:
+    backward keeps this rank's slice, scaled by the group size because the trainer averages
+    gradients over ranks while the slices' gradients must be summed.
+    """
+
+    @staticmethod
+    def forward(ctx, local, group):
+        ctx.rank, ctx.size = dist.get_rank(group), dist.get_world_size(group)
+        slices = [torch.empty_like(local) for _ in range(ctx.size)]
+        dist.all_gather(slices, local.contiguous(), group=group)
+        return torch.cat(slices, dim=1)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad.chunk(ctx.size, dim=1)[ctx.rank] * ctx.size, None
+
+
 class DFlashAttention(nn.Module):
     """Attention with KV injection, using HF's attention dispatch."""
 
@@ -183,6 +205,8 @@ class DFlashAttention(nn.Module):
         self.scaling = self.head_dim**-0.5
         self.attention_dropout = getattr(config, "attention_dropout", 0.0)
         self.is_causal = False
+        # Set under context parallelism, where ``target_hidden`` is one rank's slice.
+        self.context_group = None
 
         attn_bias = getattr(config, "attention_bias", False)
         self.q_proj = nn.Linear(config.hidden_size, self.num_heads * self.head_dim, bias=attn_bias)
@@ -231,8 +255,14 @@ class DFlashAttention(nn.Module):
         K and V are projected from the concatenation of target hidden states (context from the
         base model) and noise block, so the draft can attend to both context and its own block.
         """
+        inputs = (hidden_states, target_hidden, position_embeddings, attention_mask)
+        if self.context_group is None or not torch.is_grad_enabled():
+            return self._attend(*inputs)
+        # Backward gathers the context again, so no layer holds a full-length copy of it.
+        return checkpoint(self._attend, *inputs, use_reentrant=False)
+
+    def _attend(self, hidden_states, target_hidden, position_embeddings, attention_mask):
         bsz, q_len, _ = hidden_states.shape
-        ctx_len = target_hidden.shape[1]
 
         # Q from noise block only (the draft tokens being predicted), with QK-norm
         q = self.q_proj(hidden_states).view(bsz, q_len, -1, self.head_dim)
@@ -240,12 +270,17 @@ class DFlashAttention(nn.Module):
 
         # K from context + noise, with QK-norm
         k_ctx = self.k_proj(target_hidden)
+        if self.context_group is not None:
+            k_ctx = _GatherContext.apply(k_ctx, self.context_group)
+        ctx_len = k_ctx.shape[1]
         k_noise = self.k_proj(hidden_states)
         k = torch.cat([k_ctx, k_noise], dim=1).view(bsz, ctx_len + q_len, -1, self.head_dim)
         k = self.k_norm(k).transpose(1, 2)
 
         # V from context + noise (no norm)
         v_ctx = self.v_proj(target_hidden)
+        if self.context_group is not None:
+            v_ctx = _GatherContext.apply(v_ctx, self.context_group)
         v_noise = self.v_proj(hidden_states)
         v = (
             torch.cat([v_ctx, v_noise], dim=1)
@@ -312,6 +347,13 @@ class DFlashAttention(nn.Module):
             self.attention_dropout if self.training else 0.0,
             self.training,
         )
+
+
+def _width_adapter(in_features, out_features):
+    """A bias-free ``Linear`` between two widths, or ``Identity`` when they are equal."""
+    if in_features == out_features:
+        return nn.Identity()
+    return nn.Linear(in_features, out_features, bias=False)
 
 
 class _IdentitySublayerWrapper(nn.Module):
@@ -387,7 +429,9 @@ class DFlashModule(nn.Module):
 
         # Feature fusion
         num_fused_layers = len(config.target_layer_ids)
-        self.fc = nn.Linear(num_fused_layers * config.hidden_size, config.hidden_size, bias=False)
+        # fc reads the target's hidden states, at the target's width (see the adapters below).
+        target_width = getattr(config, "target_hidden_size", None) or config.hidden_size
+        self.fc = nn.Linear(num_fused_layers * target_width, config.hidden_size, bias=False)
         self.hidden_norm = _NORM_CLS(config.hidden_size, eps=config.rms_norm_eps)
 
         # Decoder layers
@@ -395,6 +439,10 @@ class DFlashModule(nn.Module):
             [DFlashDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
         self.norm = _NORM_CLS(config.hidden_size, eps=config.rms_norm_eps)
+        # The base embedding and lm_head stay at the target's width. A draft of another width
+        # maps into and out of it; both adapters are Identity, with no state, at equal widths.
+        self.input_adapter = _width_adapter(target_width, config.hidden_size)
+        self.output_adapter = _width_adapter(config.hidden_size, target_width)
         self._rotary_config = config  # Used by _maybe_init_rotary_emb
         self._compiled_body = None  # set by compile_body()
 
@@ -411,7 +459,9 @@ class DFlashModule(nn.Module):
         preventing the meta-tensor inv_freq issue on checkpoint resume.
         """
         if not hasattr(self, "rotary_emb"):
-            self.rotary_emb = _ROTARY_CLS(config=self._rotary_config, device=device)
+            # transformers 5.19 dropped the device argument; build on CPU and move.
+            rotary_emb = _ROTARY_CLS(config=self._rotary_config)
+            self.rotary_emb = rotary_emb if device is None else rotary_emb.to(device)
 
     def _init_weights(self, config):
         """Initialize weights matching HF PreTrainedModel._init_weights."""
@@ -427,6 +477,11 @@ class DFlashModule(nn.Module):
         # Outside the compiled body: lazy rotary init mutates the module.
         self._maybe_init_rotary_emb(device=noise_embedding.device)
         return self._body()(noise_embedding, target_hidden, position_ids, attention_mask)
+
+    def set_context_group(self, group):
+        """Attend over a context whose slices are spread across ``group``'s ranks."""
+        for layer in self.layers:
+            layer.self_attn.context_group = group
 
     def compile_body(self):
         """Inductor-compile the draft stack; ``_body`` runs it in training only.
@@ -445,10 +500,11 @@ class DFlashModule(nn.Module):
     def _forward_body(self, noise_embedding, target_hidden, position_ids, attention_mask):
         """Feature fusion, rotary selection, the decoder stack, and the final norm."""
         hidden_states = noise_embedding
+        hidden_states = self.input_adapter(hidden_states)
         target_hidden = self.hidden_norm(self.fc(target_hidden))
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         for layer in self.layers:
             hidden_states = layer(hidden_states, target_hidden, position_embeddings, attention_mask)
 
-        return self.norm(hidden_states)
+        return self.output_adapter(self.norm(hidden_states))

@@ -381,6 +381,8 @@ class SparsePolicyDataset(torch.utils.data.Dataset):
         cache_dir: str | None = None,
         limit: int | None = None,
         source_weights: dict[str, float] | None = None,
+        eval_fraction: float = 0.0,
+        split: str = "train",
     ):
         """Open (building if needed) the memmapped cache for these shards.
 
@@ -394,10 +396,19 @@ class SparsePolicyDataset(torch.utils.data.Dataset):
         Weight by *tokens*, not rows: sources differ by an order of magnitude in
         response length, so balanced row counts can still leave one source holding
         most of the trained positions.
+
+        ``eval_fraction`` holds out that share of the records; ``split`` picks which side
+        of the partition this dataset serves, ``"train"`` or ``"eval"``.
         """
         super().__init__()
         if not files:
             raise ValueError("No sparse-policy shards given")
+        if split not in ("train", "eval"):
+            raise ValueError(f"split must be 'train' or 'eval', got {split!r}")
+        if not 0.0 <= eval_fraction < 1.0:
+            raise ValueError(f"eval_fraction must be in [0, 1), got {eval_fraction}")
+        if split == "eval" and not eval_fraction:
+            raise ValueError("split='eval' needs a positive eval_fraction")
         self.max_length = max_length
         cache = Path(cache_dir) if cache_dir else Path(files[0]).parent / ".sparse_cache"
 
@@ -441,6 +452,23 @@ class SparsePolicyDataset(torch.utils.data.Dataset):
         self.sources = None
         if (cache / "sources.npy").exists():
             self.sources = np.load(cache / "sources.npy")[: self.index.shape[0]]
+        if eval_fraction:
+            # Partitioned before weighting and sampling, so an eval record can never be
+            # oversampled into the training side. Seeded on the record count alone, so the
+            # train and eval datasets of a run, on every rank and every resume, draw the
+            # same partition. The unit is a record: the HF producer writes one record per
+            # assistant turn, so turns of one multi-turn conversation can fall on both sides.
+            n = self.index.shape[0]
+            n_eval = round(n * eval_fraction)
+            if not 0 < n_eval < n:
+                raise ValueError(
+                    f"eval_fraction={eval_fraction} of {n} records leaves an empty split"
+                )
+            perm = np.random.default_rng(0).permutation(n)
+            keep = np.sort(perm[:n_eval] if split == "eval" else perm[n_eval:])
+            self.index = self.index[keep]
+            if self.sources is not None:
+                self.sources = self.sources[keep]
         # __getitem__ right-truncates to max_length, so a record whose context alone
         # fills it keeps no scored position: an all-zero loss_mask that still counts
         # towards the record total and the loss average. Report it rather than let the

@@ -19,10 +19,12 @@ import pytest
 import torch
 from _test_utils.torch.quantization.offload import make_cpu_offloaded_model, make_layerwise_cfg
 from _test_utils.torch.transformers_models import create_tiny_llama_dir, create_tiny_qwen3_moe_dir
+from accelerate.hooks import AlignDevicesHook, add_hook_to_module
 from transformers import AutoModelForCausalLM
 
 import modelopt.torch.quantization as mtq
 from modelopt.torch.export import export_hf_vllm_fq_checkpoint
+from modelopt.torch.export.plugins.vllm_fakequant_hf import _resmooth_experts_for_export
 from modelopt.torch.quantization.model_quant import fold_weight
 from modelopt.torch.quantization.utils import enable_weight_access_and_writeback
 from modelopt.torch.utils import safe_load
@@ -240,9 +242,62 @@ def test_hf_vllm_export_resized_vocab(tmp_path):
     _test_hf_vllm_export(tmp_path, mtq.FP8_DEFAULT_CFG, tiny_model_dir, resize_vocab=True)
 
 
+_PRQ_EXPERTS_CFG = {
+    "quant_cfg": [
+        {"quantizer_name": "*", "enable": False},
+        {
+            "quantizer_name": "*mlp.experts*weight_quantizer",
+            "cfg": {"num_bits": "prq2", "block_sizes": {-1: 16}, "backend": "prq"},
+        },
+    ],
+    "algorithm": None,
+}
+
+
 @pytest.mark.parametrize(
-    "quant_cfg", [mtq.FP8_DEFAULT_CFG]
+    "quant_cfg", [mtq.FP8_DEFAULT_CFG, _PRQ_EXPERTS_CFG]
 )  # INT4_AWQ_CFG is unsupported on fused MoE
 def test_hf_vllm_export_tiny_qwen3_moe(tmp_path, quant_cfg):
     tiny_model_dir = create_tiny_qwen3_moe_dir(tmp_path, num_hidden_layers=2)
     _test_hf_vllm_export(tmp_path, quant_cfg, tiny_model_dir)
+
+
+def test_resmooth_publishes_resident_offload_weights():
+    class SharedInputs(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = torch.nn.Embedding(4, 128)
+            self.left = torch.nn.Linear(128, 4, bias=False)
+            self.right = torch.nn.Linear(128, 4, bias=False)
+
+        def forward(self, ids):
+            hidden = self.embed(ids)
+            return self.left(hidden) + self.right(hidden)
+
+    model = SharedInputs().cuda().eval()
+    config = deepcopy(mtq.INT4_AWQ_CFG)
+    config["algorithm"] = "max"
+    config["quant_cfg"].append({"quantizer_name": "*input_quantizer", "enable": True})
+    mtq.quantize(model, config, lambda m: m(torch.ones(1, 2, device="cuda", dtype=torch.long)))
+    expected = []
+
+    def leave_resident(owner, args, output):
+        # Native onload may leave an enabled offload hook owning a resident CUDA weight.
+        owner._hf_hook.pre_forward(owner)
+
+    for owner, scale in zip((model.left, model.right), (1.0, 3.0), strict=True):
+        owner.input_quantizer.pre_quant_scale = torch.full((128,), scale, device="cuda")
+        expected.append(owner.weight.detach().clone() * (scale / 2))
+        master = {name: value.detach().cpu().clone() for name, value in owner.state_dict().items()}
+        add_hook_to_module(
+            owner, AlignDevicesHook(execution_device="cuda", offload=True, weights_map=master)
+        )
+        owner.register_forward_hook(leave_resident)
+    _, changed = _resmooth_experts_for_export(model, None, inplace=True)
+    assert changed == {"left.weight", "right.weight"}
+    for owner, weight in zip((model.left, model.right), expected, strict=True):
+        hook = owner._hf_hook
+        hook.post_forward(owner, None)
+        hook.pre_forward(owner)
+        torch.testing.assert_close(owner.weight, weight)
+        hook.post_forward(owner, None)

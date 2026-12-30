@@ -117,6 +117,8 @@ def convert_to_mixed_precision(
     providers = ["cpu"] if providers is None else list(providers)
     trt_plugins = [] if trt_plugins is None else trt_plugins
     trt_plugins_precision = [] if trt_plugins_precision is None else trt_plugins_precision
+    # So the ONNX checker and shape inference accept onnx-community LLM exports.
+    onnx_utils.register_simplified_layer_norm_schema()
     # Load and process model
     model = onnx.load(onnx_path, load_external_data=False)
     assert low_precision_type in ["fp16", "bf16"], "low_precision_type must be either fp16 or bf16"
@@ -172,7 +174,7 @@ def convert_to_mixed_precision(
 
     # Only confirmed TensorRT plugins require the TensorRT execution provider.
     if "trt" not in providers and graph_sanitizer.trt_plugin_ops:
-        providers.insert(0, "trt")
+        providers = ["trt", *providers]
 
     # Initialize classifiers and converters
     node_classifier = NodeClassifier(
@@ -259,6 +261,8 @@ def convert_to_f16(
         nodes_to_exclude: List of regex patterns to match node names that should remain in FP32.
     """
     assert low_precision_type in ["fp16", "bf16"], "low_precision_type must be either fp16 or bf16"
+    # So the ONNX checker and shape inference accept onnx-community LLM exports.
+    onnx_utils.register_simplified_layer_norm_schema()
     original_network_io_metadata = _capture_network_io_metadata(model, keep_io_types)
 
     # Check Q/DQ precision types in the model and determine required opset

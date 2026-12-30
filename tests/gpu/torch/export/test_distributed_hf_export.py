@@ -38,6 +38,7 @@ CPU, in ``tests/unit/torch/export/test_distributed_writer.py``.
 Run with >=2 GPUs so the expert axis and the FSDP2 shard axis are both actually split.
 """
 
+import copy
 import json
 import os
 from functools import partial
@@ -46,8 +47,13 @@ from unittest import mock
 
 import pytest
 import torch
-from _test_utils.torch.transformers_models import create_tiny_qwen3_dir, create_tiny_qwen3_moe_dir
+from _test_utils.torch.transformers_models import (
+    create_tiny_qwen3_dir,
+    create_tiny_qwen3_moe_dir,
+    get_tiny_llama,
+)
 
+import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 from modelopt.torch.export.unified_export_hf import export_hf_checkpoint
 from modelopt.torch.quantization.utils import patch_fsdp_mp_dtypes
@@ -278,3 +284,39 @@ def test_fsdp2_distributed_export_is_complete(dist_workers, tmp_path, moe, quant
         json.loads((export_dir / "hf_quant_config.json").read_text())["quantization"]["quant_algo"]
         == algo
     )
+
+
+def _save_ptq_and_export(rank, size, *, root):
+    """Every rank saves, quantizes and exports its own replica of a model, as a data-parallel job."""
+    # As in the main test process: its save_pretrained hook writes modelopt_state.pth.
+    mto.enable_huggingface_checkpointing()
+    model = get_tiny_llama().cuda()
+    # save_pretrained leaves config.dtype a string, "bfloat16".
+    model.save_pretrained(root / "src")
+    set_distribution_plan(model, DistributionPlan(size))
+    quant_cfg = mtq.update_quant_cfg_with_kv_cache_quant(
+        copy.deepcopy(mtq.FP8_DEFAULT_CFG), copy.deepcopy(mtq.FP8_KV_CFG["quant_cfg"])
+    )
+    input_ids = torch.randint(0, model.config.vocab_size, (2, 8), device="cuda")
+    mtq.quantize(model, quant_cfg, lambda m: m(input_ids))
+    # A directory per rank, so a rank that edits a config.json it never wrote fails every time.
+    export_dir = root / f"export_rank{rank}"
+    export_hf_checkpoint(model, export_dir=export_dir, save_modelopt_state=True)
+    if rank > 0:
+        assert not any(export_dir.iterdir()), sorted(p.name for p in export_dir.iterdir())
+
+
+def test_replicated_export_after_save_pretrained(dist_workers, tmp_path):
+    if torch.cuda.device_count() < 2:
+        pytest.skip("needs >=2 GPUs")
+    dist_workers.run(partial(_save_ptq_and_export, root=tmp_path))
+
+    # save_pretrained writes on rank 0 only, and so does the export.
+    export_dir = tmp_path / "export_rank0"
+    quantization = json.loads((export_dir / "hf_quant_config.json").read_text())["quantization"]
+    assert quantization["quant_algo"] == "FP8"
+    assert quantization["kv_cache_quant_algo"] == "FP8"
+    assert "quantization_config" in json.loads((export_dir / "config.json").read_text())
+    exported = _safetensors_meta(export_dir)
+    assert exported["model.layers.0.mlp.down_proj.weight"][0] == "F8_E4M3"
+    assert (export_dir / "modelopt_state.pth").exists()

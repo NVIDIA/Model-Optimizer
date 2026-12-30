@@ -49,3 +49,19 @@ def test_two_plugins_defining_one_hook_are_refused(monkeypatch):
 
     with pytest.raises(ValueError, match="has_mtp_weights"):
         hf.checkpoint_has_mtp("clashing", "ckpt")
+
+
+@pytest.mark.parametrize(
+    ("model_type", "expected"),
+    [
+        ("deepseek", True),
+        ("deepseek_v3", True),
+        ("deepseek_v32", True),
+        ("deepseek_v4", True),
+        ("kimi_k2", True),  # the DeepseekV3ForCausalLM architecture under its own model type
+        ("kimi_k25", False),  # its own architecture, KimiK25ForConditionalGeneration
+        ("llama", False),
+    ],
+)
+def test_deepseek_architectures_prefer_bundled_code(model_type, expected):
+    assert hf.prefers_bundled_code(model_type, types.SimpleNamespace(), "ckpt", {}) is expected

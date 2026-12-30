@@ -222,6 +222,13 @@ class PrecisionConverter:
             for input in self.model.graph.input:
                 if input.type.tensor_type.elem_type == self.high_precision_type.onnx_type:
                     input.type.tensor_type.elem_type = self.low_precision_type.onnx_type
+                    if input.name in self.initializer_map:
+                        init = self.initializer_map[input.name]
+                        init.CopyFrom(
+                            self._convert_initializer_data(
+                                init, self.high_precision_type, self.low_precision_type
+                            )
+                        )
 
         cast_down_tensors, cast_up_tensors, fp32_input_to_low_precision_node = (
             self._get_tensors_to_cast(low_precision_nodes)
@@ -259,11 +266,24 @@ class PrecisionConverter:
             )
 
         # Add cast nodes for "cast_down" tensors
+        cast_down_excluded = (
+            [
+                *high_precision_nodes,
+                *(
+                    node.name
+                    for node in self.model.graph.node
+                    if node.op_type == "Cast"
+                    and onnx_utils.get_cast_to_type(node) == self.high_precision_type.onnx_type
+                ),
+            ]
+            if self.keep_io_types
+            else high_precision_nodes
+        )
         for tensor_name in cast_down_tensors:
             self._add_cast(
                 tensor_name,
                 self.low_precision_type,
-                exclude_consumers=high_precision_nodes,
+                exclude_consumers=cast_down_excluded,
                 tensor_to_consumers=tensor_to_consumers,
                 tensor_to_producers=tensor_to_producers,
             )
@@ -709,8 +729,8 @@ class PrecisionConverter:
             # Add cast down for network outputs
             cast_to_fp16.extend([output for output in node.output if output in network_outputs])
 
-        # Remove initializers, they are handled separately
-        initializers = {init.name for init in self.model.graph.initializer}
+        # Constant initializers are handled separately; overridable inputs need runtime casts.
+        initializers = {init.name for init in self.model.graph.initializer} - set(network_inputs)
         cast_to_fp16 = list(set(cast_to_fp16) - initializers)
         cast_to_fp32 = list(set(cast_to_fp32) - initializers)
 
@@ -1595,6 +1615,16 @@ class PrecisionConverter:
                     cast_node = producer_nodes[0]
                     assert cast_node.op_type == "Cast"
                     original_name = cast_node.input[0]
+                    cast_producer_nodes = onnx_utils.get_producer_nodes(self.model, original_name)
+                    if not cast_producer_nodes and onnx_utils._is_same_type_cast(
+                        self.model, cast_node
+                    ):
+                        # Inputs and initializers cannot be renamed as node-produced intermediates.
+                        output.name = original_name
+                        onnx_utils._bypass_cast_node(self.model, cast_node)
+                        self.model.graph.node.remove(cast_node)
+                        modified = True
+                        continue
                     pre_cast_name = original_name + "_pre_cast"
                     output.name = original_name
                     # Update all consumers of the original (pre-cast) output to use the pre-cast name
@@ -1612,9 +1642,6 @@ class PrecisionConverter:
                                 node.input[i] = original_name
                                 # do not break, can use the same tensor for multiple node inputs
                     # Update all producers of the original output to use the original name
-                    cast_producer_nodes = onnx_utils.get_producer_nodes(
-                        self.model, cast_node.input[0]
-                    )
                     for node in cast_producer_nodes:
                         for i, node_output in enumerate(node.output):
                             if node_output == original_name:

@@ -1,0 +1,19 @@
+# Historical Gym protocol: judge temperature, top-p and seed remain unset.
+config_paths:
+  - common.yaml
+  - benchmarks/aalcr/config.yaml
+Qwen3-235B-A22B-Instruct-2507-FP8:
+  responses_api_models:
+    vllm_model:
+      entrypoint: app.py
+      base_url: ${oc.env:LCR_JUDGE_URL}
+      api_key: ${oc.env:INFERENCE_API_KEY}
+      model: ${oc.env:LCR_JUDGE_MODEL_ID}
+      return_token_id_information: false
+      uses_reasoning_parser: true
+num_repeats: 8
+aalcr_benchmark_resources_server:
+  resources_servers:
+    aalcr:
+      judge_protocol: legacy_v1_0
+      judge_responses_create_params_overrides: {}

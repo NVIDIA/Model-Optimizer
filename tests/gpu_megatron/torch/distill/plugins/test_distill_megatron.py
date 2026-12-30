@@ -14,6 +14,8 @@
 # limitations under the License.
 
 import dataclasses
+import subprocess
+import sys
 import warnings
 from functools import partial
 from types import SimpleNamespace
@@ -45,6 +47,23 @@ from modelopt.torch.quantization.nn import TensorQuantizer
 SEED = 1234
 
 
+@pytest.mark.timeout(240)
+def test_distill_import_initializes_optional_megatron_plugin():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; import modelopt.torch.distill as mtd; "
+                "assert 'modelopt.torch.distill.plugins.megatron' in sys.modules; "
+                "assert hasattr(mtd.plugins, 'megatron')"
+            ),
+        ],
+        check=True,
+        timeout=180,
+    )
+
+
 def _test_logits_kl_loss(rank, size):
     """Test basic LogitsKLLoss with simple forward/backward pass."""
     set_seed(SEED)
@@ -71,6 +90,7 @@ def _test_logits_kl_loss(rank, size):
         max_sequence_length=max_sequence_length,
         vocab_size=vocab_size,
         activation_func="squared_relu",
+        bf16=False,
     ).cuda()
 
     # Create student model (same size for simplicity)
@@ -86,6 +106,7 @@ def _test_logits_kl_loss(rank, size):
         max_sequence_length=max_sequence_length,
         vocab_size=vocab_size,
         activation_func="squared_relu",
+        bf16=False,
     ).cuda()
 
     # Setup distillation config
@@ -136,6 +157,34 @@ def _test_logits_kl_loss(rank, size):
 
     # Backward pass
     loss["kd_loss"].backward()
+
+    # Validation computes CE before consuming the captured logits for KD.
+    captured = {}
+
+    def capture_logits(_module, _inputs, output):
+        captured["logits"] = output[0].detach().clone()
+
+    handle = distillation_model.output_layer.register_forward_hook(capture_logits)
+    distillation_model.eval()
+    with torch.no_grad():
+        for fused in (False, True):
+            distillation_model.config.cross_entropy_loss_fusion = fused
+            distillation_model.config.cross_entropy_fusion_impl = "native"
+            student_loss = distillation_model(
+                prompt_tokens, position_ids, attention_mask, labels=labels
+            )
+            assert captured["logits"].dtype == torch.float32
+            torch.testing.assert_close(
+                distillation_model.output_layer._intermediate_output[0],
+                captured["logits"],
+                rtol=0,
+                atol=0,
+            )
+            validation = distillation_model.compute_kd_loss(
+                student_loss=student_loss.mean(), loss_reduction_fn=lambda x: x[0].mean()
+            )
+            assert torch.isfinite(validation["kd_loss"])
+    handle.remove()
 
 
 def _test_topk_logits_kl_loss(kd_kwargs, rank, size):
@@ -807,6 +856,12 @@ def test_distillation_config_removed_fields():
     cfg = dataclasses.replace(DistillationConfig(kd_loss_alpha=0.9), logit_kl_topk=4)
     assert cfg.kd_loss_alpha == 0.9 and cfg.logit_kl_topk == 4
     assert DistillationConfig(**dataclasses.asdict(cfg)).kd_loss_alpha == 0.9
+
+
+def test_distillation_config_preserves_positional_topk():
+    cfg = DistillationConfig([], ("output_layer", "output_layer"), 1.0, 1.0, 8)
+    assert cfg.logit_kl_topk == 8
+    assert cfg.logit_kl_chunk_size is None
 
 
 def test_topk_logits_kl_loss_deprecated_alias():

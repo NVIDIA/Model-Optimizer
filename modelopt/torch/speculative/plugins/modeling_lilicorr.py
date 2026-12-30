@@ -73,7 +73,7 @@ self-defeating for prefix acceptance.
 This module owns the head parameters only; the training wrapper
 (``HFLiLiCorrModel`` in ``hf_lilicorr.py``) orchestrates the forward, the
 three-term objective and the metrics. Submodule names (``token_proj`` /
-``pass_hidden_proj`` / ``feature_mlp`` / ``slot_embedding`` / ``rank_embedding`` /
+``pass_hidden_proj`` / ``feature_norm`` / ``feature_mlp`` / ``slot_embedding`` / ``rank_embedding`` /
 ``relative_slot_bias`` / ``same_slot_bias`` / ``context_proj`` / ``output_norm`` /
 ``anchor_norm`` / ``factor_input_proj`` / ``out_head`` / ``in_head`` /
 ``anchor_out_head``) match the serving loader, so an exported checkpoint is served
@@ -86,6 +86,7 @@ from torch import nn
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm as _NORM_CLS  # noqa: N814
 
 from .modeling_dflash import DFlashModule
+from .modeling_draft_checkpoint_compat import remap_lilicorr_positional_mlp_keys
 
 __all__ = ["LiLiCorrHead", "LiLiCorrLayer", "LiLiCorrModule"]
 
@@ -93,6 +94,18 @@ __all__ = ["LiLiCorrHead", "LiLiCorrLayer", "LiLiCorrModule"]
 #   soft rank: [log_probs, probs, logprob_gap]
 #   hard rank: [rank_frac, is_top1]
 _NUM_CANDIDATE_FEATURES = 5
+
+
+class _MLP(nn.Module):
+    """``down_proj(silu(up_proj(x)))``, named as the vLLM and SGLang loaders name it."""
+
+    def __init__(self, in_size: int, mid_size: int, out_size: int):
+        super().__init__()
+        self.up_proj = nn.Linear(in_size, mid_size)
+        self.down_proj = nn.Linear(mid_size, out_size)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.up_proj(x)))
 
 
 class LiLiCorrLayer(nn.Module):
@@ -114,11 +127,7 @@ class LiLiCorrLayer(nn.Module):
         self.attn_norm = _NORM_CLS(hidden_size, eps=rms_norm_eps)
         self.attn = nn.MultiheadAttention(hidden_size, num_heads, batch_first=True, dropout=0.0)
         self.mlp_norm = _NORM_CLS(hidden_size, eps=rms_norm_eps)
-        self.mlp = nn.Sequential(
-            nn.Linear(hidden_size, int(hidden_size * mlp_ratio)),
-            nn.SiLU(),
-            nn.Linear(int(hidden_size * mlp_ratio), hidden_size),
-        )
+        self.mlp = _MLP(hidden_size, int(hidden_size * mlp_ratio), hidden_size)
 
     def forward(self, hidden_states: torch.Tensor, attention_bias: torch.Tensor) -> torch.Tensor:
         """Pre-norm attention with an additive bias, then the MLP."""
@@ -191,12 +200,8 @@ class LiLiCorrHead(nn.Module):
             else nn.Linear(model_hidden_size, hidden_size)
         )
         self.pass_hidden_proj = nn.Linear(model_hidden_size, hidden_size)
-        self.feature_mlp = nn.Sequential(
-            nn.LayerNorm(_NUM_CANDIDATE_FEATURES),
-            nn.Linear(_NUM_CANDIDATE_FEATURES, hidden_size),
-            nn.SiLU(),
-            nn.Linear(hidden_size, hidden_size),
-        )
+        self.feature_norm = nn.LayerNorm(_NUM_CANDIDATE_FEATURES)
+        self.feature_mlp = _MLP(_NUM_CANDIDATE_FEATURES, hidden_size, hidden_size)
         self.slot_embedding = nn.Parameter(
             torch.zeros(1, 1, self.num_candidate_slots, 1, hidden_size)
         )
@@ -408,7 +413,9 @@ class LiLiCorrHead(nn.Module):
         features = torch.stack([log_probs, probs, logprob_gap, rank_frac, is_top1], dim=-1)
 
         hidden_states = token_states + pass_states
-        hidden_states = hidden_states + self.feature_mlp(features.to(dtype=token_states.dtype))
+        hidden_states = hidden_states + self.feature_mlp(
+            self.feature_norm(features.to(dtype=token_states.dtype))
+        )
         hidden_states = hidden_states + self.slot_embedding.to(
             device=token_states.device, dtype=token_states.dtype
         )
@@ -508,6 +515,10 @@ class LiLiCorrModule(DFlashModule):
         # three would leave the bilinear product at a dead saddle.
         self._init_head_weights(config)
         self.lilicorr.reset_factor_heads()
+        # Heads trained with ModelOpt 0.47/0.48 used positional nn.Sequential names.
+        self._register_load_state_dict_pre_hook(
+            remap_lilicorr_positional_mlp_keys, with_module=False
+        )
 
         # Optional: wrap every draft sublayer in DFlash2's grouped dynamic convolution,
         # installed only when the recipe asks for it, so this module still builds the

@@ -57,10 +57,18 @@ class EagleModule(nn.Module):
                 bias=False,
             )
 
+        # A draft narrower or wider than the target maps the target embedding to its width.
+        target_width = getattr(config, "target_hidden_size", None) or config.hidden_size
+        self.input_adapter = (
+            nn.Identity()
+            if target_width == config.hidden_size
+            else nn.Linear(target_width, config.hidden_size, bias=False)
+        )
+
         if config.use_aux_hidden_state:
             # In EAGLE-3, the FC concentrate hidden states from multiple base model layers
             self.fc = nn.Linear(
-                len(config.eagle_aux_hidden_state_layer_ids) * config.hidden_size,
+                len(config.eagle_aux_hidden_state_layer_ids) * target_width,
                 config.hidden_size,
                 bias=bias,
             )
@@ -87,7 +95,9 @@ class EagleModule(nn.Module):
 
     def _maybe_init_rope(self, device=None):
         if self.config.eagle_decoder_type == "llama" and not hasattr(self, "rotary_emb"):
-            self.rotary_emb = LlamaRotaryEmbedding(config=self.config, device=device)
+            # transformers 5.19 dropped the device argument; build on CPU and move.
+            rotary_emb = LlamaRotaryEmbedding(config=self.config)
+            self.rotary_emb = rotary_emb if device is None else rotary_emb.to(device)
 
     def _expand_first_attn_in_dim(self, first_layer_attn):
         """Modify qkv projection in first layer to accept 2h hidden size."""
@@ -174,6 +184,7 @@ class EagleModule(nn.Module):
             position_ids = position_ids.view(-1, seq_length).long()
 
         inputs_embeds = inputs_embeds.to(hidden_states.dtype).to(hidden_states.device)
+        inputs_embeds = self.input_adapter(inputs_embeds)
         if self.config.eagle_decoder_type == "llama":
             # rotary_emb must be pre-initialized by the caller (see HFEagleModel);
             # lazy init here would allocate inv_freq inside the torch.compile/CUDAGraph

@@ -22,9 +22,11 @@
 #
 # Optional env vars:
 #   DRAFT_MODEL     — draft model path (not needed for MTP)
-#   SPEC_METHOD     — speculative method: "eagle", "dflash", "mtp", etc. (default: "eagle")
+#   SPEC_METHOD     — speculative method: "eagle", "dflash", "mtp", etc. (default: "eagle"), or
+#                    "none" to serve the target alone, e.g. to check vLLM serves it before
+#                    training a drafter; then leave DRAFT_* and MIN_ACCEPTANCE_LENGTH unset
 #   NUM_SPEC_TOKENS — number of speculative tokens (default: 15)
-#   TP_SIZE         — tensor parallel size (default: 1)
+#   TP_SIZE         — tensor parallel size (default: SERVE_TP, else 1)
 #   VLLM_PORT       — server port (default: 8000)
 #   REASONING_PARSER — reasoning parser (e.g., "qwen3" for Qwen3.5)
 #   DISABLE_PREFIX_CACHING — set to "1" to disable prefix caching
@@ -32,6 +34,14 @@
 #                    hybrid targets need longer for compile, kernel JIT and CUDA graph capture
 #   MIN_ACCEPTANCE_LENGTH — fail unless the mean acceptance length (from vLLM's /metrics
 #                    counters) reaches this; also fails if no speculative drafts were recorded
+#   SERVE_EXTRA_ARGS, SERVE_MAX_MODEL_LEN, SERVE_MAX_NUM_SEQS, SERVE_BLOCK_SIZE,
+#   SERVE_CPU_OFFLOAD_GB, SERVE_GPU_MEM_UTIL, SERVE_TP — the same variables, with the same
+#                    meaning, as common/eagle3/train_eagle_streaming.sh, so a streaming
+#                    example's `environment:` block can be pasted into the smoke test to serve
+#                    the target as training will (e.g. SERVE_EXTRA_ARGS=--trust-remote-code).
+#                    Unset ones add nothing. SERVE_EXTRA_ARGS is word-split; give a flag with a
+#                    value its own variable (SERVE_BLOCK_SIZE), as nemo_run mangles multi-token
+#                    values
 #   SMOKE_JSON      — also write the result to this file as JSON, on every exit; "stage"
 #                    records how far the run got (invalid_config, starting, draft_missing,
 #                    server_died, server_timeout, serving, completed)
@@ -119,6 +129,8 @@ elif ! [[ "$NUM_SPEC" =~ ^[1-9][0-9]*$ ]]; then
     REASON="NUM_SPEC_TOKENS='${NUM_SPEC}' is not a positive integer"
 elif ! [[ "$SERVER_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
     REASON="SERVER_TIMEOUT='${SERVER_TIMEOUT}' is not a positive integer"
+elif [ "$METHOD" = "none" ] && [ -n "${DRAFT}${DRAFT_CKPT_DIR:-}${MIN_ACCEPTANCE_LENGTH:-}" ]; then
+    REASON="SPEC_METHOD=none serves the target alone; unset DRAFT_MODEL, DRAFT_CKPT_DIR and MIN_ACCEPTANCE_LENGTH"
 fi
 if [ -n "$REASON" ]; then
     STAGE=invalid_config; echo "ERROR: $REASON"; exit 1
@@ -146,7 +158,7 @@ if [ -z "$DRAFT" ] && [ -n "${DRAFT_CKPT_DIR:-}" ]; then
     fi
 fi
 PORT=${VLLM_PORT:-8000}
-TP=${TP_SIZE:-1}
+TP=${TP_SIZE:-${SERVE_TP:-1}}
 
 echo "=== vLLM Speculative Decoding Smoke Test ==="
 echo "Method: ${METHOD}"
@@ -155,7 +167,9 @@ echo "Draft:  ${DRAFT:-none (self-draft)}"
 echo "Spec tokens: ${NUM_SPEC}, TP: ${TP}"
 
 # Build speculative config: include "model" only if DRAFT_MODEL is set
-if [ -n "$DRAFT" ] && [ "$DRAFT" != "none" ]; then
+if [ "$METHOD" = "none" ]; then
+    SPEC_CONFIG=""
+elif [ -n "$DRAFT" ] && [ "$DRAFT" != "none" ]; then
     SPEC_CONFIG="{\"method\": \"${METHOD}\", \"model\": \"${DRAFT}\", \"num_speculative_tokens\": ${NUM_SPEC}}"
 else
     # Self-draft methods (MTP, Medusa) — no separate draft model
@@ -170,6 +184,14 @@ fi
 if [ "${DISABLE_PREFIX_CACHING:-}" = "1" ]; then
     OPTIONAL_ARGS="${OPTIONAL_ARGS} --no-enable-prefix-caching"
 fi
+
+# Serve flags shared with the streaming training task (same names as train_eagle_streaming.sh)
+[ -n "${SERVE_MAX_MODEL_LEN:-}" ]   && OPTIONAL_ARGS="${OPTIONAL_ARGS} --max-model-len ${SERVE_MAX_MODEL_LEN}"
+[ -n "${SERVE_MAX_NUM_SEQS:-}" ]    && OPTIONAL_ARGS="${OPTIONAL_ARGS} --max-num-seqs ${SERVE_MAX_NUM_SEQS}"
+[ -n "${SERVE_BLOCK_SIZE:-}" ]      && OPTIONAL_ARGS="${OPTIONAL_ARGS} --block-size ${SERVE_BLOCK_SIZE}"
+[ -n "${SERVE_CPU_OFFLOAD_GB:-}" ]  && OPTIONAL_ARGS="${OPTIONAL_ARGS} --cpu-offload-gb ${SERVE_CPU_OFFLOAD_GB}"
+[ -n "${SERVE_GPU_MEM_UTIL:-}" ]    && OPTIONAL_ARGS="${OPTIONAL_ARGS} --gpu-memory-utilization ${SERVE_GPU_MEM_UTIL}"
+[ -n "${SERVE_EXTRA_ARGS:-}" ]      && OPTIONAL_ARGS="${OPTIONAL_ARGS} ${SERVE_EXTRA_ARGS}"
 
 # Start vLLM server (capture output for regression check parsing)
 VLLM_LOG=$(mktemp /tmp/vllm_server_XXXXXX.log)

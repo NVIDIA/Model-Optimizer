@@ -192,6 +192,35 @@ See [`modelopt_recipes/general/speculative_decoding/dflash.yaml`](../../../model
 > See the [HuggingFace guide on train-on-completions-only](https://huggingface.co/docs/transformers/en/chat_templating#train-on-completions-only)
 > for details on generation tags.
 
+### Draft Width (`dflash_architecture_config.hidden_size`)
+
+The draft runs at the target's `hidden_size` by default. A plain DFlash draft may set a
+different one, for example half or a quarter of the target's
+([NarrowSpec](https://arxiv.org/abs/2611.23835)). The draft still reuses the target's
+`embed_tokens` and `lm_head`, and `fc` still reads the target's hidden states at full
+width. Two bias-free linear layers map between the widths: `input_adapter` after the
+embedding and `output_adapter` after the draft's final norm. Set the attention and MLP
+sizes too, since they are not derived from `hidden_size`; conversion raises an error
+if any of them is unset. For a Qwen3-8B target (`hidden_size` 4096):
+
+```yaml
+dflash:
+  dflash_architecture_config:
+    hidden_size: 2048
+    num_attention_heads: 32
+    num_key_value_heads: 8
+    head_dim: 128
+    intermediate_size: 12288
+```
+
+The export then adds `target_hidden_size` to `config.json` and the adapters'
+`input_adapter.weight` and `output_adapter.weight` to `model.safetensors`. Serving such a
+draft needs a runtime that reads `target_hidden_size`, such as SGLang with
+[sgl-project/sglang#54229](https://github.com/sgl-project/sglang/pull/54229). DSpark,
+Domino, DFlash2 and LiLiCorr drafts must keep the target's width.
+`tools/launcher/examples/Qwen/Qwen3-8B/hf_streaming_narrowspec_multi_node.yaml` trains
+a half-width Qwen3-8B draft with these settings.
+
 ### Random Anchor Sampling (`num_anchors`)
 
 During training, anchor positions are sampled randomly from valid (assistant response)

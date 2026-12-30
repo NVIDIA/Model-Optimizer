@@ -1,10 +1,9 @@
 # SPEED-bench DFlash speculative-decoding run for Qwen3.5-4B via vLLM.
 #
 # Companion to specdec_bench_mtp_vllm.yaml. This variant exercises the
-# z-lab/Qwen3.5-4B-DFlash external draft model. DFlash uses
-# vLLM's `speculative_num_draft_tokens`, which the specdec_bench wrapper
-# computes from `--block_size`. `--block_size = draft_length + 1`
-# (e.g. draft_length=3 → block_size=4; draft_length=7 → block_size=8).
+# z-lab/Qwen3.5-4B-DFlash external draft model. The specdec_bench wrapper
+# passes `--block_size` to vLLM as `num_speculative_tokens`, the tokens
+# drafted per step: at most the drafter's block size minus 1.
 #
 # Container: `vllm/vllm-openai:v0.22.1`+ is required. The `dflash`
 # speculative method landed in vLLM v0.22.0; older tags reject

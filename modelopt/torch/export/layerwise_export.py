@@ -40,14 +40,17 @@ from .model_utils import TiedWeightMap, _release_exported_tensors, get_language_
 from .quant_aware_conversion import build_reverse_name_mapper, revert_quant_config_names
 from .quant_format import FUSION_FREE_FORMATS, QUANTIZATION_NVFP4
 from .quant_utils import (
+    PRQ_EXPORT_UNSUPPORTED,
     _get_kv_cache_postprocess_config,
     _postprocess_single_tensor,
     get_quant_config,
     get_quantization_format,
     seed_carried_over_exclusions,
+    uses_prq_quantization,
 )
 from .registry import ExportContext, PrepareMoEInputsRegistry
 from .unified_export_hf import (
+    _backends_to_convert,
     _dispatch_export_handler,
     _fuse_shared_input_modules,
     _prepare_moe_inputs,
@@ -138,6 +141,14 @@ def assert_formats_supported(module: nn.Module, scope: str) -> None:
 
 def assert_layerwise_export_supported(model: nn.Module) -> None:
     """Raise unless per-layer export is valid for this model."""
+    if uses_prq_quantization(model):
+        raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
+    if backends := _backends_to_convert(model):
+        raise NotImplementedError(
+            f"layerwise export does not run the export converters that the quantizers of the "
+            f"backends {sorted(backends)} need. Export the model with export_hf_checkpoint() "
+            "after a calibration without layerwise export."
+        )
     assert_formats_supported(model, "before calibration")
 
     tied = _tied_quantized_modules(model)

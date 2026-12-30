@@ -20,7 +20,8 @@
 #   With overrides: ./launch_train.sh --config my.yaml model.model_name_or_path=xxx training.output_dir=yyy
 #
 # Extra key=value args are forwarded as OmegaConf dotlist overrides to main.py; all
-# training config lives in the YAML. mixed_precision is fixed to bf16.
+# training config lives in the YAML. accelerate's mixed precision is $MIXED_PRECISION, bf16 by
+# default.
 
 set -eo pipefail
 
@@ -73,7 +74,7 @@ fi
 export TOKENIZERS_PARALLELISM=False
 
 # argv array, not `sh -c` (which would word-split overrides and run embedded substitutions).
-CMD=(accelerate launch --mixed_precision bf16
+CMD=(accelerate launch --mixed_precision "${MIXED_PRECISION:-bf16}"
      "${MULTI_NODE_ARGS[@]}"
      "${SCRIPT_DIR}/main.py" --config "$CONFIG_FILE" "${EXTRA_ARGS[@]}")
 

@@ -30,8 +30,11 @@ from onnx.helper import (
     make_tensor,
     make_tensor_value_info,
 )
+from onnx.reference import ReferenceEvaluator
 from onnx_graphsurgeon.exporters.onnx_exporter import OnnxExporter
+from onnxruntime.capi._pybind_state import get_all_operator_schema
 
+import modelopt.onnx.trt_utils as trt_utils
 import modelopt.onnx.utils as onnx_utils
 from modelopt.onnx.quantization.gs_patching import _export_tensor_proto, _export_value_info_proto
 from modelopt.onnx.trt_utils import load_onnx_model
@@ -308,7 +311,6 @@ def test_duplicate_shared_constants_preserves_and_materializes_external_data(tmp
         "shared_external_initializer",
         [
             make_tensor_value_info("input", onnx.TensorProto.FLOAT, [1]),
-            make_tensor_value_info("shared", onnx.TensorProto.FLOAT, [1]),
         ],
         [make_tensor_value_info("output", onnx.TensorProto.FLOAT, [1])],
         initializer=[shared, collision],
@@ -386,7 +388,6 @@ def test_duplicate_shared_constants_retains_initializer_captured_by_subgraphs():
         [
             make_tensor_value_info("input", onnx.TensorProto.FLOAT, [1]),
             make_tensor_value_info("condition", onnx.TensorProto.BOOL, []),
-            make_tensor_value_info("shared", onnx.TensorProto.FLOAT, [1]),
         ],
         [make_tensor_value_info("output", onnx.TensorProto.FLOAT, [1])],
         initializer=[shared],
@@ -402,39 +403,46 @@ def test_duplicate_shared_constants_retains_initializer_captured_by_subgraphs():
         "shared_1",
         "shared_2",
     }
-    assert "shared" in {graph_input.name for graph_input in result.graph.input}
+    assert {graph_input.name for graph_input in result.graph.input} == {"input", "condition"}
     onnx.checker.check_model(result)
 
 
-def test_duplicate_shared_constants_retains_initializer_exposed_as_graph_output():
+@pytest.mark.parametrize("overridable", [False, True])
+@pytest.mark.parametrize("consumers", [1, 2])
+def test_duplicate_shared_constants_retains_initializer_exposed_as_graph_output(
+    overridable, consumers
+):
     shared = make_tensor("shared", onnx.TensorProto.FLOAT, [1], [1.0])
+    outputs = ["left", "right"][:consumers]
     graph = make_graph(
-        [
-            make_node("Add", ["input", "shared"], ["left"]),
-            make_node("Add", ["input", "shared"], ["right"]),
-        ],
+        [make_node("Add", ["input", "shared"], [name]) for name in outputs],
         "initializer_graph_output",
         [make_tensor_value_info("input", onnx.TensorProto.FLOAT, [1])],
         [
-            make_tensor_value_info("left", onnx.TensorProto.FLOAT, [1]),
-            make_tensor_value_info("right", onnx.TensorProto.FLOAT, [1]),
-            make_tensor_value_info("shared", onnx.TensorProto.FLOAT, [1]),
+            make_tensor_value_info(name, onnx.TensorProto.FLOAT, [1])
+            for name in (*outputs, "shared")
         ],
         initializer=[shared],
     )
+    if overridable:
+        graph.input.append(make_tensor_value_info("shared", onnx.TensorProto.FLOAT, [1]))
     model = make_model(graph)
 
     result, modified = onnx_utils.duplicate_shared_constants(model)
 
-    assert modified
-    assert [node.input[1] for node in result.graph.node] == ["shared_1", "shared_2"]
-    assert {initializer.name for initializer in result.graph.initializer} == {
-        "shared",
-        "shared_1",
-        "shared_2",
-    }
-    assert [output.name for output in result.graph.output] == ["left", "right", "shared"]
+    assert modified is not overridable
+    names = ["shared"] * consumers if overridable else [f"shared_{i + 1}" for i in range(consumers)]
+    assert [node.input[1] for node in result.graph.node] == names
+    assert {initializer.name for initializer in result.graph.initializer} == {"shared", *names}
+    assert [output.name for output in result.graph.output] == [*outputs, "shared"]
     onnx.checker.check_model(result)
+    feeds = {"input": np.array([1.0], dtype=np.float32)}
+    if overridable:
+        feeds["shared"] = np.array([5.0], dtype=np.float32)
+    actual = ReferenceEvaluator(result).run(None, feeds)
+    for value in actual[:-1]:
+        np.testing.assert_array_equal(value, [6.0 if overridable else 2.0])
+    np.testing.assert_array_equal(actual[-1], [5.0 if overridable else 1.0])
 
 
 @pytest.mark.parametrize(
@@ -880,3 +888,54 @@ def test_get_shapes_keep_rank_for_unknown_dims():
 
     assert onnx_utils.get_input_shapes(model) == {"t": [1, 1, 8, 1]}
     assert onnx_utils.get_output_shapes(model) == {"t": [1, 1, 8, 1]}
+
+
+def test_load_onnx_model_with_simplified_layer_norm(tmp_path, monkeypatch):
+    """load_onnx_model accepts ONNX Runtime's default-domain SimplifiedLayerNormalization."""
+    # TensorRT plugin discovery parses the model before validation; keep this a CPU-only load.
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    graph = make_graph(
+        [
+            make_node("SimplifiedLayerNormalization", ["X", "scale"], ["normalized"]),
+            make_node("Relu", ["normalized"], ["Y"]),
+        ],
+        "simplified_layer_norm",
+        [make_tensor_value_info("X", onnx.TensorProto.FLOAT16, [1, 4])],
+        [make_tensor_value_info("Y", onnx.TensorProto.FLOAT, [1, 4])],
+        [onnx.numpy_helper.from_array(np.ones(4, dtype=np.float32), name="scale")],
+    )
+    model_path = str(tmp_path / "simplified_layer_norm.onnx")
+    onnx.save(make_model(graph, opset_imports=[make_opsetid("", 21)], ir_version=10), model_path)
+
+    loaded_model, *_ = load_onnx_model(model_path)
+
+    assert loaded_model.graph.node[0].domain == ""
+    # Y is typed like scale, not like X, and shaped like X.
+    (normalized,) = (vi for vi in loaded_model.graph.value_info if vi.name == "normalized")
+    assert normalized.type.tensor_type.elem_type == onnx.TensorProto.FLOAT
+    assert [d.dim_value for d in normalized.type.tensor_type.shape.dim] == [1, 4]
+
+
+def test_simplified_layer_norm_schema_matches_onnxruntime():
+    (ort_schema,) = (
+        schema
+        for schema in get_all_operator_schema()
+        if schema.name == "SimplifiedLayerNormalization" and not schema.domain
+    )
+    schema = onnx_utils._simplified_layer_norm_schema()
+
+    def params(parameters, type_attr):
+        return [(p.name, getattr(p, type_attr), p.option.name) for p in parameters]
+
+    assert schema.since_version == ort_schema.since_version
+    assert params(schema.inputs, "type_str") == params(ort_schema.inputs, "typeStr")
+    assert params(schema.outputs, "type_str") == params(ort_schema.outputs, "typeStr")
+    assert {c.type_param_str: set(c.allowed_type_strs) for c in schema.type_constraints} == {
+        c.type_param_str: set(c.allowed_type_strs) for c in ort_schema.type_constraints
+    }
+    assert {name: a.type.name for name, a in schema.attributes.items()} == {
+        name: a.type.name for name, a in ort_schema.attributes.items()
+    }
+    for name, ort_attribute in ort_schema.attributes.items():
+        ort_default = onnx.AttributeProto.FromString(ort_attribute._default_value)
+        assert schema.attributes[name].default_value == ort_default, name

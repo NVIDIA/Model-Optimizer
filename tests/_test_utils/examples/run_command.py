@@ -73,7 +73,7 @@ def _run_capturing(cmd_parts: list[str], cwd: Path, env: dict[str, str]) -> tupl
     def _drain():
         with contextlib.suppress(ValueError):  # the stream is closed under us on the escape path
             for line in process.stdout:  # type: ignore[union-attr]
-                print(line, end="")
+                print(line, end="", flush=True)
                 chunks.append(line)
 
     reader = threading.Thread(target=_drain, daemon=True)

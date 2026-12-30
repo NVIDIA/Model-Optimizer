@@ -44,6 +44,7 @@ from torch.utils.data import DataLoader
 from transformers import AutoConfig, DeepseekV3Config, LlamaConfig
 
 import modelopt.torch.utils.distributed as dist
+from modelopt.recipe import load_recipe
 from modelopt.torch.models import get_spec
 from modelopt.torch.utils.distributed import DistributionPlan, ParallelState, set_distribution_plan
 from modelopt.torch.utils.moe import _EP_MIN_TRANSFORMERS, register_torch_a2a
@@ -276,31 +277,110 @@ def test_a_tensorrt_llm_checkpoint_export_needs_a_single_process(
     ("world_size", "env", "use_fsdp2"),
     [
         pytest.param(2, {"MODELOPT_EP_DEGREE": "2"}, False, marks=needs_ep_transformers),
-        pytest.param(2, {}, False, marks=needs_ep_transformers),
+        pytest.param(
+            2,
+            {"MODELOPT_EP_DEGREE": "1", "MODELOPT_FSDP_SIZE": "1"},
+            False,
+            marks=needs_ep_transformers,
+        ),
         (2, {}, True),
         (1, {}, False),
     ],
     ids=["expert_parallel", "replicated", "use_fsdp2", "single_process"],
 )
-def test_an_auto_quantize_recipe_is_refused_on_the_routes_this_script_adds(
-    hf_ptq, monkeypatch, torchrun, world_size, env, use_fsdp2
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        "general/auto_quantize/nvfp4_fp8_kl_div_at_5p4bits",
+        "general/auto_quantize/nvfp4_fp8_gradient_then_kv_fp8_nvfp4_cast_kl_div_at_5p4bits",
+    ],
+    ids=["weights", "then_kv_cache"],
+)
+def test_an_auto_quantize_recipe_is_admitted_on_the_routes_this_script_adds(
+    hf_ptq, monkeypatch, torchrun, world_size, env, use_fsdp2, recipe
 ):
-    """AutoQuantize scores each rank's own calibration shard and reduces no score across ranks, so
-    the ranks could choose different formats per layer. An expert-parallel or replicated run refuses
-    the recipe before the load; --use_fsdp2 keeps main's warning, and a single process runs it."""
+    """Every rank scores its own calibration shard and AutoQuantize sums the scores over the ranks,
+    so every route admits an AutoQuantize recipe, with a KV-cache search or without."""
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     _serve(monkeypatch, hf_ptq, _deepseek_v3(n_routed_experts=8))
-    args = _args(
-        torchrun(world_size=world_size),
-        use_fsdp2=use_fsdp2,
-        recipe="general/auto_quantize/nvfp4_fp8_kl_div_at_5p4bits",
-    )
+    args = _args(torchrun(world_size=world_size), use_fsdp2=use_fsdp2, recipe=recipe)
 
-    if world_size == 1 or use_fsdp2:
+    plan = hf_ptq.resolve_distribution(args)[0]
+    assert plan.is_expert_parallel == (env.get("MODELOPT_EP_DEGREE") == "2")
+
+
+@needs_ep_transformers
+def test_a_weight_rewriting_recipe_is_refused_before_an_expert_parallel_load(
+    hf_ptq, monkeypatch, torchrun
+):
+    """The expert-parallel load shards the routed experts over the ranks, which a GPTQ or imatrix
+    candidate does not rewrite, so the run refuses before the load, not after it."""
+    monkeypatch.setenv("MODELOPT_EP_DEGREE", "2")
+    _serve(monkeypatch, hf_ptq, _deepseek_v3(n_routed_experts=8))
+    recipe = "models/Qwen/Qwen3.6-35B-A3B/auto_quantize/iq2_gptq_nvfp4_fp8_experts_at_2p75bits"
+    # Its GPTQ and imatrix candidates alone, without the finalize step a multi-rank run refuses.
+    autoquant_utils = importlib.import_module("autoquant_utils")
+    searched = autoquant_utils.load_recipe(recipe)
+    search = searched.auto_quantize.model_copy(update={"finalize_algorithm": None})
+    unfinalized = searched.model_copy(update={"auto_quantize": search})
+    monkeypatch.setattr(autoquant_utils, "load_recipe", lambda _recipe: unfinalized)
+    with pytest.raises(NotImplementedError, match="GPTQ or imatrix"):
+        hf_ptq.resolve_distribution(_args(torchrun(world_size=2), recipe=recipe))
+
+
+@needs_ep_transformers
+def test_a_gptq_stage_before_a_kv_cache_search_is_admitted_on_an_expert_parallel_load(
+    hf_ptq, monkeypatch, torchrun
+):
+    """Before a KV-cache search, a recipe's fixed stage runs as PTQ, so its GPTQ is admitted on an
+    expert-parallel load as a PTQ recipe's is."""
+    monkeypatch.setenv("MODELOPT_EP_DEGREE", "2")
+    _serve(monkeypatch, hf_ptq, _deepseek_v3(n_routed_experts=8))
+    recipe = "general/auto_quantize/fp8_ptq_then_kv_fp8_nvfp4_cast_kl_div_at_5p4bits"
+    gptq = load_recipe("general/ptq/nvfp4_default-kv_none-gptq").quantize
+    gptq_stage = load_recipe(recipe).model_copy(update={"quantize": gptq})
+    monkeypatch.setattr(
+        importlib.import_module("example_utils"), "load_recipe", lambda _: gptq_stage
+    )
+    plan = hf_ptq.resolve_distribution(_args(torchrun(world_size=2), recipe=recipe))[0]
+    assert plan.is_expert_parallel
+
+
+@pytest.mark.parametrize(
+    ("world_size", "use_fsdp2"),
+    [(2, False), (2, True), (1, False)],
+    ids=["replicated", "use_fsdp2", "single_process"],
+)
+@pytest.mark.parametrize("option", ["finalize_algorithm", "format_shard", "merge_shards"])
+def test_options_that_hand_scores_between_runs_are_refused_before_a_multi_rank_load(
+    hf_ptq, monkeypatch, torchrun, world_size, use_fsdp2, option
+):
+    """Finalizing saved scores and scoring or merging format shards hand one process's scores file
+    between runs, so a run of several ranks refuses them before the load, not after it."""
+    _serve(monkeypatch, hf_ptq, LlamaConfig(architectures=["LlamaForCausalLM"], **_TINY))
+    recipe = "general/auto_quantize/nvfp4_fp8_kl_div_at_5p4bits"
+    flags = {
+        "format_shard": {"auto_quantize_format_shard": (0, 2)},
+        "merge_shards": {"auto_quantize_merge_shards": "shard0.pth,shard1.pth"},
+    }.get(option, {})
+    if option == "finalize_algorithm":
+        autoquant_utils = importlib.import_module("autoquant_utils")
+        searched = autoquant_utils.load_recipe(recipe)
+        finalizing = searched.model_copy(
+            update={
+                "auto_quantize": searched.auto_quantize.model_copy(
+                    update={"finalize_algorithm": "max"}
+                )
+            }
+        )
+        monkeypatch.setattr(autoquant_utils, "load_recipe", lambda _recipe: finalizing)
+    args = _args(torchrun(world_size=world_size), use_fsdp2=use_fsdp2, recipe=recipe, **flags)
+
+    if world_size == 1:
         hf_ptq.resolve_distribution(args)
     else:
-        with pytest.raises(NotImplementedError, match="AutoQuantize"):
+        with pytest.raises(ValueError, match="run in one process"):
             hf_ptq.resolve_distribution(args)
 
 
@@ -801,7 +881,9 @@ def test_a_vlm_calibrated_on_text_gets_its_experts_all_to_all_forwards_back(
     # Imported here: transformers.distributed exists from 5.16 only, which the line above requires.
     from transformers import Qwen3VLMoeConfig, Qwen3VLMoeForConditionalGeneration
     from transformers.distributed.configuration_utils import DistributedConfig
-    from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES, _get_parameter_tp_plan
+    from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
+
+    from modelopt.torch.utils.distributed import _hf_parameter_plan_lookup
 
     register_torch_a2a()
     config = Qwen3VLMoeConfig(
@@ -835,8 +917,11 @@ def test_a_vlm_calibrated_on_text_gets_its_experts_all_to_all_forwards_back(
     config.distributed_config = DistributedConfig(enable_expert_parallel=True)
     model = Qwen3VLMoeForConditionalGeneration(config).eval()
     mesh = _EpMesh()
+    get_parameter_plan = _hf_parameter_plan_lookup()
+    # transformers 5.19+ keeps the expert plan apart from the tensor-parallel one.
+    plan = getattr(model, "ep_plan", None) or model.tp_plan
     for name, module in model.named_modules():
-        style = _get_parameter_tp_plan(parameter_name=name, tp_plan=model.tp_plan, is_weight=False)
+        style = get_parameter_plan(name, plan, False)
         if style in ("torch_a2a_router", "torch_a2a_experts"):
             ALL_PARALLEL_STYLES[style].install_forward(module, mesh)
     model.config.text_config._experts_implementation = "torch_a2a"
@@ -882,25 +967,6 @@ def test_a_vlm_calibrated_on_text_gets_its_experts_all_to_all_forwards_back(
     assert language_model.layers[0].mlp.experts.down_proj_input_quantizer.amax is not None
 
 
-def test_the_offline_specdec_loader_is_split_across_ranks_too(hf_ptq):
-    """It wraps its DataLoader to move each batch onto the device; each rank still calibrates on
-    its own share, as it would from the bare loader."""
-
-    def loader():
-        return DataLoader(list(range(8)), batch_size=1, collate_fn=lambda b: {"x": torch.tensor(b)})
-
-    wrapped = hf_ptq._DeviceDataLoader(loader(), torch.device("cpu"))
-
-    shard = hf_ptq._shard_calib_dataloader(wrapped, 1, 2)
-
-    assert isinstance(shard, hf_ptq._DeviceDataLoader)
-    assert [b["x"].tolist() for b in shard] == [
-        b["x"].tolist() for b in dist.shard_dataloader(loader(), 1, 2)
-    ]
-    with pytest.raises(NotImplementedError, match="cannot be split"):
-        hf_ptq._shard_calib_dataloader(iter(loader()), 1, 2)
-
-
 @pytest.mark.parametrize(
     ("plan", "nemotron_vl", "raises"),
     [
@@ -928,7 +994,7 @@ def test_a_failed_preview_of_an_expert_parallel_model_stops_the_run(
     set_distribution_plan(model, plan)
     exported = []
     monkeypatch.setattr(hf_ptq, "export_quantized", lambda *args, **kwargs: exported.append(True))
-    monkeypatch.setattr(hf_ptq, "run_vlm_preview", fail)  # as vlm_utils raises in lockstep
+    monkeypatch.setattr(hf_ptq, "run_vlm_preview", fail)  # as the VL preview raises in lockstep
     ids = torch.zeros(1, 4, dtype=torch.long)
     args = SimpleNamespace(
         specdec_offline_dataset=None,

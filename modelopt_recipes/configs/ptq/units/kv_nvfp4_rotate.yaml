@@ -14,10 +14,12 @@
 # limitations under the License.
 
 # QuantizerCfgList snippet that enables rotated NVFP4 KV-cache quantizers.
+# K/V use the `nvfp4_fp8_upcast` numerics: vLLM and TRT-LLM write the NVFP4 KV cache with the global
+# scale 1 / k_scale (k_scale = amax / 448, the exported KV-cache scale) and read it as FP8.
 
 # modelopt-schema: modelopt.torch.quantization.config.QuantizerCfgListConfig
 imports:
-  nvfp4: configs/numerics/nvfp4
+  nvfp4_fp8_upcast: configs/numerics/nvfp4_fp8_upcast
 ---
   - quantizer_name: '*q_bmm_quantizer'
     cfg:
@@ -25,8 +27,8 @@ imports:
     enable: false
   - quantizer_name: '*k_bmm_quantizer'
     cfg:
-      $import: nvfp4
+      $import: nvfp4_fp8_upcast
       rotate: true
   - quantizer_name: '*v_bmm_quantizer'
     cfg:
-      $import: nvfp4
+      $import: nvfp4_fp8_upcast

@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Dynamic NVFP4 for KV caches that engines read as FP8 (vLLM, TRT-LLM): global scale
+# amax / 448 instead of amax / (6 * 448), then E4M3 rounding. KV-cache quantizers only; NVFP4
+# weight/activation export rejects it.
+
+# modelopt-schema: modelopt.torch.quantization.config.QuantizerAttributeConfig
+num_bits: e2m1
+block_sizes:
+  -1: 16
+  type: dynamic
+  scale_bits: e4m3
+  fp8_upcast: true
+effective_bits: 4.5

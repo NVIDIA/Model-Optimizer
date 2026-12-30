@@ -21,6 +21,7 @@ from megatron.core.extensions.transformer_engine import (
     TELayerNormColumnParallelLinear,
     TERowParallelLinear,
 )
+from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
 from megatron.core.tensor_parallel.mappings import copy_to_tensor_model_parallel_region
 from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
@@ -33,12 +34,6 @@ from ..nn import QuantModuleRegistry
 from .megatron import _QuantMegatronMLP
 
 __all__ = []
-
-
-try:
-    from megatron.core.models.hybrid.hybrid_block import HybridStack
-except ImportError:
-    HybridStack = None
 
 
 @QuantLoRAInputRegistry.register({TransformerBlock: "TransformerBlock"})
@@ -140,7 +135,4 @@ QuantLoRARegistry.register(
 )(_MegatronQuantLoRALinear)
 
 
-if HybridStack is not None:
-    QuantLoRAInputRegistry.register({HybridStack: "HybridStack"})(
-        _MegatronQuantLoRATransformerBlock
-    )
+QuantLoRAInputRegistry.register({HybridStack: "HybridStack"})(_MegatronQuantLoRATransformerBlock)

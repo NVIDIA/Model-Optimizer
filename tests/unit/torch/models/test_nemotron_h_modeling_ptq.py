@@ -204,7 +204,9 @@ def test_gptq_hessians_agree_across_backends(monkeypatch):
     free = GPTQHelper.free
 
     def recording(helper):
-        hessians[helper.name] = (helper.n_samples, helper.hessian.clone())
+        # gptq() frees every helper once more after the update phase; the first free has it.
+        if helper.hessian is not None:
+            hessians[helper.name] = (helper.n_samples, helper.hessian.clone())
         free(helper)
 
     monkeypatch.setattr(GPTQHelper, "free", recording)

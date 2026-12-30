@@ -47,7 +47,7 @@ TORCH_VERSIONS = {
 # Extra install pins applied per transformers matrix entry (installed after the base
 # ``.[all,dev-test]`` install to constrain that env).
 TRANSFORMERS_VERSIONS = {
-    "tf_latest": ("transformers~=5.18.0",),
+    "tf_latest": ("transformers~=5.23.0",),
     "tf_min": ("transformers~=5.5.0",),
 }
 
@@ -230,7 +230,7 @@ def gpu(session):
     session.run("python", "-m", "pytest", "tests/gpu", *_cov_args())
 
 
-# Container: nvcr.io/nvidia/nemo:26.10 or later
+# Container: nvcr.io/nvidia/nemo:26.12 or later
 @nox.session(venv_backend="none")
 def gpu_megatron(session):
     # NeMo containers have transformers 5.x but a system-wide installed trtllm which does not support it causing import errors

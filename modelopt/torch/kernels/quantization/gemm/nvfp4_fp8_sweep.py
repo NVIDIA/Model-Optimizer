@@ -59,7 +59,8 @@ def _fp8_scale_sweep_kernel(
     NUM_CANDIDATES: tl.constexpr,
     BLOCKS_PER_PROGRAM: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0)
+    # int64 offsets: int32 block_idx * BLOCK_SIZE wraps on weights of more than 2**31 elements.
+    pid = tl.program_id(axis=0).to(tl.int64)
     block_start = pid * BLOCKS_PER_PROGRAM
     block_idx = block_start + tl.arange(0, BLOCKS_PER_PROGRAM)
     block_mask = block_idx < N_BLOCKS
@@ -178,7 +179,7 @@ def _fp8_scale_sweep_hessian_kernel(
     NUM_CANDIDATES: tl.constexpr,
     ROWS_PER_PROGRAM: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0)
+    pid = tl.program_id(axis=0).to(tl.int64)  # int64 offsets, as in _fp8_scale_sweep_kernel
     cin_block = pid % N_CIN_BLOCKS
     rows = (pid // N_CIN_BLOCKS) * ROWS_PER_PROGRAM + tl.arange(0, ROWS_PER_PROGRAM)
     row_mask = rows < COUT
