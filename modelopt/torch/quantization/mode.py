@@ -67,7 +67,7 @@ from .model_calib import (
     layerwise_calibrate,
     local_hessian_calibrate,
     lsq,
-    max_calibrate_and_encode,
+    max_calibrate_with_encoders,
     mse_calibrate,
     nvfp4_act_headroom_calibrate,
     smoothquant,
@@ -475,7 +475,7 @@ class MaxCalibrateModeDescriptor(BaseCalibrateModeDescriptor):
         """Specifies the config class for the mode."""
         return MaxCalibConfig
 
-    _calib_func = max_calibrate_and_encode
+    _calib_func = max_calibrate_with_encoders
     _distributed_calibration = True
 
 

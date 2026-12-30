@@ -727,12 +727,16 @@ class _WeightEncoder:
 
 
 class MaxEncoder(_WeightEncoder):
-    """Encodes a weight once after max calibration and keeps the encoding on its quantizer."""
+    """Encodes weights lazily; after max calibration it says which quantizers may keep encodings."""
 
     share_fused_amax = False  # True: fused weights (q/k/v, gate/up) first share their largest amax
 
-    def encode(self, weight: torch.Tensor, quantizer) -> None:
-        """Encode ``weight`` as ``quantizer`` quantizes it and keep the encoding on ``quantizer``."""
+    def enable_cache(self, quantizer, enabled: bool) -> None:
+        """Let ``quantizer`` keep the encodings its forwards compute, if ``enabled``; drop old ones.
+
+        ``enabled`` only for weights that stay whole on one device: not sharded by FSDP2 or ZeRO-3,
+        offloaded, or materialized in a window, where a kept encoding would hold their full size.
+        """
         raise NotImplementedError
 
 

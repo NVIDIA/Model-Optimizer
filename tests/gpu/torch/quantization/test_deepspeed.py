@@ -167,7 +167,7 @@ def test_deepspeed_simple_linear(zero_stage, dist_workers):
     dist_workers.run(partial(_test_deepspeed_simple_linear, zero_stage))
 
 
-# ZeRO-3 PRQ max calibration: the encoder sees each released, empty partition and pins nothing.
+# PRQ max calibration: ZeRO-3 releases each partition after the forward, so its weights never pin.
 _PRQ_W = {"num_bits": "prq3", "backend": "prq", "block_sizes": {-1: 16, "type": "dynamic"}}
 _PRQ_ON = {"quantizer_name": "*weight_quantizer", "cfg": _PRQ_W}
 _PRQ_CFG = {"quant_cfg": [{"quantizer_name": "*", "enable": False}, _PRQ_ON], "algorithm": "max"}

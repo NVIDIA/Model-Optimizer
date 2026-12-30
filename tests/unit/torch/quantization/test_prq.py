@@ -193,20 +193,19 @@ def test_pin_misses_a_weight_of_another_width():
     assert pinned_encoding(quantizer, wide) is None
 
 
-def test_pin_serves_each_expert_as_vllm_folds_them_and_strict_loads_keep_exactly_their_pins():
+def test_pin_serves_each_expert_as_vllm_folds_them_unseen_by_state_and_dropped_by_transforms():
     weight = torch.randn(3, 4, 64, generator=torch.Generator().manual_seed(0))
     quantizer = _quantizer("prq3", 16, {}, "dynamic")
     quantizer.amax = weight.abs().amax()
-    pin_weight(weight, quantizer)
-    whole, saved = pinned_encoding(quantizer, weight), dict(quantizer.state_dict())
+    state = dict(quantizer.state_dict())
+    whole = pin_weight(weight, quantizer)
 
     for i in range(3):
         assert torch.equal(pinned_encoding(quantizer, weight[i])["weight"], whole["weight"][i])
     assert pinned_encoding(quantizer, weight.reshape(12, 64)[2:6]) is None  # straddles two experts
-    quantizer.load_state_dict({k: v for k, v in saved.items() if "_prq_pinned_" not in k})
-    assert pinned_encoding(quantizer, weight) is None  # not a missing-key error
-    quantizer.load_state_dict(saved)
-    assert pinned_encoding(quantizer, weight) is not None
+    assert state.keys() == quantizer.state_dict().keys()
+    quantizer.float()
+    assert pinned_encoding(quantizer, weight) is None
 
 
 def test_decode_and_row_keys_are_chunk_size_independent(monkeypatch):

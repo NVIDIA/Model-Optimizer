@@ -105,7 +105,7 @@ __all__ = [
     "local_hessian_calibrate",
     "lsq",
     "max_calibrate",
-    "max_calibrate_and_encode",
+    "max_calibrate_with_encoders",
     "mse_calibrate",
     "nvfp4_act_headroom_calibrate",
     "smoothquant",
@@ -778,33 +778,30 @@ def max_calibrate(
 
 
 @torch.no_grad()
-def max_calibrate_and_encode(model: nn.Module, forward_loop: ForwardLoop | None = None, **kwargs):
-    """The ``max`` algorithm: :func:`max_calibrate`, then encode the weights a max encoder accepts.
+def max_calibrate_with_encoders(
+    model: nn.Module, forward_loop: ForwardLoop | None = None, **kwargs
+):
+    """The ``max`` algorithm: :func:`max_calibrate`, then prepare the weights max encoders accept.
 
-    A :class:`~modelopt.torch.quantization.utils.calib_utils.MaxEncoder` keeps the codes it encodes.
+    Fused weights share their largest amax, and each
+    :class:`~modelopt.torch.quantization.utils.calib_utils.MaxEncoder` learns which of its quantizers
+    may keep the encodings that forwards compute later.
     """
     names = module_name_maps(model)
     target_modules, encoders = _encoder_target_modules(names, _MAX_ENCODER_REGISTRY)
     max_calibrate(model, forward_loop, **kwargs)
     _share_weight_amax(model, encoders, kwargs.get("shared_states"))
-    # Encodings are plain buffers that FSDP2 would not shard nor offloading move, also inside
-    # layerwise calibration's materialization window; torch DDP broadcasts them each step, failing if
-    # ranks pinned apart, so multi-rank jobs pin only Megatron parallel linears, whose DDP does not.
-    multi_rank = dist_is_initialized() and dist_size() > 1
-    resident = [
-        (name, module)
-        for name, module in target_modules
-        if not requires_weight_materialization(module, model, names)
-        and _get_enclosing_fsdp_module(module, model, names) is None
-        and not has_accelerate_offload(module, include_suspended=True)
-        and not getattr(module, "_skip_max_encode", False)
-        and (not multi_rank or is_quantized_parallel_linear(module))
-    ]
-    if encoders and resident:
-        encoded = _encode_weights(
-            model, names, resident, encoders, lambda w, q: encoders[id(q)].encode(w, q)
+    for _, module in target_modules:
+        # ZeRO-3 leaves an empty partition outside the forward.
+        resident = not (
+            requires_weight_materialization(module, model, names)
+            or _get_enclosing_fsdp_module(module, model, names) is not None
+            or has_accelerate_offload(module, include_suspended=True)
+            or any(p.numel() == 0 for p in module.parameters(recurse=False))
         )
-        print_rank_0(f"max: encoded {encoded} weights")
+        for quantizer in module.iter_weight_quantizers_for_calibration():
+            if id(quantizer) in encoders:
+                encoders[id(quantizer)].enable_cache(quantizer, resident)
 
 
 # vLLM fuses Qwen linear attention's in_proj_qkv/in_proj_z and in_proj_a/in_proj_b (shared inputs).
@@ -3268,46 +3265,45 @@ imatrix_calibrate.check_before_calibration = _refuse_packed_imatrix_weights
 def _encode_weights(model, names, target_modules, targets, encode) -> int:
     """Call ``encode(weight, quantizer)`` on every weight of ``target_modules`` in ``targets``.
 
-    Modules whose weights are readable as they stand are encoded by one thread per GPU, each reading
-    a module's weights only when it encodes them, so weights computed on access (e.g. dequantized FP8
-    experts) are held one at a time. Offloaded or sharded weights are encoded in turn, each inside
-    its materialization window. Returns how many weights were encoded.
+    Weights readable as they stand are grouped by device and encoded by one thread per GPU: a
+    model that device_map spreads over GPUs would otherwise keep all but one of them idle.
+    Offloaded or sharded weights are encoded in turn, each inside its materialization window.
+    Returns how many weights were encoded.
     """
-    encoded = []
-
-    def encode_module(module):
-        for weight, quantizer in module.iter_weights_for_calibration():
-            if id(quantizer) in targets:
-                encode(weight, quantizer)
-                encoded.append(id(quantizer))
-
-    by_device: dict[torch.device, list[nn.Module]] = defaultdict(list)
+    by_device: dict[torch.device, list] = defaultdict(list)
+    encoded = 0
     for _, module in target_modules:
-        if requires_weight_materialization(module, model, names) or is_quantized_parallel_linear(
-            module
+        in_window = requires_weight_materialization(
+            module, model, names
+        ) or is_quantized_parallel_linear(module)
+        with (
+            enable_weight_access_and_writeback(module, model, names) if in_window else nullcontext()
         ):
-            with enable_weight_access_and_writeback(module, model, names):
-                encode_module(module)
-        else:
-            device = next(module.parameters(), torch.empty(0)).device
-            by_device[device].append(module)
-    _encode_on_each_gpu(by_device, encode_module)
-    return len(encoded)
+            for weight, quantizer in module.iter_weights_for_calibration():
+                if id(quantizer) not in targets:
+                    continue
+                if in_window:
+                    encode(weight, quantizer)
+                else:
+                    by_device[weight.device].append((weight, quantizer))
+                encoded += 1
+    _encode_on_each_gpu(by_device, encode)
+    return encoded
 
 
 def _encode_on_each_gpu(by_device, encode):
-    """Call ``encode(item)`` on every item, one thread per GPU when several hold items."""
+    """Call ``encode(weight, quantizer)`` on every item, one thread per GPU when several hold items."""
     gpus = [device for device in by_device if device.type == "cuda"]
     if len(gpus) < 2:
         gpus = []
     for device, items in by_device.items():
         if device not in gpus:
             for item in items:
-                encode(item)
+                encode(*item)
     if gpus:
         pending = {device: iter(by_device[device]) for device in gpus}
         run_on_each_gpu(
-            gpus, lambda device: next(pending[device], None), lambda item, _: encode(item)
+            gpus, lambda device: next(pending[device], None), lambda item, _: encode(*item)
         )
 
 

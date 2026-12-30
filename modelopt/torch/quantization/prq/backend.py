@@ -94,9 +94,9 @@ def prq_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
     k = inputs.shape[-1]
     # Local: the pinning module imports this one.
     from .packing import decode_weight
-    from .pinning import pinned_encoding
+    from .pinning import cached_encoding
 
-    pinned = pinned_encoding(quantizer, inputs)
+    pinned = cached_encoding(quantizer, inputs)
     if pinned is not None:
         values = decode_weight(**pinned, fmt=num_bits, in_features=k, dtype=inputs.dtype)
         return _PinnedStraightThrough.apply(inputs, values)

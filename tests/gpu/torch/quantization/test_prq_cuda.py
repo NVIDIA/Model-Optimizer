@@ -122,7 +122,7 @@ def _own(linear):
 
 
 @pytest.mark.parametrize("fmt", ["prq1", "prq3"])
-def test_max_calibration_pins_codes_that_forwards_and_export_reuse(fmt, searches):
+def test_first_forward_pins_codes_that_later_forwards_and_export_reuse(fmt, searches):
     def net():
         return nn.Sequential(nn.Linear(256, 512), nn.GELU(), nn.Linear(512, 256)).cuda().bfloat16()
 
@@ -131,12 +131,16 @@ def test_max_calibration_pins_codes_that_forwards_and_export_reuse(fmt, searches
     model = mtq.quantize(net(), _config(fmt), lambda m: m(x))
     searched = copy.deepcopy(model)
     for module in searched.modules():
-        module._buffers = {k: v for k, v in module._buffers.items() if "_prq_pinned_" not in k}
+        module._prq_cacheable = False
     linear, quantizer = model[0], model[0].weight_quantizer
     amax = float(quantizer.amax)
 
     searches.clear()
     pinned_out = model(x)
+    assert torch.equal(model(x), pinned_out)
+    assert len(searches) == 4  # one search per weight and forward, as without pins; then pinned
+    searches.clear()
+    assert torch.equal(model(x), pinned_out)
     packed = prq.pack_weight(linear.weight, quantizer)
     upcast = quantizer(linear.weight.float())  # as --vllm_fakequant_export hands it over
     assert not searches
@@ -148,18 +152,22 @@ def test_max_calibration_pins_codes_that_forwards_and_export_reuse(fmt, searches
         )
     assert prq.pinned_encoding(quantizer, linear.weight, 2 * amax) is None
 
-    model.float().bfloat16()
     mto.save(model, buffer := io.BytesIO())
     buffer.seek(0)
-    searches.clear()
+    assert not [k for k in torch.load(buffer, weights_only=False)["model_state_dict"] if "pin" in k]
+    buffer.seek(0)
     assert torch.equal(mto.restore(net(), buffer)(x), pinned_out)
-    assert not searches  # the restore loaded the pins rather than searching again
+    model.float().bfloat16()  # a transform drops the pins
+    assert prq.pinned_encoding(quantizer, linear.weight) is None
 
+    model(x), model(x)
     linear.weight.data.mul_(1.01)
     searched[0].weight.data.mul_(1.01)
     assert prq.pinned_encoding(quantizer, linear.weight) is None
+    searches.clear()
     assert torch.equal(model(x), searched(x))
     assert searches
+    assert prq.pinned_encoding(quantizer, linear.weight) is None  # seen once, as a QAT step's
 
 
 def test_pinned_forward_of_a_trainable_expert_weight_holds_no_full_size_temporary():
@@ -224,6 +232,7 @@ def test_max_calibration_shares_fused_amax_as_export_fuses(skip_forward, searche
         assert float(prq.fused_amax(linear.weight_quantizer)) == expected.get(linear, _own(linear))
 
     # Export fuses gate/up and k/v, keeping cross-attention q apart, and writes what forwards use.
+    model(x, memory), model(x, memory)
     searches.clear()
     for group in ([mlp.gate_proj, mlp.up_proj], [attn.k_proj, attn.v_proj]):
         preprocess_linear_fusion(group)
@@ -241,14 +250,16 @@ def test_max_calibration_shares_fused_amax_as_export_fuses(skip_forward, searche
     assert not [name for name, _ in model.named_buffers() if name.endswith("_fused_amax")]
 
 
-def test_fused_expert_export_packs_gate_and_up_from_the_fused_pin(searches):
+def test_fused_expert_export_packs_gate_and_up_of_each_routed_expert_from_its_pin(searches):
     pytest.importorskip("transformers")  # the fused-experts quant wrapper is the HF plugin's
     from _test_utils.torch.quantization.models import ToyFusedExperts, ToyMoE
 
     torch.manual_seed(0)
     x = torch.randn(96, 256, device="cuda", dtype=torch.bfloat16)
     try:
-        experts = mtq.quantize(ToyMoE().cuda().bfloat16(), _config(), lambda m: m(x)).mlp.experts
+        model = mtq.quantize(ToyMoE().cuda().bfloat16(), _config(), lambda m: m(x))
+        model(x), model(x)
+        experts = model.mlp.experts
         quantizers = enumerate(experts.gate_up_proj_weight_quantizers)
         pins = [prq.pinned_encoding(q, experts.gate_up_proj[i]) for i, q in quantizers]
         searches.clear()
@@ -256,8 +267,9 @@ def test_fused_expert_export_packs_gate_and_up_from_the_fused_pin(searches):
     finally:
         QuantModuleRegistry.unregister(ToyFusedExperts)
 
-    assert not searches
-    for idx, pin in enumerate(pins):
+    assert pins[-1] is None  # no token reaches the last expert, so export searches it, as before
+    assert len(searches) == 3  # its gate and up halves and its down projection
+    for idx, pin in enumerate(pins[:-1]):
         expert = getattr(experts, str(idx))
         for proj, rows in ((expert.gate_proj, slice(256)), (expert.up_proj, slice(256, None))):
             assert torch.equal(proj.weight, pin["weight"][rows])
