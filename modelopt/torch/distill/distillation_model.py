@@ -100,8 +100,9 @@ class DistillationModel(DynamicModule):
         # child modules of DistillationModel object. These might be needed when attaching
         # model params to optimizer, saving/restoring state of DistillationModel etc.
         self._teacher_model = teacher_model
+        # Dedupe in criterion order: state dict keys are positional, so the order must be reproducible.
         self._loss_modules = nn.ModuleList(
-            {m for m in self._layers_to_loss.values() if len(list(m.parameters())) > 0}
+            dict.fromkeys(m for m in self._layers_to_loss.values() if len(list(m.parameters())) > 0)
         )
 
         # Disable grad for teacher.
