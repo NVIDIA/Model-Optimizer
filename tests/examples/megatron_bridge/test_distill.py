@@ -39,7 +39,7 @@ from modelopt.torch.utils.plugins.megatron_preprocess_data import megatron_prepr
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "megatron_bridge"))
 
-from distill import HAS_DIRECT_HF_SFT, _add_document_boundaries, _document_eod_id, _hf_source
+from distill import _add_document_boundaries, _document_eod_id, _hf_source
 from export_distilled_megatron_to_hf import _get_checkpoint_export_paths
 
 
@@ -232,7 +232,6 @@ def test_distill_llm_sft(tmp_path, num_gpus):
     assert (distill_output_dir / f"checkpoints/iter_{train_iters:07d}").exists()
 
 
-@pytest.mark.skipif(not HAS_DIRECT_HF_SFT, reason="Megatron-Bridge lacks DirectHFSFTDatasetConfig")
 @pytest.mark.parametrize("packed", [False, True])
 def test_distill_llm_sft_hf_chat(tmp_path, num_gpus, packed):
     """--sft_hf_dataset distills on chat jsonl rendered by the model's chat template.
@@ -292,7 +291,6 @@ def test_distill_llm_sft_hf_chat(tmp_path, num_gpus, packed):
     assert (distill_output_dir / f"checkpoints/iter_{train_iters:07d}").exists()
 
 
-@pytest.mark.skipif(not HAS_DIRECT_HF_SFT, reason="Megatron-Bridge lacks DirectHFSFTDatasetConfig")
 @pytest.mark.parametrize(
     ("spec", "path_or_dataset", "split", "load_kwargs"),
     [

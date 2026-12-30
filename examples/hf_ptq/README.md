@@ -430,12 +430,12 @@ search-disabled layers, and cost-excluded layers — see
 recipes (carrying architecture-specific disabled layers — e.g. VL vision towers) live under
 `modelopt_recipes/model_type/<model>/auto_quantize/`.
 
-For dense Qwen3.5 on TensorRT-LLM 1.3.0, use
-`--recipe model_type/qwen3_5/auto_quantize/w4a8_awq_beta_fp8_at_6p0bits-decoder_only`
-to avoid loading a W4A8 AWQ output head. The 6-bit target applies to the decoder;
-the head stays in its original dtype and does not count toward that target.
-When switching from the general recipe, start from the original weights and omit
-`--auto_quantize_checkpoint` or give it a fresh path: the two searches have different layer choices.
+For dense Qwen3.5 on TensorRT-LLM, use
+`--recipe model_type/qwen3_5/auto_quantize/w4a8_awq_beta_fp8_at_6p0bits-decoder_only`.
+The linear-attention QKV and Z projections share a choice of FP8 or BF16 so TensorRT-LLM can
+fuse them. They count toward the 6-bit decoder target; the unquantized output head does not.
+When switching from the general recipe or an earlier version of this recipe, start from the
+original weights and omit `--auto_quantize_checkpoint` or give it a fresh path.
 
 For single-process runs without `--use_fsdp2`, automatic sizing with `--batch_size 0` probes the
 recipe's scoring workload.

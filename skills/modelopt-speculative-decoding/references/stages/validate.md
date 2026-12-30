@@ -66,6 +66,27 @@ length comes from serving the export on vLLM. From `tools/launcher`, run
 plus a dataset flag (`--mtbench`, `--random_isl` or `--specbench`).
 Domino has no acceptance evaluation yet, so its gate is Step 2's regression check.
 
+Compare the target layers the engine captures with each drafter's trained layers. For
+offline training, those are the dump's, not the recipe's: from a vLLM dump, the ids its
+log prints after `Extracting hidden states from layers`, less the last (the final
+output), in vLLM's numbering; from an HF or TensorRT-LLM dump, its `--aux-layers` as
+`resolve_aux_layers` in `collect_hidden_states/common.py` resolves it. Otherwise they are
+the recipe's layer ids from Step 2 (not `EAGLE_CAPTURE_IDS`) or, for a drafter trained
+elsewhere, those in its config. Compare them in one numbering; vLLM numbers layers one
+higher than ModelOpt. Engines capture layers in layer order, so a DFlash-family drafter
+trained online, which reads them in its ids' order, also needs ascending ids. Read the
+engine's layers from its serving log (vLLM:
+`Using Eagle3 auxiliary layers from config: (…)`, or `from model: (…)` when it used its
+default) or from the setting that fixes them (TensorRT-LLM: `eagle3_layers_to_capture`).
+If either side cannot be established, report the check `unverified`. For EAGLE3, vLLM and
+TensorRT-LLM ignore the nested `eagle_config.eagle_aux_hidden_state_layer_ids` that
+ModelOpt exports, so on a mismatch set the trained layers explicitly and re-run:
+
+- **vLLM:** copy the export, add a top-level `eagle_aux_hidden_state_layer_ids` in vLLM's
+  numbering to the copy's `config.json`, and pass the copy as `--draft_model_dir`.
+- **TensorRT-LLM:** set `engine_args.eagle3_layers_to_capture`, in ModelOpt's numbering,
+  in the `--runtime_params` YAML.
+
 When comparing two drafters, their acceptance lengths are comparable only if their
 benchmark tasks differ in no setting but the drafter: path, algorithm and its block size
 or draft length, and output directory. Diff the benchmark tasks only (`job_name` and the
@@ -102,6 +123,8 @@ tokens; greedy outputs can differ between drafters.
 
 ### Acceptance Length
 - <benchmark>: X.XX (threshold: <threshold>) — PASS/FAIL
+- Captured layers, per drafter: <used, and where read> vs <trained> —
+  match/mismatch/unverified
 - Matched settings: <diff> (when comparing two drafters)
 - Per drafter (when comparing): output tokens; training thinking mode and its source vs
   the benchmark's

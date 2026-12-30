@@ -53,7 +53,7 @@ The matrix covers the combinations modelopt tracks, not the full set of what wil
 ## Notes
 
 - **NVFP4 inference requires Blackwell GPUs** (B100, B200, B300, GB200, GB300). Hopper can run FP4 calibration but not inference.
-  - **B300/GB300 are `sm_103`** and need a **CUDA-13** serving image — from v0.20.0 the unsuffixed tag is CUDA-13 (`-cu129` opts back to CUDA 12); `cu12` images lack the `sm_103` FP4 kernel and serve NVFP4 as gibberish or error out. See the CUDA-13 note in the deployment `SKILL.md`.
+  - **B300/GB300 are `sm_103`** and need a **CUDA-13** serving image (every vLLM release from v0.20.0 by default; not `-cu129`); `cu12` images lack the `sm_103` FP4 kernel and serve NVFP4 as gibberish or error out.
   - **Verify the GPU with `nvidia-smi`** before choosing the image — cluster GPU labels can be stale.
 - INT4_AWQ and W4A8_AWQ are only supported by TRT-LLM (not vLLM or SGLang).
 - For VLMs, only the language model is quantized; the vision encoder stays in high precision, so multimodal serving depends on the framework's own support for that architecture.
