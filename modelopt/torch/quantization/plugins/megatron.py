@@ -680,10 +680,7 @@ def _checkpoint_tp_group(linear):
 
 
 def _without_prq_pins(sharded_state_dict: dict) -> dict:
-    """``sharded_state_dict`` without PRQ pins, which MCore saves with a module's other buffers.
-
-    Pins are not saved: the restored model searches its PRQ codes again.
-    """
+    """``sharded_state_dict`` without PRQ pins: the restored model searches its codes again."""
     return {k: v for k, v in sharded_state_dict.items() if PRQ_PINNED_PREFIX not in k}
 
 

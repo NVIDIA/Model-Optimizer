@@ -345,8 +345,7 @@ class SharedWeightGlobalAmaxState(SharedQuantState):
         if not child_maxes:
             return False
 
-        # A configured ``constant_amax`` stays on the device it was set on, which may not be the
-        # device calibration put its siblings' amaxes on.
+        # A configured ``constant_amax`` stays on the device it was set on, maybe not its siblings'.
         device = next(
             (m.device for m in child_maxes if m.device.type != "cpu"), child_maxes[0].device
         )

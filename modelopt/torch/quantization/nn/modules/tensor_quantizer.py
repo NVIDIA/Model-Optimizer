@@ -85,11 +85,7 @@ _STATE_DICT_ONLY_BUFFER_PREFIXES: list[str] = []
 
 
 def register_state_dict_only_buffers(prefix: str) -> None:
-    """Keep the buffers named ``prefix*`` out of the quantizer's modelopt state.
-
-    Such buffers are saved only in the state dict. A restore allocates them only when the state
-    dict it loads has them, so a checkpoint that leaves them out (e.g. a sharded one) never does.
-    """
+    """Save buffers named ``prefix*`` in the state dict only; a restore allocates those it loads."""
     if prefix not in _STATE_DICT_ONLY_BUFFER_PREFIXES:
         _STATE_DICT_ONLY_BUFFER_PREFIXES.append(prefix)
 
@@ -1483,8 +1479,7 @@ class TensorQuantizer(nn.Module):
         return metadata
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        # Buffers kept out of the modelopt state are allocated here, if the state dict has them,
-        # on the device of the quantizer's restored state.
+        # Allocate the state-dict-only buffers the state dict has, on the restored state's device.
         device = next((b.device for b in self._buffers.values() if b is not None), None)
         for key, value in state_dict.items():
             name = key.removeprefix(prefix)

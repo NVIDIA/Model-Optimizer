@@ -56,16 +56,6 @@ class _StraightThrough(torch.autograd.Function):
         return grad_output, None
 
 
-class _PinnedStraightThrough(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, inputs, values):
-        return values
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        return grad_output, None
-
-
 def prq_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
     """Fake-quantize ``inputs`` to the PRQ format named by ``quantizer.num_bits``.
 
@@ -99,7 +89,7 @@ def prq_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
     pinned = pinned_encoding(quantizer, inputs)
     if pinned is not None:
         values = decode_weight(**pinned, fmt=num_bits, in_features=k, dtype=inputs.dtype)
-        return _PinnedStraightThrough.apply(inputs, values)
+        return values + (inputs - inputs.detach()) if inputs.requires_grad else values
     kwargs["global_amax"] = scale_anchor(quantizer, inputs)
     pad = -k % block_size
     padded = torch.nn.functional.pad(inputs, (0, pad)) if pad else inputs

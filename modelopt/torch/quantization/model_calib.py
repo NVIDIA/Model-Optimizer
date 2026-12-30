@@ -788,11 +788,14 @@ def max_calibrate_and_encode(model: nn.Module, forward_loop: ForwardLoop | None 
     target_modules, encoders = _encoder_target_modules(names, _MAX_ENCODER_REGISTRY)
     max_calibrate(model, forward_loop, **kwargs)
     _share_weight_amax(model, encoders, kwargs.get("shared_states"))
-    # Encodings are plain buffers that FSDP2 would not shard nor offloading move: skip such weights.
+    # Encodings are plain buffers that FSDP2 would not shard nor offloading move: skip such weights,
+    # also inside a materialization window, as layerwise calibration opens, where they read as plain.
     resident = [
         (name, module)
         for name, module in target_modules
-        if not _sharded_or_offloaded(module, model, names)
+        if not requires_weight_materialization(module, model, names)
+        and _get_enclosing_fsdp_module(module, model, names) is None
+        and not has_accelerate_offload(module, include_suspended=True)
     ]
     if encoders and resident:
         encoded = _encode_weights(
@@ -801,22 +804,15 @@ def max_calibrate_and_encode(model: nn.Module, forward_loop: ForwardLoop | None 
         print_rank_0(f"max: encoded {encoded} weights")
 
 
-def _sharded_or_offloaded(module: nn.Module, model: nn.Module, names: ModuleNames) -> bool:
-    """Whether FSDP2 or an offload hook owns ``module``'s weights, even if readable right now."""
-    # Inside a materialization window, as layerwise calibration opens, they read as plain tensors.
-    return (
-        requires_weight_materialization(module, model, names)
-        or _get_enclosing_fsdp_module(module, model, names) is not None
-        or has_accelerate_offload(module, include_suspended=True)
-    )
-
-
 # Qwen's linear attention feeds one input to in_proj_qkv/in_proj_z and in_proj_a/in_proj_b, which
 # vLLM fuses as two groups; ``SHARED_PATTERNS`` names the q/k/v, MLA down and gate/up groups.
 _LINEAR_ATTN_FUSED_PATTERNS = (
     r"(?:(.*)\.)?(?:in_proj_qkv|in_proj_z)",
     r"(?:(.*)\.)?(?:in_proj_a|in_proj_b)",
 )
+# Cross-attention q reads other states than its k/v, so export fuses k/v alone; listed first to win.
+_CROSS_ATTN = r"(.*(?:encoder_attn|cross_?attn|crossattention))"
+_CROSS_ATTN_FUSED_PATTERNS = (_CROSS_ATTN + r"\.(?:k_proj|v_proj)", _CROSS_ATTN + r"\.q_proj")
 
 
 def _share_weight_amax(model: nn.Module, encoders, shared_states=None) -> None:
@@ -824,15 +820,16 @@ def _share_weight_amax(model: nn.Module, encoders, shared_states=None) -> None:
 
     For encoders with ``share_fused_amax``; each quantizer keeps its own ``amax`` and earlier values
     are dropped. Groups come from module names (the NVFP4 global amax's ``SHARED_PATTERNS`` or the
-    ``shared_states`` override, plus Qwen's linear attention with the defaults), so the calibration
-    forward, routing and rank do not change them. Configured ranges keep out of the maximum.
+    ``shared_states`` override; the defaults add Qwen's linear attention and keep cross-attention q
+    apart, as export does), so the calibration forward, routing and rank do not change them.
+    Configured ranges keep out of the maximum.
     """
     for module in model.modules():
         if isinstance(module, TensorQuantizer) and id(module) in encoders:
             module._buffers.pop("_fused_amax", None)
     patterns = SharedWeightGlobalAmaxState.resolve_patterns(shared_states=shared_states)
     if patterns == list(SharedWeightGlobalAmaxState.default_patterns):
-        patterns += _LINEAR_ATTN_FUSED_PATTERNS
+        patterns = [*_CROSS_ATTN_FUSED_PATTERNS, *patterns, *_LINEAR_ATTN_FUSED_PATTERNS]
     if not patterns:
         return
     for _, members in find_shared_input_groups(model, patterns=patterns):

@@ -297,11 +297,11 @@ def _test_layerwise_prq_max_leaves_fsdp2_weights_unpinned(rank, size):
     inputs = torch.randn(2, 2, 32).cuda()
     synchronize_state_dict(model)
     prq = {"num_bits": "prq3", "backend": "prq", "block_sizes": {-1: 16, "type": "dynamic"}}
-    quant_cfg = [
-        {"quantizer_name": "*", "enable": False},
-        {"quantizer_name": "*weight_quantizer", "cfg": prq},
-    ]
-    config = {"quant_cfg": quant_cfg, "algorithm": {"method": "max", "layerwise": {"enable": True}}}
+    off = {"quantizer_name": "*", "enable": False}
+    config = {
+        "quant_cfg": [off, {"quantizer_name": "*weight_quantizer", "cfg": prq}],
+        "algorithm": {"method": "max", "layerwise": {"enable": True}},
+    }
     layers = (lambda m: isinstance(getattr(m, "layers", None), nn.ModuleList), lambda m: m.layers)
     support = [layers, *LayerActivationCollector._decoder_layer_support]
 

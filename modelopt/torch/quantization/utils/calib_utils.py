@@ -729,9 +729,7 @@ class _WeightEncoder:
 class MaxEncoder(_WeightEncoder):
     """Encodes a weight once after max calibration and keeps the encoding on its quantizer.
 
-    For formats whose fake quantizer searches codes on every forward. With ``share_fused_amax``,
-    weights a serving engine fuses (q/k/v, gate/up) first get their group's largest amax as
-    ``_fused_amax``.
+    With ``share_fused_amax``, fused weights (q/k/v, gate/up) first get their group's largest amax.
     """
 
     share_fused_amax = False

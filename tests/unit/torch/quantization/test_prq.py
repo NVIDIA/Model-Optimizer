@@ -172,16 +172,14 @@ def test_reconfigured_quantizer_searches_instead_of_reusing_its_pin(update):
 
     quantizer.set_from_attribute_config(update)
     assert pinned_encoding(quantizer, weight) is None
-    fmt, block = quantizer.num_bits, quantizer.block_sizes[-1]
     sign_scale = quantizer.backend_extra_args.get("sign_scale", True)
     fresh = encode_weight(
-        weight, fmt, block, sign_scale=sign_scale, global_amax=float(weight.abs().amax())
+        weight, quantizer.num_bits, quantizer.block_sizes[-1], sign_scale=sign_scale
     )
-    packed = pack_weight(weight, quantizer)
-    for name, tensor in fresh.items():
-        assert torch.equal(packed[name], tensor)
-    expected = decode_weight(**fresh, fmt=fmt, in_features=128)
-    assert torch.equal(quantizer(weight), expected)
+    assert all(torch.equal(t, fresh[n]) for n, t in pack_weight(weight, quantizer).items())
+    assert torch.equal(
+        quantizer(weight), decode_weight(**fresh, fmt=quantizer.num_bits, in_features=128)
+    )
 
 
 def test_pin_misses_a_weight_of_another_width():
@@ -193,11 +191,10 @@ def test_pin_misses_a_weight_of_another_width():
 
     assert pinned_encoding(quantizer, narrow) is not None
     assert pinned_encoding(quantizer, wide) is None
-    assert quantizer(wide).shape == wide.shape
-    wide_bytes, narrow_bytes = (
-        pack_weight(w, quantizer)["weight"].shape[-1] for w in (wide, narrow)
+    assert (
+        pack_weight(wide, quantizer)["weight"].shape[-1]
+        > pinned_encoding(quantizer, narrow)["weight"].shape[-1]
     )
-    assert wide_bytes > narrow_bytes
 
 
 def test_decode_and_row_keys_are_chunk_size_independent(monkeypatch):

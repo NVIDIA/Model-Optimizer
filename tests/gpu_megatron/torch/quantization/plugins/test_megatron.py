@@ -2993,9 +2993,11 @@ def test_ggml_payload_sharded_state_dict(
 
 
 _PRQ_W = {"num_bits": "prq3", "block_sizes": {-1: 16, "type": "dynamic"}, "backend": "prq"}
-_PRQ_OFF = {"quantizer_name": "*", "enable": False}
 _PRQ_PIN_CONFIG = {
-    "quant_cfg": [_PRQ_OFF, {"quantizer_name": "*decoder*weight_quantizer", "cfg": _PRQ_W}],
+    "quant_cfg": [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "*decoder*weight_quantizer", "cfg": _PRQ_W},
+    ],
     "algorithm": "max",
 }
 
@@ -3016,11 +3018,10 @@ def _test_prq_pins_reload_without_warnings(tmp_path, rank, size):
         allocated = [k for k in target.state_dict() if PRQ_PINNED_PREFIX in k]
         target = load_distributed_checkpoint(tmp_path, target)
 
-    assert not allocated, allocated[:3]
-    assert not [w for w in caught if PRQ_PINNED_PREFIX in str(w.message)]
     saved = [k for k in model.sharded_state_dict(prefix="") if PRQ_PINNED_PREFIX in k]
     left = [k for k in target.state_dict() if PRQ_PINNED_PREFIX in k]
-    assert not saved and not left, (saved[:3], left[:3])
+    assert not (allocated or saved or left), (allocated[:3], saved[:3], left[:3])
+    assert not [w for w in caught if PRQ_PINNED_PREFIX in str(w.message)]
     assert torch.equal(forward(target), logits)
 
 
@@ -3033,9 +3034,7 @@ def test_prq_pins_round_trip_through_mto_save(distributed_setup_size_1, tmp_path
     """A regular checkpoint of TE linears, which restore quantizers from their extra state, keeps the pins."""
     initialize_for_megatron(seed=SEED)
 
-    def create_model():
-        return _gpt_model_provider(tp_size=1, transformer_impl="transformer_engine")
-
+    create_model = partial(_gpt_model_provider, tp_size=1, transformer_impl="transformer_engine")
     model = create_model()
     forward = get_forward(model)
     mtq.quantize(model, _PRQ_PIN_CONFIG, forward)

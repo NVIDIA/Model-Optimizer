@@ -51,8 +51,7 @@ def prq_fake_quant(
         fmt: An :data:`~.codebook.PRQ_FORMATS` name or format.
         block_size: Elements sharing one E4M3 scale; a multiple of the vector size dividing 256.
         sign_scale: Also try the negated scale per block, keeping the lower-error sign.
-        global_amax: The scale grid's anchor, at least ``x``'s amax; a device tensor avoids a
-            host sync.
+        global_amax: The scale grid's anchor, at least ``x``'s amax; a tensor avoids a host sync.
     """
     fmt = validate_args(x, fmt, block_size)
     if x.numel() == 0:

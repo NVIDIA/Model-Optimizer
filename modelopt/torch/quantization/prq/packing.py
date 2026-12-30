@@ -205,10 +205,8 @@ def pack_weight(
 ) -> dict[str, torch.Tensor]:
     """Encode ``weight`` anchored at its quantizer's scalar amax, as export resolved it.
 
-    Export gives the weights it fuses (q/k/v, gate/up) their largest amax, so a fused group shares
-    the grid max calibration pinned it at (:func:`~.backend.fused_amax`) and reuses its pins; a
-    weight export keeps apart is encoded at its own amax. Returns the tensors of
-    :func:`encode_weight`, from the quantizer's pin when it holds one for ``weight`` at that amax.
+    Export gives the weights it fuses (q/k/v, gate/up) their largest amax, the grid max calibration
+    pinned them at. Returns the tensors of :func:`encode_weight`, from a pin valid at that amax.
     """
     # Local: the pinning module imports this one.
     from .pinning import pinned_encoding
@@ -240,10 +238,7 @@ def decode_weight(
     in_features: int,
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """Decode packed PRQ tensors to ``dtype`` ``[..., in_features]``.
-
-    Rows are decoded a chunk at a time, so the float32 temporaries stay bounded for any weight size.
-    """
+    """Decode packed PRQ tensors to ``dtype`` ``[..., in_features]``, a chunk of rows at a time."""
     fmt = get_format(fmt)
     seed_rows = weight.reshape(-1, weight.shape[-1])
     scale_rows = weight_scale.reshape(-1, weight_scale.shape[-1])

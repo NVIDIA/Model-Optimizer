@@ -15,13 +15,10 @@
 
 """Pinned PRQ encodings: a weight's searched seeds and scales, cached on its weight quantizer.
 
-A pin holds the :func:`~.packing.encode_weight` tensors of one weight, the amax they are anchored
-at (:func:`~.backend.scale_anchor`), the format, block size and ``sign_scale``, and a hash of each
-row of the weight's values. While the quantizer sees those values, in any float dtype that holds
-them exactly, its forwards decode the pin and export packs it instead of searching. Max calibration
-pins CUDA-resident PRQ weights while an encode (:data:`ENCODE_BYTES_PER_WEIGHT`) leaves
-:data:`PIN_HEADROOM` of the device free. A pin equals a fresh search, so a missing one costs only
-time. Pins are integer buffers saved in the state dict only.
+A pin holds one weight's :func:`~.packing.encode_weight` tensors, its anchor, format, block size,
+``sign_scale`` and a hash of each row. While the quantizer sees those values, forwards decode the
+pin and export packs it instead of searching; a missing pin costs only time. Max calibration pins
+CUDA-resident PRQ weights while :data:`PIN_HEADROOM` of the device stays free.
 """
 
 import torch
@@ -32,10 +29,9 @@ from ..utils.calib_utils import MaxEncoder, register_max_encoder
 from .backend import is_prq_quantizer, scale_anchor
 from .packing import check_packable, encode_weight
 
-__all__ = ["pinned_encoding"]
+__all__ = ["pinned_encoding", "slice_pin"]
 
 PINNED_PREFIX = "_prq_pinned_"
-# Pins ride in the state dict only: a checkpoint without them (e.g. a sharded one) never allocates them.
 register_state_dict_only_buffers(PINNED_PREFIX)
 PIN_HEADROOM = 0.1  # fraction of a device's memory that pinning leaves free
 # Peak device memory of encode_weight per weight, measured at 5.6-6.7 bytes for PRQ1-3 on bf16.
@@ -130,6 +126,21 @@ def pinned_encoding(
         .reshape(*weight.shape[:-1], -1),
         "weight_scale_2": pin["weight_scale_2"].view(torch.float32).reshape(()),
     }
+
+
+def slice_pin(source, target, weight: torch.Tensor, start: int, stop: int) -> None:
+    """Give ``target`` rows ``start:stop`` of ``source``'s pin for ``weight``, if that pin is valid.
+
+    For export, which packs each part of a fused weight (an expert's gate/up) with a quantizer copy.
+    """
+    if pinned_encoding(source, weight) is None:
+        return
+    rows = weight.shape[:-1].numel()
+    for name in _TENSORS:
+        value = getattr(source, PINNED_PREFIX + name)
+        if name in ("weight", "weight_scale", "row_keys"):
+            value = value.reshape(rows, -1)[start:stop]
+        target._set_buffer(PINNED_PREFIX + name, value.clone())
 
 
 def _pin_fits(weight: torch.Tensor) -> bool:
