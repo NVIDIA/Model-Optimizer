@@ -80,7 +80,7 @@ def test_nvfp4_forward_matches_per_expert_reference(monkeypatch):
 
 
 @pytest.mark.parametrize("fixed", [False, True], ids=["dynamic", "checkpoint"])
-def test_nvfp4_recomputed_backward_matches_saved_weights(monkeypatch, fixed):
+def test_nvfp4_recomputed_backward_matches_saved_weights(fixed):
     torch.manual_seed(0)
     experts = get_tiny_grouped_experts(
         num_experts=8, hidden=128, inter=64, dtype=torch.bfloat16, device="cuda"
@@ -108,9 +108,9 @@ def test_nvfp4_recomputed_backward_matches_saved_weights(monkeypatch, fixed):
         assert all(update.any() for update in updates)
         return output.detach(), inputs.grad, *(p.grad for p in params), *updates
 
-    recomputed = step(copy.deepcopy(experts))
-    monkeypatch.setattr(automodel_plugin, "_is_plain_fake_quant", lambda q, **_: False)
-    torch.testing.assert_close(recomputed, step(experts))
+    saved = step(copy.deepcopy(experts))
+    experts.recompute_fake_quant_weights = True
+    torch.testing.assert_close(step(experts), saved)
 
 
 def test_nvfp4_checkpoint_block_scales_stay_fixed_in_training(monkeypatch):
@@ -185,11 +185,11 @@ def test_nvfp4_checkpoint_block_scales_stay_fixed_in_training(monkeypatch):
                     normalized[..., None], bounds, rtol=4 * torch.finfo(torch.float32).eps, atol=0
                 ).any(-1)
                 assert torch.all((part == served) | on_boundary), key
-    # Backward recomputes both projections. Training moves the weights but not the scales.
+    # Backward does not quantize again by default. Training moves the weights but not the scales.
     stacked.clear()
     before = student.down_projs.detach().clone()
     output.float().square().sum().backward()
-    assert len(stacked) == 2 and all(s is not None for s in stacked)
+    assert not stacked
     optimizer.step()
     assert not torch.equal(student.down_projs, before)
     trained = export_hf_experts(student, prefix)

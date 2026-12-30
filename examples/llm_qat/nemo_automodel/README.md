@@ -66,6 +66,11 @@ projection shares an input scale across experts. The loader takes the maximum
 of each shared group, so use matching scales within a group for checkpoint parity.
 Weight block scales must be finite and strictly positive.
 
+When FSDP2 shards the experts, backward quantizes their weights again instead of
+keeping a fake-quantized copy of every expert on each rank. Otherwise it reuses the
+forward's copy, which is faster. Set `experts.recompute_fake_quant_weights` to `True`
+or `False` to choose.
+
 ## Attach the reference adapter to native torch loop experts
 
 Configure AutoModel with its torch experts and dispatcher, and

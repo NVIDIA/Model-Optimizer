@@ -39,6 +39,7 @@ import torch.nn as nn
 from nemo_automodel.components.moe import experts as automodel_experts
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
 from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor, Replicate
 
 from ...utils.distributed import DistributedProcessGroup, ParallelState
@@ -93,7 +94,7 @@ def _try_stacked_fixed_nvfp4(
 class _FakeQuantWeightGroupedMM(torch.autograd.Function):
     """``grouped_mm(input, fake_quant(weight))`` that recomputes ``fake_quant(weight)`` in backward.
 
-    Saving it instead would keep a copy of every expert's weights alive from the forward to the
+    Slower than saving it, but no copy of every expert's weights stays alive from the forward to the
     backward, which FSDP2 cannot free with the weights it reshards after the forward.
     """
 
@@ -121,7 +122,14 @@ class _FakeQuantWeightGroupedMM(torch.autograd.Function):
 
 @QuantModuleRegistry.register({GroupedExperts: "nemo_automodel_GroupedExperts"})
 class _QuantGroupedExperts(_QuantFunctionalMixin):
-    """``GroupedExperts`` with per-expert weight quantizers and per-projection input quantizers."""
+    """``GroupedExperts`` with per-expert weight quantizers and per-projection input quantizers.
+
+    ``recompute_fake_quant_weights`` chooses whether backward quantizes the weights again (less memory)
+    or reuses their fake-quantized copy from the forward (faster). By default, ``None``, it quantizes
+    them again only under FSDP2, where every rank would otherwise keep a full copy of the experts.
+    """
+
+    recompute_fake_quant_weights: bool | None = None
 
     def _setup(self):
         # GroupedExpertsDeepEP sets n_routed_experts only once expert parallelism is applied.
@@ -188,6 +196,18 @@ class _QuantGroupedExperts(_QuantFunctionalMixin):
         start = weight.device_mesh.get_local_rank(dims[0]) * (n // size)
         return slice(start, start + n // size)
 
+    def _recomputes_weights(self) -> bool:
+        """Whether backward quantizes the weights again: the user's choice, else only under FSDP2."""
+        if self.recompute_fake_quant_weights is not None:
+            return self.recompute_fake_quant_weights
+        if isinstance(self, FSDPModule):
+            return True
+        # Wrapped with its block, FSDP2 gathers these weights into plain tensors for the forward. It
+        # marks the module too when only expert parallelism shards them, but they stay DTensors.
+        return getattr(self, "_is_fsdp_managed_module", False) and not isinstance(
+            self.gate_and_up_projs, DTensor
+        )
+
     def _quantized_grouped_mm(self, input, weight, offs, *, grouped_mm):
         """``grouped_mm`` on the fake-quantized input and weight of one projection."""
         # The forward casts the stored weights to the activation dtype and hands the GEMMs these.
@@ -200,8 +220,10 @@ class _QuantGroupedExperts(_QuantFunctionalMixin):
         if not any(q.is_enabled for q in weight_quantizers):
             return grouped_mm(input, weight, offs)
         # Quantizers that calibrate or run hooks must run once per forward, as they would unfused.
-        if torch.is_grad_enabled() and all(
-            _is_plain_fake_quant(q, static_block=True) for q in weight_quantizers
+        if (
+            torch.is_grad_enabled()
+            and self._recomputes_weights()
+            and all(_is_plain_fake_quant(q, static_block=True) for q in weight_quantizers)
         ):
             return _FakeQuantWeightGroupedMM.apply(
                 input, weight, offs, weight_quantizers, grouped_mm

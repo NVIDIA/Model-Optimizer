@@ -17,6 +17,7 @@
 
 import copy
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -24,6 +25,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import Shard, distribute_tensor
 
 pytest.importorskip("nemo_automodel")
@@ -80,7 +82,7 @@ def test_forward_quantizes_each_expert_like_a_linear():
         torch.testing.assert_close(out, expected)
 
 
-def test_backward_recomputes_fake_quantized_weights(monkeypatch):
+def test_backward_can_recompute_fake_quantized_weights():
     torch.manual_seed(0)
     experts = get_tiny_grouped_experts()
     x, token_mask, weights, indices = get_routed_inputs(experts)
@@ -97,12 +99,15 @@ def test_backward_recomputes_fake_quantized_weights(monkeypatch):
         grads = [inputs.grad, experts.gate_and_up_projs.grad, experts.down_projs.grad]
         return [t for t in saved if t.shape in weight_shapes], grads
 
+    masters = {w.data_ptr() for w in experts.parameters()}
+    saved, expected = saved_and_grads()
+    # By default, backward uses the forward's fake-quantized weights.
+    assert not {t.data_ptr() for t in saved} <= masters
+
+    experts.recompute_fake_quant_weights = True
     saved, grads = saved_and_grads()
     # The weights are kept for backward, not a fake-quantized copy of them.
-    assert {t.data_ptr() for t in saved} <= {w.data_ptr() for w in experts.parameters()}
-
-    monkeypatch.setattr(automodel_plugin, "_is_plain_fake_quant", lambda q, **_: False)
-    _, expected = saved_and_grads()
+    assert saved and {t.data_ptr() for t in saved} <= masters
     for grad, ref in zip(grads, expected, strict=True):
         torch.testing.assert_close(grad, ref)
 
@@ -260,6 +265,72 @@ def _expert_parallel_job(rank, size, deepep):
 @pytest.mark.parametrize("deepep", [False, True], ids=["GroupedExperts", "GroupedExpertsDeepEP"])
 def test_expert_parallel_matches_unsharded(cpu_dist_workers, deepep):
     cpu_dist_workers.run(_expert_parallel_job, deepep=deepep)
+
+
+class _Block(nn.Module):
+    def __init__(self, experts):
+        super().__init__()
+        self.norm, self.experts = nn.Linear(8, 8), experts
+
+    def forward(self, *args):
+        return self.experts(*args)
+
+
+def _fsdp2_job(rank, size):
+    torch.manual_seed(0)
+    reference = get_tiny_grouped_experts()
+    inputs = get_routed_inputs(reference)
+    mtq.quantize(reference, mtq.INT8_DEFAULT_CFG, lambda m: m(*inputs))
+    mesh = init_device_mesh("cpu", (size,))
+    quantize_weights = automodel_plugin._quantize_expert_weights
+
+    def run(wrap_block=None, recompute=None):
+        """Quantizations of the two projections in a training step, and the experts' gradients."""
+        experts = copy.deepcopy(reference)
+        experts.recompute_fake_quant_weights = recompute
+        model = _Block(experts)
+        if wrap_block is not None:
+            # AutoModel wraps the experts on their own, along dimension 1.
+            fully_shard(
+                model if wrap_block else experts,
+                mesh=mesh,
+                shard_placement_fn=lambda p: Shard(1) if p.dim() == 3 else Shard(0),
+                reshard_after_forward=True,
+            )
+        with mock.patch.object(
+            automodel_plugin, "_quantize_expert_weights", side_effect=quantize_weights
+        ) as calls:
+            model(*inputs).square().sum().backward()
+        grads = [experts.gate_and_up_projs.grad, experts.down_projs.grad]
+        return calls.call_count, [g if wrap_block is None else g.full_tensor() for g in grads]
+
+    count, expected = run()
+    assert count == 2
+    for kwargs, quantizations in (
+        ({"wrap_block": False}, 4),
+        ({"wrap_block": True}, 4),
+        ({"wrap_block": False, "recompute": False}, 2),
+    ):
+        count, grads = run(**kwargs)
+        assert count == quantizations, kwargs
+        torch.testing.assert_close(grads, expected)
+
+    # With expert parallelism, FSDP2 marks the experts of a block it wraps but does not shard their
+    # weights, unless it also wraps the experts themselves.
+    mesh = init_device_mesh("cpu", (1, size), mesh_dim_names=("ep_shard", "ep"))
+    for wrap_experts in (False, True):
+        experts = copy.deepcopy(reference)
+        for name, param in list(experts.named_parameters()):
+            param = distribute_tensor(param.detach(), mesh["ep"], [Shard(0)])
+            setattr(experts, name, nn.Parameter(param))
+        if wrap_experts:
+            fully_shard(experts, mesh=mesh["ep_shard"], shard_placement_fn=lambda p: Shard(1))
+        fully_shard(_Block(experts), mesh=mesh["ep"], ignored_params=set(experts.parameters()))
+        assert experts._recomputes_weights() == wrap_experts
+
+
+def test_fsdp2_recomputes_fake_quantized_weights_by_default(cpu_dist_workers):
+    cpu_dist_workers.run(_fsdp2_job)
 
 
 def _pipeline_parallel_job(rank, size):
