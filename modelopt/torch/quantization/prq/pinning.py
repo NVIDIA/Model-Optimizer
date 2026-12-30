@@ -106,14 +106,20 @@ def _seen(quantizer, weight, keys, amax) -> dict:
 
 
 def pinned_encoding(
-    quantizer, weight: torch.Tensor, global_amax: float | None = None, keys=None
+    quantizer, weight: torch.Tensor, global_amax: float | None = None
 ) -> dict[str, torch.Tensor] | None:
     """The :func:`~.packing.encode_weight` tensors pinned to ``quantizer`` for ``weight``, if any.
 
     ``None`` unless ``weight`` has the values the pin was encoded from, or a block of its rows (an
     expert or gate/up half as export and vLLM fold them), ``global_amax`` (by default the fake
-    quantizer's anchor) is the pin's, and format, block size and ``sign_scale`` are unchanged.
+    quantizer's anchor) is the pin's, and format, block size and ``sign_scale`` are unchanged. The
+    tensors are the caller's own, holding only ``weight``'s rows: changing them changes no pin.
     """
+    views = _pinned_views(quantizer, weight, global_amax)
+    return None if views is None else {name: t.clone() for name, t in views.items()}
+
+
+def _pinned_views(quantizer, weight, global_amax=None, keys=None) -> dict | None:
     pin = _entry(quantizer)
     rows = weight.shape[:-1].numel()
     if pin is None or "weight" not in pin or not rows or pin["row_keys"].numel() % rows:
@@ -129,13 +135,10 @@ def pinned_encoding(
     if not match.numel():
         return None
     block = slice(int(match[0]) * rows, (int(match[0]) + 1) * rows)
-    # Each consumer gets its own scalar: export writes one per projection of a fused pin.
-    encoding = {"weight_scale_2": pin["weight_scale_2"].clone()}
-    for name in ("weight", "weight_scale"):
-        part = pin[name].reshape(pinned.numel(), -1)[block].reshape(*weight.shape[:-1], -1)
-        # A block gets its own storage, so what a consumer keeps holds only its rows.
-        encoding[name] = part if rows == pinned.numel() else part.clone()
-    return encoding
+    return {
+        name: pin[name].reshape(pinned.numel(), -1)[block].reshape(*weight.shape[:-1], -1)
+        for name in ("weight", "weight_scale")
+    } | {"weight_scale_2": pin["weight_scale_2"]}
 
 
 def cached_encoding(quantizer, weight: torch.Tensor) -> dict[str, torch.Tensor] | None:
@@ -150,12 +153,12 @@ def cached_encoding(quantizer, weight: torch.Tensor) -> dict[str, torch.Tensor] 
     if weight.is_cuda and torch.cuda.is_current_stream_capturing():
         return None  # the search runs without host syncs; matching a pin does not
     if not (isinstance(cache, _PRQCache) and cache.enabled and weight.is_cuda):
-        return pinned_encoding(quantizer, weight)
+        return _pinned_views(quantizer, weight)
     if weight.requires_grad and torch.is_grad_enabled():
         cache.invalidate()
         return None
     keys = _weight_keys(weight)
-    pinned = pinned_encoding(quantizer, weight, keys=keys)
+    pinned = _pinned_views(quantizer, weight, keys=keys)
     if pinned is not None:
         return pinned
     seen = cache.entry

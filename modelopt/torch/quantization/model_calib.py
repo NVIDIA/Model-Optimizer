@@ -206,13 +206,6 @@ def _fused_projection_groups(module: nn.Module) -> list[list[nn.Module]]:
     return [members for members in groups if all(member is not None for member in members)]
 
 
-def _is_configured_prq_range(quantizer) -> bool:
-    """A PRQ quantizer whose range is set in its config, which calibration and fusion keep."""
-    return is_prq_quantizer(quantizer) and (
-        quantizer._use_constant_amax or quantizer._constant_amax is not None
-    )
-
-
 @torch.no_grad()
 def _sync_fused_projection_amax(model: torch.nn.Module) -> None:
     """Give Megatron-Core projections deployments fuse one per-tensor input and weight range each.
@@ -229,8 +222,6 @@ def _sync_fused_projection_amax(model: torch.nn.Module) -> None:
                 # W4A8 keeps its per-tensor FP8 range in the last quantizer.
                 if isinstance(quantizer, SequentialQuantizer):
                     quantizer = quantizer[-1]
-                if _is_configured_prq_range(quantizer):
-                    continue  # its fake quantizer anchors at this range, so it stays as configured
                 amax = getattr(quantizer, "_amax", None)
                 if (
                     quantizer is None
@@ -241,8 +232,6 @@ def _sync_fused_projection_amax(model: torch.nn.Module) -> None:
                     break
                 quantizers.append((quantizer, amax))
             else:
-                if len(quantizers) < 2:
-                    continue
                 shared = torch.stack([amax.float().reshape(()) for _, amax in quantizers]).max()
                 for quantizer, amax in quantizers:
                     quantizer.amax = shared.to(amax).reshape(amax.shape)
@@ -799,7 +788,22 @@ def max_calibrate_with_encoders(
     """
     names = module_name_maps(model)
     target_modules, encoders = _encoder_target_modules(names, _MAX_ENCODER_REGISTRY)
-    max_calibrate(model, forward_loop, **kwargs)
+    # A configured PRQ range holds 0, the identity of every max calibration takes (fused projections,
+    # MoE experts, expert parallelism), so it neither raises nor takes its peers' range.
+    configured = [
+        q
+        for q in model.modules()
+        if is_prq_quantizer(q)
+        and q._constant_amax is not None
+        and getattr(q, "_amax", None) is not None
+    ]
+    for quantizer in configured:
+        quantizer._amax.zero_()
+    try:
+        max_calibrate(model, forward_loop, **kwargs)
+    finally:
+        for quantizer in configured:
+            quantizer.amax = float(quantizer._constant_amax)
     _share_weight_amax(model, encoders, kwargs.get("shared_states"))
     # A multi-rank job may shard or offload the model after quantizing it (FSDP2, ZeRO), so there
     # only Megatron parallel linears, whose weights stay resident, keep pins.
@@ -850,7 +854,7 @@ def _share_weight_amax(model: nn.Module, encoders, shared_states=None) -> None:
             for member in members
             if isinstance(quantizer := getattr(member, "weight_quantizer", None), TensorQuantizer)
             and getattr(encoders.get(id(quantizer)), "share_fused_amax", False)
-            and not _is_configured_prq_range(quantizer)
+            and not (quantizer._use_constant_amax or quantizer._constant_amax is not None)
         ]
         amaxes = [quantizer.amax for quantizer in quantizers]
         if len(quantizers) < 2 or any(a is None or a.numel() != 1 for a in amaxes):

@@ -28,12 +28,18 @@ _EXTRA_ARGS = {"sign_scale"}
 
 
 def fused_amax(quantizer) -> torch.Tensor | None:
-    """The calibrated per-tensor amax, raised to its fused group's ``_fused_amax``; ``None`` if unset."""
+    """The calibrated per-tensor amax, raised to its fused group's ``_fused_amax``; ``None`` if unset.
+
+    A configured ``constant_amax`` is returned as set, whatever calibration or a sync wrote since.
+    """
     amax = getattr(quantizer, "amax", None)
+    if getattr(quantizer, "_constant_amax", None) is not None:
+        device = None if amax is None else amax.device
+        return torch.full((), float(quantizer._constant_amax), device=device)
     if amax is None or amax.numel() != 1:
         return None
     amax = amax.detach().float().reshape(())
-    shared = getattr(quantizer, "_fused_amax", None)
+    shared = None if quantizer._use_constant_amax else getattr(quantizer, "_fused_amax", None)
     return amax if shared is None else torch.maximum(amax, shared.detach().to(amax).reshape(()))
 
 
