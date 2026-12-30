@@ -261,6 +261,8 @@ def run_example_in_process(cmd_parts: list[str], example_path: str) -> str:
                     _preserved_signal_handlers(),
                     _capture_output() as native,
                     patch.object(sys, "argv", argv),
+                    # A script can import siblings lazily in get_args() or main().
+                    patch.object(sys, "path", [example_dir, *sys.path]),
                 ):
                     args = module.get_args()
                     module.main(args)

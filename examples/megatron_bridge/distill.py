@@ -49,7 +49,7 @@ from megatron.bridge.training.config import (
     TrainingConfig,
     ValidationConfig,
 )
-from megatron.bridge.training.distill import distill
+from megatron.bridge.training.distill import distill as bridge_distill
 from megatron.bridge.training.post_training.checkpointing import has_modelopt_state
 from megatron.bridge.training.post_training.distillation import ModelOptDistillConfig
 from megatron.bridge.utils.vocab_utils import calculate_padded_vocab_size
@@ -1061,43 +1061,40 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
         mixed_precision="bf16_mixed",
     )
 
+    distill = bridge_distill
+    if args.linear_attention_recipe:
+        # Older Core builds used for ordinary QAD may not provide GDN/KDA.
+        from linear_attention import linear_attention_training
+
+        if is_vlm:
+            raise ValueError("Linear-attention QAD currently requires a text-only checkpoint.")
+
+        def distill(config, **kwargs):
+            with linear_attention_training(
+                config,
+                load_recipe(args.linear_attention_recipe).quantize,
+                args.prefill_tokens,
+                teacher_provider,
+                train_all_weights=not args.train_linear_attention_only,
+                teacher_serving_arithmetic=args.teacher_serving_arithmetic,
+                recompute_gdn=args.recompute_gdn,
+                decode_tokens=args.decode_tokens,
+                decode_window_position=args.decode_window_position,
+            ) as forward_step:
+                # Restore before state setup and KD conversion. On resume Bridge restores the run.
+                if student_path and not has_modelopt_state(checkpoint_dir):
+                    distill_provider.register_pre_wrap_hook(_restore_student_hook, prepend=True)
+                return bridge_distill(config, forward_step_func=forward_step, **kwargs)
+    elif student_path:
+        distill_provider.register_pre_wrap_hook(_restore_student_hook, prepend=True)
+
     print_rank_0("\nStarting distillation...")
     # Before training: a resumed run starts with the previous run's checkpoint in place, so
     # only a move in this marker shows that this run saved one of its own.
     saved_before = checkpoint_marker(args, DISTILL)
     callbacks = [FakeQuantWeightCache()] if args.fake_quant_weight_cache else None
     try:
-        with contextlib.ExitStack() as training:
-            step_args = ()
-            if args.linear_attention_recipe:
-                # Older Core builds used for ordinary QAD may not provide GDN/KDA.
-                from linear_attention import linear_attention_training
-
-                if is_vlm:
-                    raise ValueError(
-                        "Linear-attention QAD currently requires a text-only checkpoint."
-                    )
-                forward_step = training.enter_context(
-                    linear_attention_training(
-                        config,
-                        load_recipe(args.linear_attention_recipe).quantize,
-                        args.prefill_tokens,
-                        teacher_provider,
-                        train_all_weights=not args.train_linear_attention_only,
-                        teacher_serving_arithmetic=args.teacher_serving_arithmetic,
-                        recompute_gdn=args.recompute_gdn,
-                        decode_tokens=args.decode_tokens,
-                        decode_window_position=args.decode_window_position,
-                    )
-                )
-                step_args = (forward_step,)
-            # Restore before linear-attention setup, and before the KD conversion hook.
-            # A resumed run restores its own policy and weights through Bridge instead.
-            if student_path and not (
-                args.linear_attention_recipe and has_modelopt_state(checkpoint_dir)
-            ):
-                distill_provider.register_pre_wrap_hook(_restore_student_hook, prepend=True)
-            distill(config, *step_args, callbacks=callbacks)
+        distill(config, callbacks=callbacks)
     finally:
         # In a finally: when --exit_interval or --exit_duration_in_mins fires -- which is how
         # a Slurm run usually ends -- Megatron-Bridge calls sys.exit() from inside train(),
