@@ -31,6 +31,7 @@ class DlaGraph:
         """Bind live graph access and initializer naming to this conversion only."""
         self.model = model
         self.add_initializer = initializer_factory(model.graph)
+        self.batch_nodes = frozenset(model.graph)
         self.native_shapes = {}
         self.planned_shapes = {}
         self.public_outputs = []
@@ -64,8 +65,12 @@ class DlaGraph:
         self.public_outputs.clear()
 
     def apply_patterns(self, rules: list[pattern.RewriteRule]) -> int:
-        """Apply one ordered SDK rewrite batch."""
-        return pattern.RewriteRuleSet(rules).apply_to_model(self.model) if rules else 0
+        """Apply one ordered SDK batch; generated nodes remain available to its rules."""
+        self.batch_nodes = frozenset(self.model.graph)
+        try:
+            return pattern.RewriteRuleSet(rules).apply_to_model(self.model) if rules else 0
+        finally:
+            self.batch_nodes = frozenset()
 
     def apply_pass(self, transform: ir.passes.InPlacePass) -> ir.passes.PassResult:
         """Run a direct in-place pass through the SDK's contract checks."""
