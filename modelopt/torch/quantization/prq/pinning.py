@@ -34,6 +34,7 @@ The pin is a set of integer buffers, so it moves with offloading, is saved by
 import torch
 
 from ..ggml.common import _row_keys
+from ..nn.modules.tensor_quantizer import register_state_dict_only_buffers
 from ..utils.calib_utils import MaxEncoder, register_max_encoder
 from .backend import is_prq_quantizer, scale_anchor
 from .packing import check_packable, encode_weight
@@ -41,6 +42,8 @@ from .packing import check_packable, encode_weight
 __all__ = ["pinned_encoding", "slice_pin"]
 
 PINNED_PREFIX = "_prq_pinned_"
+# Pins ride in the state dict only: a checkpoint without them (e.g. a sharded one) never allocates them.
+register_state_dict_only_buffers(PINNED_PREFIX)
 PIN_HEADROOM = 0.1  # fraction of a device's memory that pinning leaves free
 # Peak device memory of encode_weight per weight, measured at 5.6-6.7 bytes for PRQ1-3 on bf16.
 ENCODE_BYTES_PER_WEIGHT = 7

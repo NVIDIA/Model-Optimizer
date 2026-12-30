@@ -81,6 +81,17 @@ QuantBackendExportConverter = Callable[[nn.Module], None]
 
 _QUANT_FUNCTIONAL_BACKENDS: dict[str, QuantBackendEntrypoint] = {}
 _QUANT_BACKEND_EXPORT_CONVERTERS: dict[str, QuantBackendExportConverter] = {}
+_STATE_DICT_ONLY_BUFFER_PREFIXES: list[str] = []
+
+
+def register_state_dict_only_buffers(prefix: str) -> None:
+    """Keep the buffers named ``prefix*`` out of the quantizer's modelopt state.
+
+    Such buffers are saved only in the state dict. A restore allocates them only when the state
+    dict it loads has them, so a checkpoint that leaves them out (e.g. a sharded one) never does.
+    """
+    if prefix not in _STATE_DICT_ONLY_BUFFER_PREFIXES:
+        _STATE_DICT_ONLY_BUFFER_PREFIXES.append(prefix)
 
 
 def register_quant_backend(
@@ -1464,10 +1475,26 @@ class TensorQuantizer(nn.Module):
         for k, v in self._parameters.items():
             metadata["params"][k] = {"shape": v.shape, "dtype": v.dtype}
         for k, v in self._buffers.items():
-            if k in self._non_persistent_buffers_set:
+            if k in self._non_persistent_buffers_set or k.startswith(
+                tuple(_STATE_DICT_ONLY_BUFFER_PREFIXES)
+            ):
                 continue
             metadata["buffers"][k] = {"shape": v.shape, "dtype": v.dtype}
         return metadata
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # Buffers kept out of the modelopt state are allocated here, if the state dict has them,
+        # on the device of the quantizer's restored state.
+        device = next((b.device for b in self._buffers.values() if b is not None), None)
+        for key, value in state_dict.items():
+            name = key.removeprefix(prefix)
+            if (
+                key.startswith(prefix)
+                and name.startswith(tuple(_STATE_DICT_ONLY_BUFFER_PREFIXES))
+                and name not in self._buffers
+            ):
+                self.register_buffer(name, torch.empty_like(value, device=device or value.device))
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def _del_pytorch_state(self):
         # Lets delete the parameters and buffers

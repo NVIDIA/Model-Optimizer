@@ -284,12 +284,7 @@ def quant_module_get_extra_state(self) -> dict:
     quantizer_state = {}
     for name, module in self.named_modules():
         if isinstance(module, TensorQuantizer):
-            state = module.get_modelopt_state()
-            # sharded_state_dict leaves PRQ pins out, so the restore must not allocate them either.
-            buffers = state.get("_pytorch_state_metadata", {}).get("buffers", {})
-            for buffer in [b for b in buffers if b.startswith(PRQ_PINNED_PREFIX)]:
-                del buffers[buffer]
-            quantizer_state[name] = state
+            quantizer_state[name] = module.get_modelopt_state()
 
     extra_state["modelopt_quantizer_state"] = quantizer_state
     if _saves_swiglu_rows(self):
@@ -954,14 +949,17 @@ class _MegatronParallelLinear(_ParallelLinear):
         return sharded_state_dict
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        # Checkpoints written before the extra state left PRQ pins out recreate them; drop them.
+        # Checkpoints whose modelopt state still lists PRQ pins recreate them; drop them.
         for name, quantizer in self.named_modules():
             if isinstance(quantizer, TensorQuantizer):
                 for pin in [b for b in quantizer._buffers if b.startswith(PRQ_PINNED_PREFIX)]:
                     if f"{prefix}{name}.{pin}" not in state_dict:
                         delattr(quantizer, pin)
         for k in list(state_dict.keys()):
-            if not any(qt + "_quantizer" in k for qt in ["weight", "input", "output"]):
+            # PRQ pins keep their saved layout; their quantizer allocates them as it loads.
+            if PRQ_PINNED_PREFIX in k or not any(
+                qt + "_quantizer" in k for qt in ["weight", "input", "output"]
+            ):
                 continue
             name = k.split(prefix)[-1] if prefix else k
             state_dict[k] = state_dict[k].view_as(self.state_dict()[name])

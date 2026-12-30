@@ -149,7 +149,9 @@ def test_max_calibration_pins_codes_that_forwards_and_export_reuse(fmt, monkeypa
     buffer = io.BytesIO()
     mto.save(model, buffer)
     buffer.seek(0)
+    searches.clear()
     assert torch.equal(mto.restore(net(), buffer)(x), pinned_out)
+    assert not searches  # the restore loaded the pins rather than searching again
 
     with torch.no_grad():
         linear.weight.mul_(1.01)
