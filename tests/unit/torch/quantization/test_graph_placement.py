@@ -192,6 +192,56 @@ def test_quantize_graph_warns_of_another_weight_axis():
     assert graph_module.get_submodule("b.weight_quantizer").axis == 1
 
 
+class _Root(torch.nn.Conv2d):
+    def forward(self, x):
+        return torch.relu(super().forward(x))
+
+
+def test_quantize_graph_root_layer():
+    example = torch.randn(2, 3, 16, 16)
+    graph_module = mtq.quantize_graph(
+        _Root(3, 16, 3), mtq.INT8_DEFAULT_CFG, (example,), lambda m: m(example), log_level="WARNING"
+    )
+    assert graph_module.input_quantizer.amax is not None  # named as in module-based quantization
+
+    # Weight-only max calibration needs no data.
+    config = copy.deepcopy(mtq.INT8_DEFAULT_CFG)
+    config["quant_cfg"].append({"quantizer_name": "*input_quantizer", "enable": False})
+    model = _Root(3, 16, 3)
+    graph_module = mtq.quantize_graph(model, config, (example,), log_level="WARNING")
+    torch.testing.assert_close(
+        graph_module.weight_quantizer.amax, model.weight.abs().amax((1, 2, 3), keepdim=True)
+    )
+
+
+class _CollidingConstants(torch.nn.Module):
+    """Reads, in train mode only, two constants whose names flatten to the same one."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(3, 16, 3)
+        self.a = torch.nn.Module()
+        self.a.b = torch.tensor(1.0)
+        self.a_b = torch.tensor(100.0)
+
+    def forward(self, x):
+        y = torch.relu(self.conv(x))
+        return y + self.a.b + 2 * self.a_b if self.training else y
+
+
+def test_quantize_graph_keeps_train_only_constants_apart():
+    example = torch.randn(2, 3, 16, 16)
+    graph_module = mtq.quantize_graph(
+        _CollidingConstants(),
+        mtq.INT8_DEFAULT_CFG,
+        (example,),
+        lambda m: m(example),
+        log_level="WARNING",
+    )
+    expected = graph_module.eval()(example) + 201
+    torch.testing.assert_close(graph_module.train()(example), expected)
+
+
 class _TrainOnlyCodeBlock(torch.nn.Module):
     """A residual block with train-only code: noise, an auxiliary head and in-place dropout."""
 

@@ -371,14 +371,21 @@ def _nested_parallel_state_job(rank, size):
     own_groups = [dist.new_group([r]) for r in range(size)]
     world = dist.new_group(timeout=timedelta(seconds=10))
     model = _ParallelStateOwner(world, child=_ParallelStateOwner(own_groups[rank]))
+    # An expert's weight under a plain root, which differs between expert-parallel ranks.
+    experts = nn.Module()
+    experts.parallel_state = ParallelState(-1, expert_model_parallel_group=world)
+    experts.experts = nn.Module()
+    experts.experts.weight_quantizer = TensorQuantizer()
     try:
         max_calibrate(model, lambda m: m(torch.full((4,), rank + 1.0)))
+        max_calibrate(experts, lambda m: m.experts.weight_quantizer(torch.full((4,), rank + 1.0)))
     finally:
         for group in [*own_groups, world]:
             dist.destroy_process_group(group)
     assert model.quantizer.amax.item() == size
     # The child's quantizer syncs over its own group only, not first over the root's.
     assert model.child.quantizer.amax.item() == rank + 1
+    assert experts.experts.weight_quantizer.amax.item() == rank + 1
 
 
 def test_max_calibrate_syncs_unowned_quantizers_over_their_nearest_parallel_state(

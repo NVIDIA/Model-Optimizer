@@ -407,6 +407,7 @@ def _sdpa_math(
 def _adopt_graph(graph_module: fx.GraphModule, train_module: fx.GraphModule) -> fx.Graph:
     """Return the graph of ``train_module`` with its attributes resolved on ``graph_module``."""
     graph = train_module.graph
+    renamed: dict[str, str] = {}
     for node in graph.nodes:
         if node.op not in ("get_attr", "call_module"):
             continue
@@ -418,14 +419,21 @@ def _adopt_graph(graph_module: fx.GraphModule, train_module: fx.GraphModule) -> 
         if shared:  # the parameters and buffers of the model
             continue
         # E.g. the export's guards or constants, which differ between the exports.
-        name = "_train_" + node.target.replace(".", "_")
+        if node.target in renamed:
+            node.target = renamed[node.target]
+            continue
+        base = name = "_train_" + node.target.replace(".", "_")
+        for index in itertools.count(1):  # e.g. ``a.b`` and ``a_b`` flatten to the same name
+            if not hasattr(graph_module, name):
+                break
+            name = f"{base}_{index}"
         if isinstance(attr, torch.nn.Module):
             graph_module.add_submodule(name, attr)
         elif isinstance(attr, torch.Tensor) and not isinstance(attr, torch.nn.Parameter):
             graph_module.register_buffer(name, attr, persistent=False)
         else:
             raise ValueError(f"The train graph reads '{node.target}' that the eval graph lacks.")
-        node.target = name
+        renamed[node.target] = node.target = name
     graph.owning_module = graph_module
     return graph
 
@@ -822,8 +830,10 @@ def _quantizer_name(
         stack = first_consumer.meta.get("nn_module_stack", {})
         owner = next(reversed(stack.values()))[0] if stack else ""
         # The activation input of a module's own op (e.g. a Conv2d's conv) is its input_quantizer.
+        # The root has no prefix, so only its direct attributes count as its own.
         own_op = any(
-            arg.op == "get_attr" and arg.target.startswith(f"{owner}.")
+            arg.op == "get_attr"
+            and (arg.target.startswith(f"{owner}.") if owner else "." not in arg.target)
             for arg in first_consumer.all_input_nodes
         )
         leaf = "input_quantizer" if own_op else f"{source.name}_input_quantizer"
