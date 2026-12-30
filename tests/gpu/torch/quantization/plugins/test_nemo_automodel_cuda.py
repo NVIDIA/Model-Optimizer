@@ -79,7 +79,8 @@ def test_nvfp4_forward_matches_per_expert_reference(monkeypatch):
     assert (out - expected).float().norm() / expected.float().norm() < 5e-2
 
 
-def test_nvfp4_recomputed_backward_matches_saved_weights(monkeypatch):
+@pytest.mark.parametrize("fixed", [False, True], ids=["dynamic", "checkpoint"])
+def test_nvfp4_recomputed_backward_matches_saved_weights(monkeypatch, fixed):
     torch.manual_seed(0)
     experts = get_tiny_grouped_experts(
         num_experts=8, hidden=128, inter=64, dtype=torch.bfloat16, device="cuda"
@@ -87,16 +88,29 @@ def test_nvfp4_recomputed_backward_matches_saved_weights(monkeypatch):
     x, token_mask, weights, indices = get_routed_inputs(experts, num_tokens=64)
     mtq.quantize(experts, mtq.NVFP4_DEFAULT_CFG, lambda m: m(x, token_mask, weights, indices))
 
-    def grads():
-        inputs = x.clone().requires_grad_()
-        experts.zero_grad()
-        experts(inputs, token_mask, weights, indices).float().square().sum().backward()
-        return [inputs.grad, experts.gate_and_up_projs.grad, experts.down_projs.grad]
+    if fixed:
+        checkpoint = repack_with_halved_block_scales(
+            experts, export_hf_experts(experts, "experts"), "experts"
+        )
+        load_nvfp4_expert_scales(experts, checkpoint, "experts")
 
-    recomputed = grads()
+    upstream = torch.randn_like(x)
+
+    def step(model):
+        inputs = x.clone().requires_grad_()
+        optimizer = torch.optim.SGD(model.parameters(), lr=1e-2)
+        output = model(inputs, token_mask, weights, indices)
+        output.backward(upstream)
+        params = (model.gate_and_up_projs, model.down_projs)
+        before = [p.detach().clone() for p in params]
+        optimizer.step()
+        updates = [p.detach() - old for p, old in zip(params, before, strict=True)]
+        assert all(update.any() for update in updates)
+        return output.detach(), inputs.grad, *(p.grad for p in params), *updates
+
+    recomputed = step(copy.deepcopy(experts))
     monkeypatch.setattr(automodel_plugin, "_is_plain_fake_quant", lambda q, **_: False)
-    for grad, expected in zip(recomputed, grads(), strict=True):
-        torch.testing.assert_close(grad, expected)
+    torch.testing.assert_close(recomputed, step(experts))
 
 
 def test_nvfp4_checkpoint_block_scales_stay_fixed_in_training(monkeypatch):
