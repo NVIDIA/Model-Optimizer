@@ -1075,15 +1075,13 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
                 load_recipe(args.linear_attention_recipe).quantize,
                 args.prefill_tokens,
                 teacher_provider,
+                restore_student_hook=_restore_student_hook if student_path else None,
                 train_all_weights=not args.train_linear_attention_only,
                 teacher_serving_arithmetic=args.teacher_serving_arithmetic,
                 recompute_gdn=args.recompute_gdn,
                 decode_tokens=args.decode_tokens,
                 decode_window_position=args.decode_window_position,
             ) as forward_step:
-                # Restore before state setup and KD conversion. On resume Bridge restores the run.
-                if student_path and not has_modelopt_state(checkpoint_dir):
-                    distill_provider.register_pre_wrap_hook(_restore_student_hook, prepend=True)
                 return bridge_distill(config, forward_step_func=forward_step, **kwargs)
     elif student_path:
         distill_provider.register_pre_wrap_hook(_restore_student_hook, prepend=True)

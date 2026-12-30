@@ -25,6 +25,7 @@ from megatron.bridge.training.post_training.checkpointing import (
     load_modelopt_state,
 )
 from megatron.bridge.training.state import GlobalState
+from megatron.bridge.training.utils.checkpoint_utils import checkpoint_exists
 from megatron.core.ssm import gated_delta_net
 from megatron.core.utils import unwrap_model
 
@@ -46,6 +47,7 @@ def linear_attention_training(
     prefill_tokens=None,
     teacher_provider=None,
     *,
+    restore_student_hook=None,
     train_all_weights=True,
     teacher_serving_arithmetic=False,
     recompute_gdn=False,
@@ -65,7 +67,10 @@ def linear_attention_training(
     if prefill_tokens is not None and not 0 <= prefill_tokens < config.dataset.seq_length:
         raise ValueError("prefill-tokens must leave at least one suffix label")
 
-    resume = config.checkpoint.load and has_modelopt_state(config.checkpoint.load)
+    # An interrupted save can leave ModelOpt metadata before Bridge commits its tracker.
+    resume = checkpoint_exists(config.checkpoint.load) and has_modelopt_state(
+        config.checkpoint.load
+    )
     teachers = []
     with ExitStack() as phases:
 
@@ -141,6 +146,8 @@ def linear_attention_training(
             )
 
         config.model.register_pre_wrap_hook(prepare_student, prepend=True)
+        if restore_student_hook is not None and not resume:
+            config.model.register_pre_wrap_hook(restore_student_hook, prepend=True)
         if teacher_provider is not None and teacher_serving_arithmetic:
 
             def prepare_teacher(models):

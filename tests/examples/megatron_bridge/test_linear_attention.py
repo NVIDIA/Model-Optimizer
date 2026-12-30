@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import json
+import shutil
 
 import pytest
 import torch
@@ -124,13 +125,22 @@ def test_standard_distill_linear_attention_resume(state_hf_model, tmp_path, prom
     run_example_command(command, example_path="megatron_bridge")
     assert (checkpoint / "latest_checkpointed_iteration.txt").read_text().strip() == "2"
     if not prompt_data:
-        # The usual PTQ -> QAD entry initializes a new run from a ModelOpt checkpoint.
+        # An interrupted first save can leave state metadata without a committed tracker.
+        init_dir = tmp_path / "initialized/checkpoints"
+        shutil.copytree(checkpoint / "iter_0000002", init_dir / "iter_0000002")
+        assert has_modelopt_state(str(init_dir))
         initialized = command.copy()
         initialized[initialized.index("--output_dir") + 1] = str(tmp_path / "initialized")
         initialized[initialized.index("--train_iters") + 1] = "1"
-        initialized.extend(["--student_megatron_path", str(checkpoint / "iter_0000002")])
+        initialized.extend(
+            [
+                "--student_megatron_path",
+                str(checkpoint / "iter_0000002"),
+                "--train_linear_attention_only",
+            ]
+        )
         run_example_command(initialized, example_path="megatron_bridge")
-        assert has_modelopt_state(str(tmp_path / "initialized/checkpoints"))
+        assert has_modelopt_state(str(init_dir / "iter_0000001"))
     reset_megatron_global_state()
     try:
         _, _, models, student, _ = load_mbridge_model_from_hf(
@@ -148,6 +158,14 @@ def test_standard_distill_linear_attention_resume(state_hf_model, tmp_path, prom
         assert attention.linear_attention_config.rounding == rounding
         assert torch.isfinite(attention.out_proj.weight).all()
         # The standard QAD default trains the whole student, including its MLP.
-        assert not torch.equal(student.decoder.layers[0].mlp.linear_fc2.weight, before_mlp)
+        mlp_weight = student.decoder.layers[0].mlp.linear_fc2.weight
+        assert not torch.equal(mlp_weight, before_mlp)
+        if not prompt_data:
+            # The new run must have started from the requested student and kept its MLP frozen.
+            trained_mlp = mlp_weight.detach().clone()
+            load_modelopt_megatron_checkpoint(
+                models, str(init_dir / "iter_0000001"), restore_modelopt_state=False
+            )
+            assert torch.equal(student.decoder.layers[0].mlp.linear_fc2.weight, trained_mlp)
     finally:
         reset_megatron_global_state()
