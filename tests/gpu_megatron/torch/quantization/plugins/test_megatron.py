@@ -4146,21 +4146,39 @@ def test_dsa_kv_cache_quant(dist_workers_size_1, tmp_path):
 
 @pytest.mark.skipif(not HAS_TE, reason="SSA requires Transformer Engine projections")
 @pytest.mark.parametrize(
-    "native_kernel",
-    [pytest.param(False, id="fp8-capture"), pytest.param(True, id="nvfp4-kernel")],
+    ("native_kernel", "quantize_projections"),
+    [
+        pytest.param(False, False, id="fp8-capture"),
+        pytest.param(True, False, id="nvfp4-cudnn"),
+        pytest.param(True, True, id="nvfp4-w4a4-kv-cudnn"),
+    ],
 )
 @torch.no_grad()
 def test_native_sparse_attention_operand_checkpoint(
-    request, tmp_path, monkeypatch, cuda_capability, native_kernel
+    request, tmp_path, monkeypatch, cuda_capability, native_kernel, quantize_projections
 ):
-    """Check SSA operand placement, native checkpoint keys, and restored attention output."""
+    """Check cuDNN SSA operand placement, checkpoint keys, and restored attention output."""
+    # Megatron-LM #9436 at 073884868e20641dbec2c49e4e69e1784cecd852.
+    # The real kernel requires nvidia-cudnn-frontend >= 1.33, CuTe DSL >= 4.8, and SM100/SM103.
+    pytest.importorskip(
+        "megatron.core.transformer.experimental_attention_variant.simplified_sparse_attention_cudnn",
+        reason="Requires the Megatron-LM #9436 cuDNN SSA integration",
+        exc_type=ImportError,
+    )
     ssa = pytest.importorskip(
         "megatron.core.transformer.experimental_attention_variant.simplified_sparse_attention",
         exc_type=ImportError,
     )
-    kernels = pytest.importorskip("simplified_sparse_attention", exc_type=ImportError)
-    if native_kernel and cuda_capability != (10, 3):
-        pytest.skip("The SSA CuTe kernel requires SM103")
+    if native_kernel:
+        if cuda_capability not in ((10, 0), (10, 3)):
+            pytest.skip("cuDNN simplified sparse attention requires SM100 or SM103")
+        try:
+            ssa.bind_cudnn_sparse_attention()
+        except ImportError as error:
+            pytest.skip(str(error))
+    else:
+        # Construction binds cuDNN before forward. The capture case replaces that call boundary.
+        monkeypatch.setattr(ssa, "bind_cudnn_sparse_attention", lambda *, dense_teacher: None)
     # Set up NCCL only after checking the optional backend.
     request.getfixturevalue("distributed_setup_size_1")
 
@@ -4201,15 +4219,15 @@ def test_native_sparse_attention_operand_checkpoint(
     seq_len = 1024 if native_kernel else 8
     hidden = torch.randn(seq_len, 1, config.hidden_size, device="cuda", dtype=config.params_dtype)
     operands = []
-    sparse_attention = kernels.sparse_attention
+    run_sparse_attention = ssa.run_sparse_attention
 
-    def capture_sparse_attention(query, key, value, *args, **kwargs):
+    def capture_sparse_attention(kernels, query, key, value, *args, **kwargs):
         operands.append(tuple(tensor.clone() for tensor in (query, key, value)))
         if native_kernel:
-            return sparse_attention(query, key, value, *args, **kwargs)
-        return query, None
+            return run_sparse_attention(kernels, query, key, value, *args, **kwargs)
+        return query.flatten(2), None
 
-    monkeypatch.setattr(kernels, "sparse_attention", capture_sparse_attention)
+    monkeypatch.setattr(ssa, "run_sparse_attention", capture_sparse_attention)
     model = make_attention()
     native_state = model.sharded_state_dict()
     indexer_keys = (
@@ -4218,27 +4236,77 @@ def test_native_sparse_attention_operand_checkpoint(
     )
     quantizer_names = ("q_bmm_quantizer", "k_bmm_quantizer", "v_bmm_quantizer")
     calibrated_names = quantizer_names[1:] if native_kernel else quantizer_names
-    operand_cfg = (
-        mtq.NVFP4_KV_CFG["quant_cfg"]
-        if native_kernel
-        else [{"quantizer_name": "*[qkv]_bmm_quantizer", "cfg": {"num_bits": (4, 3), "axis": None}}]
-    )
-    quantize_config = {
-        "quant_cfg": [{"quantizer_name": "*", "enable": False}, *operand_cfg],
-        "algorithm": "max",
-    }
+    if native_kernel:
+        quantize_config = mtq.utils.update_quant_cfg_with_kv_cache_quant(
+            mtq.NVFP4_DEFAULT_CFG if quantize_projections else {},
+            mtq.NVFP4_KV_CFG["quant_cfg"],
+        )
+    else:
+        quantize_config = {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {
+                    "quantizer_name": "*[qkv]_bmm_quantizer",
+                    "cfg": {"num_bits": (4, 3), "axis": None},
+                },
+            ],
+            "algorithm": "max",
+        }
     model = mtq.quantize(model, quantize_config, lambda module: module(hidden, attention_mask=None))
     assert isinstance(model.core_attention, _QuantSimplifiedSparseAttentionCore)
     (calibration_operands,) = operands
-    output, _ = model(hidden, attention_mask=None)
+
+    indexer = model.core_attention.indexer
+    indexer_quantizers = [
+        quantizer
+        for projection in (indexer.linear_q, indexer.linear_k)
+        for quantizer in (projection.input_quantizer, projection.weight_quantizer)
+    ]
+    for quantizer in (
+        *indexer_quantizers,
+        model.linear_qkv.input_quantizer,
+        model.linear_qkv.weight_quantizer,
+        model.linear_proj.input_quantizer,
+        model.linear_proj.weight_quantizer,
+    ):
+        assert quantizer.is_enabled == quantize_projections
+        if quantize_projections:
+            assert quantizer.is_nvfp4_dynamic
+
+    operand_inputs = {}
+    indexer_qdq_calls = set()
+
+    def capture_operand_input(quantizer, args):
+        operand_inputs[quantizer] = args[0].clone()
+
+    def check_indexer_qdq(quantizer, args, output):
+        assert not torch.equal(output, args[0])
+        indexer_qdq_calls.add(quantizer)
+
+    with ExitStack() as hooks:
+        if quantize_projections:
+            for name in quantizer_names:
+                quantizer = getattr(model.core_attention, name)
+                hooks.enter_context(quantizer.register_forward_pre_hook(capture_operand_input))
+            for quantizer in indexer_quantizers:
+                hooks.enter_context(quantizer.register_forward_hook(check_indexer_qdq))
+        output, _ = model(hidden, attention_mask=None)
+    if quantize_projections:
+        assert indexer_qdq_calls == set(indexer_quantizers)
     assert output.shape == hidden.shape
     quantized_operands = operands[-1]
-    for name, raw, quantized in zip(quantizer_names, calibration_operands, quantized_operands):
+    for name, calibrated, quantized in zip(
+        quantizer_names, calibration_operands, quantized_operands
+    ):
         quantizer = getattr(model.core_attention, name)
+        # W4A4 changes the projections after calibration, so use inputs from this forward for QDQ.
+        raw = operand_inputs[quantizer] if quantize_projections else calibrated
         assert quantizer.is_enabled == (name in calibrated_names)
         if quantizer.is_enabled:
             assert quantizer.is_nvfp4_fp8_upcast == native_kernel
-            torch.testing.assert_close(quantizer.amax.reshape(()).float(), raw.abs().amax().float())
+            torch.testing.assert_close(
+                quantizer.amax.reshape(()).float(), calibrated.abs().amax().float()
+            )
             assert not torch.equal(quantized, raw)
         torch.testing.assert_close(quantized, quantizer(raw), rtol=0, atol=0)
 
@@ -4284,6 +4352,7 @@ def test_native_sparse_attention_operand_checkpoint(
     "checkpoint",
     [
         "sharded",
+        "nvfp4",
         "full",
         "rotate-full",
         "fp8-affine",
@@ -4325,12 +4394,12 @@ def test_sparse_attention_operand_checkpoint(distributed_setup_size_1, tmp_path,
         ],
         "algorithm": "max",
     }
-    if checkpoint == "nvfp4-affine":
+    if checkpoint == "nvfp4":
+        quantize_config["quant_cfg"][1:] = mtq.NVFP4_KV_CFG["quant_cfg"]
+    elif checkpoint == "nvfp4-affine":
         quantize_config["quant_cfg"][1:] = mtq.NVFP4_AFFINE_KV_CFG["quant_cfg"]
     elif checkpoint == "fp8-affine":
         quantize_config["quant_cfg"][1:] = mtq.FP8_AFFINE_KV_CFG["quant_cfg"]
-    elif checkpoint == "non-scalar-save":
-        quantize_config["quant_cfg"][1]["cfg"] = {"num_bits": 8, "axis": -1}
     elif checkpoint == "rotate-full":
         quantize_config["quant_cfg"][1:] = mtq.NVFP4_KV_ROTATE_CFG["quant_cfg"]
     else:
@@ -4393,7 +4462,9 @@ def test_sparse_attention_operand_checkpoint(distributed_setup_size_1, tmp_path,
             return
         core = mtq.quantize(SparseAttentionCore(), quantize_config, lambda model: model(*qkv))
         if checkpoint == "non-scalar-save":
-            assert core.k_bmm_quantizer.amax.numel() == query.shape[-1]
+            # Simulate incompatible state that did not come from a supported calibration.
+            core.k_bmm_quantizer.reset_amax()
+            core.k_bmm_quantizer.amax = query.new_tensor([3.0, 6.0])
             with pytest.raises(NotImplementedError):
                 save_distributed_checkpoint(tmp_path, core)
             with pytest.raises(NotImplementedError):
@@ -4404,7 +4475,7 @@ def test_sparse_attention_operand_checkpoint(distributed_setup_size_1, tmp_path,
                 torch.save(core.state_dict(), tmp_path / "weights.pt")
             assert not list(tmp_path.iterdir())
             return
-        if checkpoint == "sharded":
+        if checkpoint in ("sharded", "nvfp4"):
             assert core.sharded_state_dict()["indexer.weight"].key == "indexer.native_weight"
             save_distributed_checkpoint(tmp_path, core)
             save_sharded_modelopt_state_with_hooks(core, tmp_path)
@@ -4424,6 +4495,14 @@ def test_sparse_attention_operand_checkpoint(distributed_setup_size_1, tmp_path,
             assert loaded.q_bmm_quantizer.rotate_is_enabled
             assert loaded.k_bmm_quantizer.rotate_is_enabled
             torch.testing.assert_close(loaded(*qkv), core(*qkv), rtol=0, atol=0)
+        elif checkpoint == "nvfp4":
+            for quantizer, expected_amax in (
+                (loaded.k_bmm_quantizer, 3.0),
+                (loaded.v_bmm_quantizer, 6.0),
+            ):
+                assert quantizer.is_enabled and quantizer.is_nvfp4_fp8_upcast
+                assert quantizer.amax.item() == expected_amax
+            torch.testing.assert_close(loaded(*qkv), core(*qkv), rtol=0, atol=0)
         else:
             assert loaded.k_bmm_quantizer.is_enabled and loaded.k_bmm_quantizer.amax.item() == 3
             assert loaded.v_bmm_quantizer.is_enabled
@@ -4435,6 +4514,72 @@ def test_sparse_attention_operand_checkpoint(distributed_setup_size_1, tmp_path,
     finally:
         if SparseAttentionCore in QuantModuleRegistry:
             QuantModuleRegistry.unregister(SparseAttentionCore)
+
+
+def _test_sparse_attention_scalar_amax_preflight(rank, size):
+    initialize_for_megatron(pipeline_model_parallel_size=2)
+    config = TransformerConfig(num_layers=2, hidden_size=16, num_attention_heads=1)
+
+    class SparseAttentionCore(MegatronModule):
+        pass
+
+    def unexpected_calibration(model):
+        pytest.fail("SSA accepted a recipe that produces non-scalar checkpoint state")
+
+    model = MegatronModule(config)
+    if rank == 1:
+        model.attention = SparseAttentionCore(config)
+        model.attention.device = torch.device("cuda", torch.cuda.current_device())
+        model.attention.dtype = torch.bfloat16
+    QuantModuleRegistry.register({SparseAttentionCore: "test_sparse_attention_amax"})(
+        _QuantSimplifiedSparseAttentionCore
+    )
+    try:
+        for cfg in (
+            {"num_bits": 8, "axis": -1},
+            {"num_bits": 8, "axis": 0},
+            {"num_bits": 8, "block_sizes": {-1: 16, "type": "static"}},
+        ):
+            recipe = {
+                "quant_cfg": [
+                    {"quantizer_name": "*", "enable": False},
+                    {"quantizer_name": "*[kv]_bmm_quantizer", "cfg": cfg},
+                ],
+                "algorithm": "max",
+            }
+            with pytest.raises((NotImplementedError, RuntimeError), match="scalar calibrated amax"):
+                mtq.quantize(model, recipe, unexpected_calibration)
+            assert not mto.ModeloptStateManager.is_converted(model)
+            if rank == 1:
+                assert type(model.attention) is SparseAttentionCore
+
+        # A later preset can replace the incompatible axis with dynamic block quantization.
+        mtq.quantize(
+            model,
+            {
+                "quant_cfg": [
+                    {"quantizer_name": "*", "enable": False},
+                    {"quantizer_name": "*[kv]_bmm_quantizer", "cfg": {"num_bits": 8, "axis": -1}},
+                    *mtq.NVFP4_KV_CFG["quant_cfg"],
+                ],
+                "algorithm": None,
+            },
+        )
+        if rank == 1:
+            quantizer = model.attention.k_bmm_quantizer
+            assert quantizer.is_enabled and quantizer.is_nvfp4_fp8_upcast
+            assert quantizer.axis is None
+        mtq.set_quantizer_by_cfg(
+            model, [{"quantizer_name": "*[kv]_bmm_quantizer", "cfg": {"num_bits": 8, "axis": -1}}]
+        )
+        with pytest.raises((NotImplementedError, RuntimeError), match="scalar calibrated amax"):
+            mtq.calibrate(model, "max")
+    finally:
+        QuantModuleRegistry.unregister(SparseAttentionCore)
+
+
+def test_sparse_attention_scalar_amax_preflight(dist_workers_size_2):
+    dist_workers_size_2.run(_test_sparse_attention_scalar_amax_preflight)
 
 
 def _test_sparse_attention_replicated_calibration(tmp_path, replica_layout, wrapper, rank, size):
@@ -4484,10 +4629,13 @@ def _test_sparse_attention_replicated_calibration(tmp_path, replica_layout, wrap
             ],
             "algorithm": calibration_config(False),
         }
-        with pytest.raises((NotImplementedError, RuntimeError), match="requires shared amax"):
-            mtq.quantize(model, quantize_config, unexpected_forward)
-        assert type(model) is SparseAttentionCore
-        assert not mto.ModeloptStateManager.is_converted(model)
+        # Max calibration can reload local statistics even without a data forward.
+        forward_loops = (unexpected_forward, None) if wrapper is None else (unexpected_forward,)
+        for forward_loop in forward_loops:
+            with pytest.raises((NotImplementedError, RuntimeError), match="requires shared amax"):
+                mtq.quantize(model, quantize_config, forward_loop)
+            assert type(model) is SparseAttentionCore
+            assert not mto.ModeloptStateManager.is_converted(model)
 
         mtq.quantize(
             model, {**quantize_config, "quant_cfg": quantize_config["quant_cfg"][:2]}, forward
@@ -4497,8 +4645,12 @@ def _test_sparse_attention_replicated_calibration(tmp_path, replica_layout, wrap
             {**quantize_config, "algorithm": calibration_config(True)},
             forward,
         )
-        with pytest.raises((NotImplementedError, RuntimeError), match="requires shared amax"):
-            mtq.calibrate(quantized, quantize_config["algorithm"], unexpected_forward)
+        kv_handles = ("k_bmm_quantizer", "v_bmm_quantizer.0")
+        for forward_loop in forward_loops:
+            with pytest.raises((NotImplementedError, RuntimeError), match="requires shared amax"):
+                mtq.calibrate(quantized, quantize_config["algorithm"], forward_loop)
+            for handle in kv_handles:
+                assert quantized.get_submodule(handle).amax.item() == 6.0
         expected = quantized(probe, probe, probe)
         save_distributed_checkpoint(tmp_path, quantized)
         save_sharded_modelopt_state_with_hooks(quantized, tmp_path)
@@ -4508,8 +4660,7 @@ def _test_sparse_attention_replicated_calibration(tmp_path, replica_layout, wrap
             loaded = load_distributed_checkpoint(tmp_path, restored[0])
         finally:
             megatron_hooks.forget_checkpoint_layout(restored)
-        for handle in ("k_bmm_quantizer", "v_bmm_quantizer.0"):
-            assert quantized.get_submodule(handle).amax.item() == 6.0
+        for handle in kv_handles:
             torch.testing.assert_close(
                 loaded.get_submodule(handle).amax, quantized.get_submodule(handle).amax
             )

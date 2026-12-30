@@ -2058,6 +2058,12 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
                 if quantizer._use_constant_amax or quantizer._constant_amax is not None:
                     continue
                 needs_amax = not quantizer._dynamic and not quantizer.is_mx_format
+                has_channel_axis = isinstance(quantizer.axis, int) or bool(quantizer.axis)
+                if needs_amax and (has_channel_axis or quantizer.is_static_block_quant):
+                    raise NotImplementedError(
+                        f"Sparse attention {name} stage {index + 1} requires scalar calibrated amax. "
+                        "Use a per-tensor or dynamic-block KV-cache recipe such as nvfp4."
+                    )
                 # AWQ temporarily keeps only stage 0 and revisits sequential weights afterward.
                 if uses_awq and index > 0 and (needs_amax or static_bias):
                     raise NotImplementedError(

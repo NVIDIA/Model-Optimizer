@@ -417,7 +417,7 @@ def calibrate(
     _refuse_unsupported_distributed_calibration(model, algorithm)
     _preflight_quantization(
         (lambda: _validate_quantizer_calibration(model, None, algorithm))
-        if forward_loop is not None and algorithm is not None
+        if algorithm is not None
         else None
     )
     _refuse_packed_weights_in_calibration(model, algorithm)
@@ -776,19 +776,16 @@ def quantize(
     Returns: A pytorch model which has been quantized and calibrated.
     """
     quantize_config = QuantizeConfig(**dict(config))
-    _refuse_awq_on_a_sharded_fsdp2_model(model, config.get("algorithm"))
-    _refuse_unsupported_distributed_calibration(model, config.get("algorithm"))
+    algorithm = config.get("algorithm")
+    _refuse_awq_on_a_sharded_fsdp2_model(model, algorithm)
+    _refuse_unsupported_distributed_calibration(model, algorithm)
     already_quantized = False
 
     def validate() -> None:
         nonlocal already_quantized
         already_quantized = is_quantized(model)
         target = model if already_quantized else unwrap_model(model, force_unwrap=True)
-        _validate_quantizer_calibration(
-            target,
-            quantize_config.quant_cfg,
-            config.get("algorithm") if forward_loop is not None else None,
-        )
+        _validate_quantizer_calibration(target, quantize_config.quant_cfg, algorithm)
 
     _preflight_quantization(validate)
     if not already_quantized:
@@ -802,7 +799,7 @@ def quantize(
     # Fail before calibration rather than after exporting an unquantized checkpoint.
     _check_weight_quantization_took_effect(model, quantize_config)
     _check_plugin_quantization_took_effect(model, quantize_config)
-    return calibrate(model, config.get("algorithm"), forward_loop=forward_loop)
+    return calibrate(model, algorithm, forward_loop=forward_loop)
 
 
 # TODO: create a config interface for auto_quantize and expose setting
