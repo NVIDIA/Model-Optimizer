@@ -16,6 +16,7 @@
 import argparse
 import os
 import random
+import re
 import time
 import warnings
 from contextlib import nullcontext
@@ -56,7 +57,6 @@ from transformers import (
     PreTrainedTokenizerFast,
     ProcessorMixin,
 )
-from transformers.dynamic_module_utils import custom_object_save
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
@@ -134,7 +134,6 @@ from modelopt.torch.utils.memory_monitor import launch_memory_monitor
 from modelopt.torch.utils.mlflow import add_mlflow_args, resolve_mlflow_args
 from modelopt.torch.utils.moe import expert_parallel_mesh
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
-    checkpoint_tokenizer_files,
     copy_non_model_files,
     ensure_local_checkpoint,
     resolve_checkpoint_file,
@@ -707,8 +706,38 @@ def _tokenizer_files(source: Path, tokenizer: PreTrainedTokenizerBase | None) ->
     """Check before calibration that the copier can carry the original tokenizer settings."""
     if tokenizer is None:
         raise ValueError("--save_pretrained_path requires a text tokenizer.")
-    names = checkpoint_tokenizer_files(source, tokenizer.init_kwargs)
-    names.update(tokenizer.vocab_files_names.values())
+    # These files must survive the copy. Transformers also discovers tokenizer assets
+    # outside the tokenizer class's declared vocabulary files.
+    names = {
+        *tokenizer.vocab_files_names.values(),
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "tokenizer.model",
+        "tekken.json",
+        "tiktoken.model",
+        "qwen.tiktoken",
+        "vocab.json",
+        "vocab.txt",
+        "merges.txt",
+        "spiece.model",
+        "sentencepiece.bpe.model",
+        "sentencepiece.model",
+        "spm.model",
+        "normalizer.json",
+        "special_tokens_map.json",
+        "added_tokens.json",
+        "chat_template.jinja",
+        "chat_template.json",
+    }
+    versions = tokenizer.init_kwargs.get("fast_tokenizer_files")
+    if isinstance(versions, (list, tuple)):
+        names.update(
+            name
+            for name in versions
+            if isinstance(name, str) and re.fullmatch(r"tokenizer\.\d[\w.+-]*\.json", name)
+        )
+    for folder in ("chat_templates", "additional_chat_templates"):
+        names.update(p.relative_to(source).as_posix() for p in (source / folder).glob("*.jinja"))
     # MistralCommonBackend selects its vocabulary at load time.
     if path := getattr(tokenizer, "_tokenizer_path", None):
         names.add(Path(path).name)
@@ -719,10 +748,7 @@ def _tokenizer_files(source: Path, tokenizer: PreTrainedTokenizerBase | None) ->
 
 
 def _save_pretrained(
-    args: argparse.Namespace,
-    model: torch.nn.Module,
-    tokenizer: PreTrainedTokenizerBase,
-    tokenizer_files: set[str],
+    args: argparse.Namespace, model: torch.nn.Module, tokenizer_files: set[str]
 ) -> None:
     # The HF hook writes the weights before checking the state. Reject an unusable save up front.
     try:
@@ -736,13 +762,8 @@ def _save_pretrained(
 
     with _sanitize_generation_config_for_save(model, args.save_pretrained_path):
         model.save_pretrained(args.save_pretrained_path)
-    # Keep custom tokenizer code without serializing the padding changes made for calibration.
-    if tokenizer._auto_class is not None:
-        custom_object_save(tokenizer, args.save_pretrained_path)
-    # The source directory can also contain private calibration data.
-    copied = copy_non_model_files(
-        args.local_checkpoint_path, args.save_pretrained_path, include_files=tokenizer_files
-    )
+    # Preserve the original tokenizer settings and any assets needed for offline re-export.
+    copied = copy_non_model_files(args.local_checkpoint_path, args.save_pretrained_path)
     if missing := tokenizer_files.difference(copied):
         raise OSError(f"Failed to save required tokenizer files: {sorted(missing)}")
     if args.skip_export:
@@ -1352,7 +1373,7 @@ def quantize_main(
 
     # Export packs the calibrated weights in place. Save before scoring and the generation preview.
     if args.save_pretrained_path and args.dist_state.is_main:
-        _save_pretrained(args, full_model, tokenizer, tokenizer_files)
+        _save_pretrained(args, full_model, tokenizer_files)
 
     kld_failure = None
     if kld_reference is not None:
@@ -1448,7 +1469,8 @@ def parse_args() -> argparse.Namespace:
         "--save_pretrained_path",
         metavar="DIR",
         help="Save the calibrated model and ModelOpt state before export in a new or empty "
-        "Hugging Face checkpoint directory (single-process text models only).",
+        "Hugging Face checkpoint directory (single-process text models only). "
+        "Non-model files are copied too. Keep private data outside the source directory.",
     )
     parser.add_argument(
         "--skip_export",

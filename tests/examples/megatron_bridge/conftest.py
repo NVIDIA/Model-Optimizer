@@ -88,7 +88,7 @@ class FakeHubCheckpoint:
     """
 
     hub_model_id = "org/tiny-model"
-    marker = "LICENSE"
+    marker = "from_the_resolved_copy.md"
 
     def __init__(self, monkeypatch, tmp_path):
         self._monkeypatch = monkeypatch

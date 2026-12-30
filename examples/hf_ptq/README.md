@@ -867,10 +867,17 @@ them without repeating the search.
 | Export for deployment only | `--export_path ./deployed` |
 | Skip generation previews with any of the above | `--skip_generate` |
 
-Choose a new or empty directory for `--save_pretrained_path`, separate from the source and export directories.
-Keep the source checkpoint unchanged until the command finishes because HF PTQ copies tokenizer
-files after calibration. These files must be readable within the checkpoint or its Hugging Face
-cache. For a local folder, replace links to external tokenizer files with local copies.
+Choose a new or empty directory for `--save_pretrained_path`. Keep both output directories
+outside the source checkpoint and separate from each other.
+
+> [!WARNING]
+> Both intermediate saves and HF deployment exports copy non-model files from the source
+> checkpoint, including files in subdirectories. Keep calibration data, logs and other
+> private files outside the source directory and check the output before sharing it.
+
+Keep the source checkpoint unchanged until the command finishes. The original tokenizer
+files must be readable within the checkpoint or its Hugging Face cache. For a local folder,
+replace links to external tokenizer files with local copies.
 
 For example, this command saves only the calibrated checkpoint.
 
@@ -907,11 +914,8 @@ ModelOpt settings in `modelopt_state.pth`, the model configuration and tokenizer
 Allow space for a full copy of the model. Algorithms such as GPTQ can change the weights
 during calibration.
 
-Both intermediate saves and deployment exports copy the original tokenizer files and
-chat templates, omitting unrelated files such as calibration data and logs. Deployment
-exports also include standard processor metadata, code declared in `auto_map`, and
-reasoning and tool parser plugins. If you export later from an intermediate checkpoint,
-bring any required parser or other nonstandard assets from the original checkpoint.
+The intermediate checkpoint also preserves the original chat templates, parser plugins
+and other model-specific files so they remain available for offline re-export.
 
 Saving supports single-process text models, including models spread over multiple GPUs.
 It excludes offload, low-memory mode, layerwise export, sparsity, speculative decoding,
