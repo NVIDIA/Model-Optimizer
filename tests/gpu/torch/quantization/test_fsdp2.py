@@ -290,43 +290,30 @@ def test_layerwise_calibrate_fsdp2(dist_workers):
 
 def _test_layerwise_prq_max_leaves_fsdp2_weights_unpinned(rank, size):
     """PRQ pins are unsharded buffers, so layerwise max pins only the weights FSDP2 does not own."""
-    from modelopt.torch.quantization.prq.pinning import PINNED_PREFIX
+    from unittest.mock import patch
 
     torch.manual_seed(1)
     model = _SimpleTransformerModel(n_layers=2, dim=32).cuda()
     inputs = torch.randn(2, 2, 32).cuda()
     synchronize_state_dict(model)
-    weight_cfg = {"num_bits": "prq3", "backend": "prq", "block_sizes": {-1: 16, "type": "dynamic"}}
-    config = {
-        "quant_cfg": [
-            {"quantizer_name": "*", "enable": False},
-            {"quantizer_name": "*weight_quantizer", "cfg": weight_cfg},
-        ],
-        "algorithm": {"method": "max", "layerwise": {"enable": True}},
-    }
-    old_support = LayerActivationCollector._decoder_layer_support[:]
-    LayerActivationCollector._decoder_layer_support = [
-        (
-            lambda m: hasattr(m, "layers") and isinstance(m.layers, nn.ModuleList),
-            lambda m: m.layers,
-        ),
-        *old_support,
+    prq = {"num_bits": "prq3", "backend": "prq", "block_sizes": {-1: 16, "type": "dynamic"}}
+    quant_cfg = [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "*weight_quantizer", "cfg": prq},
     ]
+    config = {"quant_cfg": quant_cfg, "algorithm": {"method": "max", "layerwise": {"enable": True}}}
+    layers = (lambda m: isinstance(getattr(m, "layers", None), nn.ModuleList), lambda m: m.layers)
+    support = [layers, *LayerActivationCollector._decoder_layer_support]
 
-    def pinned(m):
-        return [n for n, b in m.named_buffers() if PINNED_PREFIX in n and b is not None]
-
-    try:
+    with patch.object(LayerActivationCollector, "_decoder_layer_support", support):
         reference = mtq.quantize(copy.deepcopy(model), config, lambda m: m(inputs))
         for layer in model.layers:
             fully_shard(layer)
         model = mtq.quantize(fully_shard(model), config, lambda m: m(inputs))
 
-        assert pinned(reference)
-        assert not pinned(model)
-        assert torch.equal(model(inputs), reference(inputs))
-    finally:
-        LayerActivationCollector._decoder_layer_support = old_support
+    assert any("_prq_pinned_" in name for name, _ in reference.named_buffers())
+    assert not any("_prq_pinned_" in name for name, _ in model.named_buffers())
+    assert torch.equal(model(inputs), reference(inputs))
 
 
 def test_layerwise_prq_max_leaves_fsdp2_weights_unpinned(dist_workers):

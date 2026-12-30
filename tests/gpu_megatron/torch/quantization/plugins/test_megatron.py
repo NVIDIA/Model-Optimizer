@@ -2992,19 +2992,19 @@ def test_ggml_payload_sharded_state_dict(
     )
 
 
+_PRQ_W = {"num_bits": "prq3", "block_sizes": {-1: 16, "type": "dynamic"}, "backend": "prq"}
+_PRQ_OFF = {"quantizer_name": "*", "enable": False}
+_PRQ_PIN_CONFIG = {
+    "quant_cfg": [_PRQ_OFF, {"quantizer_name": "*decoder*weight_quantizer", "cfg": _PRQ_W}],
+    "algorithm": "max",
+}
+
+
 def _test_prq_pins_reload_without_warnings(tmp_path, rank, size):
     initialize_for_megatron(tensor_model_parallel_size=size, seed=SEED)
-    prq = {"num_bits": "prq3", "block_sizes": {-1: 16, "type": "dynamic"}, "backend": "prq"}
-    config = {
-        "quant_cfg": [
-            {"quantizer_name": "*", "enable": False},
-            {"quantizer_name": "*decoder*weight_quantizer", "cfg": prq},
-        ],
-        "algorithm": "max",
-    }
     model = _gpt_model_provider(size)
     forward = get_forward(model)
-    mtq.quantize(model, config, forward)
+    mtq.quantize(model, _PRQ_PIN_CONFIG, forward)
     assert any(PRQ_PINNED_PREFIX in k for k in model.state_dict())
     logits = forward(model)
     _save(tmp_path, model)
@@ -3032,21 +3032,13 @@ def test_prq_pins_reload_without_warnings(dist_workers_size_2, tmp_path):
 def test_prq_pins_round_trip_through_mto_save(distributed_setup_size_1, tmp_path):
     """A regular checkpoint of TE linears, which restore quantizers from their extra state, keeps the pins."""
     initialize_for_megatron(seed=SEED)
-    prq = {"num_bits": "prq3", "block_sizes": {-1: 16, "type": "dynamic"}, "backend": "prq"}
-    config = {
-        "quant_cfg": [
-            {"quantizer_name": "*", "enable": False},
-            {"quantizer_name": "*decoder*weight_quantizer", "cfg": prq},
-        ],
-        "algorithm": "max",
-    }
 
     def create_model():
         return _gpt_model_provider(tp_size=1, transformer_impl="transformer_engine")
 
     model = create_model()
     forward = get_forward(model)
-    mtq.quantize(model, config, forward)
+    mtq.quantize(model, _PRQ_PIN_CONFIG, forward)
     pins = {k: v for k, v in model.state_dict().items() if PRQ_PINNED_PREFIX in k}
     mto.save(model, tmp_path / "model.pth")
 

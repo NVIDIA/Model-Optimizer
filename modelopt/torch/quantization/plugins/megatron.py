@@ -949,12 +949,6 @@ class _MegatronParallelLinear(_ParallelLinear):
         return sharded_state_dict
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        # Checkpoints whose modelopt state still lists PRQ pins recreate them; drop them.
-        for name, quantizer in self.named_modules():
-            if isinstance(quantizer, TensorQuantizer):
-                for pin in [b for b in quantizer._buffers if b.startswith(PRQ_PINNED_PREFIX)]:
-                    if f"{prefix}{name}.{pin}" not in state_dict:
-                        delattr(quantizer, pin)
         for k in list(state_dict.keys()):
             # PRQ pins keep their saved layout; their quantizer allocates them as it loads.
             if PRQ_PINNED_PREFIX in k or not any(

@@ -729,14 +729,9 @@ class _WeightEncoder:
 class MaxEncoder(_WeightEncoder):
     """Encodes a weight once after max calibration and keeps the encoding on its quantizer.
 
-    For formats whose fake quantizer searches codes on every forward: the ``max`` algorithm calls
-    :meth:`encode` on every weight whose quantizer an encoder accepts, so later forwards and export
-    read the codes instead of searching again.
-
-    With ``share_fused_amax``, the weights a serving engine fuses (q/k/v, gate/up, by module name)
-    get their group's largest per-tensor amax as ``_fused_amax`` before they are encoded, next to
-    their own calibrated ``amax``; anchored there, their codes serve both the fake quantizer and
-    export.
+    For formats whose fake quantizer searches codes on every forward. With ``share_fused_amax``,
+    weights a serving engine fuses (q/k/v, gate/up) first get their group's largest amax as
+    ``_fused_amax``.
     """
 
     share_fused_amax = False

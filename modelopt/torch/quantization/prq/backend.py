@@ -28,12 +28,7 @@ _EXTRA_ARGS = {"sign_scale"}
 
 
 def fused_amax(quantizer) -> torch.Tensor | None:
-    """The quantizer's calibrated per-tensor amax, raised to its fused group's; ``None`` if unset.
-
-    Max calibration records the largest amax of the weights a serving engine fuses (q/k/v, gate/up)
-    as each one's ``_fused_amax`` and leaves their own ``amax`` as calibrated, so that fake
-    quantization, pins and the packed export anchor one group at one grid.
-    """
+    """The calibrated per-tensor amax, raised to its fused group's ``_fused_amax``; ``None`` if unset."""
     amax = getattr(quantizer, "amax", None)
     if amax is None or amax.numel() != 1:
         return None
@@ -43,11 +38,7 @@ def fused_amax(quantizer) -> torch.Tensor | None:
 
 
 def scale_anchor(quantizer, weight: torch.Tensor) -> torch.Tensor | None:
-    """The amax ``weight``'s PRQ scale grid is anchored at, as a device scalar; ``None`` for its own.
-
-    That is :func:`fused_amax`, but never below the weight's own amax, which a trained weight may
-    outgrow.
-    """
+    """:func:`fused_amax`, never below ``weight``'s own amax: the anchor of its scale grid."""
     amax = fused_amax(quantizer)
     if amax is None:
         return None

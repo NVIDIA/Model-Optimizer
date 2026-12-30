@@ -194,10 +194,10 @@ def test_pin_misses_a_weight_of_another_width():
     assert pinned_encoding(quantizer, narrow) is not None
     assert pinned_encoding(quantizer, wide) is None
     assert quantizer(wide).shape == wide.shape
-    assert (
-        pack_weight(wide, quantizer)["weight"].shape[-1]
-        > pack_weight(narrow, quantizer)["weight"].shape[-1]
+    wide_bytes, narrow_bytes = (
+        pack_weight(w, quantizer)["weight"].shape[-1] for w in (wide, narrow)
     )
+    assert wide_bytes > narrow_bytes
 
 
 def test_decode_and_row_keys_are_chunk_size_independent(monkeypatch):
@@ -210,8 +210,7 @@ def test_decode_and_row_keys_are_chunk_size_independent(monkeypatch):
     monkeypatch.setattr(packing, "_DECODE_CHUNK", 100)
     monkeypatch.setattr(pinning, "_KEY_CHUNK", 100)
 
-    decoded = decode_weight(**packed, fmt="prq3", in_features=64, dtype=torch.bfloat16)
-    assert decoded.dtype == torch.bfloat16
-    assert decoded.shape == weight.shape
-    assert torch.equal(decoded, whole)
+    assert torch.equal(
+        decode_weight(**packed, fmt="prq3", in_features=64, dtype=torch.bfloat16), whole
+    )
     assert torch.equal(pinning._weight_keys(weight), keys)
