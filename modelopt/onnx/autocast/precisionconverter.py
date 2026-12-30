@@ -1587,17 +1587,18 @@ class PrecisionConverter:
         """
         if self.custom_ops:
             self.model = self._propagate_types_shapes_custom_ops(self.model)
+        elif self.use_standalone_type_inference:
+            self.model = onnx_utils.infer_types(self.model, True)
         else:
-            self.model = onnx_utils.infer_types(
-                self.model, self.use_standalone_type_inference, strict_mode=True
-            )
-            if not self.use_standalone_type_inference:
-                self.model = onnx_utils.infer_types(
-                    self.model,
-                    self.use_standalone_type_inference,
-                    strict_mode=True,
-                    check_type=True,
-                )
+            try:
+                self.model = onnx_utils.infer_shapes(self.model, strict_mode=True, check_type=True)
+            except Exception:
+                # Stale declared types: fill in the missing ones first, so that the standalone
+                # inference used when the check fails starts from them.
+                for check_type in (False, True):
+                    self.model = onnx_utils.infer_types(
+                        self.model, strict_mode=True, check_type=check_type
+                    )
 
         self.model = onnx_utils.remove_redundant_casts(self.model)
 
