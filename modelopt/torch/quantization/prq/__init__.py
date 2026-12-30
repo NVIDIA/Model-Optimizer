@@ -18,7 +18,7 @@
 
 # Importing the backend installs the TensorQuantizer dispatch entry.
 from . import backend as _backend
-from .backend import is_prq_quantizer
+from .backend import fused_amax, is_prq_quantizer
 from .codebook import PRQ_FORMATS, PRQFormat, codebook
 from .packing import (
     check_weight_packable,
@@ -27,6 +27,7 @@ from .packing import (
     iter_prq_weights,
     pack_weight,
 )
+from .pinning import pinned_encoding
 from .quantize import prq_encode, prq_fake_quant
 
 __all__ = [
@@ -36,9 +37,11 @@ __all__ = [
     "codebook",
     "decode_weight",
     "encode_weight",
+    "fused_amax",
     "is_prq_quantizer",
     "iter_prq_weights",
     "pack_weight",
+    "pinned_encoding",
     "prq_encode",
     "prq_fake_quant",
 ]

@@ -653,6 +653,8 @@ class _TransposedExpertsCalibMixin:
     calibration runs with weight quantization disabled, so they return the raw weight here.
     """
 
+    _skip_max_encode = True  # export folds the stored, untransposed weights: a pin would go unused
+
     def iter_weights_for_calibration(self):
         """Yield ``(transposed_weight, weight_quantizer)`` for each expert projection."""
         for weight_name in ("gate_up_proj", "down_proj"):

@@ -726,6 +726,24 @@ class _WeightEncoder:
         """Raise if ``encode`` would refuse ``weight``; checked before calibration runs."""
 
 
+class MaxEncoder(_WeightEncoder):
+    """Encodes a weight once after max calibration and keeps the encoding on its quantizer."""
+
+    share_fused_amax = False  # True: fused weights (q/k/v, gate/up) first share their largest amax
+
+    def encode(self, weight: torch.Tensor, quantizer) -> None:
+        """Encode ``weight`` as ``quantizer`` quantizes it and keep the encoding on ``quantizer``."""
+        raise NotImplementedError
+
+
+_MAX_ENCODER_REGISTRY: dict[str, MaxEncoder] = {}
+
+
+def register_max_encoder(backend: str, encoder: MaxEncoder) -> None:
+    """Register the :class:`MaxEncoder` for a quantizer backend."""
+    _MAX_ENCODER_REGISTRY[backend] = encoder
+
+
 class ImatrixEncoder(_WeightEncoder):
     """Encodes a weight once, its search weighted by its inputs' per-column second moments.
 

@@ -54,6 +54,8 @@ __all__ = [
     "pack_weight",
 ]
 
+_DECODE_CHUNK = 1 << 24  # values decoded at a time, bounding the float32 temporaries
+
 
 def _check_seed_bits(fmt: PRQFormat) -> None:
     if fmt.seed_bits not in (12, 16):
@@ -201,17 +203,23 @@ def check_weight_packable(
 def pack_weight(
     weight: torch.Tensor, quantizer: TensorQuantizer, input_quantizer=None
 ) -> dict[str, torch.Tensor]:
-    """Encode ``weight`` as ``quantizer`` quantizes it, anchored at the quantizer's scalar amax.
+    """Encode ``weight`` anchored at its quantizer's scalar amax, as export resolved it.
 
-    Returns the tensors of :func:`encode_weight`. The amax is the one max calibration records,
-    which export shares across the weights a serving engine fuses (q/k/v, gate/up).
+    Export gives the weights it fuses (q/k/v, gate/up) their largest amax, the grid max calibration
+    pinned them at. Returns the tensors of :func:`encode_weight`, from a pin valid at that amax.
     """
+    # Local: the pinning module imports this one.
+    from .pinning import pinned_encoding
+
     check_weight_packable(weight.shape[-1], quantizer, input_quantizer)
     amax = quantizer.amax
     if amax is None or amax.numel() != 1:
         raise RuntimeError(
             "The PRQ weight quantizer has no per-tensor amax; calibrate it with max."
         )
+    pinned = pinned_encoding(quantizer, weight, float(amax))
+    if pinned is not None:
+        return pinned
     return encode_weight(
         weight,
         quantizer.num_bits,
@@ -228,11 +236,20 @@ def decode_weight(
     *,
     fmt: str | PRQFormat,
     in_features: int,
+    dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """Decode packed PRQ tensors to float32 ``[..., in_features]``."""
+    """Decode packed PRQ tensors to ``dtype`` ``[..., in_features]``, a chunk of rows at a time."""
     fmt = get_format(fmt)
-    seeds = unpack_seeds(weight, fmt)
-    values = codebook(fmt, weight.device)[seeds.long()].flatten(-2)
-    scale = weight_scale.float() * weight_scale_2.float()
-    block_size = values.shape[-1] // weight_scale.shape[-1]
-    return (values * scale.repeat_interleave(block_size, dim=-1))[..., :in_features]
+    seed_rows = weight.reshape(-1, weight.shape[-1])
+    scale_rows = weight_scale.reshape(-1, weight_scale.shape[-1])
+    table = codebook(fmt, weight.device)
+    out = torch.empty(seed_rows.shape[0], in_features, dtype=dtype, device=weight.device)
+    step = max(1, _DECODE_CHUNK // max(in_features, 1))
+    for i in range(0, seed_rows.shape[0], step):
+        values = table[unpack_seeds(seed_rows[i : i + step], fmt).long()].flatten(-2)
+        scale = scale_rows[i : i + step].float() * weight_scale_2.float()
+        block_size = values.shape[-1] // scale.shape[-1]
+        out[i : i + step] = (values * scale.repeat_interleave(block_size, dim=-1))[
+            ..., :in_features
+        ]
+    return out.reshape(*weight.shape[:-1], in_features)

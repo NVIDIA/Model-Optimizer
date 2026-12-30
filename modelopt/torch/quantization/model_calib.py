@@ -73,6 +73,7 @@ from .utils import (
     enable_fake_quant,
     enable_quant,
     enable_weight_access_and_writeback,
+    find_shared_input_groups,
     is_quantized_column_parallel_linear,
     is_quantized_linear,
     is_quantized_parallel_linear,
@@ -86,6 +87,7 @@ from .utils.calib_utils import (
     _GPTQ_HELPER_REGISTRY,
     _IMATRIX_ENCODER_REGISTRY,
     _LOCAL_HESSIAN_ENCODER_REGISTRY,
+    _MAX_ENCODER_REGISTRY,
     GPTQHelper,
     bfloat16_hessian_gemm,
     forward_and_gemm_input,
@@ -93,6 +95,7 @@ from .utils.calib_utils import (
     track_calib_forward_memory,
     update_expert_weights,
 )
+from .utils.core_utils import _get_enclosing_fsdp_module, has_accelerate_offload
 from .utils.moe_router import _router_weighting
 
 __all__ = [
@@ -102,6 +105,7 @@ __all__ = [
     "local_hessian_calibrate",
     "lsq",
     "max_calibrate",
+    "max_calibrate_and_encode",
     "mse_calibrate",
     "nvfp4_act_headroom_calibrate",
     "smoothquant",
@@ -771,6 +775,78 @@ def max_calibrate(
 
     # _amax is now cross-rank consistent across ranks.
     _finalize_with_shared_state(model, weight_patterns)
+
+
+@torch.no_grad()
+def max_calibrate_and_encode(model: nn.Module, forward_loop: ForwardLoop | None = None, **kwargs):
+    """The ``max`` algorithm: :func:`max_calibrate`, then encode the weights a max encoder accepts.
+
+    A :class:`~modelopt.torch.quantization.utils.calib_utils.MaxEncoder` keeps the codes it encodes.
+    """
+    names = module_name_maps(model)
+    target_modules, encoders = _encoder_target_modules(names, _MAX_ENCODER_REGISTRY)
+    max_calibrate(model, forward_loop, **kwargs)
+    _share_weight_amax(model, encoders, kwargs.get("shared_states"))
+    # Encodings are plain buffers that FSDP2 would not shard nor offloading move, also inside
+    # layerwise calibration's materialization window; torch DDP broadcasts them each step, failing if
+    # ranks pinned apart, so multi-rank jobs pin only Megatron parallel linears, whose DDP does not.
+    multi_rank = dist_is_initialized() and dist_size() > 1
+    resident = [
+        (name, module)
+        for name, module in target_modules
+        if not requires_weight_materialization(module, model, names)
+        and _get_enclosing_fsdp_module(module, model, names) is None
+        and not has_accelerate_offload(module, include_suspended=True)
+        and not getattr(module, "_skip_max_encode", False)
+        and (not multi_rank or is_quantized_parallel_linear(module))
+    ]
+    if encoders and resident:
+        encoded = _encode_weights(
+            model, names, resident, encoders, lambda w, q: encoders[id(q)].encode(w, q)
+        )
+        print_rank_0(f"max: encoded {encoded} weights")
+
+
+# vLLM fuses Qwen linear attention's in_proj_qkv/in_proj_z and in_proj_a/in_proj_b (shared inputs).
+_LINEAR_ATTN_FUSED_PATTERNS = (
+    r"(?:(.*)\.)?(?:in_proj_qkv|in_proj_z)",
+    r"(?:(.*)\.)?(?:in_proj_a|in_proj_b)",
+)
+# Cross-attention q reads other states than its k/v, so export fuses k/v alone; listed first to win.
+_CROSS_ATTN = r"(.*(?:encoder_attn|cross_?attn|crossattention))"
+_CROSS_ATTN_FUSED_PATTERNS = (_CROSS_ATTN + r"\.(?:k_proj|v_proj)", _CROSS_ATTN + r"\.q_proj")
+
+
+def _share_weight_amax(model: nn.Module, encoders, shared_states=None) -> None:
+    """Record each fused group's largest weight amax as its quantizers' ``_fused_amax``.
+
+    For encoders with ``share_fused_amax``; each quantizer keeps its own ``amax``, and configured
+    ranges keep out of the maximum. Groups come from module names only (``SHARED_PATTERNS`` or the
+    ``shared_states`` override; the defaults add Qwen linear attention and keep cross-attention q
+    apart, as export does), so neither the calibration forward, routing nor rank changes them.
+    """
+    for module in model.modules():
+        if isinstance(module, TensorQuantizer) and id(module) in encoders:
+            module._buffers.pop("_fused_amax", None)
+    patterns = SharedWeightGlobalAmaxState.resolve_patterns(shared_states=shared_states)
+    if patterns == list(SharedWeightGlobalAmaxState.default_patterns):
+        patterns = [*_CROSS_ATTN_FUSED_PATTERNS, *patterns, *_LINEAR_ATTN_FUSED_PATTERNS]
+    if not patterns:
+        return
+    for _, members in find_shared_input_groups(model, patterns=patterns):
+        quantizers = [
+            quantizer
+            for member in members
+            if isinstance(quantizer := getattr(member, "weight_quantizer", None), TensorQuantizer)
+            and getattr(encoders.get(id(quantizer)), "share_fused_amax", False)
+            and not (quantizer._use_constant_amax or quantizer._constant_amax is not None)
+        ]
+        amaxes = [quantizer.amax for quantizer in quantizers]
+        if len(quantizers) < 2 or any(a is None or a.numel() != 1 for a in amaxes):
+            continue
+        shared = max(float(a) for a in amaxes)
+        for quantizer, amax in zip(quantizers, amaxes):
+            quantizer._set_buffer("_fused_amax", torch.full_like(amax, shared, dtype=torch.float32))
 
 
 def _is_nvfp4_dynamic_activation_quantizer(module: nn.Module) -> bool:
@@ -3192,45 +3268,46 @@ imatrix_calibrate.check_before_calibration = _refuse_packed_imatrix_weights
 def _encode_weights(model, names, target_modules, targets, encode) -> int:
     """Call ``encode(weight, quantizer)`` on every weight of ``target_modules`` in ``targets``.
 
-    Weights readable as they stand are grouped by device and encoded by one thread per GPU: a
-    model that device_map spreads over GPUs would otherwise keep all but one of them idle.
-    Offloaded or sharded weights are encoded in turn, each inside its materialization window.
-    Returns how many weights were encoded.
+    Modules whose weights are readable as they stand are encoded by one thread per GPU, each reading
+    a module's weights only when it encodes them, so weights computed on access (e.g. dequantized FP8
+    experts) are held one at a time. Offloaded or sharded weights are encoded in turn, each inside
+    its materialization window. Returns how many weights were encoded.
     """
-    by_device: dict[torch.device, list] = defaultdict(list)
-    encoded = 0
+    encoded = []
+
+    def encode_module(module):
+        for weight, quantizer in module.iter_weights_for_calibration():
+            if id(quantizer) in targets:
+                encode(weight, quantizer)
+                encoded.append(id(quantizer))
+
+    by_device: dict[torch.device, list[nn.Module]] = defaultdict(list)
     for _, module in target_modules:
-        in_window = requires_weight_materialization(
-            module, model, names
-        ) or is_quantized_parallel_linear(module)
-        with (
-            enable_weight_access_and_writeback(module, model, names) if in_window else nullcontext()
+        if requires_weight_materialization(module, model, names) or is_quantized_parallel_linear(
+            module
         ):
-            for weight, quantizer in module.iter_weights_for_calibration():
-                if id(quantizer) not in targets:
-                    continue
-                if in_window:
-                    encode(weight, quantizer)
-                else:
-                    by_device[weight.device].append((weight, quantizer))
-                encoded += 1
-    _encode_on_each_gpu(by_device, encode)
-    return encoded
+            with enable_weight_access_and_writeback(module, model, names):
+                encode_module(module)
+        else:
+            device = next(module.parameters(), torch.empty(0)).device
+            by_device[device].append(module)
+    _encode_on_each_gpu(by_device, encode_module)
+    return len(encoded)
 
 
 def _encode_on_each_gpu(by_device, encode):
-    """Call ``encode(weight, quantizer)`` on every item, one thread per GPU when several hold items."""
+    """Call ``encode(item)`` on every item, one thread per GPU when several hold items."""
     gpus = [device for device in by_device if device.type == "cuda"]
     if len(gpus) < 2:
         gpus = []
     for device, items in by_device.items():
         if device not in gpus:
             for item in items:
-                encode(*item)
+                encode(item)
     if gpus:
         pending = {device: iter(by_device[device]) for device in gpus}
         run_on_each_gpu(
-            gpus, lambda device: next(pending[device], None), lambda item, _: encode(*item)
+            gpus, lambda device: next(pending[device], None), lambda item, _: encode(item)
         )
 
 

@@ -288,6 +288,63 @@ def test_layerwise_calibrate_fsdp2(dist_workers):
     dist_workers.run(_test_layerwise_calibrate_fsdp2)
 
 
+_PRQ_W = {"num_bits": "prq3", "backend": "prq", "block_sizes": {-1: 16, "type": "dynamic"}}
+_PRQ_ON = {"quantizer_name": "*weight_quantizer", "cfg": _PRQ_W}
+_PRQ_MAX = {"quant_cfg": [{"quantizer_name": "*", "enable": False}, _PRQ_ON], "algorithm": "max"}
+
+
+def _test_layerwise_prq_max_leaves_fsdp2_weights_unpinned(rank, size):
+    """PRQ pins are unsharded buffers, so layerwise max pins only the weights FSDP2 does not own."""
+    from unittest.mock import patch
+
+    torch.manual_seed(1)
+    model = _SimpleTransformerModel(n_layers=2, dim=32).cuda()
+    inputs = torch.randn(2, 2, 32).cuda()
+    synchronize_state_dict(model)
+    config = {**_PRQ_MAX, "algorithm": {"method": "max", "layerwise": {"enable": True}}}
+    layers = (lambda m: isinstance(getattr(m, "layers", None), nn.ModuleList), lambda m: m.layers)
+    support = [layers, *LayerActivationCollector._decoder_layer_support]
+
+    with (  # dist_size 1: a multi-rank job pins only Megatron parallel linears
+        patch.object(LayerActivationCollector, "_decoder_layer_support", support),
+        patch.object(model_calib, "dist_size", return_value=1),
+    ):
+        reference = mtq.quantize(copy.deepcopy(model), config, lambda m: m(inputs))
+        for layer in model.layers:
+            fully_shard(layer)
+        model = mtq.quantize(fully_shard(model), config, lambda m: m(inputs))
+
+    assert any("_prq_pinned_" in name for name, _ in reference.named_buffers())
+    assert not any("_prq_pinned_" in name for name, _ in model.named_buffers())
+    assert torch.equal(model(inputs), reference(inputs))
+
+
+def _test_prq_max_after_ddp_pins_no_buffer_ddp_would_broadcast(rank, size):
+    """Torch DDP broadcasts buffers each step: ranks with unequal room for pins must not differ."""
+    from unittest.mock import patch
+
+    torch.manual_seed(1)
+    model = _SimpleTransformerModel(n_layers=2, dim=32).cuda()
+    inputs = torch.randn(2, 2, 32).cuda()
+    synchronize_state_dict(model)
+    model.register_buffer("inv_freq", torch.ones(4, device="cuda"))  # as rotary embeddings hold
+    ddp = torch.nn.parallel.DistributedDataParallel(model)  # QATTrainer quantizes after wrapping
+    room = torch.cuda.mem_get_info() if rank == 0 else (0, 1)  # only rank 0 has room for pins
+    with patch("torch.cuda.mem_get_info", return_value=room):
+        mtq.quantize(model, _PRQ_MAX, lambda m: m(inputs))
+
+    assert not any("_prq_pinned_" in name for name, _ in model.named_buffers())
+    ddp(inputs).sum().backward()
+
+
+def test_prq_max_after_ddp_pins_no_buffer_ddp_would_broadcast(dist_workers):
+    dist_workers.run(_test_prq_max_after_ddp_pins_no_buffer_ddp_would_broadcast)
+
+
+def test_layerwise_prq_max_leaves_fsdp2_weights_unpinned(dist_workers):
+    dist_workers.run(_test_layerwise_prq_max_leaves_fsdp2_weights_unpinned)
+
+
 def _test_persistent_materialization(rank, size):
     """persistent_materialization keeps weights accessible and writes back modifications."""
     dim = 32
