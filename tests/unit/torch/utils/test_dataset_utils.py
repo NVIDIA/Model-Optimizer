@@ -1344,3 +1344,154 @@ def test_the_offline_specdec_loader_is_split_across_ranks_too():
     ]
     with pytest.raises(NotImplementedError, match="cannot be split"):
         shard_calib_dataloader(iter(loader()), 1, 2)
+
+
+def test_get_dataset_samples_local_arrow_save_to_disk(tmp_path):
+    """Real Arrow save_to_disk directories work with default seeded shuffle and multi-split."""
+    datasets = pytest.importorskip("datasets")
+
+    # 1. DatasetDict with train + validation splits (exercises real to_iterable_dataset + shuffle).
+    dict_dir = tmp_path / "saved_dict"
+    datasets.DatasetDict(
+        {
+            "train": datasets.Dataset.from_dict({"text": ["t0", "t1", "t2"]}),
+            "validation": datasets.Dataset.from_dict({"text": ["v0", "v1"]}),
+        }
+    ).save_to_disk(str(dict_dir))
+
+    # Default shuffle_seed=0 exercises ds.shuffle(seed=0, buffer_size=...).
+    shuffled = get_dataset_samples(str(dict_dir), num_samples=2)
+    assert len(shuffled) == 2
+    assert set(shuffled) <= {"t0", "t1", "t2"}
+
+    # Deterministic order with shuffle_seed=None.
+    assert get_dataset_samples(str(dict_dir), num_samples=2, shuffle_seed=None) == ["t0", "t1"]
+
+    # Multi-split request reads across both splits via the shared sampling loop.
+    multi = get_dataset_samples(str(dict_dir), num_samples=2, split=["train", "validation"])
+    assert len(multi) == 2
+    assert multi[0] in {"t0", "t1", "t2"}
+    assert multi[1] in {"v0", "v1"}
+
+    # 2. DatasetDict without a "train" split falls back to the first available split.
+    eval_dir = tmp_path / "saved_eval_only"
+    datasets.DatasetDict({"eval": datasets.Dataset.from_dict({"text": ["e0", "e1"]})}).save_to_disk(
+        str(eval_dir)
+    )
+    assert set(get_dataset_samples(str(eval_dir), num_samples=2)) == {"e0", "e1"}
+
+    # 3. Single Dataset (no .keys()) iterates via to_iterable_dataset + shuffle.
+    single_dir = tmp_path / "saved_single"
+    datasets.Dataset.from_dict({"text": ["s0", "s1"]}).save_to_disk(str(single_dir))
+    single_samples = get_dataset_samples(str(single_dir), num_samples=1)
+    assert len(single_samples) == 1
+    assert single_samples[0] in {"s0", "s1"}
+
+
+def test_get_dataset_samples_missing_local_path_fails_fast():
+    """Path-like non-existent dataset arguments fail fast with FileNotFoundError."""
+    for missing in ("/nonexistent/calib.jsonl", "./does_not_exist/dir", "missing.parquet"):
+        with pytest.raises(FileNotFoundError, match="does not exist"):
+            get_dataset_samples(missing, num_samples=1)
+
+
+def test_get_dataset_samples_local_json_and_parquet_files(tmp_path, monkeypatch):
+    """Single .json and .parquet files use their HF file builders and enforce split='train'."""
+    json_file = tmp_path / "calib.json"
+    json_file.write_text('[{"text": "from json"}]')
+    parquet_file = tmp_path / "calib.parquet"
+    parquet_file.write_bytes(b"PAR1")
+
+    calls: list[dict] = []
+
+    def fake_load_dataset(**kwargs):
+        calls.append(kwargs)
+        return [{"text": f"loaded:{kwargs['path']}"}]
+
+    fake_datasets = SimpleNamespace(load_dataset=fake_load_dataset, load_from_disk=Mock())
+    monkeypatch.setitem(__import__("sys").modules, "datasets", fake_datasets)
+
+    assert get_dataset_samples(str(json_file), num_samples=1, shuffle_seed=None) == ["loaded:json"]
+    assert calls[-1]["path"] == "json"
+    assert calls[-1]["data_files"] == str(json_file)
+
+    assert get_dataset_samples(str(parquet_file), num_samples=1, shuffle_seed=None) == [
+        "loaded:parquet"
+    ]
+    assert calls[-1]["path"] == "parquet"
+    assert calls[-1]["data_files"] == str(parquet_file)
+
+    with pytest.raises(ValueError, match="Local data files only expose the 'train' split"):
+        get_dataset_samples(str(parquet_file), num_samples=1, split="test")
+
+
+def test_get_dataset_samples_local_mirror_matching_and_metadata(tmp_path, monkeypatch):
+    """Local mirrors match case-insensitively by <org>/<repo> or verified basename only."""
+    calls: list[tuple[tuple, dict]] = []
+
+    def fake_load_dataset(*args, **kwargs):
+        calls.append((args, kwargs))
+        target = str(args[0] if args else kwargs.get("path", ""))
+        if "Nemotron" in target:
+            return [{"messages": [{"role": "user", "content": "hi"}]}]
+        if "cnn" in target.lower():
+            return [{"article": "cnn_article"}]
+        return [{"text": "plain_text"}]
+
+    fake_datasets = SimpleNamespace(load_dataset=fake_load_dataset, load_from_disk=Mock())
+    monkeypatch.setitem(__import__("sys").modules, "datasets", fake_datasets)
+
+    # 1. Case-insensitive <org>/<repo> match for mixed-case HF mirror.
+    nemotron_mirror = tmp_path / "nvidia" / "Nemotron-Post-Training-Dataset-v2"
+    nemotron_mirror.mkdir(parents=True)
+    samples = get_dataset_samples(str(nemotron_mirror), num_samples=4, shuffle_seed=None)
+    assert len(samples) == 4
+    assert all(kw["path"] == str(nemotron_mirror) for _, kw in calls)
+    assert {kw["split"] for _, kw in calls} == {"stem", "chat", "math", "code"}
+
+    # 2. Flattened basename mirror with README.md drops missing config["name"] ("3.0.0") with warning.
+    calls.clear()
+    flat_cnn = tmp_path / "mirrors" / "CNN_DailyMail"
+    flat_cnn.mkdir(parents=True)
+    (flat_cnn / "README.md").write_text("# mirror")
+    with pytest.warns(UserWarning, match="has no '3.0.0' config directory"):
+        assert get_dataset_samples(str(flat_cnn), num_samples=1, shuffle_seed=None) == [
+            "cnn_article"
+        ]
+    assert calls[-1][1]["path"] == str(flat_cnn)
+    assert "name" not in calls[-1][1]
+
+    # 3. Basename mirror WITH config["name"] subdir ("3.0.0") preserves config["name"].
+    calls.clear()
+    nested_cnn = tmp_path / "mirrors2" / "cnn_dailymail"
+    (nested_cnn / "3.0.0").mkdir(parents=True)
+    assert get_dataset_samples(str(nested_cnn), num_samples=1, shuffle_seed=None) == ["cnn_article"]
+    assert calls[-1][1]["name"] == "3.0.0"
+
+    # 4. Unrelated local dir whose basename collides with "c4" (no HF mirror metadata)
+    # must NOT match SUPPORTED_DATASET_CONFIG["c4"] (and must NOT warn about dropping "en").
+    calls.clear()
+    custom_c4 = tmp_path / "my_custom_data" / "c4"
+    custom_c4.mkdir(parents=True)
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert get_dataset_samples(str(custom_c4), num_samples=1, shuffle_seed=None) == [
+            "plain_text"
+        ]
+    assert not caught
+    assert calls[-1][1]["path"] == str(custom_c4)
+    assert "name" not in calls[-1][1]
+    assert calls[-1][1]["split"] == "train"
+
+    # 5. Local mirror whose registered entry defines data_files preserves data_files_tmpl
+    # when matching local files exist.
+    calls.clear()
+    agentic_mirror = tmp_path / "nvidia" / "Nemotron-SFT-Agentic-v2"
+    (agentic_mirror / "data").mkdir(parents=True)
+    (agentic_mirror / "data" / "search_0.jsonl").write_text("{}\n")
+    samples = get_dataset_samples(str(agentic_mirror), num_samples=1, shuffle_seed=None)
+    assert len(samples) == 1
+    assert calls[-1][0] == (str(agentic_mirror),)
+    assert calls[-1][1]["data_files"] == "data/search*.jsonl"

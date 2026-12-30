@@ -510,11 +510,27 @@ def get_dataset_samples(
     if num_samples < 0:
         raise ValueError(f"``num_samples`` must be non-negative, got {num_samples}.")
 
-    # Local JSONL: load via HF's ``json`` builder and route through the same
+    # Local data file: load via HF's file builder and route through the same
     # auto-preprocess path as unregistered HF datasets so chat / prompt / text
     # columns are handled consistently with a downloaded HF dataset.  Never
     # matches ``SUPPORTED_DATASET_CONFIG``.
-    is_jsonl = dataset_name.endswith(".jsonl") and os.path.isfile(dataset_name)
+    _lower_name = dataset_name.lower()
+    _local_data_exts = (".jsonl", ".json", ".parquet", ".jsonl.gz", ".jsonl.zst")
+    if not os.path.exists(dataset_name) and (
+        dataset_name.startswith(("/", "./", "../", "~")) or _lower_name.endswith(_local_data_exts)
+    ):
+        raise FileNotFoundError(f"Calibration dataset path does not exist: '{dataset_name}'")
+
+    is_local_file = os.path.isfile(dataset_name)
+    is_jsonl = is_local_file and _lower_name.endswith(".jsonl")
+    is_json_file = is_local_file and _lower_name.endswith(
+        (".jsonl", ".json", ".jsonl.gz", ".jsonl.zst")
+    )
+    is_parquet_file = is_local_file and _lower_name.endswith(".parquet")
+    is_arrow_dir = os.path.isdir(dataset_name) and any(
+        os.path.isfile(os.path.join(dataset_name, marker))
+        for marker in ("dataset_info.json", "state.json", "dataset_dict.json")
+    )
     requested_splits = _normalize_splits(split) if split is not None else None
     if requested_splits is not None and not requested_splits:
         raise ValueError("``split`` must contain at least one split name.")
@@ -523,11 +539,11 @@ def get_dataset_samples(
     # we use, so any other split is a caller error.  Surface it up front rather
     # than letting ``load_dataset`` fail and silently dropping into the
     # text-field fallback (which would ignore the requested split).
-    if is_jsonl and requested_splits is not None:
+    if (is_json_file or is_parquet_file) and requested_splits is not None:
         invalid = [s for s in requested_splits if s != "train"]
         if invalid:
             raise ValueError(
-                f"Local JSONL files only expose the 'train' split, got {invalid}. "
+                f"Local data files only expose the 'train' split, got {invalid}. "
                 "Either omit ``split`` or pass ``split='train'``."
             )
 
@@ -535,33 +551,87 @@ def get_dataset_samples(
     # require the optional ``datasets`` extra, so keep them working with just
     # the stdlib reader when the package isn't installed.
     try:
-        from datasets import load_dataset
+        from datasets import load_dataset, load_from_disk
     except ImportError:
         if is_jsonl:
             return get_jsonl_text_samples(dataset_name, num_samples, key="text")
         raise
 
     local_dataset_path = None
+    matched_key: str | None = None
     if os.path.exists(dataset_name):  # Local path
         local_dataset_path = dataset_name
-        if not is_jsonl:
-            # Directory paths may match a registered key via their basename
-            # (e.g. /hf-local/abisee/cnn_dailymail -> cnn_dailymail).
-            dataset_name = os.path.basename(os.path.normpath(local_dataset_path))
+        if not is_local_file and not is_arrow_dir:
+            # Match local HF mirrors case-insensitively by <org>/<repo> first (e.g.
+            # /hf-local/nvidia/Nemotron-Post-Training-Dataset-v2 -> nemotron-post-training-dataset-v2),
+            # falling back to case-insensitive basename only if no <org>/<repo> match exists.
+            norm_path = Path(os.path.normpath(local_dataset_path))
+            parent_and_name = f"{norm_path.parent.name}/{norm_path.name}".lower()
+            basename_lower = norm_path.name.lower()
+            for reg_key, reg_entry in SUPPORTED_DATASET_CONFIG.items():
+                hf_path = str(reg_entry.get("config", {}).get("path", "")).lower()
+                if "/" in hf_path and hf_path == parent_and_name:
+                    matched_key = reg_key
+                    break
+            if matched_key is None:
+                for reg_key, reg_entry in SUPPORTED_DATASET_CONFIG.items():
+                    hf_repo = (
+                        str(reg_entry.get("config", {}).get("path", "")).lower().rsplit("/", 1)[-1]
+                    )
+                    if basename_lower in (reg_key.lower(), hf_repo):
+                        cfg_name = reg_entry.get("config", {}).get("name")
+                        if (
+                            (cfg_name and (norm_path / str(cfg_name)).is_dir())
+                            or (norm_path / "README.md").is_file()
+                            or (norm_path / ".gitattributes").is_file()
+                        ):
+                            matched_key = reg_key
+                            break
+            if matched_key is not None:
+                dataset_name = matched_key
 
-    is_registered = not is_jsonl and dataset_name in SUPPORTED_DATASET_CONFIG
+    if local_dataset_path is not None:
+        is_registered = not is_local_file and not is_arrow_dir and matched_key is not None
+    else:
+        is_registered = dataset_name in SUPPORTED_DATASET_CONFIG
 
     # Optional per-dataset ``data_files`` template (e.g. ``"data/{split}*.jsonl"``).  When
     # set, the split is loaded from the repo's raw files via the generic ``json`` builder
     # instead of the declared ``dataset_info`` schema, sidestepping ``datasets>=4`` casts.
-    # Only applies to remote registered datasets (not local-path overrides).
     data_files_tmpl: str | None = None
+    disk_dataset: Any = None
 
-    if is_registered:
+    if is_arrow_dir:
+        assert local_dataset_path is not None
+        disk_dataset = load_from_disk(local_dataset_path)
+        config = {"path": local_dataset_path}
+        if hasattr(disk_dataset, "keys"):
+            if requested_splits is not None:
+                splits = requested_splits
+            else:
+                splits = ["train"] if "train" in disk_dataset else [next(iter(disk_dataset.keys()))]
+        else:
+            splits = [None]
+
+        def _preprocess(sample: dict) -> str:
+            return _auto_preprocess_sample(sample, dataset_name, tokenizer)
+
+    elif is_registered:
         dataset_config = SUPPORTED_DATASET_CONFIG[dataset_name]
         config = dataset_config["config"].copy()
         if local_dataset_path:
             config["path"] = local_dataset_path
+            if "name" in config and not os.path.isdir(
+                os.path.join(local_dataset_path, str(config["name"]))
+            ):
+                dropped_name = config.pop("name")
+                warn_rank_0(
+                    f"Local mirror '{local_dataset_path}' has no '{dropped_name}' config "
+                    "directory; loading default config instead."
+                )
+            tmpl = dataset_config.get("data_files")
+            if tmpl and any(Path(local_dataset_path).glob(tmpl.replace("{split}", "*"))):
+                data_files_tmpl = tmpl
         else:
             data_files_tmpl = dataset_config.get("data_files")
         splits = requested_splits if requested_splits is not None else config.pop("split", [None])
@@ -589,8 +659,10 @@ def get_dataset_samples(
             f"Dataset '{dataset_name}' is not in SUPPORTED_DATASET_CONFIG. "
             "Auto-detecting format from column names."
         )
-        if is_jsonl:
+        if is_json_file:
             config = {"path": "json", "data_files": local_dataset_path}
+        elif is_parquet_file:
+            config = {"path": "parquet", "data_files": local_dataset_path}
         else:
             config = {"path": local_dataset_path or dataset_name}
         # HF's file-based builders (incl. ``json``) label a string/list ``data_files``
@@ -634,6 +706,9 @@ def get_dataset_samples(
         return ds
 
     def _open_split(s: str | None):
+        if disk_dataset is not None:
+            split_ds = disk_dataset[s] if hasattr(disk_dataset, "keys") else disk_dataset
+            return split_ds.to_iterable_dataset()
         if data_files_tmpl:
             # Raw files via the ``json`` builder: schema is inferred from data, and the
             # file-based builder labels everything as the ``train`` split.
