@@ -95,6 +95,7 @@ from .utils.calib_utils import (
     track_calib_forward_memory,
     update_expert_weights,
 )
+from .utils.core_utils import _get_enclosing_fsdp_module, has_accelerate_offload
 from .utils.moe_router import _router_weighting
 
 __all__ = [
@@ -795,13 +796,26 @@ def max_calibrate_and_encode(model: nn.Module, forward_loop: ForwardLoop | None 
     resident = [
         (name, module)
         for name, module in target_modules
-        if not requires_weight_materialization(module, model, names)
+        if not _sharded_or_offloaded(module, model, names)
     ]
     if encoders and resident:
         encoded = _encode_weights(
             model, names, resident, encoders, lambda w, q: encoders[id(q)].encode(w, q)
         )
         print_rank_0(f"max: encoded {encoded} weights")
+
+
+def _sharded_or_offloaded(module: nn.Module, model: nn.Module, names: ModuleNames) -> bool:
+    """Whether ``module``'s weights belong to FSDP2 or an offload hook, even if readable right now.
+
+    Inside a materialization window, as layerwise calibration opens around each layer, such
+    weights are plain resident tensors, so their current type alone does not tell.
+    """
+    return (
+        requires_weight_materialization(module, model, names)
+        or _get_enclosing_fsdp_module(module, model, names) is not None
+        or has_accelerate_offload(module, include_suspended=True)
+    )
 
 
 # Qwen's linear attention feeds one input to in_proj_qkv/in_proj_z and in_proj_a/in_proj_b, which
@@ -813,11 +827,14 @@ _LINEAR_ATTN_FUSED_PATTERNS = (
 
 
 def _share_weight_amax(model: nn.Module, encoders, shared_states=None) -> None:
-    """Give the weight quantizers of each fused group their largest amax, as export does.
+    """Record each fused group's largest weight amax as its quantizers' ``_fused_amax``.
+
+    Each quantizer keeps its own calibrated ``amax``; its encoder anchors at the shared one, as
+    export gives a serving engine's fused weights one scale.
 
     For the quantizers whose max encoder asks for it (``share_fused_amax``). Groups come from module
     names, the same ``SHARED_PATTERNS`` (or ``shared_states`` override) the NVFP4 global amax uses,
-    so they do not depend on the calibration forward, routing or rank: each rank raises the
+    so they do not depend on the calibration forward, routing or rank: each rank shares the
     max-synced amaxes the same way. Only calibrated amaxes are shared: a quantizer with a configured
     range (``constant_amax`` or ``use_constant_amax``) keeps it and does not join the maximum.
     """
@@ -838,7 +855,7 @@ def _share_weight_amax(model: nn.Module, encoders, shared_states=None) -> None:
             continue
         shared = max(float(a) for a in amaxes)
         for quantizer, amax in zip(quantizers, amaxes):
-            quantizer.amax = torch.full_like(amax, shared)
+            quantizer._set_buffer("_fused_amax", torch.full_like(amax, shared, dtype=torch.float32))
 
 
 def _is_nvfp4_dynamic_activation_quantizer(module: nn.Module) -> bool:

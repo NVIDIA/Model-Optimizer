@@ -733,9 +733,10 @@ class MaxEncoder(_WeightEncoder):
     :meth:`encode` on every weight whose quantizer an encoder accepts, so later forwards and export
     read the codes instead of searching again.
 
-    With ``share_fused_amax``, weights that take the same input in the calibration forward (q/k/v,
-    gate/up) get one per-tensor amax before they are encoded, as export would give them for a
-    serving engine that fuses them; their codes then serve both the fake quantizer and export.
+    With ``share_fused_amax``, the weights a serving engine fuses (q/k/v, gate/up, by module name)
+    get their group's largest per-tensor amax as ``_fused_amax`` before they are encoded, next to
+    their own calibrated ``amax``; anchored there, their codes serve both the fake quantizer and
+    export.
     """
 
     share_fused_amax = False

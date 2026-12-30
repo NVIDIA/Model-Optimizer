@@ -22,23 +22,37 @@ from ..nn.modules.tensor_quantizer import TensorQuantizer, register_quant_backen
 from .codebook import PRQ_FORMATS
 from .quantize import prq_fake_quant
 
-__all__ = ["is_prq_quantizer", "prq_backend", "scale_anchor"]
+__all__ = ["fused_amax", "is_prq_quantizer", "prq_backend", "scale_anchor"]
 
 _EXTRA_ARGS = {"sign_scale"}
+
+
+def fused_amax(quantizer) -> torch.Tensor | None:
+    """The quantizer's calibrated per-tensor amax, raised to its fused group's; ``None`` if unset.
+
+    Max calibration records the largest amax of the weights a serving engine fuses (q/k/v, gate/up)
+    as each one's ``_fused_amax`` and leaves their own ``amax`` as calibrated, so that fake
+    quantization, pins and the packed export anchor one group at one grid.
+    """
+    amax = getattr(quantizer, "amax", None)
+    if amax is None or amax.numel() != 1:
+        return None
+    amax = amax.detach().float().reshape(())
+    shared = getattr(quantizer, "_fused_amax", None)
+    return amax if shared is None else torch.maximum(amax, shared.detach().to(amax).reshape(()))
 
 
 def scale_anchor(quantizer, weight: torch.Tensor) -> torch.Tensor | None:
     """The amax ``weight``'s PRQ scale grid is anchored at, as a device scalar; ``None`` for its own.
 
-    That is the quantizer's calibrated per-tensor amax, which max calibration shares across weights
-    a serving engine fuses (q/k/v, gate/up), so that fake quantization, pins and the packed export
-    use one grid. It never goes below the weight's own amax, which a trained weight may outgrow.
+    That is :func:`fused_amax`, but never below the weight's own amax, which a trained weight may
+    outgrow.
     """
-    amax = getattr(quantizer, "amax", None)
-    if amax is None or amax.numel() != 1:
+    amax = fused_amax(quantizer)
+    if amax is None:
         return None
     own = weight.detach().abs().amax().float()
-    return torch.maximum(amax.detach().to(device=own.device, dtype=torch.float32).reshape(()), own)
+    return torch.maximum(amax.to(own.device), own)
 
 
 class _StraightThrough(torch.autograd.Function):
@@ -93,7 +107,7 @@ def prq_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
 
     pinned = pinned_encoding(quantizer, inputs)
     if pinned is not None:
-        values = decode_weight(**pinned, fmt=num_bits, in_features=k).to(inputs.dtype)
+        values = decode_weight(**pinned, fmt=num_bits, in_features=k, dtype=inputs.dtype)
         return _PinnedStraightThrough.apply(inputs, values)
     kwargs["global_amax"] = scale_anchor(quantizer, inputs)
     pad = -k % block_size

@@ -47,6 +47,7 @@ register_state_dict_only_buffers(PINNED_PREFIX)
 PIN_HEADROOM = 0.1  # fraction of a device's memory that pinning leaves free
 # Peak device memory of encode_weight per weight, measured at 5.6-6.7 bytes for PRQ1-3 on bf16.
 ENCODE_BYTES_PER_WEIGHT = 7
+_KEY_CHUNK = 1 << 24  # weight values hashed at a time, bounding their float32 copy
 _TENSORS = ("weight", "weight_scale", "weight_scale_2", "amax", "layout", "sign_scale", "row_keys")
 
 
@@ -68,7 +69,13 @@ def _layout(quantizer, weight: torch.Tensor) -> torch.Tensor:
 
 def _weight_keys(weight: torch.Tensor) -> torch.Tensor:
     # Hash the values, not the dtype's bits: export may hand over a float32 copy of a bf16 weight.
-    return _row_keys(weight.detach().reshape(-1, weight.shape[-1]).float())
+    # A chunk of rows at a time, so the float32 copy stays bounded for any weight size.
+    rows = weight.detach().reshape(-1, weight.shape[-1])
+    keys = torch.empty(rows.shape[0], dtype=torch.int64, device=weight.device)
+    step = max(1, _KEY_CHUNK // max(rows.shape[-1], 1))
+    for i in range(0, rows.shape[0], step):
+        keys[i : i + step] = _row_keys(rows[i : i + step].float())
+    return keys
 
 
 def _float_bits(x: float, device) -> torch.Tensor:

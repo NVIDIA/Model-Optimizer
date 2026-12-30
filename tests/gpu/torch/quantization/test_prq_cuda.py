@@ -208,16 +208,17 @@ def test_max_calibration_shares_fused_amax_so_export_reuses_every_pin():
     gate, up, down = model.gate_proj, model.up_proj, model.down_proj
 
     shared = float(up.weight.abs().amax())
-    assert float(gate.weight_quantizer.amax) == float(up.weight_quantizer.amax) == shared
-    assert float(down.weight_quantizer.amax) == float(down.weight.abs().amax())
+    assert float(prq.fused_amax(gate.weight_quantizer)) == shared
+    assert float(prq.fused_amax(up.weight_quantizer)) == shared
+    assert float(prq.fused_amax(down.weight_quantizer)) == float(down.weight.abs().amax())
+    for linear in (gate, up, down):  # each keeps its own calibrated range
+        assert float(linear.weight_quantizer.amax) == float(linear.weight.abs().amax())
     for linear in (gate, up, down):
         quantizer = linear.weight_quantizer
-        pinned = prq.pinned_encoding(quantizer, linear.weight, float(quantizer.amax))
-        assert pinned is not None
+        anchor = float(prq.fused_amax(quantizer))
+        assert prq.pinned_encoding(quantizer, linear.weight, anchor) is not None
         assert prq.pack_weight(linear.weight, quantizer) is not None
-        searched = prq_fake_quant(
-            linear.weight, "prq3", block_size=128, global_amax=float(quantizer.amax)
-        )
+        searched = prq_fake_quant(linear.weight, "prq3", block_size=128, global_amax=anchor)
         assert torch.equal(quantizer(linear.weight), searched)
     assert not torch.equal(
         gate.weight_quantizer(gate.weight), prq_fake_quant(gate.weight, "prq3", block_size=128)
@@ -231,7 +232,7 @@ def test_max_calibration_shares_fused_amax_so_export_reuses_every_pin():
         n: getattr(model[0].linear_attn, n)
         for n in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b")
     }
-    amax = {n: float(p.weight_quantizer.amax) for n, p in proj.items()}
+    amax = {n: float(prq.fused_amax(p.weight_quantizer)) for n, p in proj.items()}
     assert amax["in_proj_qkv"] == amax["in_proj_z"] == float(proj["in_proj_z"].weight.abs().amax())
     assert amax["in_proj_a"] == amax["in_proj_b"] == float(proj["in_proj_b"].weight.abs().amax())
 
@@ -329,9 +330,9 @@ def test_fused_amax_sharing_does_not_depend_on_the_calibration_forward():
     with_forward = mtq.quantize(reference, config, lambda m: m(x))
 
     for name in ("gate_proj", "up_proj", "down_proj"):
-        a = getattr(without_forward, name).weight_quantizer.amax
-        b = getattr(with_forward, name).weight_quantizer.amax
+        a = prq.fused_amax(getattr(without_forward, name).weight_quantizer)
+        b = prq.fused_amax(getattr(with_forward, name).weight_quantizer)
         assert torch.equal(a, b), name
-    assert float(without_forward.gate_proj.weight_quantizer.amax) == float(
+    assert float(prq.fused_amax(without_forward.gate_proj.weight_quantizer)) == float(
         without_forward.up_proj.weight.abs().amax()
     )

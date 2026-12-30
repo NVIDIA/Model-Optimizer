@@ -23,7 +23,9 @@ from modelopt.torch.quantization.prq import (
     decode_weight,
     encode_weight,
     pack_weight,
+    packing,
     pinned_encoding,
+    pinning,
     prq_fake_quant,
 )
 from modelopt.torch.quantization.prq.pinning import pin_weight
@@ -196,3 +198,20 @@ def test_pin_misses_a_weight_of_another_width():
         pack_weight(wide, quantizer)["weight"].shape[-1]
         > pack_weight(narrow, quantizer)["weight"].shape[-1]
     )
+
+
+def test_decode_and_row_keys_are_chunk_size_independent(monkeypatch):
+    torch.manual_seed(0)
+    weight = torch.randn(2, 9, 64, dtype=torch.bfloat16)
+    packed = encode_weight(weight, "prq3", 16)
+    whole = decode_weight(**packed, fmt="prq3", in_features=64).to(torch.bfloat16)
+    keys = pinning._weight_keys(weight)
+
+    monkeypatch.setattr(packing, "_DECODE_CHUNK", 100)
+    monkeypatch.setattr(pinning, "_KEY_CHUNK", 100)
+
+    decoded = decode_weight(**packed, fmt="prq3", in_features=64, dtype=torch.bfloat16)
+    assert decoded.dtype == torch.bfloat16
+    assert decoded.shape == weight.shape
+    assert torch.equal(decoded, whole)
+    assert torch.equal(pinning._weight_keys(weight), keys)
