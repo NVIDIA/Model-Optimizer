@@ -679,7 +679,7 @@ class PassthroughUnivariateNodeProcessor(NodeProcessor):
     PASSTHROUGH_FUNCTIONALS = dict.fromkeys([
         # univariate pointwise functionals (activation functionals)
         "threshold", "relu", "hardtanh", "hardswish", "relu6", "elu", "selu", "celu", "leaky_relu",
-        "prelu", "rrelu", "glu", "gelu", "logsigmoid", "hardshrink", "tanhshrink", "softsign",
+        "rrelu", "gelu", "logsigmoid", "hardshrink", "tanhshrink", "softsign",
         "softplus", "softmin", "softmax", "softshrink", "gumbel_softmax", "log_softmax", "tanh",
         "sigmoid", "hardsigmoid", "silu", "mish", "normalize",
         # univariate pointwise functionals (dropout functionals)
@@ -710,7 +710,7 @@ class PassthroughUnivariateNodeProcessor(NodeProcessor):
         # univariate pointwise modules (activation layers)
         "ELU", "Hardshrink", "Hardsigmoid", "Hardtanh", "Hardswish", "LeakyReLU", "LogSigmoid",
         "PReLU", "ReLU", "ReLU6", "RReLU", "SELU", "CELU", "GELU", "Sigmoid", "SiLU", "Mish",
-        "Softplus", "Softshrink", "Softsign", "Tanh", "Tanhshrink", "Threshold", "GLU",
+        "Softplus", "Softshrink", "Softsign", "Tanh", "Tanhshrink", "Threshold",
         # univariate feature-preserving modules (activation layers)
         "Softmin", "Softmax", "Softmax2d", "LogSoftmax",
         # univariate feature-preserving modules (linear layers)
@@ -784,6 +784,9 @@ class PassthroughUnivariateNodeProcessor(NodeProcessor):
 
     def is_special_node(self, node: Node, target: NodeTarget) -> bool:
         """Check if node is a pass-through node (elastic dim is any)."""
+        # a PReLU with one weight per feature cannot follow a change in the number of features
+        if isinstance(target, nn.PReLU) and target.num_parameters > 1:
+            return False
         return self._is_from_node_list(target, self._get_filtered_list(lambda _: True), self._gc)
 
     def process(self, node: Node, id: int, input_nodes: list[Node]) -> None:
@@ -843,7 +846,7 @@ class MultivariateDimensionPreservingNodeProcessor(NodeProcessor):
         "add", "addcdiv", "addcmul", "clamp", "clip", "copysign", "div", "divide", "float_power",
         "floor_divide", "fmod", "ldexp", "lerp", "logaddexp", "logaddexp2", "logical_and",
         "logical_or", "logical_xor", "hypot", "igamma", "igammac", "mul", "multiply", "nextafter",
-        "pow", "remainder", "sub", "subtract", "true_divide", "xlogy",
+        "pow", "prelu", "remainder", "sub", "subtract", "true_divide", "xlogy",
         # multivariate comparison ops
         # gathered from https://pytorch.org/docs/stable/torch.html#comparison-ops
         "eq", "ge", "greater_equal", "gt", "greater", "isclose", "isin", "le", "less_equal", "lt",
