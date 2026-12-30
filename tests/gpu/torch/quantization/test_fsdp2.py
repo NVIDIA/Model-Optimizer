@@ -307,12 +307,16 @@ def _test_layerwise_prq_max_leaves_fsdp2_weights_unpinned(rank, size):
     layers = (lambda m: isinstance(getattr(m, "layers", None), nn.ModuleList), lambda m: m.layers)
     support = [layers, *LayerActivationCollector._decoder_layer_support]
 
-    with patch.object(LayerActivationCollector, "_decoder_layer_support", support):
+    with (  # dist_size 1: a multi-rank job pins only Megatron parallel linears
+        patch.object(LayerActivationCollector, "_decoder_layer_support", support),
+        patch.object(model_calib, "dist_size", return_value=1),
+    ):
         reference = mtq.quantize(copy.deepcopy(model), config, lambda m: m(inputs))
         for layer in model.layers:
             fully_shard(layer)
         model = mtq.quantize(fully_shard(model), config, lambda m: m(inputs))
-    outputs = [(model(inputs), reference(inputs)) for _ in range(2)]
+    with torch.no_grad():
+        outputs = [(model(inputs), reference(inputs)) for _ in range(2)]
 
     assert any("weight" in (_entry(m) or {}) for m in reference.modules())
     assert not any(_entry(m) for m in model.modules())

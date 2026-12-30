@@ -65,6 +65,7 @@ from .nn import (
     StaticBlockScaleQuantizer,
     TensorQuantizer,
 )
+from .prq.backend import is_prq_quantizer
 from .utils import (
     SHARED_PATTERNS,
     ModuleNames,
@@ -205,6 +206,13 @@ def _fused_projection_groups(module: nn.Module) -> list[list[nn.Module]]:
     return [members for members in groups if all(member is not None for member in members)]
 
 
+def _is_configured_prq_range(quantizer) -> bool:
+    """A PRQ quantizer whose range is set in its config, which calibration and fusion keep."""
+    return is_prq_quantizer(quantizer) and (
+        quantizer._use_constant_amax or quantizer._constant_amax is not None
+    )
+
+
 @torch.no_grad()
 def _sync_fused_projection_amax(model: torch.nn.Module) -> None:
     """Give Megatron-Core projections deployments fuse one per-tensor input and weight range each.
@@ -221,6 +229,8 @@ def _sync_fused_projection_amax(model: torch.nn.Module) -> None:
                 # W4A8 keeps its per-tensor FP8 range in the last quantizer.
                 if isinstance(quantizer, SequentialQuantizer):
                     quantizer = quantizer[-1]
+                if _is_configured_prq_range(quantizer):
+                    continue  # its fake quantizer anchors at this range, so it stays as configured
                 amax = getattr(quantizer, "_amax", None)
                 if (
                     quantizer is None
@@ -231,6 +241,8 @@ def _sync_fused_projection_amax(model: torch.nn.Module) -> None:
                     break
                 quantizers.append((quantizer, amax))
             else:
+                if len(quantizers) < 2:
+                    continue
                 shared = torch.stack([amax.float().reshape(()) for _, amax in quantizers]).max()
                 for quantizer, amax in quantizers:
                     quantizer.amax = shared.to(amax).reshape(amax.shape)
@@ -781,16 +793,17 @@ def max_calibrate(
 def max_calibrate_with_encoders(
     model: nn.Module, forward_loop: ForwardLoop | None = None, **kwargs
 ):
-    """The ``max`` algorithm: :func:`max_calibrate`, then prepare the weights max encoders accept.
+    """The ``max`` algorithm: :func:`max_calibrate`, then share fused amaxes and enable caches.
 
-    Fused weights share their largest amax, and each
-    :class:`~modelopt.torch.quantization.utils.calib_utils.MaxEncoder` learns which of its quantizers
-    may keep the encodings that forwards compute later.
+    Each :class:`~.utils.calib_utils.MaxEncoder` learns which of its quantizers may cache encodings.
     """
     names = module_name_maps(model)
     target_modules, encoders = _encoder_target_modules(names, _MAX_ENCODER_REGISTRY)
     max_calibrate(model, forward_loop, **kwargs)
     _share_weight_amax(model, encoders, kwargs.get("shared_states"))
+    # A multi-rank job may shard or offload the model after quantizing it (FSDP2, ZeRO), so there
+    # only Megatron parallel linears, whose weights stay resident, keep pins.
+    multi_rank = dist_is_initialized() and dist_size() > 1
     for _, module in target_modules:
         # ZeRO-3 leaves an empty partition outside the forward.
         resident = not (
@@ -798,6 +811,7 @@ def max_calibrate_with_encoders(
             or _get_enclosing_fsdp_module(module, model, names) is not None
             or has_accelerate_offload(module, include_suspended=True)
             or any(p.numel() == 0 for p in module.parameters(recurse=False))
+            or (multi_rank and not is_quantized_parallel_linear(module))
         )
         for quantizer in module.iter_weight_quantizers_for_calibration():
             if id(quantizer) in encoders:
@@ -836,7 +850,7 @@ def _share_weight_amax(model: nn.Module, encoders, shared_states=None) -> None:
             for member in members
             if isinstance(quantizer := getattr(member, "weight_quantizer", None), TensorQuantizer)
             and getattr(encoders.get(id(quantizer)), "share_fused_amax", False)
-            and not (quantizer._use_constant_amax or quantizer._constant_amax is not None)
+            and not _is_configured_prq_range(quantizer)
         ]
         amaxes = [quantizer.amax for quantizer in quantizers]
         if len(quantizers) < 2 or any(a is None or a.numel() != 1 for a in amaxes):

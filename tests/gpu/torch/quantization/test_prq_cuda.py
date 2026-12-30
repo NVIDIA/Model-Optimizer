@@ -122,7 +122,8 @@ def _own(linear):
 
 
 @pytest.mark.parametrize("fmt", ["prq1", "prq3"])
-def test_first_forward_pins_codes_that_later_forwards_and_export_reuse(fmt, searches):
+@torch.no_grad()
+def test_inference_forwards_pin_codes_that_later_forwards_and_export_reuse(fmt, searches):
     def net():
         return nn.Sequential(nn.Linear(256, 512), nn.GELU(), nn.Linear(512, 256)).cuda().bfloat16()
 
@@ -160,13 +161,17 @@ def test_first_forward_pins_codes_that_later_forwards_and_export_reuse(fmt, sear
     assert prq.pinned_encoding(quantizer, linear.weight) is None
 
     model(x), model(x)
+    with torch.enable_grad():  # a forward that can train the weights frees their pins and searches
+        searches.clear()
+        assert torch.equal(model(x), pinned_out)
+        assert len(searches) == 2 and prq.pinned_encoding(quantizer, linear.weight) is None
+    model(x)
     linear.weight.data.mul_(1.01)
     searched[0].weight.data.mul_(1.01)
-    assert prq.pinned_encoding(quantizer, linear.weight) is None
     searches.clear()
     assert torch.equal(model(x), searched(x))
     assert searches
-    assert prq.pinned_encoding(quantizer, linear.weight) is None  # seen once, as a QAT step's
+    assert prq.pinned_encoding(quantizer, linear.weight) is None  # its new values seen once
 
 
 def test_pinned_forward_of_a_trainable_expert_weight_holds_no_full_size_temporary():
@@ -231,17 +236,18 @@ def test_max_calibration_shares_fused_amax_as_export_fuses(skip_forward, searche
         assert float(prq.fused_amax(linear.weight_quantizer)) == expected.get(linear, _own(linear))
 
     # Export fuses gate/up and k/v, keeping cross-attention q apart, and writes what forwards use.
-    model(x, memory), model(x, memory)
-    searches.clear()
-    for group in ([mlp.gate_proj, mlp.up_proj], [attn.k_proj, attn.v_proj]):
-        preprocess_linear_fusion(group)
-    exported = (mlp.gate_proj, mlp.up_proj, mlp.down_proj, attn.q_proj, attn.k_proj, attn.v_proj)
-    for linear in exported:
-        packed = prq.pack_weight(linear.weight, linear.weight_quantizer)
-        decoded = prq.decode_weight(
-            **packed, fmt="prq3", in_features=linear.in_features, dtype=torch.bfloat16
-        )
-        assert torch.equal(decoded, linear.weight_quantizer(linear.weight))
+    with torch.no_grad():
+        model(x, memory), model(x, memory)
+        searches.clear()
+        for group in ([mlp.gate_proj, mlp.up_proj], [attn.k_proj, attn.v_proj]):
+            preprocess_linear_fusion(group)
+        qkv = [attn[name] for name in ("q_proj", "k_proj", "v_proj")]
+        for linear in (mlp.gate_proj, mlp.up_proj, mlp.down_proj, *qkv):
+            packed = prq.pack_weight(linear.weight, linear.weight_quantizer)
+            decoded = prq.decode_weight(
+                **packed, fmt="prq3", in_features=linear.in_features, dtype=torch.bfloat16
+            )
+            assert torch.equal(decoded, linear.weight_quantizer(linear.weight))
     assert not searches
 
     no_sharing = {"method": "max", "shared_states": {"weight_global_amax": {"patterns": []}}}
@@ -257,10 +263,13 @@ def test_fused_expert_export_packs_gate_and_up_of_each_routed_expert_from_its_pi
     x = torch.randn(96, 256, device="cuda", dtype=torch.bfloat16)
     try:
         model = mtq.quantize(ToyMoE().cuda().bfloat16(), _config(), lambda m: m(x))
-        model(x), model(x)
+        with torch.no_grad():
+            model(x), model(x)
         experts = model.mlp.experts
         quantizers = enumerate(experts.gate_up_proj_weight_quantizers)
         pins = [prq.pinned_encoding(q, experts.gate_up_proj[i]) for i, q in quantizers]
+        quantizer = experts.gate_up_proj_weight_quantizers[0]
+        assert copy.deepcopy(quantizer)._quantizer_cache.entry is quantizer._quantizer_cache.entry
         searches.clear()
         _export_fused_experts(experts, torch.bfloat16)
     finally:
@@ -273,30 +282,40 @@ def test_fused_expert_export_packs_gate_and_up_of_each_routed_expert_from_its_pi
         for proj, rows in ((expert.gate_proj, slice(256)), (expert.up_proj, slice(256, None))):
             assert torch.equal(proj.weight, pin["weight"][rows])
             assert torch.equal(proj.weight_scale.float(), pin["weight_scale"][rows].float())
+            for t in (proj.weight, proj.weight_scale):  # each holds only its own rows
+                assert t.untyped_storage().nbytes() == t.numel() * t.element_size()
+        assert (
+            expert.gate_proj.weight_scale_2.data_ptr() != expert.up_proj.weight_scale_2.data_ptr()
+        )
 
 
-@pytest.mark.parametrize(("gate_amax", "up_amax"), [(1.0, 2.0), (1.0, None)])
-def test_configured_amaxes_stay_out_of_fused_sharing_and_export(gate_amax, up_amax):
+_GATE_UP = [{"gate_proj": 1.0, "up_proj": 2.0}, {"gate_proj": 1.0, "up_proj": None}]
+_MLA_DOWN = {"linear_q_down_proj": 1.0, "linear_kv_down_proj": 2.0}  # Megatron syncs their ranges
+
+
+@pytest.mark.parametrize("amaxes", [*_GATE_UP, _MLA_DOWN])
+def test_configured_amaxes_stay_through_calibration_fusion_and_export(amaxes):
     torch.manual_seed(0)
-    cfgs = {"gate_proj": gate_amax, "up_proj": up_amax}
+    cfg = {**_PRQ, "num_bits": "prq3"}
     fixed = [
-        {
-            "quantizer_name": f"*{n}.weight_quantizer",
-            "cfg": {**_PRQ, "num_bits": "prq3", "constant_amax": a},
-        }
-        for n, a in cfgs.items()
-        if a is not None
+        {"quantizer_name": f"*{name}.weight_quantizer", "cfg": {**cfg, "constant_amax": amax}}
+        for name, amax in amaxes.items()
+        if amax is not None
     ]
     x = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
-    model = mtq.quantize(_GatedMLP().cuda().bfloat16(), _config(extra=fixed), lambda m: m(x))
-    gate, up = model.gate_proj, model.up_proj
+    model = nn.ModuleDict({name: nn.Linear(256, 256) for name in amaxes}).cuda().bfloat16()
+    model = mtq.quantize(model, _config(extra=fixed), lambda m: [m[name](x) for name in amaxes])
+    linears = [model[name] for name in amaxes]
 
-    assert float(gate.weight_quantizer.amax) == gate_amax
-    assert float(up.weight_quantizer.amax) == (up_amax or _own(up))
+    for linear, amax in zip(linears, amaxes.values()):
+        assert float(linear.weight_quantizer.amax) == (amax or _own(linear))
+        anchor = float(linear.weight_quantizer.amax)
+        expected = prq_fake_quant(linear.weight, "prq3", block_size=128, global_amax=anchor)
+        assert torch.equal(linear.weight_quantizer(linear.weight), expected)
     # Export fuses the pair at its largest range, on whichever devices the ranges sit.
-    fused = max(float(gate.weight_quantizer.amax), float(up.weight_quantizer.amax))
-    preprocess_linear_fusion([gate, up])
-    for linear in (gate, up):
+    fused = max(float(linear.weight_quantizer.amax) for linear in linears)
+    preprocess_linear_fusion(linears)
+    for linear in linears:
         packed = prq.pack_weight(linear.weight, linear.weight_quantizer)
         own = prq.encode_weight(linear.weight, "prq3", 128, global_amax=fused)
         assert torch.equal(packed["weight_scale_2"], own["weight_scale_2"])

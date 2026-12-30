@@ -15,17 +15,12 @@
 
 """Pinned PRQ encodings: a weight's searched seeds and scales, cached on its weight quantizer.
 
-A pin holds one weight's :func:`~.packing.encode_weight` tensors with the anchor, format, block
-size, ``sign_scale`` and row hashes they were searched under. While the quantizer sees those values,
-forwards decode the pin and export packs it instead of searching; a missing pin costs only time.
-
-A pin is a cache, so it lives only in the process, in the quantizer's ``_quantizer_cache`` slot for
-custom backends: never a buffer, state-dict entry or ModelOpt state, so DDP, FSDP2, ZeRO,
-checkpoints and Megatron's extra state never see it; offload hooks and module transforms (``.to()``,
-casts) drop it. It is filled lazily, by forwards of a weight whose quantizer max calibration found
-resident, so it holds what a consumer asked for, in its layout. Unlike GGML's cache, which matches
-the very parameter it packed, it matches values: consumers hand over float32 copies, experts of a
-fused weight, or the weight of a copied quantizer.
+A pin holds a weight's :func:`~.packing.encode_weight` tensors with the anchor, layout and row
+hashes they were searched under; while the quantizer sees those values, forwards decode it and
+export packs it instead of searching. It is a process-local cache in the ``_quantizer_cache`` slot,
+so no state dict, checkpoint or ModelOpt state carries it, and offload hooks and module transforms
+drop it. Unlike GGML's cache it matches values, not the parameter: consumers hand over float32
+copies, experts of a fused weight, or the weight of a copied quantizer.
 """
 
 import torch
@@ -52,6 +47,13 @@ class _PRQCache:
 
     def invalidate(self) -> None:
         self.entry = None
+
+    def __deepcopy__(self, memo) -> "_PRQCache":
+        # Copies share the pin, which nothing writes: export copies a fused gate/up quantizer for
+        # each half, and each copy would otherwise hold the whole pin again.
+        copy = _PRQCache(self.enabled)
+        copy.entry = self.entry
+        return copy
 
 
 def _entry(quantizer) -> dict | None:
@@ -127,29 +129,40 @@ def pinned_encoding(
     if not match.numel():
         return None
     block = slice(int(match[0]) * rows, (int(match[0]) + 1) * rows)
-    return {
-        name: pin[name].reshape(pinned.numel(), -1)[block].reshape(*weight.shape[:-1], -1)
-        for name in ("weight", "weight_scale")
-    } | {"weight_scale_2": pin["weight_scale_2"]}
+    # Each consumer gets its own scalar: export writes one per projection of a fused pin.
+    encoding = {"weight_scale_2": pin["weight_scale_2"].clone()}
+    for name in ("weight", "weight_scale"):
+        part = pin[name].reshape(pinned.numel(), -1)[block].reshape(*weight.shape[:-1], -1)
+        # A block gets its own storage, so what a consumer keeps holds only its rows.
+        encoding[name] = part if rows == pinned.numel() else part.clone()
+    return encoding
 
 
 def cached_encoding(quantizer, weight: torch.Tensor) -> dict[str, torch.Tensor] | None:
     """:func:`pinned_encoding`, else a new pin if max calibration let ``quantizer`` keep one.
 
-    A weight is pinned the second time its forward sees the same values, at the cost of the search
-    that forward runs anyway; one that changes each step, as in QAT, is never pinned. A weight that
-    would leave its device short of memory is searched without pinning.
+    A weight is pinned the second time a forward that cannot train it (``no_grad``, as generation,
+    evaluation and export run) sees the same values, at the cost of the search that forward runs
+    anyway. A forward that can train it frees the pin forwards made, so QAT steps search as before
+    and hold none; so does a weight that would leave its device short of memory.
     """
     cache = getattr(quantizer, "_quantizer_cache", None)
+    if weight.is_cuda and torch.cuda.is_current_stream_capturing():
+        return None  # the search runs without host syncs; matching a pin does not
     if not (isinstance(cache, _PRQCache) and cache.enabled and weight.is_cuda):
         return pinned_encoding(quantizer, weight)
+    if weight.requires_grad and torch.is_grad_enabled():
+        cache.invalidate()
+        return None
     keys = _weight_keys(weight)
     pinned = pinned_encoding(quantizer, weight, keys=keys)
     if pinned is not None:
         return pinned
     seen = cache.entry
     now = _seen(quantizer, weight, keys, _anchor(quantizer, weight))
-    stable = seen is not None and seen["layout"] == now["layout"] and seen["amax"] == now["amax"]
+    # nn.DataParallel replicas share one quantizer state, and so one cache, across devices.
+    stable = seen is not None and seen["row_keys"].device == keys.device
+    stable = stable and (seen["layout"], seen["amax"]) == (now["layout"], now["amax"])
     if not (stable and torch.equal(seen["row_keys"], keys)):
         cache.entry = now  # also frees a pin of values this weight no longer has
         return None

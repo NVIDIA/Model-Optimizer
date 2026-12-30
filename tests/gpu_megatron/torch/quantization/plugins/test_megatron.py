@@ -120,7 +120,7 @@ from modelopt.torch.quantization.plugins.megatron_indexer import (
     _QuantMegatronIndexer,
     rotate_activation,
 )
-from modelopt.torch.quantization.prq.pinning import _PRQCache
+from modelopt.torch.quantization.prq.pinning import _entry
 from modelopt.torch.quantization.qtensor import QTensorWrapper
 from modelopt.torch.quantization.utils import is_quantized_linear
 from modelopt.torch.quantization.utils.calib_utils import GPTQHelper
@@ -2992,11 +2992,9 @@ def test_ggml_payload_sharded_state_dict(
 
 
 _PRQ_W = {"num_bits": "prq3", "block_sizes": {-1: 16, "type": "dynamic"}, "backend": "prq"}
+_PRQ_ON = {"quantizer_name": "*decoder*weight_quantizer", "cfg": _PRQ_W}
 _PRQ_PIN_CONFIG = {
-    "quant_cfg": [
-        {"quantizer_name": "*", "enable": False},
-        {"quantizer_name": "*decoder*weight_quantizer", "cfg": _PRQ_W},
-    ],
+    "quant_cfg": [{"quantizer_name": "*", "enable": False}, _PRQ_ON],
     "algorithm": "max",
 }
 
@@ -3006,13 +3004,10 @@ def _test_prq_pins_stay_out_of_checkpoints(tmp_path, rank, size):
     model = _gpt_model_provider(size)
     forward = get_forward(model)
     mtq.quantize(model, _PRQ_PIN_CONFIG, forward)
-    forward(model)
-    logits = forward(model)
-    assert any(
-        isinstance(m._quantizer_cache, _PRQCache)
-        for m in model.modules()
-        if hasattr(m, "_quantizer_cache")
-    )
+    with torch.no_grad():
+        forward(model)
+        logits = forward(model)
+    assert any("weight" in (_entry(m) or {}) for m in model.modules())
     _save(tmp_path, model)
 
     target = _gpt_model_provider(size)

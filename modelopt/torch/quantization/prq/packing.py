@@ -248,8 +248,6 @@ def decode_weight(
     for i in range(0, seed_rows.shape[0], step):
         values = table[unpack_seeds(seed_rows[i : i + step], fmt).long()].flatten(-2)
         scale = scale_rows[i : i + step].float() * weight_scale_2.float()
-        block_size = values.shape[-1] // scale.shape[-1]
-        out[i : i + step] = (values * scale.repeat_interleave(block_size, dim=-1))[
-            ..., :in_features
-        ]
+        scale = scale.repeat_interleave(values.shape[-1] // scale.shape[-1], dim=-1)
+        out[i : i + step] = (values * scale)[..., :in_features]
     return out.reshape(*weight.shape[:-1], in_features)
