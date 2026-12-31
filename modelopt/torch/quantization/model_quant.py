@@ -83,7 +83,7 @@ from .mode import (
 )
 from .nn import AnyQuantizer, QuantModule, SequentialQuantizer, TensorQuantizer
 from .qtensor import QTensorWrapper
-from .utils import is_quantized, weight_attr_names
+from .utils import enable_weight_access_and_writeback, is_quantized, module_name_maps, weight_attr_names
 from .utils.core_utils import (
     _expert_module_names,
     _get_fsdp2_mesh,
@@ -1804,9 +1804,11 @@ def fold_weight(model: nn.Module, keep_attrs: bool = False):
     forwards do not re-rotate the already-folded weights.
     """
     _validate_fold_weights(model)
+    names = module_name_maps(model)
     for name, module in model.named_modules():
         if isinstance(module, QuantModule):
-            module.fold_weight(keep_attrs)
+            with enable_weight_access_and_writeback(module, model, names):
+                module.fold_weight(keep_attrs)
 
 
 def _validate_fold_weights(model: nn.Module) -> None:
