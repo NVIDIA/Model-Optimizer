@@ -428,7 +428,7 @@ def _save_kimi_linear_weights(bridge, model, export_dir: Path) -> None:
 
 
 def _clean_float_export_config(export_dir: Path) -> None:
-    """Drop packed weight declarations copied from the HF reference."""
+    """Drop packed weight declarations copied from the HF reference and an older state recipe."""
     config_path = export_dir / "config.json"
     config = json.loads(config_path.read_text())
     changed = False
@@ -439,6 +439,9 @@ def _clean_float_export_config(export_dir: Path) -> None:
     if changed:
         config_path.write_text(json.dumps(config, indent=2))
     (export_dir / "hf_quant_config.json").unlink(missing_ok=True)
+    # A state export writes its recipe after this. One left by an earlier export would apply to
+    # the new weights.
+    (export_dir / "linear_attention_recipe.yaml").unlink(missing_ok=True)
 
 
 def _agree_on_state_recipe(recipes: list[str | None]) -> str | None:
@@ -841,16 +844,16 @@ def main(args: argparse.Namespace):
     unwrapped_model = unwrap_model(model[0])
     mtq.merge_quant_lora(unwrapped_model)
 
-    # A draft-only export has its own validation and never exports the base model.
-    state_recipe = (
-        None
-        if args.export_extra_modules
-        else dist.all_reduce(
-            "FP4 state policy",
-            lambda: get_state_export_recipe(unwrapped_model, kimi_linear=kimi_linear),
-            combine=_agree_on_state_recipe,
-        )
-    )
+    # A draft-only export has its own validation and never exports the base model. The state policy
+    # covers the base model only, so its scan and export leave out an EAGLE draft.
+    state_recipe = None
+    if not args.export_extra_modules:
+        with without_eagle_draft(model):
+            state_recipe = dist.all_reduce(
+                "FP4 state policy",
+                lambda: get_state_export_recipe(unwrapped_model, kimi_linear=kimi_linear),
+                combine=_agree_on_state_recipe,
+            )
     if state_recipe is not None:
         if not args.vllm_fakequant_export or len(model) != 1:
             raise ValueError(
@@ -858,13 +861,14 @@ def main(args: argparse.Namespace):
             )
         if kimi_linear and dist.size() != 1:
             raise ValueError("Kimi-Linear state export runs on one rank")
-        export_linear_attention_state(
-            bridge,
-            unwrapped_model,
-            Path(args.export_unified_hf_path),
-            state_recipe,
-            kimi_linear=kimi_linear,
-        )
+        with without_eagle_draft(model):
+            export_linear_attention_state(
+                bridge,
+                unwrapped_model,
+                Path(args.export_unified_hf_path),
+                state_recipe,
+                kimi_linear=kimi_linear,
+            )
     elif args.vllm_fakequant_export:
         print_rank_0(f"Exporting vLLM fake-quant checkpoint to {args.export_unified_hf_path}...")
         export_vllm_fakequant(bridge, model, args.export_unified_hf_path)
