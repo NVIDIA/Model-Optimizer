@@ -31,10 +31,9 @@ Keep ``num_workers`` modest so the per-server in-flight request count
 (``ranks-hitting-a-server x num_workers``) stays near the server's ``max_num_seqs``;
 flooding a cold server can stall a worker past vLLM's execute-model timeout.
 
-The base class :class:`StreamingDataset` owns the backend-/algorithm-agnostic
-plumbing (tokenization, the resample-on-failure ``__getitem__`` loop, the
-consecutive-failure circuit breaker, loss_mask alignment); subclasses override
-:meth:`_fetch` (backend) and :meth:`_format` (algorithm).
+The base class :class:`StreamingDataset` handles tokenization, bounded fetch retries
+and loss_mask alignment. Subclasses override :meth:`_fetch` (backend) and
+:meth:`_format` (algorithm).
 """
 
 import base64
@@ -81,7 +80,7 @@ def nixl_backends_from_env() -> list[str]:
 
 
 # Errors from ``_fetch`` that are genuinely transient (server overloaded / connection
-# reset / timeout) and so count against the circuit breaker and trigger a resample.
+# reset / timeout) and so count against the circuit breaker and trigger a retry.
 # Anything else -- notably the ``RuntimeError`` raised on server token drift, or a
 # programming/contract bug (``ValueError``/``KeyError``) -- is a real fault and
 # propagates instead of being silently masked as a fetch miss.
@@ -204,8 +203,7 @@ class StreamingConfig(BaseModel):
     # Token-level cap applied during tokenization (right-truncation). Must hold
     # ``max_seq_len <= vllm.max_model_len``. ``None`` disables truncation.
     max_seq_len: int | None = None
-    # Circuit breaker: raise after this many consecutive _fetch failures (per worker
-    # process) so a dead server doesn't silently resample the whole corpus.
+    # Bound consecutive fetch failures per worker, including retries of the same sample.
     fail_after_consecutive_skips: int = Field(default=16, ge=1)
 
 
@@ -217,9 +215,8 @@ class StreamingDataset(Dataset):
     algorithm-level contract, declared as a ``TypedDict`` in :attr:`fetch_payload_cls`
     and validated against the actual ``_fetch`` output on every sample.
 
-    ``__getitem__`` must always return a valid sample for the sampler's index, so it
-    resamples forward through the corpus on an unfit entry or a fetch failure rather
-    than skipping (a skip would shrink the batch and desync DDP).
+    ``__getitem__`` probes forward past unfit entries. Transient fetch failures retry
+    the same tokenized sample so a transport error cannot change the sampler's selection.
     """
 
     config_cls: type[StreamingConfig] = StreamingConfig
@@ -272,33 +269,23 @@ class StreamingDataset(Dataset):
         return len(self.entries)
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
-        """Tokenize -> fetch -> format the sample at ``idx``, resampling on miss.
-
-        Always returns a valid sample. An unfit entry (tokenization yields nothing) or
-        a fetch failure causes a forward probe to the next index; fetch failures bump
-        the circuit breaker, which raises once ``fail_after_consecutive_skips`` is hit.
-        """
+        """Fetch the sampled entry, skipping only unfit or explicitly rejected rows."""
         n = len(self.entries)
         for offset in range(n):
             entry = self.entries[(idx + offset) % n]
             sample = self._tokenize_entry(entry)
             if sample is None:
                 continue  # entry unfit pre-fetch; server not at fault, try the next one
-            try:
-                fetched = self._fetch(sample)
-            except _TRANSIENT_FETCH_ERRORS as e:
-                # Transport/IO miss: count against the circuit breaker and resample.
-                # Contract violations and bugs are not caught here -- they propagate.
-                warn_rank_0(f"[streaming] fetch error for {sample['cid']}: {e!r}")
-                fetched = None
+            while True:
+                try:
+                    fetched = self._fetch(sample)
+                    break
+                except _TRANSIENT_FETCH_ERRORS as e:
+                    warn_rank_0(f"[streaming] fetch error for {sample['cid']}: {e!r}")
+                    self._record_fetch_failure(sample["cid"])
             if fetched is None:
-                self._consecutive_fail += 1
-                if self._consecutive_fail >= self.config.fail_after_consecutive_skips:
-                    raise RuntimeError(
-                        f"{self._consecutive_fail} consecutive _fetch failures in "
-                        f"{type(self).__name__}; server likely down."
-                    )
-                continue  # resample forward
+                self._record_fetch_failure(sample["cid"])
+                continue
             self._consecutive_fail = 0
             if self.fetch_payload_cls is not None:
                 # ``__required_keys__`` is a TypedDict runtime attribute mypy doesn't
@@ -316,6 +303,14 @@ class StreamingDataset(Dataset):
             f"{type(self).__name__}: no fetchable sample found in the entire corpus "
             f"({n} entries) starting at index {idx}."
         )
+
+    def _record_fetch_failure(self, cid: str) -> None:
+        self._consecutive_fail += 1
+        if self._consecutive_fail >= self.config.fail_after_consecutive_skips:
+            raise RuntimeError(
+                f"{self._consecutive_fail} consecutive _fetch failures in "
+                f"{type(self).__name__} while fetching {cid}."
+            )
 
     def _tokenize_entry(self, entry: dict) -> dict | None:
         """Tokenize a single entry.
@@ -430,7 +425,8 @@ class StreamingDataset(Dataset):
 
         Returns:
             Dict carrying at least the keys declared by :attr:`fetch_payload_cls`,
-            or ``None`` to skip this sample (counts toward the circuit breaker).
+            or ``None`` to skip this sample. Raise ``OSError`` or ``httpx.HTTPError``
+            to retry it. Both count toward the circuit breaker.
         """
         raise NotImplementedError("Subclasses must implement _fetch")
 
@@ -556,7 +552,7 @@ class EagleVllmStreamingDataset(StreamingDataset):
             self._remote_by_host[host] = self._nixl.add_remote_agent(base64.b64decode(m))
         return self._remote_by_host[host]
 
-    def _fetch(self, sample: dict) -> EagleFetchPayload | None:
+    def _fetch(self, sample: dict) -> EagleFetchPayload:
         """Fetch one sample's hidden states from the server over NIXL RDMA.
 
         POST the pre-tokenized prompt (``max_tokens=1``) to get the connector's
@@ -592,8 +588,7 @@ class EagleVllmStreamingDataset(StreamingDataset):
             )
         rid = kv.get("hs_req_id")
         if rid is None:
-            warn_rank_0(f"[streaming] no hs_req_id for {sample['cid']}")
-            return None
+            raise OSError("missing hs_req_id")
         # The connector advertises its sidecar port per request (one source of truth);
         # fall back to the env var only if an older server omits it.
         port = int(str(kv.get("hs_sidecar_port") or os.environ.get("HS_SIDECAR_PORT", "18999")))
@@ -607,8 +602,7 @@ class EagleVllmStreamingDataset(StreamingDataset):
                 break
             time.sleep(0.002)
         if desc is None:
-            warn_rank_0(f"[streaming] rdma desc timeout for {sample['cid']}")
-            return None
+            raise TimeoutError("RDMA descriptor timeout")
         shape = tuple(desc["hs_shape"])
         dtype = getattr(torch, desc["hs_dtype"])
         feat = shape[1:]
@@ -643,17 +637,15 @@ class EagleVllmStreamingDataset(StreamingDataset):
                 break
             if st == "ERR":
                 agent.release_xfer_handle(h)
-                warn_rank_0(f"[streaming] rdma xfer ERR for {sample['cid']}")
-                return None
+                raise OSError("RDMA transfer failed")
             if time.time() >= xfer_deadline:
                 agent.release_xfer_handle(h)
-                warn_rank_0(f"[streaming] rdma xfer timeout for {sample['cid']}")
-                return None
+                raise TimeoutError("RDMA transfer timeout")
             time.sleep(0.0002)
         agent.release_xfer_handle(h)
         hidden_states = view.clone()  # copy out before /done so the gen check brackets the read
         # /done frees the slot + reports valid; valid=False -> ring lapped us mid-read, bytes
-        # stale -> resample. A failed /done can't prove staleness, so default valid=True.
+        # stale -> retry. A failed /done can't prove staleness, so default valid=True.
         try:
             valid = self._http_rdma.get(
                 f"http://{host}:{port}/done", params={"req_id": rid}
@@ -661,8 +653,7 @@ class EagleVllmStreamingDataset(StreamingDataset):
         except Exception:
             valid = True
         if not valid:
-            warn_rank_0(f"[streaming] slot lapped mid-read for {sample['cid']}; resampling")
-            return None
+            raise OSError("slot overwritten during RDMA read")
         token_ids = torch.tensor(desc["token_ids"], dtype=torch.long)
         client_ids = torch.as_tensor(sample["token_ids"], dtype=token_ids.dtype)
         n = client_ids.shape[0]
