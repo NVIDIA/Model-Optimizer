@@ -165,11 +165,15 @@ def _adjust_tensor_ranges(base_quantizer):
         elif node.op_type == "Softmax":
             if node.output[0] not in base_quantizer.tensors_range:
                 continue
+            td = base_quantizer.tensors_range[node.output[0]]
+            if not isinstance(td, TensorData):
+                raise TypeError(f"Unexpected type {type(td)} for {node.output[0]!r}.")
+            range_dtype = _get_tensor_range_dtype(td)
             base_quantizer.tensors_range[node.output[0]] = TensorData(
-                lowest=np.float32(0.0),
-                highest=np.float32(1.0),
-                avg=np.float32(0.0),
-                std=np.float32(1.0),
+                lowest=range_dtype(0.0),
+                highest=range_dtype(1.0),
+                avg=range_dtype(0.0),
+                std=range_dtype(1.0),
             )
 
     # Patching nan values in TensorData
@@ -177,10 +181,16 @@ def _adjust_tensor_ranges(base_quantizer):
     for tensor_name in base_quantizer.tensors_range:
         td = base_quantizer.tensors_range[tensor_name]
         if np.isnan(td.range_value).any():
+            range_dtype = _get_tensor_range_dtype(td)
             base_quantizer.tensors_range[tensor_name] = TensorData(
-                lowest=np.float32(0.0),
-                highest=np.float32(448.0),
+                lowest=range_dtype(0.0),
+                highest=range_dtype(448.0),
             )
+
+
+def _get_tensor_range_dtype(td: TensorData):
+    """Match the scale dtype that ORT derives from the upper bound."""
+    return np.float16 if np.asarray(td.range_value[1]).dtype == np.float16 else np.float32
 
 
 def _create_calibrator_with_extra_options(
