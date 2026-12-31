@@ -58,8 +58,24 @@ def _mixed_nvfp4_fp8_config():
     }
 
 
+def _record_search_calibrators(monkeypatch):
+    """Record each (weight quantizer, search calibrator) the weight search makes. The search
+    calibrator leaves the quantizer once its amax is loaded, so it cannot be read off afterwards."""
+    searched = []
+    make = model_calib._make_weight_mse_calibrator
+
+    def spy(quantizer, *args, **kwargs):
+        cal = make(quantizer, *args, **kwargs)
+        if cal is not None:
+            searched.append((quantizer, cal))
+        return cal
+
+    monkeypatch.setattr(model_calib, "_make_weight_mse_calibrator", spy)
+    return searched
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="NVFP4 path requires CUDA")
-def test_mixed_nvfp4_fp8_sweep_true_skips_fp8():
+def test_mixed_nvfp4_fp8_sweep_true_skips_fp8(monkeypatch):
     """fp8_scale_sweep=True: NVFP4 layer is promoted to NVFP4StaticQuantizer; the
     FP8 layer is left as a plain TensorQuantizer (no backend factory registered →
     no MseCalibrator replacement, max-calibrated amax preserved)."""
@@ -67,11 +83,15 @@ def test_mixed_nvfp4_fp8_sweep_true_skips_fp8():
     model = _TwoLayer().to(device)
     inputs = torch.randn(1, 16, device=device)
     mtq.quantize(model, _mixed_nvfp4_fp8_config(), forward_loop=lambda m: m(inputs))
+    searched = _record_search_calibrators(monkeypatch)
     mse_calibrate(model, lambda m: m(inputs), fp8_scale_sweep=True)
 
     assert isinstance(model.linear1.weight_quantizer, NVFP4StaticQuantizer)
-    # FP8 layer: exact type TensorQuantizer, no MseCalibrator replacement.
+    # FP8 layer: exact type TensorQuantizer, never given a search calibrator.
     assert type(model.linear2.weight_quantizer) is TensorQuantizer
+    assert [q for q, _ in searched] == [model.linear1.weight_quantizer]
+    assert all(isinstance(cal, MseCalibrator) for _, cal in searched)
+    assert not isinstance(model.linear1.weight_quantizer._calibrator, MseCalibrator)
     assert not isinstance(model.linear2.weight_quantizer._calibrator, MseCalibrator)
 
 
@@ -84,15 +104,7 @@ def test_mixed_nvfp4_fp8_sweep_false_uses_mse_for_both(monkeypatch):
     model = _TwoLayer().to(device)
     inputs = torch.randn(1, 16, device=device)
     mtq.quantize(model, _mixed_nvfp4_fp8_config(), forward_loop=lambda m: m(inputs))
-    searched = []
-    make = model_calib._make_weight_mse_calibrator
-
-    def spy(quantizer, *args, **kwargs):
-        cal = make(quantizer, *args, **kwargs)
-        searched.append((quantizer, cal))
-        return cal
-
-    monkeypatch.setattr(model_calib, "_make_weight_mse_calibrator", spy)
+    searched = _record_search_calibrators(monkeypatch)
     mse_calibrate(model, lambda m: m(inputs), fp8_scale_sweep=False)
 
     assert isinstance(model.linear1.weight_quantizer, NVFP4StaticQuantizer)
