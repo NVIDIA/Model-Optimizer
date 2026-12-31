@@ -4426,6 +4426,7 @@ def _test_sparse_attention_rejects_unsupported_recipe(rank, size):
     disable_all = {"quantizer_name": "*", "enable": False}
     per_channel = {"num_bits": 8, "block_sizes": {-1: None, "type": "dynamic"}}
     sequential = [{"num_bits": 8, "axis": None}] * 2
+    sequential_real_fp8 = [sequential[0], {"num_bits": (4, 3), "axis": None, "fake_quant": False}]
 
     def build():
         model = MegatronModule(config)
@@ -4441,6 +4442,11 @@ def _test_sparse_attention_rejects_unsupported_recipe(rank, size):
             (mtq.NVFP4_AFFINE_KV_CFG["quant_cfg"], "max", "static affine bias"),
             ([{"quantizer_name": selector, "cfg": per_channel}], "max", "scalar calibrated amax"),
             ([{"quantizer_name": selector, "cfg": sequential}], "awq_clip", "AWQ cannot calibrate"),
+            (
+                [{"quantizer_name": selector, "cfg": sequential_real_fp8}],
+                "max",
+                "requires fake quantization",
+            ),
         ):
             recipe = {
                 "quant_cfg": [disable_all, *quant_cfg],

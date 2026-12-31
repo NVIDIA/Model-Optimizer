@@ -2036,7 +2036,7 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
         return tuple(getattr(self, name) for name in self._operand_quantizer_names)
 
     def modelopt_validate_calibration(self, *, rank_local, uses_awq):
-        """Reject operand statistics that calibration or checkpointing cannot preserve."""
+        """Reject SSA operand recipes that calibration, forward, or checkpointing cannot support."""
         replicas = get_pg_size(_core_attention_data_parallel_group()) if rank_local else 1
         for name in self._operand_quantizer_names:
             operand = getattr(self, name)
@@ -2044,6 +2044,11 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
             for index, quantizer in enumerate(stages):
                 if not quantizer.is_enabled:
                     continue
+                if not quantizer.fake_quant:
+                    raise NotImplementedError(
+                        f"Sparse attention {name} stage {index + 1} requires fake quantization "
+                        "because native SSA receives dequantized operands."
+                    )
                 static_bias = quantizer.bias_type == "static"
                 if static_bias and any(isinstance(axis, int) for axis in quantizer.bias):
                     raise NotImplementedError(
@@ -2053,7 +2058,7 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
                 if quantizer._use_constant_amax or quantizer._constant_amax is not None:
                     continue
                 # Native SSA passes [sequence, batch, head, channel] operands to QDQ.
-                alias_axis = quantizer._axis_from_block_sizes(4) if quantizer.fake_quant else None
+                alias_axis = quantizer._axis_from_block_sizes(4)
                 needs_amax = not quantizer._dynamic and (
                     alias_axis is not None or not quantizer.is_mx_format
                 )

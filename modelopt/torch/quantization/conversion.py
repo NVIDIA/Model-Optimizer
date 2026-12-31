@@ -366,11 +366,7 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
         if cfg is None:
             # No cfg: only toggle the enable state, leave all other attributes unchanged.
             _set_attributes_partial(
-                quant_model,
-                named_modules,
-                quantizer_name,
-                {"enable": enable},
-                parent_class,
+                quant_model, named_modules, quantizer_name, {"enable": enable}, parent_class
             )
         else:
             # Has cfg: apply full replacement with the explicit enable value.
@@ -386,11 +382,7 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
                     for c in cfg
                 ]
             if _set_attributes_full(
-                quant_model,
-                named_modules,
-                quantizer_name,
-                attributes,
-                parent_class,
+                quant_model, named_modules, quantizer_name, attributes, parent_class
             ):
                 exact_index = None  # A quantizer was replaced, so rebuild the index.
 
@@ -462,10 +454,11 @@ def _match_quantizer(
     else:
         raise NotImplementedError(f"Unsupported type {type(wildcard_or_filter_func)}")
 
-    if parent_class is None:
-        return True
-    parent = name.rpartition(".")[0]
-    return isinstance(full_model.get_submodule(parent), parent_class)
+    # Get the parent module of this quantizer. When name has no dots (root-level quantizer),
+    # ".".join([]) == "" and get_submodule("") returns the model itself (PyTorch convention).
+    return parent_class is None or isinstance(
+        full_model.get_submodule(".".join(name.split(".")[:-1])), parent_class
+    )
 
 
 def set_quantizer_attributes_full(

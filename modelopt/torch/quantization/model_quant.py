@@ -357,8 +357,14 @@ def _refuse_awq_on_a_sharded_fsdp2_model(
         )
 
 
-def _validate_quantization_environment() -> None:
-    """Parse environment options before quantization or calibration changes the model."""
+def _refuse_a_malformed_variable() -> None:
+    """Parse the ``MODELOPT_*`` variables quantizing reads, which raises on a malformed one.
+
+    Their readers (the weight check, module conversion, calibration) run once the model has begun
+    to change, so the entry points call this before they change it. In a distributed run each rank
+    parses its own environment, and the caller's failure check propagates errors to every rank
+    before calibration can start.
+    """
     env.skip_weight_quant_check()
     env.tegrouped_compile_weight_loop()
     env.nvfp4_triton_sweep()
@@ -419,7 +425,7 @@ def calibrate(
     _refuse_awq_on_a_sharded_fsdp2_model(model, algorithm)
     _refuse_unsupported_distributed_calibration(model, algorithm)
     with dist.fail_together("Validate calibration configuration"):
-        _validate_quantization_environment()
+        _refuse_a_malformed_variable()
         _validate_operand_calibration(model, algorithm)
     _refuse_packed_weights_in_calibration(model, algorithm)
     if forward_loop is not None:
@@ -782,7 +788,7 @@ def quantize(
     _refuse_awq_on_a_sharded_fsdp2_model(model, algorithm)
     _refuse_unsupported_distributed_calibration(model, algorithm)
     with dist.fail_together("Validate quantization configuration"):
-        _validate_quantization_environment()
+        _refuse_a_malformed_variable()
         already_quantized = is_quantized(model)
     if not already_quantized:
         model = apply_mode(model, mode=[("quantize", dict(config))], registry=QuantizeModeRegistry)
@@ -1500,7 +1506,7 @@ def auto_quantize(
         quantization_formats = list(quantization_formats)
     plan = dist.recorded_distribution_plan(model)
     with dist.fail_together("Validate quantization configuration"):
-        _validate_quantization_environment()
+        _refuse_a_malformed_variable()
 
     method_name, method_config = _parse_auto_quantize_method(method)
     is_kv_search = constraints is not None and constraints.get("cost_model") == COST_MODEL_KV_CACHE
