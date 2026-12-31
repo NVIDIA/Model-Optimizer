@@ -30,7 +30,6 @@ import warnings
 
 import fla
 import torch
-from fla.modules.l2norm import l2norm_bwd, l2norm_fwd
 from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv_local, chunk_fwd_o
 from fla.ops.common.gate import fused_beta_sigmoid, fused_beta_sigmoid_bwd
 from fla.ops.cp import FLACPContext
@@ -40,9 +39,7 @@ from fla.ops.cp.chunk_delta_h import (
     compress_h0,
     expand_h0,
 )
-from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_intra
-from fla.ops.gated_delta_rule.gate import gdn_gate_bwd, gdn_gate_chunk_cumsum
-from fla.ops.gated_delta_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_fwd
+from fla.ops.gated_delta_rule.gate import gdn_gate_bwd
 from fla.ops.utils import chunk_local_cumsum
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
@@ -53,6 +50,7 @@ from fla.utils import (
     autocast_custom_fwd,
     input_guard,
 )
+from packaging.version import Version
 
 from modelopt.torch.quantization.linear_attention.utils import validate_gdn_quantizer
 from modelopt.torch.quantization.nn import TensorQuantizer
@@ -63,6 +61,23 @@ from .fla_chunk_delta_h import (
     chunk_gated_delta_rule_bwd_dhu,
     chunk_gated_delta_rule_fwd_h,
 )
+
+# [ModelOpt] FLA 0.6.1 moved L2Norm, unified gate cumsums and split the WY kernels.
+if Version(fla.__version__) >= Version("0.6.1"):
+    from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
+    from fla.ops.common.gate import chunk_gate_cumsum_fwd as gdn_gate_chunk_cumsum
+    from fla.ops.gated_delta_rule.chunk_bwd_wy import (
+        chunk_gated_delta_rule_bwd_wy as prepare_wy_repr_bwd,
+    )
+    from fla.ops.gated_delta_rule.chunk_fwd_intra import chunk_gated_delta_rule_fwd_intra
+    from fla.ops.gated_delta_rule.chunk_fwd_wy import (
+        chunk_gated_delta_rule_fwd_wy as recompute_w_u_fwd,
+    )
+else:
+    from fla.modules.l2norm import l2norm_bwd, l2norm_fwd
+    from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_intra
+    from fla.ops.gated_delta_rule.gate import gdn_gate_chunk_cumsum
+    from fla.ops.gated_delta_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_fwd
 
 
 def chunk_gated_delta_rule_fwd(

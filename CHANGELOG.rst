@@ -41,6 +41,7 @@ Changelog
 - Added shared checkpoint utilities for converting native DeepSeek-V4 FP8 weights with UE8M0 block scales to BF16 and back. The DeepSeek-V4 PTQ example now uses the shared decoder.
 - ``examples/hf_ptq/hf_ptq.py`` now quantizes Kimi-K3 expert-parallel: each rank decompresses only its own share of the packed MXFP4 routed experts to bf16 as they load, and the model is calibrated with the chosen recipe. It needs ``--trust_remote_code``, transformers 5.13 or newer and compressed-tensors 0.16 or newer; the calibration-free streaming converter in ``examples/kimi`` remains the way to reproduce ``nvidia/Kimi-K3-NVFP4``.
 - ``examples/hf_ptq/hf_ptq.py`` (``modelopt.torch.models.hf.prepare_model_for_calibration``) now calibrates a multi-token-prediction (MTP) head that the model's forward skips, so it can be exported quantized, for models whose decoder exposes ``get_mtp_hidden_states(input_ids, hidden_states, attention_mask)`` and whose model type has no calibration hook of its own. A recipe that quantizes the head re-enables its ``*mtp.*`` quantizers.
+- Use ``--save_pretrained_path DIR`` in ``examples/hf_ptq/hf_ptq.py`` to save a calibrated text model for QAT or later export without recalibration. Add ``--skip_export`` to write only that checkpoint.
 
 *Quantization - Recipes*
 
@@ -61,6 +62,7 @@ Changelog
 - Add ``examples/speculative_decoding/collect_hidden_states/compute_sparse_policy_vllm.py``: it generates the target's responses with vLLM and records its top-k policy in the same pass, writing the shards external draft training reads, so the target no longer runs a second time to score its own responses.
 - Add ``dflash_lilicorr_w_tv`` (default ``0.0``, off), a LiLiCorr loss term that maximizes the expected number of accepted draft tokens.
 - Add ``modelopt.torch.speculative.hlm`` to train a hierarchical LM head for an existing draft: the draft's LM head stays frozen and a small router picks which vocabulary clusters to score each step. Exports a draft checkpoint that vLLM serves; validated on NemotronH MTP (Nemotron-3.5-Lightning). See `examples/speculative_decoding/hlm <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/speculative_decoding/hlm>`_.
+- An EAGLE-3 draft may now set ``eagle_architecture_config.hidden_size`` to a width other than the base model's (previously ignored), if it trains its own ``lm_head``. See "Draft Width" in ``examples/speculative_decoding/README.md``.
 - Add SoloSpec training, in which a model drafts for itself with a LoRA adapter, through ``examples/speculative_decoding/main.py`` with a ``speculative_solospec`` recipe; the first recipe trains NVIDIA Nemotron 3.5 Lightning 30B-A3B. See ``examples/speculative_decoding/doc/solospec.md``.
 
 *Megatron Framework (M-LM / M-Bridge)*
@@ -74,6 +76,8 @@ Changelog
 - New ``modelopt.torch.opt.plugins.megatron_hooks``: a small, stable API (``restore_sharded``, ``forget_checkpoint_layout``, ``strip_per_module_state``) for Megatron-LM to restore and save ModelOpt state in its distributed checkpoints with ModelOpt's own logic, e.g. restoring quantizer state at another tensor-parallel size.
 - Add ``--exclude_mtp`` and consolidated Bridge model construction/native checkpoint loading to the HF export CLI. Fake-quantized evaluation preserves per-tensor dtypes through Bridge's optional ``weight_dtype="megatron"`` mode; older standalone Bridge versions retain floating-reference export, and the native writer remains a packed-export fallback only.
 - Add ``modelopt.torch.export.export_megatron_speculative_draft``, which exports a Megatron-trained EAGLE-3 draft (BF16 or quantized) at any tensor, pipeline or expert parallelism in the Hugging Face draft format of drafts trained with Hugging Face, replacing ``export_mcore_gpt_to_hf(..., export_extra_modules=True)``. ``examples/megatron_bridge/export_quantized_megatron_to_hf.py --export_extra_modules`` now uses it, so it writes the draft at any ``--tp_size`` / ``--pp_size``.
+
+- Add query, key, and value fake quantization for Megatron's simplified sparse attention with native indexer sharding in distributed checkpoints. SSA checkpoints require scalar operand state, as provided by ``nvfp4``, and exclude the vector-bias ``fp8_affine`` and ``nvfp4_affine`` presets.
 
 *Sparsity*
 
@@ -142,7 +146,10 @@ Changelog
 - Fix ``examples/vllm_serve/vllm_serve_fakequant.py`` calibration failing with a CUDA illegal memory access on vLLM 0.34.0 and later by committing extensible KV-cache blocks before executing calibration steps.
 - Quantized Hugging Face exports (including Megatron-Bridge's and ``export_mcore_gpt_to_hf``) now warn when a MoE layer's routed experts aren't all quantized in one format, e.g. NVFP4 ``gate_proj`` with FP8 ``down_proj`` or some experts left unquantized: vLLM, TensorRT-LLM and SGLang apply one format to a layer's whole experts module, so such a checkpoint does not load correctly in them. Experts quantized with a GGML format are exempt. An expert-parallel export of fused experts now refuses, on every rank, a projection whose experts differ in format, which it cannot pack.
 - Static NVFP4 weight calibration with the FP8 scale sweep (``mse`` with ``fp8_scale_sweep`` since 0.45.0, ``local_hessian`` since 0.46.0) now finds the right block scales for a weight of more than ``2**31`` elements, such as a large embedding table; the blocks past the first ``2**31`` elements of such a weight were calibrated on the wrong values. Re-quantize affected checkpoints.
+- Fix AWQ Lite and AWQ Clip calibration with data parallelism overwriting synchronized KV-cache and output quantizer ``amax`` values with rank-local statistics. Recalibrate affected checkpoints.
 - Hugging Face export now shares the global weight scale across compatible Q, K and V projections in skipped multi-token prediction (MTP) heads for NVFP4, W4A8 AWQ and PRQ. Re-export affected checkpoints for engines that fuse these projections.
+- HF PTQ automatic device placement now rejects disk offload before loading weights unless ``--offload_folder`` is set. Set ``--offload_folder`` (without ``--use_seq_device_map``), or free device memory before retrying.
+- ``export_hf_checkpoint`` now preserves the model's generation settings. Exporting a model with sampling disabled and ``top_k`` or ``top_p`` set no longer enables sampling.
 
 
 *ONNX*
@@ -158,6 +165,7 @@ Changelog
 - Fix INT4 ONNX quantization with ``awq_clip`` or ``awq_lite`` of ``Gemm`` nodes with ``transB=1`` (what ``torch.onnx.export`` writes for ``nn.Linear`` on a 2-D input) whose weight is left at 8 bit by mixed quantization: the per-channel scales were applied along the input dimension, so square weights gave wrong outputs with no error. Re-quantize affected models.
 - Fix INT4 ONNX quantization with ``use_column_major=True`` and ``awq_clip`` or ``rtn_dq`` for a weight shared by several ``MatMul`` or ``Gemm`` nodes: only the first consumer was rewritten for the transposed storage, so the model failed to run. Weights left at 8 bit by mixed quantization on ``MatMul`` or ``Gemm`` nodes with ``transB=0`` now also get their per-channel scales on the output dimension in column-major mode (square weights gave wrong outputs with no error). Asymmetric ``awq_lite`` (``use_zero_point=True``) on ``Gemm`` nodes with ``transB=1`` now also runs in column-major mode, since its zero points follow the scales. Column-major ``awq_lite`` also no longer drops the inverse pre-quant scale on ``MatMul``/``Gemm`` nodes fed directly by a graph input, which gave wrong outputs with no error.
 - Fix ONNX AutoTune benchmarking every candidate with one uniform Q/DQ scale, which enabled TensorRT fusions that the final quantized model (with real scales) cannot use, so it could run slower than measured. Candidates now get different activation scales, set so that their measured latency matches the final quantized model as closely as possible (``use_varied_activation_scales=False`` in the AutoTune ``Config`` restores the previous behavior); AutoTune CLI runs (``python -m modelopt.onnx.quantization.autotune``) resumed from an older state file keep the previous behavior.
+- Fix TensorRT custom-layer discovery, which ONNX AutoCast's ``convert_to_f16`` runs on models with custom ops, failing with ``Failed to parse ONNX file`` on in-memory models of 2 GiB or more that have zero-size initializers. They now stay in the temporary model file instead of its external-data file, from which TensorRT cannot import them.
 
 *Speculative Decoding*
 

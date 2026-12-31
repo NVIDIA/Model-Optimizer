@@ -38,13 +38,13 @@ _QUANT_CONFIG = {
 _WEIGHT = "transformer_blocks.0.attn.to_q.weight"
 
 
-def _make_component(snapshot, files, index=None):
-    """Write config.json plus the given safetensors files under snapshot/transformer."""
-    component = snapshot / "transformer"
+def _make_component(snapshot, files, index=None, *, name="transformer"):
+    """Write config.json plus the given safetensors files under snapshot/<name>."""
+    component = snapshot / name
     component.mkdir(parents=True)
     (component / "config.json").write_text(json.dumps(_QUANT_CONFIG), encoding="utf-8")
-    for name, tensors in files.items():
-        save_file(tensors, component / name)
+    for filename, tensors in files.items():
+        save_file(tensors, component / filename)
     if index is not None:
         (component / "model.safetensors.index.json").write_text(
             json.dumps({"weight_map": index}), encoding="utf-8"
@@ -173,6 +173,70 @@ def test_static_fp8_accepts_valid_and_rejects_invalid_scales(tmp_path):
         _check_static_nvfp4(bad_comp.parent, bad_dir, expected_quant_algo="FP8")
 
 
+def test_static_scales_validates_dual_transformer_components(tmp_path):
+    snap = tmp_path / "ok/snapshot"
+    _make_component(snap, {"diffusion_pytorch_model.safetensors": _valid_tensors()})
+    _make_component(
+        snap, {"diffusion_pytorch_model.safetensors": _valid_tensors()}, name="transformer_2"
+    )
+    (snap / "model_index.json").write_text(
+        json.dumps(
+            {
+                "_class_name": "WanPipeline",
+                "transformer": ["diffusers", "WanTransformer3DModel"],
+                "transformer_2": ["diffusers", "WanTransformer3DModel"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "ok/out"
+    out.mkdir()
+    _check_static_nvfp4(snap, out)
+    assert (out / "transformer-config.json").is_file()
+    assert (out / "transformer_2-config.json").is_file()
+    evidence = json.loads((out / "static-activation-scales.json").read_text())
+    prefix = _WEIGHT[: -len(".weight")]
+    assert evidence["packed_modules"] == [f"transformer.{prefix}", f"transformer_2.{prefix}"]
+    assert set(evidence["components"]) == {"transformer", "transformer_2"}
+
+    # An invalid scale in transformer_2 must fail even when transformer is valid.
+    bad_snap = tmp_path / "bad/snapshot"
+    _make_component(bad_snap, {"diffusion_pytorch_model.safetensors": _valid_tensors()})
+    _make_component(
+        bad_snap,
+        {"diffusion_pytorch_model.safetensors": _valid_tensors(input_scale=torch.zeros(1))},
+        name="transformer_2",
+    )
+    bad_out = tmp_path / "bad/out"
+    bad_out.mkdir()
+    with pytest.raises(AssertionError, match="transformer_2 has invalid scales"):
+        _check_static_nvfp4(bad_snap, bad_out)
+
+    # An optional null placeholder in model_index.json does not require transformer_2,
+    # while a declared transformer_2 missing on disk fails loudly.
+    single_snap = tmp_path / "single/snapshot"
+    _make_component(single_snap, {"diffusion_pytorch_model.safetensors": _valid_tensors()})
+    (single_snap / "model_index.json").write_text(
+        json.dumps({"_class_name": "WanPipeline", "transformer_2": [None, None]}),
+        encoding="utf-8",
+    )
+    single_out = tmp_path / "single/out"
+    single_out.mkdir()
+    _check_static_nvfp4(single_snap, single_out)
+
+    (single_snap / "model_index.json").write_text(
+        json.dumps(
+            {
+                "_class_name": "WanPipeline",
+                "transformer_2": ["diffusers", "WanTransformer3DModel"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(FileNotFoundError):
+        _check_static_nvfp4(single_snap, single_out)
+
+
 def test_validate_video_output_requires_audio_for_minimax_h3():
     params = SimpleNamespace(num_frames=2, height=4, width=6)
     video = torch.zeros((1, 2, 4, 6, 3), dtype=torch.uint8)
@@ -181,6 +245,7 @@ def test_validate_video_output_requires_audio_for_minimax_h3():
     _validate_video_output(
         SimpleNamespace(video=video, audio=audio), params, "MiniMaxH3ModularPipeline"
     )
+    _validate_video_output(SimpleNamespace(video=video, audio=None), params, "WanPipeline")
 
     with pytest.raises(AssertionError, match="generated no audio"):
         _validate_video_output(

@@ -30,6 +30,7 @@ import torch.nn as nn
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from modelopt.torch.quantization.utils import is_quantized
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     indexed_weight_map,
     resolve_checkpoint_file,
@@ -258,6 +259,8 @@ class EagleExporter(SpeculativeDecodingExporter):
         allowed_keys_single_layer = (
             expected_keys_single_layer["required"] | expected_keys_single_layer["optional"]
         )
+        if self._target_hidden_size() is not None:
+            allowed_keys_single_layer = allowed_keys_single_layer | {"embed_tokens"}
         for key in export_sd:
             assert (
                 re.sub(r"layers\.\d+\.", "layers.0.", key.rsplit(".", 1)[0])
@@ -274,6 +277,13 @@ class EagleExporter(SpeculativeDecodingExporter):
         # Use base model's lm head if draft model doesn't have one
         if "lm_head.weight" not in export_sd:
             export_sd["lm_head.weight"] = full_state_dict["lm_head.weight"]
+
+        # Runtimes expect a narrow draft's own [vocab, hidden_size] embedding, so fold the
+        # input_adapter into one.
+        adapter = export_sd.pop("input_adapter.weight", None)
+        if adapter is not None:
+            embedding = self.model.get_submodule(self.model.base_model_embeddings_path)
+            export_sd["embed_tokens.weight"] = self._fold_input_adapter(embedding, adapter)
 
         self._check_valid_sd(export_sd)
 
@@ -322,7 +332,36 @@ class EagleExporter(SpeculativeDecodingExporter):
         if template_config.get("rope_theta") is None and rope_cfg:
             template_config["rope_theta"] = rope_cfg.get("rope_theta")
 
+        # A runtime sizes fc from the target's width; written only when it differs.
+        target_hidden_size = self._target_hidden_size()
+        if target_hidden_size is not None:
+            template_config["target_hidden_size"] = target_hidden_size
+
         return template_config
+
+    @staticmethod
+    @torch.no_grad()
+    def _fold_input_adapter(embedding, adapter, chunk_rows=16384):
+        """The adapter weight applied to every token's embedding, on the embedding's device.
+
+        The embedding module's output is folded, not its weight, since some models scale it there
+        (Gemma 3).
+        """
+        table = embedding.weight
+        adapter = adapter.to(table.device).float()
+        # Project in chunks of rows, so FP32 copies stay small next to a large vocabulary.
+        out = table.new_empty(table.shape[0], adapter.shape[0])
+        for ids in torch.arange(table.shape[0], device=table.device).split(chunk_rows):
+            out[ids] = (embedding(ids).float() @ adapter.T).to(table.dtype)
+        return out
+
+    def _target_hidden_size(self):
+        """The base model's width if the draft runs at another, else None."""
+        eagle_config = self.model.eagle_config
+        target_hidden_size = getattr(eagle_config, "target_hidden_size", None)
+        if target_hidden_size is None or target_hidden_size == eagle_config.hidden_size:
+            return None
+        return target_hidden_size
 
     def _export_lora(self, export_dir: Path, full_sd: dict):
         """Export base model LoRA adapter weights alongside the eagle module artifacts."""
@@ -366,6 +405,12 @@ class EagleExporter(SpeculativeDecodingExporter):
         dtype: torch.dtype | None = None,
     ):
         """Export the model to the deployment format."""
+        if self._target_hidden_size() is not None and is_quantized(self.model):
+            raise NotImplementedError(
+                "Exporting an EAGLE-3 draft at a width other than its target's from a quantized "
+                "model is not supported. Export it from the unquantized model."
+            )
+
         # Make export dir
         export_dir = Path(export_dir)
         export_dir.mkdir(parents=True, exist_ok=True)
@@ -393,6 +438,9 @@ class EagleExporter(SpeculativeDecodingExporter):
         if hf_quant_config is not None:
             with open(f"{export_dir}/hf_quant_config.json", "w") as file:
                 json.dump(hf_quant_config, file, indent=4)
+        else:
+            # Left by an earlier quantized export to the same directory.
+            (export_dir / "hf_quant_config.json").unlink(missing_ok=True)
 
         # Export LoRA adapter weights separately
         if getattr(self.model, "eagle_base_lora", False):

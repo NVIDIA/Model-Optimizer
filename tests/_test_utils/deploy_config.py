@@ -39,7 +39,7 @@ __all__ = [
 
 BACKENDS = ("vllm", "sglang", "trtllm")
 IMAGE_PIPELINE_CLASSES = frozenset({"QwenImagePipeline"})
-VIDEO_PIPELINE_CLASSES = frozenset({"MiniMaxH3ModularPipeline"})
+VIDEO_PIPELINE_CLASSES = frozenset({"MiniMaxH3ModularPipeline", "WanPipeline"})
 VISUAL_QUANT_ALGOS = frozenset({"NVFP4", "FP8"})
 _VISUAL_TASKS = frozenset({"image-generation", "video-generation"})
 _PARAMETER_MAPS = {"engine_kwargs", "sampling_kwargs", "chat_kwargs"}
