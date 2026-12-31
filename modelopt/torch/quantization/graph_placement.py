@@ -445,13 +445,26 @@ def _sdpa_math(
     scale=None,
     enable_gqa=False,
 ):
-    # The reference implementation of F.scaled_dot_product_attention from its documentation.
+    """Trace ``F.scaled_dot_product_attention`` as separate ops, so its matmuls can be quantized.
+
+    Adapted from the reference implementation in the documentation of
+    ``torch.nn.functional.scaled_dot_product_attention``, with these differences:
+
+    - ``query`` is scaled before the first matmul, not the product after it, so an fp16 product
+      only overflows if the logits themselves do. This needs no cast around the matmul, which
+      would change where the ONNX path places Q/DQ.
+    - A row that ``attn_mask`` masks entirely gets zero weights, as from the fused op, instead of
+      NaN. The scores and the weights are both filled to keep the gradients finite.
+    - Masks are applied to the scores directly, not summed into an ``attn_bias`` tensor first, so
+      a call without a mask traces no extra ops.
+    - Dropout is traced only if ``dropout_p > 0``.
+    """
+    if is_causal and attn_mask is not None:
+        raise ValueError("attn_mask should not be specified if is_causal is True")
     if enable_gqa:
         key = key.repeat_interleave(query.size(-3) // key.size(-3), -3)
         value = value.repeat_interleave(query.size(-3) // value.size(-3), -3)
     scale = 1 / math.sqrt(query.size(-1)) if scale is None else scale
-    # Scaled before the matmul, so the fp16 product only overflows if the logits themselves do,
-    # with no cast around the matmul that would change where the ONNX path places Q/DQ.
     scores = (query * scale) @ key.transpose(-2, -1)
     if is_causal:
         attn_mask = torch.ones(
@@ -461,8 +474,6 @@ def _sdpa_math(
         scores = scores.masked_fill(~attn_mask, float("-inf"))
     elif attn_mask is not None:
         scores = scores + attn_mask
-    # As the fused op, a row masked entirely (possible only with a user attn_mask) gets zero
-    # weights; both fills are needed to keep its gradients finite.
     masked_rows = None
     if attn_mask is not None and not is_causal:
         masked_rows = (scores == float("-inf")).all(-1, keepdim=True)
