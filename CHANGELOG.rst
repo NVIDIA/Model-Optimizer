@@ -144,6 +144,7 @@ Changelog
 - Static NVFP4 weight calibration with the FP8 scale sweep (``mse`` with ``fp8_scale_sweep`` since 0.45.0, ``local_hessian`` since 0.46.0) now finds the right block scales for a weight of more than ``2**31`` elements, such as a large embedding table; the blocks past the first ``2**31`` elements of such a weight were calibrated on the wrong values. Re-quantize affected checkpoints.
 - Hugging Face export now shares the global weight scale across compatible Q, K and V projections in skipped multi-token prediction (MTP) heads for NVFP4, W4A8 AWQ and PRQ. Re-export affected checkpoints for engines that fuse these projections.
 - HF PTQ automatic device placement now rejects disk offload before loading weights unless ``--offload_folder`` is set. Set ``--offload_folder`` (without ``--use_seq_device_map``), or free device memory before retrying.
+- AWQ Clip now synchronizes linear input quantizer ``amax`` across data-parallel replicas. Recalibrate affected checkpoints.
 
 
 *ONNX*

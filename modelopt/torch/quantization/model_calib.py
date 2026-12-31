@@ -2391,7 +2391,7 @@ def awq_clip(
         out, input = forward_and_gemm_input(self, self._forward_no_awq, input, *args, **kwargs)
         if self.awq_clip.is_input_quantized:
             self.input_quantizer.enable()
-            max_calibrate(self.input_quantizer, lambda input_quantizer: input_quantizer(input))
+            max_calibrate(self.input_quantizer, lambda q: q(input), distributed_sync=False)
             self.input_quantizer.disable()
         try:
             _clip_search(
@@ -2425,18 +2425,19 @@ def awq_clip(
                 module.awq_clip = AWQClipHelper(module)
 
     print_rank_0("awq_clip: Estimating parameters...")
-    # Lets enable stats collection
-    # This will collect amax for input_quantizers and KV quantizers during the caching mode forward pass
     enable_stats_collection(model)
     forward_loop(model)
-    # Load the amax values collected during the caching mode forward pass
-    # This will also perform distributed amax sync for input_quantizers
+    # Restore inputs before the shared sync, even on ranks where an expert saw no tokens.
+    for module in model.modules():
+        if hasattr(module, "awq_clip") and module.awq_clip.is_input_quantized:
+            module.input_quantizer.enable()
+    # Loading local ranges after the reduction would overwrite the shared maxima.
+    finish_stats_collection(model)
     with set_quantizer_by_cfg_context(
         model,
         [{"quantizer_name": "*weight_quantizer", "enable": False}],
     ):
         max_calibrate(model, lambda model: None, distributed_sync=True)
-    finish_stats_collection(model)
 
     def postprocess(module):
         update_best_params(module)
@@ -2444,8 +2445,6 @@ def awq_clip(
         # Load the best clip value (amax)
         module.weight_quantizer.amax = module.awq_clip.best_clip_val
         module.weight_quantizer.enable()
-        if module.awq_clip.is_input_quantized:
-            module.input_quantizer.enable()
 
     # Every module's reduction before any weight gather, which an FSDP2 model's postprocess runs.
     for module in model.modules():

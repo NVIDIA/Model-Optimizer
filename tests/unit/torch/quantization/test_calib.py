@@ -306,8 +306,12 @@ def _awq_clip_on_every_rank_job(rank, size):
     dist.barrier(group=group)
     model = _Experts(group)
     set_distribution_plan(model, DistributionPlan(size))
+    config = get_awq_config("awq_clip")
+    config["quant_cfg"].append(
+        {"quantizer_name": "*input_quantizer", "cfg": {"num_bits": 8, "axis": None}}
+    )
     try:
-        mtq.quantize(model, get_awq_config("awq_clip"), lambda m: [m(calls) for calls in steps])
+        mtq.quantize(model, config, lambda m: [m(calls) for calls in steps])
         clips = [expert.weight_quantizer.amax for expert in model.experts]
         gathered = [None] * size
         dist.all_gather_object(gathered, clips, group=group)
@@ -322,6 +326,10 @@ def _awq_clip_on_every_rank_job(rank, size):
     mtq.quantize(alone, get_awq_config("awq_clip"), lambda m: [m([(1, x0)]) for _ in range(2)])
     assert (clips[1] > 0).all(), clips[1]
     assert torch.equal(clips[1], alone.experts[1].weight_quantizer.amax)
+    # Expert 0 receives both ranks' inputs, whereas only rank 0 calibrates expert 1.
+    expected = max(_rank_input(i).abs().amax() for i in range(size))
+    torch.testing.assert_close(model.experts[0].input_quantizer.amax, expected)
+    torch.testing.assert_close(model.experts[1].input_quantizer.amax, x0.abs().amax())
 
 
 def test_awq_clip_picks_the_same_clips_on_every_rank(cpu_dist_workers):
