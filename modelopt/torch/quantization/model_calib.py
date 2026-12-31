@@ -65,6 +65,7 @@ from .nn import (
     StaticBlockScaleQuantizer,
     TensorQuantizer,
 )
+from .prq.backend import is_prq_quantizer
 from .utils import (
     SHARED_PATTERNS,
     ModuleNames,
@@ -73,6 +74,7 @@ from .utils import (
     enable_fake_quant,
     enable_quant,
     enable_weight_access_and_writeback,
+    find_shared_input_groups,
     is_quantized_column_parallel_linear,
     is_quantized_linear,
     is_quantized_parallel_linear,
@@ -802,13 +804,29 @@ def _offloaded_by_ancestor(module: nn.Module, names) -> bool:
 def max_calibrate_with_encoders(
     model: nn.Module, forward_loop: ForwardLoop | None = None, **kwargs
 ):
-    """The ``max`` algorithm: :func:`max_calibrate`, then enable encoders' caches.
+    """The ``max`` algorithm: :func:`max_calibrate`, then share fused amaxes and enable caches.
 
-    Each registered :class:`~.utils.calib_utils.MaxEncoder` learns which quantizers may cache.
+    Each :class:`~.utils.calib_utils.MaxEncoder` learns which of its quantizers may cache encodings.
     """
     names = module_name_maps(model)
     target_modules, encoders = _encoder_target_modules(names, _MAX_ENCODER_REGISTRY)
-    max_calibrate(model, forward_loop, **kwargs)
+    # A configured PRQ range holds 0, the identity of every max calibration takes (fused projections,
+    # MoE experts, expert parallelism), so it neither raises nor takes its peers' range.
+    configured = [
+        q
+        for q in model.modules()
+        if is_prq_quantizer(q)
+        and q._constant_amax is not None
+        and getattr(q, "_amax", None) is not None
+    ]
+    for quantizer in configured:
+        quantizer._amax.zero_()
+    try:
+        max_calibrate(model, forward_loop, **kwargs)
+    finally:
+        for quantizer in configured:
+            quantizer.amax = float(quantizer._constant_amax)
+    _share_weight_amax(model, encoders, kwargs.get("shared_states"))
     # A multi-rank job may shard or offload the model after quantizing it (FSDP2, ZeRO), so there
     # only Megatron parallel linears, whose weights stay resident, keep pins.
     multi_rank = dist_is_initialized() and dist_size() > 1
@@ -825,6 +843,48 @@ def max_calibrate_with_encoders(
         for quantizer in module.iter_weight_quantizers_for_calibration():
             if id(quantizer) in encoders:
                 encoders[id(quantizer)].enable_cache(quantizer, resident)
+
+
+# vLLM fuses Qwen linear attention's in_proj_qkv/in_proj_z and in_proj_a/in_proj_b (shared inputs).
+_LINEAR_ATTN_FUSED_PATTERNS = (
+    r"(?:(.*)\.)?(?:in_proj_qkv|in_proj_z)",
+    r"(?:(.*)\.)?(?:in_proj_a|in_proj_b)",
+)
+# Cross-attention q reads other states than its k/v, so export fuses k/v alone; listed first to win.
+_CROSS_ATTN = r"(.*(?:encoder_attn|cross_?attn|crossattention))"
+_CROSS_ATTN_FUSED_PATTERNS = (_CROSS_ATTN + r"\.(?:k_proj|v_proj)", _CROSS_ATTN + r"\.q_proj")
+
+
+def _share_weight_amax(model: nn.Module, encoders, shared_states=None) -> None:
+    """Record each fused group's largest weight amax as its quantizers' ``_fused_amax``.
+
+    For encoders with ``share_fused_amax``; each quantizer keeps its own ``amax``, and configured
+    ranges keep out of the maximum. Groups come from module names only (``SHARED_PATTERNS`` or the
+    ``shared_states`` override; the defaults add Qwen linear attention and keep cross-attention q
+    apart, as export does), so neither the calibration forward, routing nor rank changes them.
+    """
+    for module in model.modules():
+        if isinstance(module, TensorQuantizer) and id(module) in encoders:
+            module._buffers.pop("_fused_amax", None)
+    patterns = SharedWeightGlobalAmaxState.resolve_patterns(shared_states=shared_states)
+    if patterns == list(SharedWeightGlobalAmaxState.default_patterns):
+        patterns = [*_CROSS_ATTN_FUSED_PATTERNS, *patterns, *_LINEAR_ATTN_FUSED_PATTERNS]
+    if not patterns:
+        return
+    for _, members in find_shared_input_groups(model, patterns=patterns):
+        quantizers = [
+            quantizer
+            for member in members
+            if isinstance(quantizer := getattr(member, "weight_quantizer", None), TensorQuantizer)
+            and getattr(encoders.get(id(quantizer)), "share_fused_amax", False)
+            and not (quantizer._use_constant_amax or quantizer._constant_amax is not None)
+        ]
+        amaxes = [quantizer.amax for quantizer in quantizers]
+        if len(quantizers) < 2 or any(a is None or a.numel() != 1 for a in amaxes):
+            continue
+        shared = max(float(a) for a in amaxes)
+        for quantizer, amax in zip(quantizers, amaxes):
+            quantizer._set_buffer("_fused_amax", torch.full_like(amax, shared, dtype=torch.float32))
 
 
 def _is_nvfp4_dynamic_activation_quantizer(module: nn.Module) -> bool:
