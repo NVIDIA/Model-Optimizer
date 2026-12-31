@@ -213,7 +213,10 @@ def pack_weight(
     from .pinning import pinned_encoding
 
     check_weight_packable(weight.shape[-1], quantizer, input_quantizer)
-    amax = fused_amax(quantizer, weight.device)
+    # Export may already have unified configured ranges across projections.
+    amax = quantizer.amax
+    if quantizer._use_constant_amax or amax is None:
+        amax = fused_amax(quantizer, weight.device)
     if amax is None or amax.numel() != 1:
         raise RuntimeError(
             "The PRQ weight quantizer has no per-tensor amax; calibrate it with max."
