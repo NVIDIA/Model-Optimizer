@@ -1093,11 +1093,10 @@ class TestColumnMajorTransformation:
         Also verifies output equivalence between original and transformed models.
         """
 
-        # fp32 keeps the comparison exact enough for 1e-3: ORT 1.32 on ARM64 CPU accumulates fp16 Gemm
-        # in fp16, so transB=0 and transB=1 can differ by ~0.06 at these magnitudes.
         # Original model: weight (N=16, K=32) with Gemm transB=1
         # Gemm computes: A @ B^T = (4, 32) @ (16, 32)^T = (4, 16)
         weight_data = np.random.randint(-8, 8, size=(16, 32), dtype=np.int8)  # Shape (N, K)
+        # fp32: ORT's fp16 Gemm on ARM64 CPUs is too imprecise for the 1e-3 tolerance below.
         scale_data = np.random.uniform(0.1, 1.0, size=(16, 1)).astype(np.float32)
 
         # Pack INT4 data for original model

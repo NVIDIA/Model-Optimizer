@@ -185,7 +185,7 @@ them. Without a usable GPU, ONNX Runtime falls back to the CPU.
            model.SerializeToString(), options, providers=["CUDAExecutionProvider"]
        )
        assert "CUDAExecutionProvider" in session.get_providers(), "ONNX Runtime fell back to the CPU"
-       session.disable_fallback()  # Fail instead of retrying on the CPU if the run fails
+       session.disable_fallback()  # Do not retry on the CPU
        print(session.run(None, {"x": np.eye(2, dtype=np.float32)})[0])
        EOF
 
