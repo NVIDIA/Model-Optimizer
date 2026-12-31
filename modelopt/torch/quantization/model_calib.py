@@ -814,23 +814,7 @@ def max_calibrate_with_encoders(
     """
     names = module_name_maps(model)
     target_modules, encoders = _encoder_target_modules(names, _MAX_ENCODER_REGISTRY)
-    # A configured PRQ range holds 0, the identity of every max calibration takes (fused projections,
-    # MoE experts, expert parallelism), so it neither raises nor takes its peers' range.
-    configured = [
-        q
-        for q in model.modules()
-        if is_prq_quantizer(q)
-        and q._constant_amax is not None
-        and getattr(q, "_amax", None) is not None
-    ]
-    for quantizer in configured:
-        quantizer._amax.zero_()
-    try:
-        max_calibrate(model, forward_loop, **kwargs)
-    finally:
-        for quantizer in configured:
-            quantizer.amax = float(quantizer._constant_amax)
-    _share_weight_amax(model, encoders, kwargs.get("shared_states"))
+    _calibrate_shared_ranges(model, forward_loop, encoders, **kwargs)
     # A multi-rank job may shard or offload the model after quantizing it (FSDP2, ZeRO), so there
     # only Megatron parallel linears, whose weights stay resident, keep pins.
     multi_rank = dist_is_initialized() and dist_size() > 1
@@ -857,6 +841,27 @@ _LINEAR_ATTN_FUSED_PATTERNS = (
 # Cross-attention q reads other states than its k/v, so export fuses k/v alone; listed first to win.
 _CROSS_ATTN = r"(.*(?:encoder_attn|cross_?attn|crossattention))"
 _CROSS_ATTN_FUSED_PATTERNS = (_CROSS_ATTN + r"\.(?:k_proj|v_proj)", _CROSS_ATTN + r"\.q_proj")
+
+
+def _calibrate_shared_ranges(model, forward_loop, encoders, **kwargs):
+    """Calibrate and resolve fused weight ranges before max encoding or GPTQ."""
+    # A configured PRQ range holds 0, the identity of every max calibration takes (fused projections,
+    # MoE experts, expert parallelism), so it neither raises nor takes its peers' range.
+    configured = [
+        q
+        for q in model.modules()
+        if is_prq_quantizer(q)
+        and q._constant_amax is not None
+        and getattr(q, "_amax", None) is not None
+    ]
+    for quantizer in configured:
+        quantizer._amax.zero_()
+    try:
+        max_calibrate(model, forward_loop, **kwargs)
+    finally:
+        for quantizer in configured:
+            quantizer.amax = float(quantizer._constant_amax)
+    _share_weight_amax(model, encoders, kwargs.get("shared_states"))
 
 
 def _share_weight_amax(model: nn.Module, encoders, shared_states=None) -> None:
@@ -2945,15 +2950,31 @@ def gptq(
     fused_experts = [(n, m) for n, m in model.named_modules() if _is_quant_fused_experts(m)]
     _refuse_packed_gptq_weights(model)
 
-    # TODO: Add support for other scale setting strateiges like weight-mse or local-hessian
-    # The Hessian pass below is GPTQ's own forward; max only runs one if activations need amax.
-    max_calibrate(model, forward_loop=forward_loop, skip_forward_without_activation_calib=True)
-
     quantized_layers = [
         (n, m)
         for n, m in model.named_modules()
         if is_quantized_linear(m) and m.weight_quantizer.is_enabled
     ]
+    # Check all layouts before the first in-place GPTQ update.
+    from .prq.gptq import validate_layout
+
+    for name, module in quantized_layers:
+        if is_prq_quantizer(module.weight_quantizer):
+            validate_layout(name, module.weight_quantizer, module.weight.shape[-1], block_size)
+    for name, module in fused_experts:
+        for proj, weight, quantizers, _ in _fused_expert_projections(module):
+            for q in quantizers:
+                if is_prq_quantizer(q):
+                    validate_layout(f"{name}.{proj}", q, weight.shape[-1], block_size)
+
+    if any(is_prq_quantizer(q) for q in model.modules()):
+        _, encoders = _encoder_target_modules(module_name_maps(model), _MAX_ENCODER_REGISTRY)
+        _calibrate_shared_ranges(
+            model, forward_loop, encoders, skip_forward_without_activation_calib=True
+        )
+    else:
+        max_calibrate(model, forward_loop=forward_loop, skip_forward_without_activation_calib=True)
+
     if not quantized_layers and not fused_experts:
         print_rank_0("No quantized linear layers or fused experts found, skipping GPTQ")
         return

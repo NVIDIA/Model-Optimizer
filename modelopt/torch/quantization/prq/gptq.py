@@ -19,7 +19,7 @@ import torch
 
 from ..ggml.gptq import gptq_group_update
 from ..utils.calib_utils import GPTQHelper, register_gptq_helper
-from .backend import scale_anchor
+from .backend import fused_amax, scale_anchor
 from .codebook import codebook, get_format
 from .packing import check_packable, pack_seeds, weight_scale_2
 from .pinning import _sign_scale, pin_encoding, pin_weight, pinned_encoding
@@ -48,6 +48,23 @@ def _nearest(x, scale, cb, cb_norm):
     return torch.cat(errs), torch.cat(seeds)
 
 
+def validate_layout(name, quantizer, width, block_size):
+    """Validate the full-row layout needed to match GPTQ pins."""
+    blocks = quantizer.block_sizes
+    if not blocks or blocks.get("type") != "dynamic" or -1 not in blocks:
+        raise ValueError(f"[{name}] PRQ GPTQ requires dynamic last-axis blocks")
+    nb = blocks[-1]
+    if nb % get_format(quantizer.num_bits).vector_size or width % nb:
+        raise ValueError(
+            f"[{name}] PRQ GPTQ needs whole vectors per scale block and whole blocks per row"
+        )
+    if block_size % nb:
+        raise ValueError(
+            f"[{name}] GPTQ block_size must be a multiple of the PRQ scale block ({nb})"
+        )
+    check_packable(quantizer.num_bits, width, nb)
+
+
 class PRQGPTQHelper(GPTQHelper):
     """GPTQ for ``prq``-backend weight quantizers, one PRQ vector of columns at a time.
 
@@ -68,7 +85,9 @@ class PRQGPTQHelper(GPTQHelper):
     def update_scratch(self, weight):
         """The codebook search's scores and its mapped codebook."""
         fmt = get_format(self.weight_quantizer.num_bits)
-        return 4 * fmt.num_entries * (_SEARCH_ROWS + 2 * fmt.vector_size)
+        seeds = 8 * weight.numel() // fmt.vector_size
+        codes = weight.numel() // self.weight_quantizer.block_sizes[-1]
+        return seeds + codes + 4 * fmt.num_entries * (_SEARCH_ROWS + 2 * fmt.vector_size)
 
     def free(self):
         """Also release the chosen codes."""
@@ -79,17 +98,18 @@ class PRQGPTQHelper(GPTQHelper):
         """Run the GPTQ update and pin the codes it chose; see the class docstring."""
         quantizer = self.weight_quantizer
         weight = self.module.weight if weight is None else weight
-        check_packable(quantizer.num_bits, weight.shape[-1], quantizer.block_sizes[-1])
-        if weight.shape[-1] % quantizer.block_sizes[-1]:
-            raise ValueError(
-                f"[{self.name}] PRQ GPTQ needs in_features ({weight.shape[-1]}) to be a multiple "
-                f"of the scale block ({quantizer.block_sizes[-1]})."
-            )
         if self.n_samples == 0:
             pin_weight(weight.data, quantizer)
             return
-        anchor = scale_anchor(quantizer, weight.data)
-        self._gmax = float(weight.detach().abs().amax() if anchor is None else anchor)
+        # A configured clipping range must remain the export grid even if GPTQ
+        # reduces the largest weight. The block cap below enforces that range.
+        if quantizer._constant_amax is not None or quantizer._use_constant_amax:
+            anchor = fused_amax(quantizer, weight.device)
+        else:
+            anchor = scale_anchor(quantizer, weight.data)
+        self._gmax = float(
+            torch.linalg.vector_norm(weight.detach(), float("inf")) if anchor is None else anchor
+        )
         super()._update_weights(block_size, perc_damp, weight, device)
 
         fmt = get_format(quantizer.num_bits)
@@ -109,18 +129,14 @@ class PRQGPTQHelper(GPTQHelper):
         quantizer = self.weight_quantizer
         fmt = get_format(quantizer.num_bits)
         vs, nb = fmt.vector_size, quantizer.block_sizes[-1]
-        if block_size % nb:
-            raise ValueError(
-                f"[{self.name}] the GPTQ block_size ({block_size}) must be a multiple of the PRQ "
-                f"scale block ({nb}), so each block's scale sees GPTQ's updates to all its columns."
-            )
         assert self.weight is not None and self.h_inv is not None
         rows, k = self.weight.shape
         device = self.weight.device
         cb = codebook(fmt, device)
         cb_norm = (cb * cb).sum(1)
         dmax = codebook_dmax(fmt.name)
-        signs = (1.0, -1.0) if _sign_scale(quantizer) else (1.0,)
+        signed_scales = _sign_scale(quantizer)
+        eye = torch.eye(vs, device=device)
         self._scale_2 = scale_2 = weight_scale_2(fmt, self._gmax) if self._gmax > 0 else 0.0
         if scale_2 > 0:
             # The largest code whose block decodes within the anchor, so pins keep matching it.
@@ -136,22 +152,18 @@ class PRQGPTQHelper(GPTQHelper):
                 block = self.weight[:, cols.start : cols.start + nb]
                 code = (block.abs().amax(dim=1) / dmax / scale_2).clamp(max=cap)
                 code = code.to(torch.float8_e4m3fn).float()
-                vecs = block.reshape(-1, vs)
-                best_err = best_code = None
-                for sign in signs:
-                    signed = sign * code
-                    vec_scales = (signed * scale_2).repeat_interleave(nb // vs)
-                    err = _nearest(vecs, vec_scales, cb, cb_norm)[0].reshape(rows, -1).sum(1)
-                    if best_err is None:
-                        best_err, best_code = err, signed
-                    else:
-                        better = err < best_err
-                        best_err = torch.where(better, err, best_err)
-                        best_code = torch.where(better, signed, best_code)
-                self._codes[:, cols.start // nb] = best_code.to(torch.float8_e4m3fn)
+                if signed_scales:
+                    vecs = block.reshape(-1, vs)
+
+                    def error(signed):
+                        vec_scales = (signed * scale_2).repeat_interleave(nb // vs)
+                        return _nearest(vecs, vec_scales, cb, cb_norm)[0].reshape(rows, -1).sum(1)
+
+                    code = torch.where(error(-code) < error(code), -code, code)
+                self._codes[:, cols.start // nb] = code.to(torch.float8_e4m3fn)
                 scales = self._codes[:, cols.start // nb].float() * scale_2
             u = self.h_inv[cols, cols]
-            t = torch.linalg.solve_triangular(u, torch.eye(vs, device=device), upper=True)
+            t = torch.linalg.solve_triangular(u, eye, upper=True)
             cbt = cb @ t
             _, seed = _nearest(group @ t, scales, cbt, (cbt * cbt).sum(1))
             self._seeds[:, cols.start // vs] = seed

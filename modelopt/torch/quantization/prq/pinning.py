@@ -17,7 +17,8 @@
 
 A pin holds a weight's :func:`~.packing.encode_weight` tensors with the anchor, layout and row
 hashes they were searched under; while the quantizer sees those values, forwards decode it and
-export packs it instead of searching. It is a process-local cache in the ``_quantizer_cache`` slot,
+export packs it instead of searching. GPTQ stores its choices in persistent buffers.
+Max search uses a process-local cache in the ``_quantizer_cache`` slot,
 so no state dict, checkpoint or ModelOpt state carries it, and offload hooks and module transforms
 drop it. Unlike GGML's cache it matches values, not the parameter: consumers hand over float32
 copies, experts of a fused weight, or the weight of a copied quantizer.
@@ -70,6 +71,16 @@ def release_if_trainable(quantizer, weight: torch.Tensor) -> bool:
 
 
 def _entry(quantizer) -> dict | None:
+    if hasattr(quantizer, "_prq_gptq_layout"):
+        fmt, block, width, signed = quantizer._prq_gptq_layout.tolist()
+        return {
+            "layout": (f"prq{fmt}", block, width, bool(signed)),
+            "row_keys": quantizer._prq_gptq_keys,
+            "amax": float(quantizer._prq_gptq_amax.view(torch.float32)),
+            "weight": quantizer._prq_gptq_weight,
+            "weight_scale": quantizer._prq_gptq_codes.view(torch.float8_e4m3fn),
+            "weight_scale_2": quantizer._prq_gptq_scale.view(torch.float32),
+        }
     cache = getattr(quantizer, "_quantizer_cache", None)
     return cache.entry if isinstance(cache, _PRQCache) else None
 
@@ -107,16 +118,32 @@ def pin_weight(weight: torch.Tensor, quantizer, keys: torch.Tensor | None = None
     amax = _anchor(quantizer, weight)
     fmt, block = quantizer.num_bits, quantizer.block_sizes[-1]
     packed = encode_weight(weight, fmt, block, sign_scale=_sign_scale(quantizer), global_amax=amax)
-    pin_encoding(quantizer, weight, packed, amax, keys)
-    return packed
-
-
-def pin_encoding(quantizer, weight: torch.Tensor, packed: dict, amax: float, keys=None) -> None:
-    """Cache an existing encoding, including codes selected by GPTQ, without a new search."""
     keys = _weight_keys(weight) if keys is None else keys
     if not isinstance(quantizer._quantizer_cache, _PRQCache):
         quantizer._quantizer_cache = _PRQCache(enabled=False)
     quantizer._quantizer_cache.entry = {**packed, **_seen(quantizer, weight, keys, amax)}
+    return packed
+
+
+def pin_encoding(quantizer, weight: torch.Tensor, packed: dict, amax: float) -> None:
+    """Keep GPTQ choices across offload and checkpoint restore, independent of the max cache.
+
+    Integer buffers preserve the FP8 and FP32 bits across module dtype conversions.
+    Row keys still reject a payload when the actual weight values change.
+    """
+    fmt, block, width, signed = _layout(quantizer, weight)
+    payload = {
+        "layout": torch.tensor(
+            [int(fmt.removeprefix("prq")), block, width, signed], device=weight.device
+        ),
+        "keys": _weight_keys(weight),
+        "amax": torch.tensor(amax, dtype=torch.float32, device=weight.device).view(torch.int32),
+        "weight": packed["weight"],
+        "codes": packed["weight_scale"].view(torch.uint8),
+        "scale": packed["weight_scale_2"].view(torch.int32),
+    }
+    for name, value in payload.items():
+        quantizer._set_buffer("_prq_gptq_" + name, value)
 
 
 def _seen(quantizer, weight, keys, amax) -> dict:
