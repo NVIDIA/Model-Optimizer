@@ -172,7 +172,7 @@ def test_resume_refuses_another_run(workspace, straight_run, tmp_path):
         max_grad_norm=1.0,
     )
     keys = (
-        "data.max_completion_tokens, data.records, data.seed, data.tokens_sha256, "
+        "data.max_completion_tokens, data.records, data.sampled_tokens_sha256, data.seed, "
         "modes.solospec.solospec_pool_windows, modes.solospec.solospec_tv_weight, "
         "training.learning_rate, training.max_grad_norm, training.max_steps, "
         "training.per_device_train_batch_size, training.sequences_per_update, "
@@ -197,7 +197,7 @@ def test_resume_checks_corpus_tokens(workspace, straight_run, tmp_path, changed_
     if changed_column is None:
         trainer._load_from_checkpoint(checkpoint)
     else:
-        with pytest.raises(ValueError, match=r"data\.tokens_sha256"):
+        with pytest.raises(ValueError, match=r"data\.sampled_tokens_sha256"):
             trainer._load_from_checkpoint(checkpoint)
 
 

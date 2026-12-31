@@ -42,6 +42,7 @@ _TOKEN_FEATURES = Features(
 )
 # Parts of a response that its content does not hold, though the model generated them.
 _UNRENDERED = ("reasoning_content", "reasoning", "tool_calls")
+_CORPUS_SAMPLE_RECORDS = 256
 
 
 def _chat_parts(messages, index: int) -> tuple[list, str] | None:
@@ -199,20 +200,21 @@ class SoloSpecDataset(torch.utils.data.Dataset):
         return {"input_ids": torch.tensor(ids[:end]), "anchors": torch.as_tensor(anchors)}
 
     @cached_property
-    def _tokens_sha256(self) -> str:
-        """Fingerprint ordered sequences once, excluding source paths and Arrow chunking."""
+    def _sampled_tokens_sha256(self) -> str:
+        """Fingerprint every record's lengths and the tokens from the ends of the corpus."""
         digest = hashlib.sha256()
+        records = self.records.with_format("arrow")
+        size = _CORPUS_SAMPLE_RECORDS
+        samples = (records[:size], records[max(size, len(self) - size) :])
         for column in ("prompt_ids", "completion_ids"):
-            # Include lengths to distinguish different record boundaries in the flattened ids.
             digest.update(_list_lengths(self.records, column).astype("<i8", copy=False))
-            batches = self.records.select_columns([column]).with_format("arrow")
-            for batch in batches.iter(batch_size=1024):
-                ids = pc.list_flatten(batch[column]).to_numpy(zero_copy_only=False)
+            for sample in samples:
+                ids = pc.list_flatten(sample[column]).to_numpy(zero_copy_only=False)
                 digest.update(ids.astype("<i8", copy=False))
         return digest.hexdigest()
 
     def identity(self) -> dict:
-        """The corpus tokens and draw settings, which a resumed run must share."""
+        """The sampled corpus fingerprint and draw settings for checkpoint resume."""
         return {
             "records": len(self),
             "seed": self.seed,
@@ -220,7 +222,7 @@ class SoloSpecDataset(torch.utils.data.Dataset):
             "min_remaining": self.min_remaining,
             "reach": self.reach,
             "max_completion_tokens": self.max_completion_tokens,
-            "tokens_sha256": self._tokens_sha256,
+            "sampled_tokens_sha256": self._sampled_tokens_sha256,
         }
 
 

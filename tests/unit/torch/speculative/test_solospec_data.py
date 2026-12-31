@@ -22,6 +22,7 @@ import numpy as np
 import pytest
 import torch
 from _test_utils.torch.transformers_models import get_tiny_tokenizer
+from datasets import Dataset
 
 from modelopt.torch.speculative.solospec.data import SoloSpecDataset, load_solospec_records
 
@@ -117,6 +118,22 @@ def test_anchor_positions_count_the_capped_completion(corpus):
     capped[2] = whole[2] = 0
     assert np.array_equal(_dataset(records).anchor_positions, capped)
     assert np.array_equal(_dataset(records, max_completion_tokens=None).anchor_positions, whole)
+
+
+def test_corpus_fingerprint_checks_lengths_and_samples_both_ends():
+    rows = [{"prompt_ids": [20], "completion_ids": [21, 22]} for _ in range(1025)]
+    original = _dataset(Dataset.from_list(rows)).identity()
+
+    for index, tokens, detected in (
+        (0, [21, 23], True),
+        (-1, [21, 23], True),
+        (512, [21, 23], False),
+        (512, [21, 22, 23], True),
+    ):
+        edited = rows.copy()
+        edited[index] = {**rows[index], "completion_ids": tokens}
+        identity = _dataset(Dataset.from_list(edited)).identity()
+        assert (identity != original) == detected
 
 
 def test_items_hold_the_windows_of_their_draw(corpus):

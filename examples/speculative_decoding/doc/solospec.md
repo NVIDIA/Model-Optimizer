@@ -148,9 +148,12 @@ scheduler, RNG and trainer state, but no copy of the base model. The recipe save
 updates and keeps them all, for acceptance-length curves along the run; at rank 512 on NemotronH,
 each takes about 3.3 GiB, the FP32 adapter and its two AdamW moments.
 `training.save_total_limit: N` keeps only the newest N. `solospec_run.json` records what a resumed
-run must share: the corpus's ordered token sequences, `data.max_completion_tokens`, the sampling
-seed, the SoloSpec config, the sequences per update (and `per_device_train_batch_size` with
-`solospec_pool_windows`), and the optimizer, schedule and clipping settings.
+run must share: a corpus fingerprint, `data.max_completion_tokens`, the sampling seed, the
+SoloSpec config, the sequences per update (and `per_device_train_batch_size` with
+`solospec_pool_windows`), and the optimizer, schedule and clipping settings. The fingerprint checks
+each record's prompt and completion lengths in order and the token IDs in the first and last 256
+records. Same-length token edits outside those records can pass the check. Reuse the original
+corpus when resuming.
 
 Restarting with the same `training.output_dir` resumes from the newest complete checkpoint, one
 whose `trainer_state.json` (written last) is whole, and skips the draws it trained on, so
@@ -159,7 +162,7 @@ from the recipe and names the settings that differ. Resume using the same base m
 The number of processes and `per_device_train_batch_size` (except with `solospec_pool_windows`), with
 `gradient_accumulation_steps` keeping the sequences per update, and `stop_step` may change between
 jobs. The logging and saving cadence comes from the checkpoint; to change it, train into a new
-output directory. For development checkpoints that record only corpus lengths, use
+output directory. For development checkpoints written with an earlier fingerprint format, use
 `solospec.solospec_init_adapter` to start a new run from the saved weights.
 
 The drafter in `<run dir>`, and in every checkpoint, is a LoRA adapter in PEFT's file format:
