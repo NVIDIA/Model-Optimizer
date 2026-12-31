@@ -881,13 +881,16 @@ class QuantizeAlgorithmConfig(ModeloptBaseConfig):
 class _SharedStatesConfig(ModeloptBaseConfig):
     """The ``shared_states`` grouping knob, shared by max / mse / local_hessian calibration."""
 
+    _shared_state_names: ClassVar[tuple[str, ...]] = ("weight_global_amax",)
+
     shared_states: dict[str, dict[str, list[str]]] | None = ModeloptField(
         default=None,
         title="Concrete shared quantization states and their grouping patterns",
         description=(
-            "Optional dict keyed by shared-state name. ``'weight_global_amax'`` is implemented "
-            "today and accepts ``{'patterns': [...]}``, where patterns are full-match regexes "
-            "against module fully-qualified names. Omitted patterns use the state's defaults; "
+            "Optional dict keyed by shared-state name: ``'weight_global_amax'`` for max, MSE and "
+            "local-Hessian calibration, ``'svdquant'`` for SVDQuant. Each accepts "
+            "``{'patterns': [...]}``, where patterns are full-match regexes against module "
+            "fully-qualified names. Omitted patterns use the state's defaults; "
             "an empty pattern list disables that state."
         ),
     )
@@ -898,7 +901,7 @@ class _SharedStatesConfig(ModeloptBaseConfig):
         """Reject unknown shared-state names, fields, and invalid regexes."""
         if v is None:
             return v
-        supported = {"weight_global_amax"}
+        supported = set(cls._shared_state_names)
         unknown = set(v) - supported
         if unknown:
             raise ValueError(
@@ -1249,11 +1252,19 @@ class AWQFullCalibConfig(AWQLiteCalibConfig, AWQClipCalibConfig):
     )
 
 
-class SVDQuantConfig(QuantizeAlgorithmConfig):
+class SVDQuantConfig(_SharedStatesConfig, QuantizeAlgorithmConfig):
     """The config for SVDQuant.
 
     Refer to the `SVDQuant paper <https://arxiv.org/pdf/2411.05007>`_ for more details.
+
+    The linears that export fuses (q/k/v and gate/up, and Q/K/V in each attention block of
+    diffusion models) get one smoothing scale and one SVD of their stacked weights, so they share
+    ``lora_a``, as export writes them. ``shared_states={"svdquant": {"patterns": [...]}}``
+    overrides the module-name patterns that form these groups, for a model whose names the
+    defaults miss.
     """
+
+    _shared_state_names: ClassVar[tuple[str, ...]] = ("svdquant",)
 
     method: Literal["svdquant"] = ModeloptField("svdquant")
 
