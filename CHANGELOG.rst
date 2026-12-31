@@ -109,6 +109,7 @@ Changelog
 - On Linux aarch64 (including WSL), the ``onnx`` and ``all`` extras now install ONNX Runtime GPU 1.32.x and ``cupy-cuda13x`` instead of CPU-only ONNX Runtime 1.24.x, and need glibc 2.34 or later. Uninstall ``onnxruntime`` before you upgrade an existing environment.
 - On Linux x86-64, the ``onnx`` and ``all`` extras now install ONNX Runtime GPU 1.32.x instead of 1.30.x.
 - On Windows ARM64, the ``onnx`` and ``all`` extras now install TensorRT-RTX ABI EP 0.5.1 (TensorRT-RTX 1.8) instead of 0.4.0. The EP now registers as ``NvTensorRTRTXExecutionProvider`` instead of ``nv_tensorrt_rtx``, so update any code that uses the old name.
+- On Linux aarch64 and Windows ARM64, the ONNX Runtime packages that the ``onnx`` and ``all`` extras install now send usage data to Microsoft by default. Set ``ORT_DISABLE_TELEMETRY=1`` to turn this off.
 - ``get_dataset_dataloader`` and ``get_dataset_samples`` now take a seeded random sample of each dataset split instead of its first rows, so calibration data and PTQ or pruning results change slightly; ``shuffle_seed=None`` restores first-row selection only. With ``pack=True`` (``examples/megatron_bridge/prune_minitron.py`` and ``quantize.py``), each dataset is packed into its own stream of up to ``num_samples`` full, unpadded rows instead of one pooled stream that weighted datasets by mean document length; documents are truncated to four rows, and a dataset with less than one row of text raises an error.
 
 **Deprecations**
