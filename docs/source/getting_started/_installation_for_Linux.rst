@@ -138,9 +138,11 @@ Additionally, we support installing dependencies for following 3rd-party package
 
 **CUDA specific dependencies**
 
-* On Linux x86-64, ``nvidia-modelopt[onnx]`` installs ``cupy-cuda13x`` and ONNX Runtime GPU 1.30.x for CUDA 13. See the CUDA 12 alternative below if you need CUDA 12.
+On Linux, ``nvidia-modelopt[onnx]`` installs ``cupy-cuda13x`` and ONNX Runtime GPU 1.32.x for CUDA 13.
 
-* On Linux aarch64, including WSL on Windows ARM64, ``nvidia-modelopt[onnx]`` installs ``cupy-cuda13x`` and ONNX Runtime GPU 1.32.x for CUDA 13. The ONNX Runtime wheel needs glibc 2.34 or later (e.g. Ubuntu 22.04). For native Windows ARM64, see :ref:`the Windows on Arm guide <Install-Page-Windows-ARM64>`.
+* On x86-64, see the CUDA 12 alternative below if you need CUDA 12.
+
+* On aarch64, including WSL on Windows ARM64, the ONNX Runtime wheel needs glibc 2.34 or later (e.g. Ubuntu 22.04). For native Windows ARM64, see :ref:`the Windows on Arm guide <Install-Page-Windows-ARM64>`.
 
 ONNX Runtime GPU needs CUDA 13 and cuDNN 9 libraries; the default CUDA-enabled PyTorch wheels install
 them. Without a usable GPU, ONNX Runtime falls back to the CPU.

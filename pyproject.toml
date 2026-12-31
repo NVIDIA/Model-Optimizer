@@ -64,9 +64,8 @@ onnx = [
     "polygraphy>=0.53.4",
     # Linux: CUDA 13. See the Linux installation guide for the x86-64 CUDA 12 alternative.
     "cupy-cuda13x; platform_system == 'Linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
-    "onnxruntime-gpu>=1.29,<1.31; platform_system == 'Linux' and platform_machine == 'x86_64'",
     # ORT 1.32 adds SM 10.3 (GB300) kernels on aarch64.
-    "onnxruntime-gpu~=1.32.0; platform_system == 'Linux' and platform_machine == 'aarch64'",
+    "onnxruntime-gpu~=1.32.0; platform_system == 'Linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
     # macOS: CPU-only ORT.
     "onnxruntime~=1.24.2; platform_system == 'Darwin'",
     # Windows x64: CUDA 12.
