@@ -55,6 +55,12 @@ def parse_args() -> argparse.Namespace:
         required=True,
         help="Path to the validation dataset (ImageNet-style, with subfolders per class)",
     )
+    parser.add_argument(
+        "--model",
+        choices=["resnet50", "efficientnet_v2_m"],
+        default="resnet50",
+        help="TorchVision model to quantize, with its ImageNet pre-trained weights",
+    )
     # Hyperparameters
     parser.add_argument("--batch-size", type=int, default=32, help="Batch size per GPU/process")
     parser.add_argument(
@@ -119,7 +125,7 @@ def main_worker(args: argparse.Namespace) -> None:
         dist.init_process_group(backend="nccl")
 
     # Load model and initialize loss
-    model = models.resnet50(weights=models.ResNet50_Weights.IMAGENET1K_V1).cuda(args.gpu)
+    model = models.get_model(args.model, weights="IMAGENET1K_V1").cuda(args.gpu)
     criterion = nn.CrossEntropyLoss().cuda(args.gpu)
 
     # Validation loaders: one for calibration (0 workers), one for eval
@@ -187,7 +193,7 @@ def main_worker(args: argparse.Namespace) -> None:
             print(f"Epoch {epoch} QAT accuracy: {acc:.2f}%")
             if acc > best_acc:
                 best_acc = acc
-                ckpt_filename = f"resnet50_qat_epoch_{epoch}.pth"
+                ckpt_filename = f"{args.model}_qat_epoch_{epoch}.pth"
                 ckpt_path = os.path.join(args.output_dir, ckpt_filename)
                 to_save = model.module if hasattr(model, "module") else model
                 mto.save(to_save, ckpt_path)

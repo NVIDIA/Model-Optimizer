@@ -26,6 +26,7 @@ from _test_utils.onnx.lib_test_models import UNet, build_se_residual_model
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization import graph_placement
 from modelopt.torch.quantization.nn import TensorQuantizer
 
 aten = torch.ops.aten
@@ -96,6 +97,7 @@ class _Attention(torch.nn.Module):
 
 
 _MASK = torch.rand(16, 16, generator=torch.Generator().manual_seed(0))
+_ROW_MASK = (torch.arange(16) != 3)[:, None].expand(16, 16)  # one query attends to nothing
 
 
 @pytest.mark.parametrize(
@@ -106,8 +108,10 @@ _MASK = torch.rand(16, 16, generator=torch.Generator().manual_seed(0))
         lambda: _Attention(is_causal=True, scale=0.5),
         lambda: _Attention(attn_mask=_MASK > 0.3),
         lambda: _Attention(attn_mask=_MASK),
+        lambda: _Attention(attn_mask=_ROW_MASK),
+        lambda: _Attention(attn_mask=torch.zeros(16, 16).masked_fill(~_ROW_MASK, -torch.inf)),
     ],
-    ids=["encoder_layer", "gqa", "causal", "bool_mask", "float_mask"],
+    ids=["encoder_layer", "gqa", "causal", "bool_mask", "float_mask", "bool_row", "float_row"],
 )
 def test_quantize_graph_attention(build):
     torch.manual_seed(0)
@@ -128,12 +132,92 @@ def test_quantize_graph_attention(build):
     assert len(matmul_inputs) == 4
     assert all(arg.op == "call_module" for arg in matmul_inputs)
     torch.testing.assert_close(graph_module(example), model(example), rtol=0.1, atol=0.1)
+    example.requires_grad_()
+    graph_module(example).sum().backward()
+    assert example.grad.isfinite().all()
 
     # Without quantization noise, the decomposed attention matches the fused op.
     for module in graph_module.modules():
         if isinstance(module, TensorQuantizer):
             module.disable()
     torch.testing.assert_close(graph_module(example), model(example))
+
+
+def test_quantize_graph_attention_fp16_scales_before_overflow():
+    # The unscaled product, 64 * 40 * 40, is over the fp16 range and the scaled one is not.
+    x = torch.full((1, 1, 2, 64), 40.0, dtype=torch.float16)
+    torch.testing.assert_close(graph_placement._sdpa_math(x, x, x), x)
+
+
+def test_quantize_graph_probes_placement_with_example_shapes():
+    # The convolutions cannot run on an input of size 1 in the dynamic dimensions.
+    model = torch.nn.Sequential(torch.nn.Conv2d(3, 16, 3), torch.nn.Conv2d(16, 16, 3))
+    example = torch.randn(2, 3, 32, 32)
+    size = torch.export.Dim("size", min=16, max=64)
+    graph_module = mtq.quantize_graph(
+        model,
+        mtq.INT8_DEFAULT_CFG,
+        (example,),
+        lambda m: m(example),
+        dynamic_shapes=({2: size, 3: size},),
+        log_level="WARNING",
+    )
+    assert graph_module.get_submodule("1.input_quantizer").amax is not None
+
+
+class _Branches(torch.nn.Module):
+    """Two convolutions reading one tensor."""
+
+    def __init__(self):
+        super().__init__()
+        self.stem = torch.nn.Conv2d(3, 128, 3, padding=1)
+        self.a = torch.nn.Conv2d(128, 128, 3, padding=1)
+        self.b = torch.nn.Conv2d(128, 128, 3, padding=1)
+
+    def forward(self, x):
+        y = torch.relu(self.stem(x))
+        return self.a(y) + self.b(y)
+
+
+@pytest.mark.parametrize("quantize_mode", ["int8", "fp8"])
+def test_quantize_graph_resolves_selectors_on_shared_input(quantize_mode):
+    default = mtq.INT8_DEFAULT_CFG if quantize_mode == "int8" else mtq.FP8_DEFAULT_CFG
+    example = torch.randn(2, 3, 16, 16)
+
+    def quantize(*entries):
+        config = copy.deepcopy(default)
+        config["quant_cfg"].extend(entries)
+        return mtq.quantize_graph(
+            _Branches(),
+            config,
+            (example,),
+            lambda m: m(example),
+            quantize_mode=quantize_mode,
+            log_level="WARNING",
+        )
+
+    graph_module = quantize()
+    shared = graph_module.get_submodule("a.input_quantizer")
+    readers = [node for node in graph_module.graph.nodes if node.target == "a.input_quantizer"]
+    assert {user.target for node in readers for user in node.users} == {aten.conv2d.default}
+    assert len(readers[0].users) == 2
+    assert shared.amax is not None
+    assert shared.num_bits == ((4, 3) if quantize_mode == "fp8" else 8)
+
+    # A class exclusion reaches the quantizer, and leaves the weights quantized.
+    disable = {"quantizer_name": "*input_quantizer", "enable": False}
+    graph_module = quantize({**disable, "parent_class": "nn.Conv2d"})
+    assert not graph_module.get_submodule("a.input_quantizer").is_enabled
+    assert graph_module.get_submodule("a.weight_quantizer").is_enabled
+
+    # The name of the second reader applies too, unless the readers disagree.
+    with pytest.raises(ValueError, match=r"b\.input_quantizer"):
+        quantize({"quantizer_name": "b.input_quantizer", "enable": False})
+    graph_module = quantize(
+        {"quantizer_name": "a.input_quantizer", "enable": False},
+        {"quantizer_name": "b.input_quantizer", "enable": False},
+    )
+    assert not graph_module.get_submodule("a.input_quantizer").is_enabled
 
 
 class _SharedFactor(torch.nn.Module):

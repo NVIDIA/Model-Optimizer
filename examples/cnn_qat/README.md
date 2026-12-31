@@ -70,11 +70,11 @@ See the full script [torchvision_qat.py](./torchvision_qat.py) for all boilerpla
 
 ### End-to-end QAT Example
 
-This folder contains an end-to-end runnable QAT pipeline for a ResNet50 model on an ImageNet-style dataset using the [torchvision_qat.py](./torchvision_qat.py) script.
+This folder contains an end-to-end runnable QAT pipeline for a ResNet50 or EfficientNetV2-M model on an ImageNet-style dataset using the [torchvision_qat.py](./torchvision_qat.py) script.
 
 The script performs the following steps:
 
-- Loads a pre-trained ResNet50 model from TorchVision.
+- Loads a pre-trained model from TorchVision: ResNet50 by default, or EfficientNetV2-M with `--model efficientnet_v2_m`.
 - Evaluates its FP32 accuracy on the validation set.
 - Performs PTQ (INT8 quantization by default) using a calibration subset of the validation data.
 - Evaluates the PTQ model accuracy.

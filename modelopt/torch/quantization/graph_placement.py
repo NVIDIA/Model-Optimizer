@@ -32,6 +32,7 @@ import types
 import warnings
 from collections import Counter, defaultdict
 from difflib import SequenceMatcher
+from fnmatch import fnmatch
 from typing import TYPE_CHECKING, Any, Literal
 
 import torch
@@ -49,9 +50,10 @@ from modelopt.torch.opt.conversion import ModeloptStateManager, apply_mode
 from modelopt.torch.opt.mode import ModeDescriptor
 from modelopt.torch.utils.distributed import ParallelState
 
+from .config import normalize_quant_cfg_list
 from .mode import QuantizeModeRegistry
 from .model_quant import calibrate, quantize
-from .nn import TensorQuantizer
+from .nn import QuantModuleRegistry, TensorQuantizer
 from .utils import replace_function
 
 if TYPE_CHECKING:
@@ -106,6 +108,8 @@ def quantize_graph(
     ``<module>.<tensor>_input_quantizer`` for activations. A weight quantizer whose config
     sets axis 0, the output channels of a module's weight, quantizes along the output channels of
     the op that reads the weight, e.g. axis 1 of a weight read by a matmul as ``x @ weight``.
+    A quantizer shared by several modules takes the config of each of their names and classes, so
+    these must agree.
 
     The returned graph module shares the parameters of ``model``. Its ``train()`` and ``eval()``
     switch between the two graphs, so train-only code such as stochastic depth or auxiliary heads
@@ -176,7 +180,8 @@ def quantize_graph(
         mode_kwargs={"args": args},
     )
     insertions = ModeloptStateManager(graph_module).state_dict()[-1][1]["metadata"]["insertions"]
-    graph_module = quantize(graph_module, {**config, "algorithm": None})
+    quant_cfg = _resolve_selectors(config.get("quant_cfg"), model, insertions)
+    graph_module = quantize(graph_module, {**config, "quant_cfg": quant_cfg, "algorithm": None})
     # The config's axis 0 is the output channels of a module's weight, which is the placement's
     # axis of the op reading the weight. Another axis is kept, but TensorRT cannot fold its scales
     # into the op's output.
@@ -199,6 +204,58 @@ def quantize_graph(
                 f"output channels (axis {insertion['axis']}) where the ONNX path places the scales."
             )
     return calibrate(graph_module, algorithm, forward_loop)
+
+
+def _resolve_selectors(
+    quant_cfg: Any, model: torch.nn.Module, insertions: list[dict[str, Any]]
+) -> list:
+    """Apply ``quant_cfg`` to the graph's quantizers as to the modules of ``model`` that read them.
+
+    The graph module has no such modules, so ``parent_class`` cannot match on it, and a quantizer
+    shared by several modules has only one of their names. Returns ``quant_cfg`` with an entry per
+    quantizer that needs one, and raises if its readers are configured differently.
+    """
+    entries = normalize_quant_cfg_list(quant_cfg)
+    readers: defaultdict[str, dict[tuple[str, str], bool]] = defaultdict(dict)
+    for insertion in insertions:
+        for name, owner, votes in insertion["readers"]:
+            readers[insertion["name"]][name, owner] = votes
+
+    def of_class(parent: torch.nn.Module | None, parent_class: str) -> bool:
+        # As for module-based quantization, by the class the module would be converted to.
+        converted = None if parent is None else QuantModuleRegistry.get(type(parent))
+        wanted = QuantModuleRegistry.get(parent_class)
+        return converted is not None and wanted is not None and issubclass(converted, wanted)
+
+    def settings(name: str, parent: torch.nn.Module | None) -> tuple[bool, Any]:
+        enable, cfg = True, None
+        for entry in entries:
+            parent_class = entry.get("parent_class")
+            if fnmatch(name, entry["quantizer_name"]) and (
+                not parent_class or of_class(parent, parent_class)
+            ):
+                enable = entry["enable"]
+                cfg = cfg if entry["cfg"] is None else entry["cfg"]
+        return enable, cfg if enable else None
+
+    overrides = []
+    for quantizer, identities in readers.items():
+        results = {
+            name: settings(name, model.get_submodule(owner))
+            for (name, owner), votes in identities.items()
+            if votes
+        }
+        enable, cfg = next(iter(results.values()))
+        if any(result != (enable, cfg) for result in results.values()):
+            raise ValueError(
+                f"Quantizer '{quantizer}' is shared by readers that the config sets differently: "
+                f"{results}. Give the names {sorted(results)} the same settings."
+            )
+        # On the graph module, no quantizer has a parent of a module class.
+        if settings(quantizer, None) != (enable, cfg):
+            override = {"quantizer_name": quantizer, "enable": enable}
+            overrides.append(override if cfg is None else {**override, "cfg": cfg})
+    return [*entries, *overrides]
 
 
 def convert_graph_sync_batchnorm(
@@ -288,17 +345,25 @@ def _convert(
     model: torch.nn.Module, config: GraphPlacementConfig, args: tuple[torch.Tensor, ...]
 ) -> tuple[fx.GraphModule, dict[str, Any]]:
     # The ONNX path is an optional dependency of the torch path.
-    from modelopt.onnx.quantization.placement import find_qdq_placement
+    from modelopt.onnx.quantization.placement import ExampleDataReader, find_qdq_placement
 
     exported = _export(model, args, config.dynamic_shapes)
     # The exporter decomposes the graph further before translating it; the ONNX model refers to
     # the nodes of its decomposed program.
     program = torch.onnx.export(exported, dynamo=True, verbose=False)
-    placement = find_qdq_placement(
-        program.model_proto, config.quantize_mode, **config.placement_kwargs
-    )
+    placement_kwargs = dict(config.placement_kwargs)
+    if not any(key.startswith("calibration_") for key in placement_kwargs):
+        # Random data would have size 1 in every dynamic dimension, which the model may not run at.
+        # numpy has no bf16; the reader casts back to the input's type.
+        arrays = [
+            (arg.float() if arg.dtype == torch.bfloat16 else arg).detach().cpu().numpy()
+            for arg in args
+        ]
+        placement_kwargs["calibration_data_reader"] = ExampleDataReader(program.model_proto, arrays)
+    placement = find_qdq_placement(program.model_proto, config.quantize_mode, **placement_kwargs)
     graph_module = exported.module()
     insertions = _map_placement(
+        model,
         graph_module,
         id(exported.graph),
         program.exported_program.graph,
@@ -385,9 +450,9 @@ def _sdpa_math(
         key = key.repeat_interleave(query.size(-3) // key.size(-3), -3)
         value = value.repeat_interleave(query.size(-3) // value.size(-3), -3)
     scale = 1 / math.sqrt(query.size(-1)) if scale is None else scale
-    # Runs in the model's dtype, with no upcast to fp32: Casts around the matmul would change where
-    # the ONNX path places Q/DQ, and only fp16 with extreme activations can overflow the logits.
-    scores = query @ key.transpose(-2, -1) * scale
+    # Scaled before the matmul, so the fp16 product only overflows if the logits themselves do,
+    # with no cast around the matmul that would change where the ONNX path places Q/DQ.
+    scores = (query * scale) @ key.transpose(-2, -1)
     if is_causal:
         attn_mask = torch.ones(
             query.size(-2), key.size(-2), dtype=torch.bool, device=query.device
@@ -396,9 +461,15 @@ def _sdpa_math(
         scores = scores.masked_fill(~attn_mask, float("-inf"))
     elif attn_mask is not None:
         scores = scores + attn_mask
-    # A row masked entirely (possible only with a user attn_mask) is left to the softmax kernel, as
-    # in the reference implementation; guarding it here would add ops the ONNX path must place.
+    # As the fused op, a row masked entirely (possible only with a user attn_mask) gets zero
+    # weights; both fills are needed to keep its gradients finite.
+    masked_rows = None
+    if attn_mask is not None and not is_causal:
+        masked_rows = (scores == float("-inf")).all(-1, keepdim=True)
+        scores = scores.masked_fill(masked_rows, 0.0)
     weights = torch.softmax(scores, dim=-1)
+    if masked_rows is not None:
+        weights = weights.masked_fill(masked_rows, 0.0)
     if dropout_p > 0:
         weights = torch.dropout(weights, dropout_p, train=True)
     return weights @ value
@@ -593,6 +664,7 @@ def _train(self: fx.GraphModule, mode: bool = True) -> fx.GraphModule:
 
 
 def _map_placement(
+    model: torch.nn.Module,
     graph_module: fx.GraphModule,
     graph_id: int,
     decomposed: fx.Graph,
@@ -634,6 +706,7 @@ def _map_placement(
     initializers = {init.name: init for init in onnx_model.graph.initializer}
 
     insertions = []
+    reads: list[tuple[fx.Node, list[fx.Node]]] = []  # the source and readers of each insertion
     for tensor in placement.tensors.values():
         consumers = list(
             dict.fromkeys(
@@ -676,6 +749,7 @@ def _map_placement(
         consumers = [reader for reader, _ in edges]
         source = next(iter(edges))[1]
         name = _quantizer_name(source, consumers[0], tensor.axis is not None, insertions)
+        reads.append((source, consumers))
         axis = None
         if source.op == "get_attr" and tensor.axis is not None:
             param = _get_attr(graph_module, source.target)
@@ -698,6 +772,11 @@ def _map_placement(
             raise ValueError(f"Cannot share one per-tensor scale among {members}.")
         for name in members[1:]:
             by_tensor[name]["name"] = by_tensor[members[0]]["name"]
+    names = {insertion["name"] for insertion in insertions}
+    for insertion, (source, consumers) in zip(insertions, reads):
+        insertion["readers"] = _reader_identities(
+            model, insertion["name"], source, consumers, names
+        )
     return insertions
 
 
@@ -827,19 +906,53 @@ def _quantizer_name(
         if any(i["name"] == _join(owner, leaf) for i in insertions):
             leaf = f"{first_consumer.name}_{leaf}"
     else:
-        stack = first_consumer.meta.get("nn_module_stack", {})
-        owner = next(reversed(stack.values()))[0] if stack else ""
-        # The activation input of a module's own op (e.g. a Conv2d's conv) is its input_quantizer.
-        # The root has no prefix, so only its direct attributes count as its own.
-        own_op = any(
-            arg.op == "get_attr"
-            and (arg.target.startswith(f"{owner}.") if owner else "." not in arg.target)
-            for arg in first_consumer.all_input_nodes
-        )
+        owner, own_op = _owner(first_consumer)
         leaf = "input_quantizer" if own_op else f"{source.name}_input_quantizer"
         if own_op and any(i["name"] == _join(owner, leaf) for i in insertions):
             leaf = f"{source.name}_input_quantizer"
     return _join(owner, leaf)
+
+
+def _owner(node: fx.Node) -> tuple[str, bool]:
+    """The module that runs ``node``, and whether ``node`` is its own op, e.g. a Conv2d's conv."""
+    stack = node.meta.get("nn_module_stack", {})
+    owner = next(reversed(stack.values()))[0] if stack else ""
+    # The root has no prefix, so only its direct attributes count as its own.
+    own_op = any(
+        arg.op == "get_attr"
+        and (arg.target.startswith(f"{owner}.") if owner else "." not in arg.target)
+        for arg in node.all_input_nodes
+    )
+    return owner, own_op
+
+
+def _reader_identities(
+    model: torch.nn.Module,
+    name: str,
+    source: fx.Node,
+    consumers: list[fx.Node],
+    names: set[str],
+) -> list[tuple[str, str, bool]]:
+    """Return ``(quantizer name, module, votes)`` of the modules reading a quantizer.
+
+    The name is the one the reading module's own quantizer would have. A module votes on the
+    config of a shared quantizer if module-based quantization would quantize its input, unlike
+    e.g. the block around a residual add. The quantizer's own name always votes.
+    """
+    if source.op == "get_attr":  # a weight belongs to its module, whoever reads it
+        return [(name, source.target.rpartition(".")[0], True)]
+    first_owner = _owner(consumers[0])[0]
+    identities = [(name, first_owner, True)]
+    for consumer in consumers:
+        owner, own_op = _owner(consumer)
+        if owner == first_owner:
+            continue
+        alias = _join(owner, "input_quantizer")
+        if not own_op or (alias != name and alias in names):
+            alias = _join(owner, f"{source.name}_input_quantizer")
+        leaf_module = not next(model.get_submodule(owner).children(), None)
+        identities.append((alias, owner, own_op or leaf_module))
+    return identities
 
 
 def _join(owner: str, leaf: str) -> str:

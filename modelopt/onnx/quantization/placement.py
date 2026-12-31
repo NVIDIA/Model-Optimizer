@@ -24,10 +24,13 @@ import dataclasses
 import os
 import tempfile
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+import numpy as np
 import onnx
 import onnx_graphsurgeon as gs
+from onnxruntime.quantization.calibrate import CalibrationDataReader
 
 from modelopt.onnx.quantization.qdq_graph import get_concat_eliminated_tensors
 from modelopt.onnx.quantization.quantize import quantize
@@ -65,11 +68,38 @@ class QdqPlacement:
     scale_groups: list[frozenset[str]] = field(default_factory=list)
 
 
+class ExampleDataReader(CalibrationDataReader):
+    """Calibration data of one batch, the positional inputs ``args`` of ``onnx_model``."""
+
+    def __init__(self, onnx_model: onnx.ModelProto, args: Sequence[np.ndarray]):
+        """Converts ``args`` to the types of the model's inputs."""
+        initializers = {initializer.name for initializer in onnx_model.graph.initializer}
+        inputs = [value for value in onnx_model.graph.input if value.name not in initializers]
+        self.data = {}
+        for value, arg in zip(inputs, args, strict=True):
+            dtype = onnx.helper.tensor_dtype_to_np_dtype(value.type.tensor_type.elem_type)
+            self.data[value.name] = arg.astype(dtype, copy=False)
+        self.rewind()
+
+    def get_next(self):
+        """Returns the batch once, then ``None``."""
+        return next(self.batches, None)
+
+    def get_first(self):
+        """Returns the batch without consuming it."""
+        return self.data
+
+    def rewind(self):
+        """Makes the batch available again."""
+        self.batches = iter([self.data])
+
+
 def read_qdq_placement(qdq_model: onnx.ModelProto, precision: str) -> QdqPlacement:
     """Read the placement of an ONNX model that already contains QuantizeLinear/DequantizeLinear."""
     graph = gs.import_onnx(qdq_model)
-    consumers: dict[str, list[tuple[str, int]]] = defaultdict(list)
-    quantize_nodes: dict[str, gs.Node] = {}
+    # By tensor and axis: pairs that quantize alike are one entry, those along another axis not.
+    consumers: dict[tuple[str, int | None], list[tuple[str, int]]] = defaultdict(list)
+    quantize_nodes: dict[tuple[str, int | None], gs.Node] = {}
     for node in graph.nodes:
         if node.op in ("QuantizeLinear", "DequantizeLinear"):
             continue
@@ -84,18 +114,18 @@ def read_qdq_placement(qdq_model: onnx.ModelProto, precision: str) -> QdqPlaceme
                     "pre-quantized (DQ-only) inputs are not supported."
                 )
             quantize_node = quantized.inputs[0]
-            source = quantize_node.inputs[0]
-            consumers[source.name].append((node.name, index))
-            quantize_nodes[source.name] = quantize_node
+            source, scale = quantize_node.inputs[0], quantize_node.inputs[1]
+            axis = quantize_node.attrs.get("axis", 1) if len(scale.shape) > 0 else None
+            consumers[source.name, axis].append((node.name, index))
+            quantize_nodes[source.name, axis] = quantize_node
 
-    tensors = {}
-    for name, quantize_node in quantize_nodes.items():
-        source, scale = quantize_node.inputs[0], quantize_node.inputs[1]
-        per_channel = len(scale.shape) > 0
-        tensors[name] = QuantizedTensor(
+    tensors: dict[str, QuantizedTensor] = {}
+    for (name, axis), quantize_node in quantize_nodes.items():
+        source = quantize_node.inputs[0]
+        tensors[name if name not in tensors else f"{name}_axis{axis}"] = QuantizedTensor(
             name=name,
-            consumers=tuple(consumers[name]),
-            axis=quantize_node.attrs.get("axis", 1) if per_channel else None,
+            consumers=tuple(consumers[name, axis]),
+            axis=axis,
             is_constant=isinstance(source, gs.Constant)
             or (bool(source.inputs) and source.inputs[0].op == "Constant"),
         )
