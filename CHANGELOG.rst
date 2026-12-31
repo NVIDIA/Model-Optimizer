@@ -24,6 +24,7 @@ Changelog
 - FSDP2 weight access accepts opt-in ``rollback=True`` to isolate staged aliases and coordinate recoverable local failures; callers retain backups to restore any values already published.
 - ``max`` calibration, and the algorithms that start from it, calibrate each weight once instead of again on every calibration batch, which cut Llama-3.1-8B's calibration time by a quarter with ``NVFP4_DEFAULT_CFG`` and by more than half with static NVFP4 or MSE-searched weights. Scales are unchanged, except that a native FP8 checkpoint's per-tensor-scaled weights now take theirs only from the float32-scaled weight that export encodes, as they already did without a forward loop.
 - Add experimental GPTQ-initialized Gumbel-Softmax refinement for the five native IQ formats. Call ``modelopt.torch.quantization.ggml.gsq.quantize_iq_gsq`` with an IQ GPTQ config, then activate a refinement budget, or the paired GPTQ baseline, on the returned result.
+- Add the ``nvfp4_training_grid`` calibration algorithm and its recipe ``general/ptq/nvfp4_default-kv_none-training_grid`` for models trained in NVFP4 with Transformer Engine's default recipe at tensor-parallel size 1. They export the 16x16-block weight grid the model was trained on instead of re-rounding the weights in 1x16 blocks as NVFP4 PTQ does.
 
 *Quantization - QAT / QAD*
 

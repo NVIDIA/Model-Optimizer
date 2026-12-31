@@ -34,7 +34,12 @@ from _test_utils.torch.export.unified_checkpoint import (
     load_safetensors_dir,
 )
 from _test_utils.torch.megatron.models import get_mcore_gpt_model, get_mcore_hybrid_model
-from _test_utils.torch.megatron.utils import get_forward, initialize_for_megatron
+from _test_utils.torch.megatron.utils import (
+    get_forward,
+    initialize_for_megatron,
+    load_distributed_checkpoint,
+    save_distributed_checkpoint,
+)
 from _test_utils.torch.transformers_models import (
     create_tiny_deepseek_v3_dir,
     create_tiny_glm5_next_dir,
@@ -46,6 +51,7 @@ from _test_utils.torch.transformers_models import (
     create_tiny_qwen3_moe_dir,
     create_tiny_qwen3vl_dir,
 )
+from megatron.core.parallel_state import destroy_model_parallel
 from safetensors import safe_open
 from safetensors.torch import save_file
 from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLForConditionalGeneration
@@ -64,6 +70,10 @@ from modelopt.torch.export.quantized_weight_export import (
     get_kv_cache_export_spec,
 )
 from modelopt.torch.export.unified_export_megatron import GPTModelExporter
+from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
+    restore_sharded_modelopt_state,
+    save_sharded_modelopt_state,
+)
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import GroupedQuantizer, TensorQuantizer
 from modelopt.torch.speculative.eagle.default_config import default_eagle_config
@@ -780,6 +790,71 @@ def _get_tiny_nemotron_h_grouped_ep(model_dir, size):
         normalization="RMSNorm",
         transformer_impl="transformer_engine",
     ).cuda()
+
+
+def _training_grid_experts_cfg() -> dict:
+    """``nvfp4_training_grid`` on the experts' static NVFP4 weights (and NVFP4 inputs).
+
+    The experts only: the tiny model's Mamba projections are not whole 16x16 blocks.
+    """
+    block_sizes = {-1: 16, "scale_bits": (4, 3)}
+    return {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {
+                "quantizer_name": "*.experts.*weight_quantizer",
+                "cfg": {"num_bits": (2, 1), "block_sizes": {**block_sizes, "type": "static"}},
+            },
+            {
+                "quantizer_name": "*.experts.*input_quantizer",
+                "cfg": {"num_bits": (2, 1), "block_sizes": {**block_sizes, "type": "dynamic"}},
+            },
+            {"quantizer_name": "*output_layer*", "enable": False},
+        ],
+        "algorithm": "nvfp4_training_grid",
+    }
+
+
+def _test_training_grid_export_after_ep_reshard(model_dir, tmp_path, rank, size):
+    """Quantize at EP = 1 and export; restore that checkpoint at EP = 2 and export again."""
+    checkpoint, reference, resharded = (tmp_path / name for name in ("ckpt", "ref", "resharded"))
+    if rank == 0:
+        checkpoint.mkdir()
+    model = _get_tiny_nemotron_h_grouped_ep(model_dir, 1)
+    model = mtq.quantize(model, _training_grid_experts_cfg(), get_forward(model))
+    export_mcore_gpt_to_hf(model, model_dir, dtype=torch.bfloat16, export_dir=str(reference))
+    torch.distributed.barrier()
+    save_distributed_checkpoint(checkpoint, model)
+    save_sharded_modelopt_state([model], checkpoint)
+    torch.distributed.barrier()
+    del model
+    destroy_model_parallel()
+
+    models = [_get_tiny_nemotron_h_grouped_ep(model_dir, 2)]
+    restore_sharded_modelopt_state(models, checkpoint)
+    model = load_distributed_checkpoint(checkpoint, models[0])
+    export_mcore_gpt_to_hf(model, model_dir, dtype=torch.bfloat16, export_dir=str(resharded))
+    torch.distributed.barrier()
+    if rank == 0:
+        expected, actual = load_safetensors_dir(reference), load_safetensors_dir(resharded)
+        assert expected.keys() == actual.keys()
+        assert any(name.endswith("weight_scale_2") for name in expected)
+        for name, tensor in expected.items():
+            # Compare FP8 scales by their bits: torch.equal is not implemented for float8.
+            fp8 = tensor.dtype == torch.float8_e4m3fn
+            a, b = (t.view(torch.uint8) if fp8 else t for t in (actual[name], tensor))
+            assert torch.equal(a, b), name
+
+
+def test_training_grid_export_after_ep_reshard(dist_workers_size_2, tmp_path):
+    """A training-grid checkpoint quantized at EP = 1 exports the same at EP = 2.
+
+    Not at TP = 2: ``export_mcore_gpt_to_hf`` exports a model at TP = 1 only.
+    """
+    model_dir = create_tiny_nemotron_h_dir(tmp_path)
+    dist_workers_size_2.run(
+        partial(_test_training_grid_export_after_ep_reshard, model_dir, tmp_path)
+    )
 
 
 def _test_direct_state_ep2_rejects_pre_quant_scale_on_one_rank(model_dir, rank, size):

@@ -44,6 +44,7 @@ from .config import (
     MaxCalibConfig,
     MseCalibConfig,
     NVFP4ActHeadroomCalibConfig,
+    NVFP4TrainingGridCalibConfig,
     QuantizeAlgoCfgType,
     QuantizeAlgorithmConfig,
     QuantizeConfig,
@@ -70,6 +71,7 @@ from .model_calib import (
     max_calibrate,
     mse_calibrate,
     nvfp4_act_headroom_calibrate,
+    nvfp4_training_grid_calibrate,
     smoothquant,
     svdquant,
 )
@@ -495,6 +497,25 @@ class NVFP4ActHeadroomCalibrateModeDescriptor(BaseCalibrateModeDescriptor):
 
     _calib_func = nvfp4_act_headroom_calibrate
     _distributed_calibration = True
+
+
+@CalibrateModeRegistry.register_mode
+class NVFP4TrainingGridCalibrateModeDescriptor(BaseCalibrateModeDescriptor):
+    """Mode for the ``nvfp4_training_grid`` calibration algorithm.
+
+    Exports the 16x16 NVFP4 grid a model was trained on (see :class:`NVFP4TrainingGridCalibConfig
+    <modelopt.torch.quantization.config.NVFP4TrainingGridCalibConfig>`).
+    """
+
+    @property
+    def config_class(self) -> type[QuantizeAlgorithmConfig]:
+        """Specifies the config class for the mode."""
+        return NVFP4TrainingGridCalibConfig
+
+    _calib_func = nvfp4_training_grid_calibrate
+    _distributed_calibration = True
+    # Layer by layer, later layers would be calibrated on the outputs of rounded ones: untested.
+    _supports_layerwise = False
 
 
 @CalibrateModeRegistry.register_mode
