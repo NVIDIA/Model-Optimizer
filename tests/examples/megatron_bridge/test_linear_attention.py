@@ -37,7 +37,8 @@ def state_hf_model(tmp_path_factory):
     """Build a small local model with K128 state rows."""
     if not torch.cuda.is_available():
         pytest.skip("Requires CUDA")
-    pytest.importorskip("vllm", exc_type=ModuleNotFoundError)
+    # The container ships no vLLM, and state QAD does not accept the kernels of older releases.
+    pytest.importorskip("vllm", minversion="0.30.0", exc_type=ModuleNotFoundError)
     hf_model = tmp_path_factory.mktemp("gdn_hf")
     tokenizer = get_tiny_tokenizer()
     tokenizer.save_pretrained(hf_model)
@@ -62,6 +63,56 @@ def state_hf_model(tmp_path_factory):
     return hf_model
 
 
+def _distill_command(hf_model, recipe, tmp_path, *data_args):
+    """Write the recipe and build a one-step run of the public QAD CLI."""
+    recipe_path = tmp_path / "recipe.yaml"
+    recipe_path.write_text(
+        "# modelopt-schema: modelopt.recipe.config.ModelOptPTQRecipe\n" + yaml.safe_dump(recipe)
+    )
+    return extend_cmd_parts(
+        [
+            "torchrun",
+            "--nproc_per_node=1",
+            "distill.py",
+            "--no_async_save",
+            "--teacher_serving_arithmetic",
+            "--recompute_gdn",
+            *data_args,
+        ],
+        student_hf_path=hf_model,
+        teacher_hf_path=hf_model,
+        linear_attention_recipe=recipe_path,
+        output_dir=tmp_path / "qad",
+        seq_length=64,
+        mbs=1,
+        gbs=1,
+        train_iters=1,
+        lr=1e-3,
+        min_lr=1e-3,
+        lr_warmup_iters=0,
+        logit_kl_top_k=8,
+        eval_iters=0,
+        eval_interval=1,
+        save_interval=1,
+        log_interval=1,
+    )
+
+
+def test_state_qad_refuses_a_student_it_cannot_export(state_hf_model, tmp_path):
+    """Quantized weights next to FP4 states must fail before training, not at export."""
+    recipe = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").model_dump(
+        exclude={"metadata": {"recipe_type"}}
+    )
+    recipe["quantize"]["quant_cfg"].append(
+        {"quantizer_name": "*mlp*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}}
+    )
+    command = _distill_command(
+        state_hf_model, recipe, tmp_path, "--use_mock_data", "--prefill_tokens", "8"
+    )
+    with pytest.raises(ValueError, match=r"cannot preserve .*mlp.*weight_quantizer"):
+        run_example_command(command, example_path="megatron_bridge")
+
+
 @pytest.mark.parametrize("prompt_data", [False, True], ids=["sn-fixed", "zbsr-sft"])
 def test_standard_distill_linear_attention_resume(state_hf_model, tmp_path, prompt_data):
     """Train and restore the per-token FP4 state policy with the public QAD CLI."""
@@ -71,11 +122,6 @@ def test_standard_distill_linear_attention_resume(state_hf_model, tmp_path, prom
     recipe = load_recipe(f"general/ptq/{recipe_name}").model_dump(
         exclude={"metadata": {"recipe_type"}}
     )
-    recipe_path = tmp_path / "recipe.yaml"
-    recipe_path.write_text(
-        "# modelopt-schema: modelopt.recipe.config.ModelOptPTQRecipe\n" + yaml.safe_dump(recipe)
-    )
-    output = tmp_path / "qad"
     data_args = ["--use_mock_data", "--prefill_tokens", "8"]
     if prompt_data:
         (tmp_path / "training.jsonl").write_text(
@@ -90,35 +136,9 @@ def test_standard_distill_linear_attention_resume(state_hf_model, tmp_path, prom
             "--decode_window_position",
             "random",
         ]
-    command = extend_cmd_parts(
-        [
-            "torchrun",
-            "--nproc_per_node=1",
-            "distill.py",
-            "--no_async_save",
-            "--teacher_serving_arithmetic",
-            "--recompute_gdn",
-            *data_args,
-        ],
-        student_hf_path=hf_model,
-        teacher_hf_path=hf_model,
-        linear_attention_recipe=recipe_path,
-        output_dir=output,
-        seq_length=64,
-        mbs=1,
-        gbs=1,
-        train_iters=1,
-        lr=1e-3,
-        min_lr=1e-3,
-        lr_warmup_iters=0,
-        logit_kl_top_k=8,
-        eval_iters=0,
-        eval_interval=1,
-        save_interval=1,
-        log_interval=1,
-    )
+    command = _distill_command(hf_model, recipe, tmp_path, *data_args)
     run_example_command(command, example_path="megatron_bridge")
-    checkpoint = output / "checkpoints"
+    checkpoint = tmp_path / "qad/checkpoints"
     assert has_modelopt_state(str(checkpoint))
     assert (checkpoint / "latest_checkpointed_iteration.txt").read_text().strip() == "1"
     command[command.index("--train_iters") + 1] = "2"

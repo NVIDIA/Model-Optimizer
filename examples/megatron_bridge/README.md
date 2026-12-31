@@ -478,12 +478,23 @@ the updated state for the next token. Backward uses a straight-through estimator
 the forward random draws. This simulates accuracy in floating-point buffers. It does not pack
 the state into four-bit storage.
 
-Install `vllm==0.30.0` for the native prefill kernels, `fla-core>=0.5.2` for backward and
-a Megatron-Core build with the selected layer. State QAD also requires a Megatron-Bridge
-build whose `distill()` accepts `forward_step_func`.
-Use `--sft_dataset_root` with prompt-completion
-JSONL data. This example uses a Qwen text checkpoint, four GPUs and a maximum of 8,192
-recurrent steps per response.
+State QAD needs `vllm==0.30.0` for the native prefill kernels and `fla-core>=0.5.2,<0.6.1` for
+backward. Megatron-Core 0.21 cannot import its FLA modules from 0.6.1 or later. The
+`nemo:26.12` container has a matching FLA but no vLLM. Install vLLM without its dependencies,
+which would change the container's PyTorch, and add `cbor2`, which the kernels import:
+
+```bash
+python -m pip install --no-deps vllm==0.30.0 cbor2
+```
+
+Only the prefill kernels are used from this installation. Serve the exported model from a vLLM
+0.30.0 container instead.
+
+The state policy must be the only enabled quantization of the student. `distill.py` refuses a
+recipe that also quantizes weights or activations, because the export cannot preserve both.
+
+Use `--sft_dataset_root` with prompt-completion JSONL data. This example uses a Qwen text
+checkpoint, four GPUs and a maximum of 8,192 recurrent steps per response.
 
 ```bash
 torchrun --nproc_per_node=4 distill.py \
@@ -507,8 +518,10 @@ Pass `--teacher_serving_arithmetic` to use the student's recurrence arithmetic w
 quantizers on the teacher. To resume, keep the same recipe and output directory. To start
 from a PTQ Megatron checkpoint, add `--student_megatron_path`.
 
-Export on **one rank** into a fresh directory. The state recipe in `linear_attention_recipe.yaml`
-is required for [vLLM evaluation](../vllm_serve/README.md#fp4-gdn-and-kda-state-simulation).
+Export into a fresh directory. For a GDN model that does not fit on one GPU, raise
+`--nproc_per_node` and `--tp_size` together. Kimi-Linear exports on **one rank**. The state
+recipe in `linear_attention_recipe.yaml` is required for
+[vLLM evaluation](../vllm_serve/README.md#fp4-gdn-and-kda-state-simulation).
 
 ```bash
 torchrun --nproc_per_node=1 export_quantized_megatron_to_hf.py \

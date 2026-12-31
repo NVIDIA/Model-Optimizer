@@ -1063,7 +1063,7 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
 
     distill = bridge_distill
     if args.linear_attention_recipe:
-        # Older Core builds used for ordinary QAD may not provide GDN/KDA.
+        # Ordinary QAD does not need the GDN/KDA layers and their dependencies.
         from linear_attention import linear_attention_training
 
         if is_vlm:

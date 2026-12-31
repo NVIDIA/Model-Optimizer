@@ -30,6 +30,7 @@ from megatron.core.ssm import gated_delta_net
 from megatron.core.utils import unwrap_model
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.export.plugins.vllm_fakequant_megatron_checks import get_state_export_recipe
 from modelopt.torch.quantization.linear_attention import (
     get_linear_attention_layers,
     linear_attention_training_phase,
@@ -78,9 +79,12 @@ def linear_attention_training(
             # Restore the saved policy before quantization and before the QAD conversion hook.
             if resume:
                 load_modelopt_state(models, config.checkpoint.load)
-            layer_types = (gated_delta_net.GatedDeltaNet,)
-            if hasattr(gated_delta_net, "KimiDeltaAttention"):
-                layer_types += (gated_delta_net.KimiDeltaAttention,)
+            kda_types = (
+                (gated_delta_net.KimiDeltaAttention,)
+                if hasattr(gated_delta_net, "KimiDeltaAttention")
+                else ()
+            )
+            layer_types = (gated_delta_net.GatedDeltaNet, *kda_types)
             for student in unwrap_model(models):
                 layers = [m for m in student.modules() if isinstance(m, layer_types)]
                 if not layers:
@@ -99,6 +103,9 @@ def linear_attention_training(
                     raise ValueError(
                         "Each local GDN or KDA layer needs its own FP4 state quantizer"
                     )
+                # Refuse before training what the exporter would refuse after it, such as
+                # quantized weights next to the FP4 states.
+                get_state_export_recipe(student, kimi_linear=isinstance(layers[0], kda_types))
                 if recompute_gdn:
                     for layer in layers:
                         layer.recompute_gdn = True
