@@ -394,3 +394,16 @@ def test_configured_amaxes_stay_through_calibration_fusion_and_export(amaxes):
         packed = prq.pack_weight(linear.weight, linear.weight_quantizer)
         own = prq.encode_weight(linear.weight, "prq3", 128, global_amax=fused)
         assert torch.equal(packed["weight_scale_2"], own["weight_scale_2"])
+
+
+@pytest.mark.parametrize("config", [{"constant_amax": 2.0}, {"use_constant_amax": True}])
+def test_configured_scale_anchor_captures_without_host_copy(config):
+    q = TensorQuantizer().cuda()
+    q.set_from_attribute_config(config)
+    weight = torch.ones(2, 16, device="cuda")
+    expected = scale_anchor(q, weight)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = scale_anchor(q, weight)
+    graph.replay()
+    assert torch.equal(captured, expected)
