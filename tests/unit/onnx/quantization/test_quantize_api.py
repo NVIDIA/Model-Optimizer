@@ -477,6 +477,62 @@ def test_quantize_opset_handling(
     )
 
 
+def test_quantize_keeps_existing_files_and_the_output(tmp_path):
+    graph = helper.make_graph(
+        [helper.make_node("MatMul", ["x", "w"], ["y"])],
+        "matmul",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 8])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 8])],
+        initializer=[helper.make_tensor("w", TensorProto.FLOAT, [8, 8], [0.5] * 64)],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=10)
+    onnx.save(model, tmp_path / "model.onnx")
+    # A file named like the opset-upgraded copy, and an output named like the node-named copy.
+    (tmp_path / "model_opset19.onnx").write_bytes(b"user file")
+    output_path = tmp_path / "model_named.onnx"
+
+    moq.quantize(
+        str(tmp_path / "model.onnx"), calibration_eps=["cpu"], output_path=str(output_path)
+    )
+
+    assert (tmp_path / "model_opset19.onnx").read_bytes() == b"user file"
+    onnx.checker.check_model(str(output_path))
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "model.onnx",
+        "model_named.onnx",
+        "model_opset19.onnx",
+    ]
+
+
+def test_quantize_keeps_an_output_reached_through_a_linked_directory(tmp_path):
+    graph = helper.make_graph(
+        [helper.make_node("MatMul", ["x", "w"], ["y"])],
+        "matmul",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", 8])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["batch", 8])],
+        initializer=[helper.make_tensor("w", TensorProto.FLOAT, [8, 8], [0.5] * 64)],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 19)], ir_version=10)
+    models = tmp_path / "models"
+    models.mkdir()
+    onnx.save(model, models / "model.onnx")
+    link = tmp_path / "link"
+    try:
+        link.symlink_to(models, target_is_directory=True)
+    except OSError:
+        pytest.skip("cannot create a directory symlink")
+
+    # The loader saves the static-shape copy next to the input; the output is the same file.
+    moq.quantize(
+        str(models / "model.onnx"),
+        calibration_eps=["cpu"],
+        override_shapes="x:2x8",
+        output_path=str(link / "model_static.onnx"),
+    )
+
+    onnx.checker.check_model(str(models / "model_static.onnx"))
+
+
 @pytest.mark.parametrize(
     ("autotune_verbose", "log_level", "expected_log_level"),
     [(False, "WARNING", "WARNING"), (True, "ERROR", "DEBUG")],

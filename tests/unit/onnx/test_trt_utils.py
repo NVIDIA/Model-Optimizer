@@ -44,6 +44,8 @@ def _save_model(
     opset=13,
     nested=False,
     external=False,
+    name="model.onnx",
+    ir_version=10,
 ):
     node = helper.make_node(op_type, ["x", "weight"], ["y"], domain=domain, name="operation")
     shape = ["batch", 4]
@@ -65,8 +67,8 @@ def _save_model(
     imports = [helper.make_opsetid("", opset)]
     if domain and domain != "ai.onnx":
         imports.append(helper.make_opsetid(domain, 1))
-    model = helper.make_model(graph, opset_imports=imports, ir_version=10)
-    path = tmp_path / "model.onnx"
+    model = helper.make_model(graph, opset_imports=imports, ir_version=ir_version)
+    path = tmp_path / name
     onnx.save_model(
         model,
         path,
@@ -107,6 +109,42 @@ def test_internal_load_onnx_model_cpu_fallback(
     np.testing.assert_array_equal(session.run(None, {"x": values})[0], values)
     if override_shapes:
         assert loaded.graph.input[0].type.tensor_type.shape.dim[0].dim_value == 2
+
+
+@pytest.mark.parametrize(
+    ("override_shapes", "ir_version"),
+    [("x:2x4", 10), (None, trt_utils.MAX_IR_VERSION + 1)],
+    ids=["static-shapes", "ir-downgrade"],
+)
+def test_load_onnx_model_keeps_pb_source(tmp_path, monkeypatch, override_shapes, ir_version):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    path = _save_model(tmp_path, name="model.pb", ir_version=ir_version)
+    intermediates = []
+
+    *_, loaded_path, _ = trt_utils.load_onnx_model(
+        str(path), override_shapes=override_shapes, intermediate_generated_files=intermediates
+    )
+
+    assert loaded_path != str(path)
+    assert str(path) not in intermediates
+    source = onnx.load(path)
+    assert source.ir_version == ir_version
+    assert source.graph.input[0].type.tensor_type.shape.dim[0].dim_param == "batch"
+
+
+@pytest.mark.parametrize("existing", ["model_static.onnx", "model_static.onnx_data"])
+def test_load_onnx_model_keeps_existing_files(tmp_path, monkeypatch, existing):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    path = _save_model(tmp_path)
+    (tmp_path / existing).write_bytes(b"user file")
+    intermediates = []
+
+    *_, loaded_path, _ = trt_utils.load_onnx_model(
+        str(path), override_shapes="x:2x4", intermediate_generated_files=intermediates
+    )
+
+    assert (tmp_path / existing).read_bytes() == b"user file"
+    assert intermediates == [loaded_path] == [str(tmp_path / "model_static_1.onnx")]
 
 
 def test_cpu_fallback_allows_simplified_layer_norm(tmp_path, unavailable_tensorrt):

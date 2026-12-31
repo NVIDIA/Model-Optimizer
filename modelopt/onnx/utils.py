@@ -918,6 +918,37 @@ def save_onnx(model: onnx.ModelProto, onnx_path: str, save_as_external_data: boo
         onnx.save(model, onnx_path)
 
 
+def save_intermediate_onnx(
+    model: onnx.ModelProto,
+    onnx_path: str,
+    save_as_external_data: bool = False,
+    intermediate_files: list[str] | None = None,
+) -> str:
+    """Save an intermediate copy at ``onnx_path``, or at ``<stem>_<n><ext>`` if that name is taken.
+
+    A name counts as taken when the file or the ``_data`` file ``save_onnx`` writes next to it
+    exists. The name is claimed with an exclusive create, so another run cannot get it too.
+
+    Returns:
+        The path the copy was saved to, also appended to ``intermediate_files``.
+    """
+    stem, ext = os.path.splitext(onnx_path)
+    path, n = onnx_path, 0
+    while True:
+        if not os.path.exists(path + "_data"):
+            try:
+                os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                break
+            except FileExistsError:
+                pass
+        n += 1
+        path = f"{stem}_{n}{ext}"
+    if intermediate_files is not None:
+        intermediate_files.append(path)
+    save_onnx(model, path, save_as_external_data)
+    return path
+
+
 def update_domain(onnx_model: onnx.ModelProto, op_type: str, domain: str) -> onnx.ModelProto:
     """Updates the domain of all the nodes of the specified op_type to the specified domain."""
     for node in onnx_model.graph.node:
