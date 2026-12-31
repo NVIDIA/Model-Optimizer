@@ -91,7 +91,6 @@ torchrun --nproc_per_node <num_gpus> torchvision_qat.py \
     --num-workers 8 \
     --epochs 5 \
     --lr 1e-4 \
-    --print-freq 50 \
     --output-dir ./resnet50_qat_output
 ```
 
@@ -105,7 +104,6 @@ python torchvision_qat.py \
     --num-workers 8 \
     --epochs 5 \
     --lr 1e-4 \
-    --print-freq 50 \
     --output-dir ./resnet50_qat_output
 ```
 

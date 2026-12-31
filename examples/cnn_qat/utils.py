@@ -54,7 +54,12 @@ import torch
 import torch.distributed as dist
 import torchvision.datasets as datasets
 import torchvision.transforms as transforms
+from rich.console import Console
+from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeRemainingColumn
+from rich.table import Table
 from torch.utils.data import DataLoader, Sampler
+
+console = Console()
 
 
 class Summary(Enum):
@@ -112,24 +117,42 @@ class AverageMeter:
 
 
 class ProgressMeter:
-    def __init__(self, num_batches: int, meters: list[AverageMeter], prefix: str = "") -> None:
-        self.batch_fmtstr = self._get_batch_fmtstr(num_batches)
+    """Rich progress bar showing the running meters; live output is rank 0 only."""
+
+    def __init__(
+        self, num_batches: int, meters: list[AverageMeter], prefix: str = "", enabled: bool = True
+    ) -> None:
         self.meters = meters
         self.prefix = prefix
+        self.progress = Progress(
+            TextColumn("[bold]{task.description}"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeRemainingColumn(),
+            TextColumn("{task.fields[stats]}"),
+            console=console,
+            disable=not enabled,
+        )
+        self.task = self.progress.add_task(prefix.strip(), total=num_batches, stats="")
 
-    def display(self, batch: int) -> None:
-        entries = [self.prefix + self.batch_fmtstr.format(batch)]
-        entries += [str(meter) for meter in self.meters]
-        print("\t".join(entries))
+    def __enter__(self) -> "ProgressMeter":
+        self.progress.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.progress.stop()
+
+    def update(self, advance: int = 1) -> None:
+        stats = "  ".join(str(meter) for meter in self.meters)
+        self.progress.update(self.task, advance=advance, stats=stats)
 
     def display_summary(self) -> None:
-        parts = [m.summary() for m in self.meters if m.summary()]
-        print(" * " + "  ".join(parts))
-
-    def _get_batch_fmtstr(self, num_batches: int) -> str:
-        num_digits = len(str(num_batches))
-        fmt = "{:" + str(num_digits) + "d}"
-        return "[" + fmt + "/" + fmt.format(num_batches) + "]"
+        summaries = [m.summary().rsplit(" ", 1) for m in self.meters if m.summary()]
+        table = Table(title=self.prefix.strip().rstrip(":") + " summary")
+        for name, _ in summaries:
+            table.add_column(name, justify="right")
+        table.add_row(*[value for _, value in summaries])
+        console.print(table)
 
 
 def accuracy(
@@ -166,7 +189,10 @@ def train(
     top5 = AverageMeter("Acc@5", ":6.2f")
 
     progress = ProgressMeter(
-        len(train_loader), [batch_time, data_time, losses, top1, top5], prefix="Train: "
+        len(train_loader),
+        [batch_time, data_time, losses, top1, top5],
+        prefix="Train: ",
+        enabled=args.rank == 0,
     )
 
     model.train()
@@ -175,29 +201,29 @@ def train(
         train_loader.sampler.set_epoch(epoch)
 
     end = time.time()
-    for i, (images, target) in enumerate(train_loader):
-        data_time.update(time.time() - end)
+    with progress:
+        for images, target in train_loader:
+            data_time.update(time.time() - end)
 
-        images = images.cuda(args.gpu, non_blocking=True)
-        target = target.cuda(args.gpu, non_blocking=True)
+            images = images.cuda(non_blocking=True)
+            target = target.cuda(non_blocking=True)
 
-        output = model(images)
-        loss = criterion(output, target)
+            output = model(images)
+            loss = criterion(output, target)
 
-        acc1, acc5 = accuracy(output, target, topk=(1, 5))
-        losses.update(loss.item(), images.size(0))
-        top1.update(acc1[0], images.size(0))
-        top5.update(acc5[0], images.size(0))
+            acc1, acc5 = accuracy(output, target, topk=(1, 5))
+            losses.update(loss.item(), images.size(0))
+            top1.update(acc1[0], images.size(0))
+            top5.update(acc5[0], images.size(0))
 
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
 
-        batch_time.update(time.time() - end)
-        end = time.time()
+            batch_time.update(time.time() - end)
+            end = time.time()
 
-        if hasattr(args, "print_freq") and args.print_freq > 0 and i % args.print_freq == 0:
-            progress.display(i + 1)
+            progress.update()
 
 
 def validate(
@@ -224,28 +250,33 @@ def validate(
         num_aux_batches = (num_aux_samples + val_loader.batch_size - 1) // val_loader.batch_size
         total_batches += num_aux_batches
 
-    progress = ProgressMeter(total_batches, [batch_time, losses, top1, top5], prefix="Test: ")
+    progress = ProgressMeter(
+        total_batches,
+        [batch_time, losses, top1, top5],
+        prefix="Test: ",
+        enabled=args.rank == 0,
+    )
 
     model.eval()
     with torch.no_grad():
         end = time.time()
-        for i, (images, target) in enumerate(val_loader):
-            images = images.cuda(args.gpu, non_blocking=True)
-            target = target.cuda(args.gpu, non_blocking=True)
+        with progress:
+            for images, target in val_loader:
+                images = images.cuda(non_blocking=True)
+                target = target.cuda(non_blocking=True)
 
-            output = model(images)
-            loss = criterion(output, target)
+                output = model(images)
+                loss = criterion(output, target)
 
-            acc1, acc5 = accuracy(output, target, topk=(1, 5))
-            losses.update(loss.item(), images.size(0))
-            top1.update(acc1[0], images.size(0))
-            top5.update(acc5[0], images.size(0))
+                acc1, acc5 = accuracy(output, target, topk=(1, 5))
+                losses.update(loss.item(), images.size(0))
+                top1.update(acc1[0], images.size(0))
+                top5.update(acc5[0], images.size(0))
 
-            batch_time.update(time.time() - end)
-            end = time.time()
+                batch_time.update(time.time() - end)
+                end = time.time()
 
-            if hasattr(args, "print_freq") and args.print_freq > 0 and i % args.print_freq == 0:
-                progress.display(i + 1)
+                progress.update()
 
     if args.multi_gpu:
         losses.all_reduce()
