@@ -1895,6 +1895,16 @@ def awq(
                 max_calibrate(module, lambda linear: linear.weight_quantizer(module.weight))
 
 
+def _finish_awq_stats_collection(model: nn.Module) -> None:
+    # Load local stats before syncing activation amax so they cannot overwrite the shared values.
+    finish_stats_collection(model)
+    with set_quantizer_by_cfg_context(
+        model,
+        [{"quantizer_name": "*weight_quantizer", "enable": False}],
+    ):
+        max_calibrate(model, lambda model: None, distributed_sync=True)
+
+
 @torch.no_grad()
 def awq_lite(
     model: nn.Module,
@@ -2085,14 +2095,7 @@ def awq_lite(
     enable_stats_collection(model)
     forward_loop(model)
 
-    # Load the amax values collected during the caching mode forward pass
-    # This will also perform distributed amax sync for input_quantizers
-    with set_quantizer_by_cfg_context(
-        model,
-        [{"quantizer_name": "*weight_quantizer", "enable": False}],
-    ):
-        max_calibrate(model, lambda model: None, distributed_sync=True)
-    finish_stats_collection(model)
+    _finish_awq_stats_collection(model)
 
     def sync_act_scale_across_dp(module, data_parallel_group):
         """Sync activation scale across Data Parallel (DP)."""
@@ -2429,14 +2432,7 @@ def awq_clip(
     # This will collect amax for input_quantizers and KV quantizers during the caching mode forward pass
     enable_stats_collection(model)
     forward_loop(model)
-    # Load the amax values collected during the caching mode forward pass
-    # This will also perform distributed amax sync for input_quantizers
-    with set_quantizer_by_cfg_context(
-        model,
-        [{"quantizer_name": "*weight_quantizer", "enable": False}],
-    ):
-        max_calibrate(model, lambda model: None, distributed_sync=True)
-    finish_stats_collection(model)
+    _finish_awq_stats_collection(model)
 
     def postprocess(module):
         update_best_params(module)

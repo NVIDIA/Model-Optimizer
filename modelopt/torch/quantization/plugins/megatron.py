@@ -97,6 +97,13 @@ except ImportError:
     HAS_DSA = False
 
 try:
+    from megatron.core.transformer.experimental_attention_variant.simplified_sparse_attention import (
+        SimplifiedSparseAttentionCore,
+    )
+except ImportError:
+    SimplifiedSparseAttentionCore = None
+
+try:
     from megatron.core.ssm.gated_delta_net import GatedDeltaNet
 
     HAS_GDN = True
@@ -1949,6 +1956,14 @@ class _MegatronTEGroupedMLP(_PostFC2RouterWeightingMixin, _MegatronMLP):
         self.linear_fc2._parallel_state = self.parallel_state
 
 
+def _core_attention_data_parallel_group():
+    """Use the group sharing an attention layer's checkpoint tensors."""
+    try:
+        return get_data_parallel_group(with_context_parallel=True)
+    except AssertionError:
+        return get_data_parallel_group()
+
+
 @QuantModuleRegistry.register({TEDotProductAttention: "TEDotProductAttention"})
 class _QuantCoreAttention(QuantModule):
     """Core attention (TEDotProductAttention, DSAttention) with KV cache quantization.
@@ -1963,12 +1978,8 @@ class _QuantCoreAttention(QuantModule):
         self.v_bmm_quantizer = TensorQuantizer()
 
         # Set parallel_state for distributed sync of BMM quantizers
-        try:
-            data_parallel_group = get_data_parallel_group(with_context_parallel=True)
-        except AssertionError:
-            data_parallel_group = get_data_parallel_group()
         self.parallel_state = ParallelState(
-            data_parallel_group,
+            _core_attention_data_parallel_group(),
             mcore_parallel.get_tensor_model_parallel_group(),
         )
 
@@ -2014,6 +2025,111 @@ class _QuantCoreAttention(QuantModule):
         # Affine KVCache Quant bias vector.
         state_dict = self.state_dict(prefix="", keep_vars=True)
         return make_sharded_tensors_for_checkpoint(state_dict, prefix, {}, sharded_offsets)
+
+
+class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
+    """Quantize sparse attention operands and keep the native indexer checkpoint layout."""
+
+    _operand_quantizer_names = ("q_bmm_quantizer", "k_bmm_quantizer", "v_bmm_quantizer")
+
+    def _operand_quantizers(self):
+        return tuple(getattr(self, name) for name in self._operand_quantizer_names)
+
+    def modelopt_validate_calibration(self, *, rank_local, uses_awq):
+        """Reject SSA operand recipes that calibration, forward, or checkpointing cannot support."""
+        replicas = get_pg_size(_core_attention_data_parallel_group()) if rank_local else 1
+        for name in self._operand_quantizer_names:
+            operand = getattr(self, name)
+            stages = operand if isinstance(operand, SequentialQuantizer) else (operand,)
+            for index, quantizer in enumerate(stages):
+                if not quantizer.is_enabled:
+                    continue
+                if not quantizer.fake_quant:
+                    raise NotImplementedError(
+                        f"Sparse attention {name} stage {index + 1} requires fake quantization "
+                        "because native SSA receives dequantized operands."
+                    )
+                static_bias = quantizer.bias_type == "static"
+                if static_bias and any(isinstance(axis, int) for axis in quantizer.bias):
+                    raise NotImplementedError(
+                        f"Sparse attention {name} does not support axis-based static affine bias. "
+                        "Use a scalar KV-cache recipe such as nvfp4."
+                    )
+                if quantizer._use_constant_amax or quantizer._constant_amax is not None:
+                    continue
+                # Native SSA passes [sequence, batch, head, channel] operands to QDQ.
+                alias_axis = quantizer._axis_from_block_sizes(4)
+                needs_amax = not quantizer._dynamic and (
+                    alias_axis is not None or not quantizer.is_mx_format
+                )
+                if alias_axis is not None:
+                    non_scalar_layout = bool(alias_axis)
+                else:
+                    non_scalar_layout = (
+                        isinstance(quantizer.axis, int)
+                        or bool(quantizer.axis)
+                        or quantizer.is_static_block_quant
+                    )
+                if needs_amax and non_scalar_layout:
+                    raise NotImplementedError(
+                        f"Sparse attention {name} stage {index + 1} requires scalar calibrated amax. "
+                        "Use a per-tensor or dynamic-block KV-cache recipe such as nvfp4."
+                    )
+                # AWQ temporarily keeps only stage 0 and revisits sequential weights afterward.
+                if uses_awq and index > 0 and (needs_amax or static_bias):
+                    raise NotImplementedError(
+                        f"AWQ cannot calibrate sparse attention {name} stage {index + 1}. "
+                        "Use max calibration or keep data-driven operand calibration in stage 1."
+                    )
+                if replicas > 1 and needs_amax:
+                    raise NotImplementedError(
+                        f"Sparse attention {name} requires shared amax across its {replicas} DP/CP "
+                        f"replicas, but {', '.join(rank_local)} keeps local statistics. "
+                        "Calibrate with distributed_sync=True."
+                    )
+
+    def modelopt_check_saved_tensors(self, saved, layout=None):
+        """Reject saved operand buffers that the checkpoint metadata did not reconstruct."""
+        prefixes = tuple(f"{name}." for name in self._operand_quantizer_names)
+        orphaned = {key for key in saved if key.startswith(prefixes)} - dict(
+            self.named_buffers()
+        ).keys()
+        if orphaned:
+            raise ValueError(f"Sparse attention checkpoint is missing state for {sorted(orphaned)}")
+
+    # PyTorch checks for class-level overrides before calling the serialization hooks.
+    def get_extra_state(self):
+        return quant_module_get_extra_state(self)
+
+    def set_extra_state(self, state):
+        quant_module_set_extra_state(self, state)
+
+    def _validate_scalar_operand_state(self):
+        """Reject non-scalar operand buffers at the SSA checkpoint boundary."""
+        if any(
+            value.numel() != 1
+            for quantizer in self._operand_quantizers()
+            for value in quantizer.state_dict().values()
+        ):
+            raise NotImplementedError(
+                "Sparse attention operand quantizers require scalar checkpoint state"
+            )
+
+    def modelopt_post_restore(self, name=""):
+        self._validate_scalar_operand_state()
+        for quantizer in self._operand_quantizers():
+            quantizer.to(device=self.device)
+
+    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        self._validate_scalar_operand_state()
+        # The base quantized core flattens leaf state. The native core delegates to its indexer.
+        return self.original_cls.sharded_state_dict(self, prefix, sharded_offsets, metadata)
+
+
+if SimplifiedSparseAttentionCore is not None:
+    QuantModuleRegistry.register(
+        {SimplifiedSparseAttentionCore: "megatron_SimplifiedSparseAttentionCore"}
+    )(_QuantSimplifiedSparseAttentionCore)
 
 
 if HAS_DSA:
