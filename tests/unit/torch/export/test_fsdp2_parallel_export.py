@@ -115,8 +115,14 @@ def test_streaming_export_of_a_sharded_w4a8_model(tmp_path, gloo_world_of_one):
         assert torch.equal(streamed[key], ref[key].cpu()), key
 
 
-def test_streaming_export_drops_tied_alias_and_writes_config(tmp_path):
+@pytest.mark.parametrize(
+    "settings",
+    [{"top_k": 4, "penalty_alpha": 0.6}, {"num_beams": 1, "early_stopping": True}],
+    ids=["contrastive", "inactive-beam-option"],
+)
+def test_streaming_export_drops_tied_alias_and_writes_config(tmp_path, settings):
     model = _tiny_quantized_llama()
+    model.generation_config.update(do_sample=False, **settings)
     d = tmp_path
     _export_fsdp2_checkpoint_streaming(model, torch.bfloat16, export_dir=d)
 
@@ -124,7 +130,11 @@ def test_streaming_export_drops_tied_alias_and_writes_config(tmp_path):
     assert "lm_head.weight" not in loaded  # tied alias dropped
     assert any("weight_scale" in key for key in loaded)  # quant scales exported
     assert (d / "config.json").exists()
-    assert (d / "generation_config.json").exists()
+    generation = transformers.GenerationConfig.from_pretrained(d)
+    assert generation.do_sample is False
+    for name, value in settings.items():
+        assert getattr(generation, name) == value
+    assert model.generation_config.do_sample is False
     assert not list(d.glob("__shard_part*"))
 
 
