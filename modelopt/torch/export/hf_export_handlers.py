@@ -35,7 +35,11 @@ from modelopt.torch.quantization.utils.core_utils import ModuleNames, _get_enclo
 from modelopt.torch.utils.distributed import distribution_plan
 
 from .layer_utils import get_expert_linear_names, is_quantlinear, set_expert_quantizer_amax
-from .moe_utils import _export_fused_experts, _export_fused_experts_keep_fused
+from .moe_utils import (
+    _delete_fused_moe_source_attrs,
+    _export_fused_experts,
+    _export_fused_experts_keep_fused,
+)
 from .quant_format import QUANTIZATION_NONE, QUANTIZATION_NVFP4
 from .quant_utils import (
     get_activation_scaling_factor,
@@ -232,6 +236,22 @@ def _is_quant_moe_linear(module: nn.Module) -> bool:
 def _export_moe_linear(name: str, module: nn.Module, ctx: ExportContext) -> None:
     """Fill missing input amax before child expert QuantLinears are exported."""
     set_expert_quantizer_amax(list(module.experts), quantizer_attrs="input_quantizer")
+
+
+@ExportModuleRegistry.register("_QuantGroupedExperts")
+def _export_automodel_experts(name: str, module: nn.Module, ctx: ExportContext) -> None:
+    """Adapt AutoModel's transposed weights before the generic HF fused-expert handler matches."""
+    local = module._local_experts()
+    if ctx.keep_fused_experts or local.stop - local.start != module.config.n_routed_experts:
+        raise NotImplementedError(
+            f"{name}: AutoModel supports split expert export only. For sharded models, "
+            "call export_hf_experts on each rank."
+        )
+    packed = module._export_hf_experts(ctx.dtype)
+    del module.gate_and_up_projs, module.down_projs
+    _delete_fused_moe_source_attrs(module)
+    for index, expert in packed.items():
+        module.add_module(index, expert)
 
 
 @ExportModuleRegistry.register(predicate=_has_fused_experts_quantizers)

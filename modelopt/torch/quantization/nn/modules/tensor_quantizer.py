@@ -2179,19 +2179,15 @@ class GroupedQuantizer(_QuantizerContainerBase, nn.ModuleList):
 
 
 def _is_plain_fake_quant(
-    q: nn.Module, *, allow_forward_pre_hooks: bool = False, static_block: bool = False
+    q: nn.Module, *, allow_forward_pre_hooks: bool = False
 ) -> TypeGuard[TensorQuantizer]:
     """Whether ``q(x)`` only fake-quantizes ``x`` with its calibrated amax, in any format.
 
     Each group rules out something ``TensorQuantizer.forward`` can do that a stacked kernel does not.
-    With ``static_block``, a ``StaticBlockScaleQuantizer`` with fixed block amaxes qualifies too.
     """
     return (
         # Subclasses (e.g. static NVFP4, sequential) quantize differently.
-        (
-            type(q) is TensorQuantizer
-            or (static_block and type(q) is StaticBlockScaleQuantizer and not q._lsq)
-        )
+        type(q) is TensorQuantizer
         and "forward" not in q.__dict__
         and "_fake_quantize" not in q.__dict__
         and q._compiled_call_impl is None

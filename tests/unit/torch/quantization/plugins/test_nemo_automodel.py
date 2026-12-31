@@ -22,11 +22,13 @@ from unittest import mock
 import pytest
 import torch
 import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import Shard, distribute_tensor
+from torch.distributed.tensor.parallel import parallelize_module
 
 pytest.importorskip("nemo_automodel")
 
@@ -36,9 +38,12 @@ from _test_utils.torch.automodel_models import (
     reference_quantized_forward,
     repack_with_halved_block_scales,
 )
+from nemo_automodel.components.moe.parallelizer import ExpertParallel
 
 import modelopt.torch.quantization as mtq
 import modelopt.torch.quantization.plugins.nemo_automodel as automodel_plugin
+from modelopt.torch.export.quant_utils import get_quant_config
+from modelopt.torch.export.unified_export_hf import pack_quantized_weights
 from modelopt.torch.quantization.plugins.nemo_automodel import (
     export_hf_experts,
     load_nvfp4_expert_scales,
@@ -147,12 +152,21 @@ def test_nvfp4_export_and_scale_load_round_trip():
             assert torch.equal(dequantized, expected)
 
     # Loading the checkpoint's scales into the same weights exports the same checkpoint.
-    mtq.quantize(unquantized, mtq.NVFP4_DEFAULT_CFG)
+    mtq.quantize(unquantized, {**mtq.NVFP4_DEFAULT_CFG, "algorithm": None})
     amaxes = [q.amax for q in unquantized._quantizers()]
     missing = {k: v for k, v in exported.items() if k != f"{prefix}.3.down_proj.input_scale"}
     with pytest.raises(KeyError):
         load_nvfp4_expert_scales(unquantized, missing, prefix)
     key = f"{prefix}.3.down_proj.weight_scale"
+    with pytest.raises(ValueError):
+        load_nvfp4_expert_scales(
+            unquantized, {**exported, key: exported[key].view(torch.uint8)}, prefix
+        )
+    global_key = key + "_2"
+    with pytest.raises(ValueError):
+        load_nvfp4_expert_scales(
+            unquantized, {**exported, global_key: exported[global_key].bfloat16()}, prefix
+        )
     invalid = exported[key].clone()
     invalid[0, 0].zero_()
     with pytest.raises(ValueError):
@@ -166,6 +180,17 @@ def test_nvfp4_export_and_scale_load_round_trip():
     assert reexported.keys() == exported.keys()
     for key, tensor in exported.items():
         assert torch.equal(reexported[key], tensor), key
+
+    # The two gate/up weights and all routed inputs sharing one quantizer must agree.
+    gate = f"{prefix}.0.gate_proj."
+    mismatched = exported.copy()
+    for name in ("weight_scale_2", "input_scale"):
+        mismatched[gate + name] = exported[gate + name] * 2
+    with pytest.warns(UserWarning):
+        load_nvfp4_expert_scales(unquantized, mismatched, prefix)
+    merged = export_hf_experts(unquantized, prefix)
+    for name in ("weight_scale_2", "input_scale"):
+        torch.testing.assert_close(merged[f"{prefix}.0.up_proj.{name}"], mismatched[gate + name])
 
     # Scales load at full precision, not in the dtype the quantizers calibrated in.
     published = {
@@ -185,12 +210,59 @@ def test_nvfp4_export_and_scale_load_round_trip():
     for key, tensor in halved.items():
         assert torch.equal(reexported[key], tensor), key
 
+    # The whole-model export walk should find AutoModel before the HF fused-expert handler.
+    model = nn.Module()
+    model.mlp = nn.Module()
+    model.mlp.experts = unquantized
+    config = get_quant_config(model)["quantization"]
+    assert config["quant_algo"] == "NVFP4" and config["group_size"] == 16
+    pack_quantized_weights(model, torch.bfloat16)
+    torch.testing.assert_close(model.state_dict(), halved, rtol=0, atol=0)
+
+
+def test_nvfp4_dynamic_blocks_with_checkpoint_amax():
+    torch.manual_seed(0)
+    experts = get_tiny_grouped_experts(dtype=torch.bfloat16)
+    inputs = get_routed_inputs(experts)
+    mtq.quantize(experts, mtq.NVFP4_DEFAULT_CFG, lambda m: m(*inputs))
+    initial = export_hf_experts(experts)
+    ranges = {k: v for k, v in initial.items() if k.endswith((".weight_scale_2", ".input_scale"))}
+    for q in experts._quantizers():
+        q.reset_amax()
+    load_nvfp4_expert_scales(experts, ranges, freeze_block_scales=False)
+    assert all(q.is_nvfp4_dynamic and q.amax is not None for q in experts._quantizers())
+    with torch.no_grad():
+        experts.down_projs[0].mul_(0.5)
+    trained = export_hf_experts(experts)
+    for key, value in ranges.items():
+        torch.testing.assert_close(trained[key], value)
+    key = "0.down_proj.weight_scale"
+    assert not torch.equal(initial[key].float(), trained[key].float())
+    load_nvfp4_expert_scales(experts, initial)
+    with pytest.raises(ValueError, match="dynamic NVFP4"):
+        load_nvfp4_expert_scales(experts, ranges, freeze_block_scales=False)
+
+
+def test_refuse_unsupported_expert_layouts():
+    experts = get_tiny_grouped_experts(expert_activation="quick_geglu")
+    mtq.quantize(experts, {**mtq.NVFP4_DEFAULT_CFG, "algorithm": None})
+    with pytest.raises(NotImplementedError):
+        load_nvfp4_expert_scales(experts, {})
+    with pytest.raises(NotImplementedError):
+        export_hf_experts(experts)
+    experts = get_tiny_grouped_experts(expert_bias=True)
+    mtq.quantize(experts, {**mtq.NVFP4_DEFAULT_CFG, "algorithm": None})
+    with pytest.raises(NotImplementedError):
+        export_hf_experts(experts)
+
 
 @pytest.mark.parametrize(
     ("kwargs", "error"),
     [
         ({"experts_backend": "torch"}, NotImplementedError),
+        ({"expert_activation": "quick_geglu"}, NotImplementedError),
         ({"apply_router_weight_after_down": False}, ValueError),
+        ({"apply_router_weight_after_down": False, "deepep": True}, ValueError),
     ],
 )
 def test_unsupported_forward_is_refused(kwargs, error):
@@ -247,9 +319,19 @@ def _expert_parallel_job(rank, size, deepep):
         torch.manual_seed(r + 1)
         inputs.append(get_routed_inputs(reference))
     mesh = init_device_mesh("cpu", (size,))
-    for name, param in list(experts.named_parameters()):
-        setattr(experts, name, nn.Parameter(distribute_tensor(param.detach(), mesh, [Shard(0)])))
-    if deepep:
+    if not deepep:
+        # AutoModel distributes existing scale buffers along with the expert parameters.
+        preloaded = copy.deepcopy(reference)
+        mtq.quantize(preloaded, mtq.INT8_DEFAULT_CFG, lambda m: [m(*i) for i in inputs])
+        expected = preloaded(*inputs[rank])
+        parallelize_module(preloaded, mesh, ExpertParallel())
+        torch.testing.assert_close(preloaded(*inputs[rank]), expected)
+        parallelize_module(experts, mesh, ExpertParallel())
+    else:
+        for name, param in list(experts.named_parameters()):
+            setattr(
+                experts, name, nn.Parameter(distribute_tensor(param.detach(), mesh, [Shard(0)]))
+            )
         routed = _fake_ep_dispatcher(experts, rank, size)
         routed["num_tokens"] = len(inputs[rank][0])
 
@@ -265,6 +347,32 @@ def _expert_parallel_job(rank, size, deepep):
 @pytest.mark.parametrize("deepep", [False, True], ids=["GroupedExperts", "GroupedExpertsDeepEP"])
 def test_expert_parallel_matches_unsharded(cpu_dist_workers, deepep):
     cpu_dist_workers.run(_expert_parallel_job, deepep=deepep)
+
+
+def _ep_checkpoint_job(rank, size, path):
+    torch.manual_seed(0)
+    experts = get_tiny_grouped_experts(dtype=torch.bfloat16)
+    inputs = get_routed_inputs(experts)
+    mtq.quantize(experts, mtq.NVFP4_DEFAULT_CFG, lambda m: m(*inputs))
+    checkpoint = export_hf_experts(experts)
+    parallelize_module(experts, init_device_mesh("cpu", (size,)), ExpertParallel())
+    load_nvfp4_expert_scales(experts, checkpoint)
+
+    # DCP must see a single shape per key, even after calibration filled every expert's amax.
+    state = experts.state_dict()
+    dcp.save(state, checkpoint_id=path)
+    for key, tensor in state.items():
+        if key.endswith("_amax"):
+            tensor.zero_()
+    dcp.load(state, checkpoint_id=path)
+    actual = export_hf_experts(experts)
+    per_rank = experts.config.n_routed_experts // size
+    expected = {k: v for k, v in checkpoint.items() if int(k.split(".")[0]) // per_rank == rank}
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_ep_checkpoint_restores_fixed_scales(cpu_dist_workers, tmp_path):
+    cpu_dist_workers.run(_ep_checkpoint_job, path=str(tmp_path))
 
 
 class _Block(nn.Module):

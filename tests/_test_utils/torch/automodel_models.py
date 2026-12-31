@@ -34,8 +34,10 @@ def get_tiny_grouped_experts(
     dtype=torch.float32,
     device="cpu",
     deepep=False,
+    expert_activation="swiglu",
+    expert_bias=False,
 ):
-    """A ``GroupedExperts``, or with ``deepep`` a ``GroupedExpertsDeepEP``, of random SwiGLU experts."""
+    """A ``GroupedExperts``, or with ``deepep`` a ``GroupedExpertsDeepEP``, of random experts."""
     config = MoEConfig(
         n_routed_experts=num_experts,
         n_shared_experts=0,
@@ -53,6 +55,8 @@ def get_tiny_grouped_experts(
         norm_topk_prob=False,
         apply_router_weight_after_down=apply_router_weight_after_down,
         dtype=dtype,
+        expert_activation=expert_activation,
+        expert_bias=expert_bias,
     )
     if deepep:
         experts = GroupedExpertsDeepEP(config)
