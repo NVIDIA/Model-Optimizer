@@ -88,6 +88,42 @@ def _bind_decode_slots(builder, max_num_seqs, layers=()):
     builder.build = build_with_phase
 
 
+def _reject_recomputed_outputs(model_runner):
+    """Stop when a preempted request would get back a full-precision state.
+
+    vLLM recomputes the prompt and the tokens generated so far as one prefill, which is
+    never rounded. The error collected in the FP4 state would silently disappear.
+    """
+    if hasattr(model_runner, "_modelopt_execute_model"):
+        return
+    execute = model_runner._modelopt_execute_model = model_runner.execute_model
+
+    @wraps(execute)
+    def execute_model(scheduler_output, *args, **kwargs):
+        cached = scheduler_output.scheduled_cached_reqs
+        recomputed = [
+            req_id
+            for req_id, outputs in zip(cached.req_ids, cached.num_output_tokens, strict=True)
+            if outputs and req_id in cached.resumed_req_ids
+        ]
+        # Model runner V2 receives a resumed request as a new one with a longer prefill.
+        recomputed += [
+            request.req_id
+            for request in scheduler_output.scheduled_new_reqs
+            if len(request.prefill_token_ids or ()) > request.prompt_len
+        ]
+        if recomputed:
+            raise RuntimeError(
+                "FP4 state simulation cannot continue a preempted request: vLLM would recompute "
+                f"its generated tokens with full-precision states ({', '.join(recomputed)}). "
+                "Raise --gpu-memory-utilization or lower --max-num-seqs so that no request is "
+                "preempted, then run the evaluation again."
+            )
+        return execute(scheduler_output, *args, **kwargs)
+
+    model_runner.execute_model = execute_model
+
+
 def bind_vllm_linear_attention(model, model_runner):
     """Validate state-only adapters before calibration or generation."""
     layers = [m for m in model.modules() if isinstance(m, _QuantVllmLinearAttention)]
@@ -116,6 +152,7 @@ def bind_vllm_linear_attention(model, model_runner):
                 bound.update(names)
     if bound != enabled.keys():
         raise ValueError("Missing vLLM metadata builders for active FP4 layers")
+    _reject_recomputed_outputs(model_runner)
 
 
 def _validate_runtime(runner):

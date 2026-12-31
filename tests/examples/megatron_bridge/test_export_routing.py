@@ -470,9 +470,19 @@ def test_state_export_removes_packed_weight_metadata(tmp_path):
         (path / "hf_quant_config.json").write_text(json.dumps(packed))
 
     bridge.hf_pretrained.save_artifacts = save_artifacts
-    bridge.save_hf_weights = lambda chunks, path: None
-    model = torch.nn.Linear(16, 16)
-    export.export_linear_attention_state(bridge, model, tmp_path, "state-only", kimi_linear=False)
+    model = torch.nn.ModuleDict({name: torch.nn.Linear(16, 16) for name in ("mlp", "out_norm")})
+    model.to(torch.bfloat16)
+    dtypes = {}
+    bridge.save_hf_weights = lambda chunks, path: dtypes.update(
+        {name: layer.weight.dtype for name, layer in chunks[0].items()}
+    )
+    layer = SimpleNamespace(out_norm=model["out_norm"])
+    with patch.object(export, "get_linear_attention_layers", return_value=[layer]):
+        export.export_linear_attention_state(
+            bridge, model, tmp_path, "state-only", kimi_linear=False
+        )
+    # Only the zero-centered norm needs FP32: converting the whole model doubles its size.
+    assert dtypes == {"mlp": torch.bfloat16, "out_norm": torch.float32}
     assert json.loads((tmp_path / "config.json").read_text()) == config
     assert not (tmp_path / "hf_quant_config.json").exists()
     assert (tmp_path / "linear_attention_recipe.yaml").read_text() == "state-only"

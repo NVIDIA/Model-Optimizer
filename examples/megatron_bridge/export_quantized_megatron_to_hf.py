@@ -87,6 +87,7 @@ from modelopt.torch.export.plugins.vllm_fakequant_megatron_checks import (
 )
 from modelopt.torch.export.quant_utils import uses_iq_quantization
 from modelopt.torch.export.quantized_weight_export import get_quantized_weight_export_spec
+from modelopt.torch.quantization.linear_attention import get_linear_attention_layers
 from modelopt.torch.utils import print_args, print_rank_0, warn_rank_0
 from modelopt.torch.utils.mlflow import Tool, masked_args
 
@@ -440,10 +441,22 @@ def _clean_float_export_config(export_dir: Path) -> None:
     (export_dir / "hf_quant_config.json").unlink(missing_ok=True)
 
 
+def _agree_on_state_recipe(recipes: list[str | None]) -> str | None:
+    if any(recipe != recipes[0] for recipe in recipes):
+        raise ValueError(
+            "Every rank must hold the same FP4 state policy; choose a pipeline layout with "
+            "linear attention on every stage"
+        )
+    return recipes[0]
+
+
 def export_linear_attention_state(
     bridge, model, export_dir: Path, recipe: str, *, kimi_linear: bool
 ) -> None:
-    """Keep dynamic state QDQ in a standalone recipe with no calibrated tensors."""
+    """Keep dynamic state QDQ in a standalone recipe with no calibrated tensors.
+
+    Collective: rank 0 writes the files, and a failure there raises on every rank.
+    """
     conflicts = (
         "vllm_fq_modelopt_state.pth",
         "quantizer_state.pth",
@@ -451,10 +464,14 @@ def export_linear_attention_state(
         "hf_quant_config.json",
         "linear_attention_recipe.yaml",
     )
-    if any((export_dir / name).exists() for name in conflicts):
-        raise ValueError("Use a fresh export directory without other quantization sidecars")
-    export_dir.mkdir(parents=True, exist_ok=True)
-    bridge.hf_pretrained.save_artifacts(export_dir)
+
+    def prepare():
+        if any((export_dir / name).exists() for name in conflicts):
+            raise ValueError("Use a fresh export directory without other quantization sidecars")
+        export_dir.mkdir(parents=True, exist_ok=True)
+        bridge.hf_pretrained.save_artifacts(export_dir)
+
+    dist.broadcast_from("State export directory", prepare)
     # State has no HF weight mapping. The validated policy is saved separately,
     # so exclude just its quantizers from Bridge's activation-sidecar discovery.
     name = "*kda_state_quantizer" if kimi_linear else "*gdn_state_quantizer"
@@ -462,10 +479,17 @@ def export_linear_attention_state(
         if kimi_linear:
             _save_kimi_linear_weights(bridge, model, export_dir)
         else:
-            # Apply the zero-centered GDN norm conversion in FP32.
-            bridge.save_hf_weights([model.float()], export_dir)
-    _clean_float_export_config(export_dir)
-    (export_dir / "linear_attention_recipe.yaml").write_text(recipe)
+            # Apply the zero-centered GDN norm conversion in FP32: BF16 would lose small trained
+            # changes when it adds 1. Every other weight keeps its dtype.
+            for layer in get_linear_attention_layers(model):
+                layer.out_norm.float()
+            bridge.save_hf_weights([model], export_dir)
+
+    def finish():
+        _clean_float_export_config(export_dir)
+        (export_dir / "linear_attention_recipe.yaml").write_text(recipe)
+
+    dist.broadcast_from("State export recipe", finish)
 
 
 def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
@@ -821,11 +845,19 @@ def main(args: argparse.Namespace):
     state_recipe = (
         None
         if args.export_extra_modules
-        else get_state_export_recipe(unwrapped_model, kimi_linear=kimi_linear)
+        else dist.all_reduce(
+            "FP4 state policy",
+            lambda: get_state_export_recipe(unwrapped_model, kimi_linear=kimi_linear),
+            combine=_agree_on_state_recipe,
+        )
     )
     if state_recipe is not None:
-        if not args.vllm_fakequant_export or dist.size() != 1 or len(model) != 1:
-            raise ValueError("K128 state export requires --vllm_fakequant_export on one rank")
+        if not args.vllm_fakequant_export or len(model) != 1:
+            raise ValueError(
+                "K128 state export requires --vllm_fakequant_export and one model chunk per rank"
+            )
+        if kimi_linear and dist.size() != 1:
+            raise ValueError("Kimi-Linear state export runs on one rank")
         export_linear_attention_state(
             bridge,
             unwrapped_model,

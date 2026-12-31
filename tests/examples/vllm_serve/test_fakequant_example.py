@@ -193,6 +193,13 @@ def test_manual_quantization_setting_prevents_sidecar_autodetection(
 
     assert vars(args) == original_args
 
+    # An exported state policy must not be dropped silently.
+    (tmp_path / "linear_attention_recipe.yaml").touch()
+    with pytest.raises(
+        ValueError, match=r"linear_attention_recipe\.yaml holds the FP4 state policy"
+    ):
+        launcher._autodetect_fakequant_paths(args)
+
 
 def test_dynamic_gdn_recipe_autodetect(monkeypatch, clean_launcher_env, tmp_path):
     from modelopt.recipe import load_recipe

@@ -23,6 +23,38 @@ import torch
 from modelopt.torch.quantization.plugins import vllm_linear_attention as adapter
 
 
+def test_fp4_state_refuses_to_recompute_generated_tokens():
+    """vLLM prefills a preempted request's output tokens again, which nothing would round."""
+    sched = pytest.importorskip("vllm.v1.core.sched.output")
+    runner = SimpleNamespace(execute_model=lambda scheduled, tensors=None: scheduled)
+    adapter._reject_recomputed_outputs(runner)
+    guarded = runner.execute_model
+    adapter._reject_recomputed_outputs(runner)
+    assert runner.execute_model is guarded
+
+    def step(*, resumed=(), outputs=(), prefill=None):
+        scheduled = sched.SchedulerOutput.make_empty()
+        cached = scheduled.scheduled_cached_reqs
+        cached.req_ids = [f"r{i}" for i in range(len(outputs))]
+        cached.num_output_tokens = list(outputs)
+        cached.resumed_req_ids = set(resumed)
+        if prefill is not None:
+            request = sched.NewRequestData("n0", [1, 2], [], None, None, ([1],), 0, None)
+            request.prefill_token_ids = prefill
+            scheduled.scheduled_new_reqs = [request]
+        return scheduled
+
+    # Decodes, a request preempted during its prompt, and new requests in both runner versions.
+    for scheduled in (step(outputs=[3, 0], resumed=["r1"], prefill=[]), step(prefill=[1, 2])):
+        assert runner.execute_model(scheduled, None) is scheduled
+    for scheduled, name in (
+        (step(outputs=[3, 1], resumed=["r1"]), "r1"),
+        (step(prefill=[1, 2, 3]), "n0"),
+    ):
+        with pytest.raises(RuntimeError, match=rf"preempted request.*\({name}\)"):
+            runner.execute_model(scheduled, None)
+
+
 @pytest.mark.parametrize("rounding", ["rne_norm", "zbsr"])
 def test_fp4_state_keeps_one_token_prefills_unrounded(monkeypatch, rounding):
     # vLLM groups one-token tails with real decodes, even in mixed batches.

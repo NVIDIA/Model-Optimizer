@@ -663,7 +663,7 @@ Additional limits:
 
 ## FP4 GDN and KDA state simulation
 
-Run the fake-quant worker with a matching ModelOpt recipe for the original model, or point it at a Bridge export containing `linear_attention_recipe.yaml`. Omit the explicit recipe flag for an exported model. The worker restores the saved policy without calibration.
+Run the fake-quant worker with a matching ModelOpt recipe for the original model, or point it at a Bridge export containing `linear_attention_recipe.yaml`. Omit the explicit recipe flag for an exported model. The worker restores the saved policy without calibration. The launcher refuses other quantization settings, such as `--modelopt-kv-quant-cfg`, for such an export, because they would replace the state policy.
 
 ```bash
 python examples/vllm_serve/vllm_serve_fakequant.py "$MODEL" \
@@ -677,3 +677,5 @@ python examples/vllm_serve/vllm_serve_fakequant.py "$MODEL" \
 For Kimi-Linear, set `--additional-config '{"kda_prefill_backend":"triton","kda_decode_backend":"triton"}'`.
 
 With vLLM 0.30, use `gdn` for Qwen GDN or `kda` for Kimi-Linear. Both support the `rne_norm` and `zbsr` suffixes. Test each with full decode graphs and synchronous scheduling. Leave speculative decoding, prefix reuse and cache transfer disabled. The worker keeps prompt state in FP32, including one-token prompt chunks, and simulates an FP4 write after each decode readout. The physical cache remains FP32.
+
+Size the cache so that vLLM preempts no request: raise `--gpu-memory-utilization` or lower `--max-num-seqs`. vLLM would recompute the generated tokens of a preempted request as a full-precision prefill, which removes the accumulated rounding error from the evaluation. The worker stops with an error instead.

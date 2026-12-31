@@ -220,15 +220,22 @@ def _autodetect_fakequant_paths(args) -> None:
             args.modelopt_state_path,
         )
     )
+    model_dir = Path(args.model)
+    # A dynamic FP4 state recipe has no calibrated tensors to restore.
+    state_recipe = model_dir / "linear_attention_recipe.yaml"
     if manual_ptq_requested:
+        if state_recipe.is_file():
+            raise ValueError(
+                f"{state_recipe} holds the FP4 state policy of this export, and manual "
+                "quantization settings would replace it. Remove the --modelopt-* quantization "
+                "options and their environment variables, or serve a copy of the export without "
+                "this file to evaluate full-precision states."
+            )
         return
 
-    model_dir = Path(args.model)
     state_path = model_dir / "vllm_fq_modelopt_state.pth"
     quant_file_path = model_dir / "quantizer_state.pth"
     recipe_path = model_dir / "quant_recipe.yaml"
-    # A dynamic FP4 state recipe has no calibrated tensors to restore.
-    state_recipe = model_dir / "linear_attention_recipe.yaml"
     if state_recipe.is_file():
         if any(
             path.is_file()
