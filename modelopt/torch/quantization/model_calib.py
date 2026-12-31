@@ -1110,19 +1110,23 @@ def _mse_calibrate_weights(
                 )
                 if cal is None:
                     continue
+                # The search calibrator is on the quantizer only while it collects: it cannot collect
+                # again once it is reset (the multiplier search drops its initial amax), and
+                # NVFP4MSECalibrator.reset keeps a per-block copy of the initial amax. Summed over
+                # the model that copy is a second set of every weight's block amaxes on each rank,
+                # since FSDP2 shards parameters and not quantizer state; on large models that runs
+                # NVFP4 MSE and local-Hessian calibration out of memory. So put the quantizer's own
+                # collector back once the searched amax is loaded: the copy, the error function and
+                # the Hessian go with the search calibrator, and the weight can be calibrated again.
+                collector = weight_quantizer._calibrator
                 weight_quantizer._calibrator = cal
-                _run_and_load_max_stats(
-                    weight_quantizer, partial(_collect_weight_stats, weight=weight)
-                )
-                if hasattr(cal, "reset"):
-                    cal.reset()
-                # The calibrator stays on the quantizer with its own per-block copy of the initial
-                # amax (NVFP4MSECalibrator.reset keeps it). Summed over the model that is a second
-                # set of every weight's block amaxes on each rank, since FSDP2 shards parameters and
-                # not quantizer state; on large models that runs NVFP4 MSE and local-Hessian
-                # calibration out of memory. The search is done; drop the copy.
-                if isinstance(cal, MseCalibrator):
-                    cal._initial_amax = None
+                try:
+                    _run_and_load_max_stats(
+                        weight_quantizer, partial(_collect_weight_stats, weight=weight)
+                    )
+                finally:
+                    weight_quantizer._calibrator = collector
+                del cal
 
                 pbar.update(1)
     pbar.close()
@@ -1985,15 +1989,11 @@ def local_hessian_calibrate(
         skip=_has_local_hessian_encoder,
     )
 
-    # Release the per-block Hessians (held by the error_func closures, calibrators, and the
-    # accumulators' cache) before empty_cache so export starts defragmented; keep only for debug.
+    # Release the per-block Hessians (held by the error_func closures and the accumulators' cache;
+    # the search calibrators are gone) before empty_cache so export starts defragmented; keep only
+    # for debug.
     error_funcs.clear()
     hessians.clear()
-    for module in names.name_to_module.values():
-        if isinstance(module, TensorQuantizer) and isinstance(module._calibrator, MseCalibrator):
-            module._calibrator._error_func = None
-            if isinstance(module._calibrator, NVFP4MSECalibrator):
-                module._calibrator._hessian = None
     if debug:
         model._local_hessian_accumulators = accumulators
     else:

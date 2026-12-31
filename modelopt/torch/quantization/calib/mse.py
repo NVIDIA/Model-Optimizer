@@ -304,8 +304,8 @@ class NVFP4MSECalibrator(MseCalibrator):
         ``MseCalibrator.reset()`` drops ``_initial_amax``; this one keeps it, so a follow-up
         ``collect()`` can run again on the same calibrator instance. The copy is one float32
         per block, as large as the weight's loaded amax, so a caller that is done with the
-        calibrator should drop it: ``_mse_calibrate_weights`` does once a weight's amax is
-        loaded, and the calibrator it leaves on the quantizer can no longer ``collect()``.
+        calibrator should drop the calibrator: ``_mse_calibrate_weights`` puts the quantizer's
+        own collector back once a weight's amax is loaded.
         """
         self._best_amax = None
         self._losses_sum = None

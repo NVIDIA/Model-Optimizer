@@ -15,6 +15,7 @@
 
 """Tests for per-tensor and per-channel MseCalibrator (MSE-based amax search)."""
 
+import pytest
 import torch
 
 import modelopt.torch.quantization as mtq
@@ -24,6 +25,7 @@ from modelopt.torch.quantization.model_calib import (
     _FP8_SWEEP_CALIBRATOR_REGISTRY,
     _make_weight_mse_calibrator,
     _register_fp8_sweep_calibrator,
+    local_hessian_calibrate,
     mse_calibrate,
 )
 from modelopt.torch.quantization.nn import NVFP4StaticQuantizer, QuantLinear, TensorQuantizer
@@ -798,3 +800,50 @@ class TestStaticNVFP4Promotion:
         for child in (model.q_proj, model.k_proj, model.v_proj):
             assert isinstance(child.weight_quantizer, NVFP4StaticQuantizer)
             assert torch.equal(child.weight_quantizer.global_amax, torch.tensor(6.0))
+
+
+@pytest.mark.parametrize("algorithm", [mse_calibrate, local_hessian_calibrate])
+def test_weights_can_be_calibrated_again_after_the_weight_search(algorithm):
+    """The search calibrator leaves the quantizer once the searched amax is loaded: it could not
+    collect again, and a later max calibration (the first step of every weight algorithm, gptq
+    after local_hessian included) collects on whatever calibrator the quantizer holds. The
+    quantizer's own collector is back, with no stats left in it."""
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.ReLU(), torch.nn.Linear(16, 8))
+    inputs = torch.randn(4, 16)
+    config = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
+        ],
+        "algorithm": "max",
+    }
+
+    def forward_loop(m):
+        m(inputs)
+
+    def weight_quantizers():
+        return [
+            q
+            for n, q in model.named_modules()
+            if isinstance(q, TensorQuantizer) and n.endswith("weight_quantizer")
+        ]
+
+    def check():
+        assert len(weight_quantizers()) == 2
+        for quantizer in weight_quantizers():
+            assert type(quantizer._calibrator) is calib.MaxCalibrator
+            assert quantizer._calibrator._calib_amax is None
+
+    mtq.quantize(model, config, forward_loop=forward_loop)
+    algorithm(model, forward_loop, fp8_scale_sweep=False)
+    check()
+    searched = [q.amax.clone() for q in weight_quantizers()]
+
+    algorithm(model, forward_loop, fp8_scale_sweep=False)
+    check()
+    for quantizer, amax in zip(weight_quantizers(), searched):
+        assert torch.equal(quantizer.amax, amax)
+
+    mtq.calibrate(model, algorithm="max", forward_loop=forward_loop)
+    assert all(q.amax is not None for q in weight_quantizers())
