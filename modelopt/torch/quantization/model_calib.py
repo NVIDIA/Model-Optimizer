@@ -541,7 +541,6 @@ def max_calibrate(
     sync_expert_weight_amax=False,
     shared_states: Mapping[str, Mapping[str, Sequence[str]]] | None = None,
     skip_forward_without_activation_calib: bool = False,
-    keep_searched_weight_scales: bool = False,
 ):
     """Calibrate the model using max.
 
@@ -561,10 +560,6 @@ def max_calibrate(
             Opted into by the top-level ``max`` path and by GPTQ, imatrix and local Hessian, which
             run their own forward; algorithms that always need activations (MSE, SmoothQuant,
             SVDQuant) call this with the default False.
-        keep_searched_weight_scales: If True, a weight whose scale an earlier ``mse`` or
-            ``local_hessian`` stage searched keeps it, and only the other weights are calibrated.
-            GPTQ opts in, so that stacked after such a stage it compensates for the searched
-            scales. With the default False every weight scale is recomputed from the weight.
 
     See :class:`MaxCalibConfig <modelopt.torch.quantization.config.MaxCalibConfig>` for
     details on the remaining arguments.
@@ -581,13 +576,6 @@ def max_calibrate(
     # quantizer gets ``_amax``, regardless of MoE routing. Downstream algorithms
     # (MSE, AWQ, export) then no longer need to patch in a missing ``_amax``.
     enable_stats_collection(model)
-    for module in model.modules():
-        if isinstance(module, TensorQuantizer) and getattr(module, "_weight_scale_searched", False):
-            if keep_searched_weight_scales:
-                # Its collector holds no stats, so finish_stats_collection leaves the amax alone.
-                module.disable_calib()
-            else:
-                module._weight_scale_searched = False
     weight_only_quantize(model)
     _stop_weight_stats_after_weight_pass(model)
     if forward_loop is not None:
@@ -1122,26 +1110,12 @@ def _mse_calibrate_weights(
                 )
                 if cal is None:
                     continue
-                # The search calibrator is on the quantizer only while it collects: it cannot collect
-                # again once it is reset (the multiplier search drops its initial amax), and
-                # NVFP4MSECalibrator.reset keeps a per-block copy of the initial amax. Summed over
-                # the model that copy is a second set of every weight's block amaxes on each rank,
-                # since FSDP2 shards parameters and not quantizer state; on large models that runs
-                # NVFP4 MSE and local-Hessian calibration out of memory. So put the quantizer's own
-                # collector back once the searched amax is loaded: the copy, the error function and
-                # the Hessian go with the search calibrator, and the weight can be calibrated again.
-                collector = weight_quantizer._calibrator
                 weight_quantizer._calibrator = cal
-                try:
-                    _run_and_load_max_stats(
-                        weight_quantizer, partial(_collect_weight_stats, weight=weight)
-                    )
-                finally:
-                    weight_quantizer._calibrator = collector
-                del cal
-                # With its own collector back, a later max calibration would replace the searched
-                # scale with the weight's plain maxima; mark it for the callers that build on it.
-                weight_quantizer._weight_scale_searched = True
+                _run_and_load_max_stats(
+                    weight_quantizer, partial(_collect_weight_stats, weight=weight)
+                )
+                if hasattr(cal, "reset"):
+                    cal.reset()
 
                 pbar.update(1)
     pbar.close()
@@ -2004,11 +1978,15 @@ def local_hessian_calibrate(
         skip=_has_local_hessian_encoder,
     )
 
-    # Release the per-block Hessians (held by the error_func closures and the accumulators' cache;
-    # the search calibrators are gone) before empty_cache so export starts defragmented; keep only
-    # for debug.
+    # Release the per-block Hessians (held by the error_func closures, calibrators, and the
+    # accumulators' cache) before empty_cache so export starts defragmented; keep only for debug.
     error_funcs.clear()
     hessians.clear()
+    for module in names.name_to_module.values():
+        if isinstance(module, TensorQuantizer) and isinstance(module._calibrator, MseCalibrator):
+            module._calibrator._error_func = None
+            if isinstance(module._calibrator, NVFP4MSECalibrator):
+                module._calibrator._hessian = None
     if debug:
         model._local_hessian_accumulators = accumulators
     else:
@@ -3187,8 +3165,7 @@ def gptq(
     Per-module steps:
 
     1. ``max_calibrate`` to set weight amax, running a forward only when an enabled activation
-       quantizer needs data-driven amax. A weight scale an earlier ``mse`` or ``local_hessian``
-       stage searched is kept.
+       quantizer needs data-driven amax.
     2. Promote eligible quantizers to ``StaticBlockScaleQuantizer`` (two-level scaling).
     3. Collect Hessian matrices via forward hooks: one per quantized linear layer, and one per
        expert and projection of HF fused-MoE experts, over the tokens routed to that expert.
@@ -3220,13 +3197,7 @@ def gptq(
 
     # TODO: Add support for other scale setting strateiges like weight-mse or local-hessian
     # The Hessian pass below is GPTQ's own forward; max only runs one if activations need amax.
-    # Stacked after mse or local_hessian, the update compensates for the scales they searched.
-    max_calibrate(
-        model,
-        forward_loop=forward_loop,
-        skip_forward_without_activation_calib=True,
-        keep_searched_weight_scales=True,
-    )
+    max_calibrate(model, forward_loop=forward_loop, skip_forward_without_activation_calib=True)
 
     quantized_layers = [
         (n, m)

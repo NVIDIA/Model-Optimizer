@@ -20,7 +20,7 @@ import torch
 
 import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization import model_calib
-from modelopt.torch.quantization.calib import MaxCalibrator
+from modelopt.torch.quantization.calib import MseCalibrator, NVFP4MSECalibrator
 from modelopt.torch.quantization.model_calib import (
     _LocalHessianAccumulator,
     local_hessian_calibrate,
@@ -105,9 +105,10 @@ def test_weight_search_keeps_no_second_copy_of_the_block_amaxes(
     algorithm, fp8_scale_sweep, monkeypatch
 ):
     """A static block-scale weight's amax lives on its quantizer only, not also in a calibrator:
-    the max-calibration stats are freed before the weight search, and the search calibrator, which
-    keeps a copy of the initial amax when the FP8 scale sweep resets it, leaves the quantizer after
-    it. The quantizer has its own collector back, so the weights can be calibrated again."""
+    the max-calibration stats are freed before the weight search, and the search calibrator left on
+    the quantizer holds no per-block tensor. The multiplier search drops its initial amax when it
+    is reset; the FP8 scale sweep keeps only the amax's shape, so it can still collect again, as a
+    later max calibration (the first step of gptq) makes it do."""
     torch.manual_seed(0)
     model = torch.nn.Sequential(torch.nn.Linear(64, 64), torch.nn.ReLU(), torch.nn.Linear(64, 32))
     model = model.cuda()
@@ -135,16 +136,19 @@ def test_weight_search_keeps_no_second_copy_of_the_block_amaxes(
     algorithm(model, forward_loop, fp8_scale_sweep=fp8_scale_sweep)
 
     assert seen and all(stats is None for stats in seen)
+    search_calibrator = NVFP4MSECalibrator if fp8_scale_sweep else MseCalibrator
     for quantizer in weight_quantizers(model):
-        assert type(quantizer._calibrator) is MaxCalibrator
-        assert quantizer._calibrator._calib_amax is None
+        assert type(quantizer._calibrator) is search_calibrator
+        assert quantizer._calibrator._initial_amax is None
+        held = [v for v in vars(quantizer._calibrator).values() if isinstance(v, torch.Tensor)]
+        assert all(tensor.numel() < quantizer.amax.numel() for tensor in held)
 
-    # The next stage of a pipeline starts with max calibration (gptq after local_hessian does), and
-    # the search itself can run again.
-    searched = [q.amax.clone() for q in weight_quantizers(model)]
-    mtq.calibrate(model, algorithm="max", forward_loop=forward_loop)
-    algorithm(model, forward_loop, fp8_scale_sweep=fp8_scale_sweep)
-    for quantizer, amax in zip(weight_quantizers(model), searched):
-        assert type(quantizer._calibrator) is MaxCalibrator
-        assert quantizer._calibrator._calib_amax is None
-        assert quantizer.amax.shape == amax.shape
+    if fp8_scale_sweep:
+        # The sweep calibrator collects again in a later max calibration, and searches again.
+        searched = [q.amax.clone() for q in weight_quantizers(model)]
+        mtq.calibrate(model, algorithm="max", forward_loop=forward_loop)
+        for quantizer, amax in zip(weight_quantizers(model), searched):
+            assert type(quantizer._calibrator) is NVFP4MSECalibrator
+            assert quantizer.amax.shape == amax.shape
+            if algorithm is mse_calibrate:
+                assert torch.equal(quantizer.amax, amax)

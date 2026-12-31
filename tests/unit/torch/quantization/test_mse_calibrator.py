@@ -15,7 +15,6 @@
 
 """Tests for per-tensor and per-channel MseCalibrator (MSE-based amax search)."""
 
-import pytest
 import torch
 
 import modelopt.torch.quantization as mtq
@@ -25,7 +24,6 @@ from modelopt.torch.quantization.model_calib import (
     _FP8_SWEEP_CALIBRATOR_REGISTRY,
     _make_weight_mse_calibrator,
     _register_fp8_sweep_calibrator,
-    local_hessian_calibrate,
     mse_calibrate,
 )
 from modelopt.torch.quantization.nn import NVFP4StaticQuantizer, QuantLinear, TensorQuantizer
@@ -802,48 +800,36 @@ class TestStaticNVFP4Promotion:
             assert torch.equal(child.weight_quantizer.global_amax, torch.tensor(6.0))
 
 
-@pytest.mark.parametrize("algorithm", [mse_calibrate, local_hessian_calibrate])
-def test_weights_can_be_calibrated_again_after_the_weight_search(algorithm):
-    """The search calibrator leaves the quantizer once the searched amax is loaded: it could not
-    collect again, and a later max calibration (the first step of every weight algorithm, gptq
-    after local_hessian included) collects on whatever calibrator the quantizer holds. The
-    quantizer's own collector is back, with no stats left in it."""
+def test_nvfp4_mse_calibrator_keeps_no_block_amax_and_collects_again():
+    """The FP8 scale sweep uses the per-block amax only for its shape, so the calibrator keeps the
+    shape and not the tensor (one float32 per block, for every weight on every rank, since it
+    stays on its quantizer after the search). It can still collect again after a reset, as a later
+    max calibration makes it do."""
     torch.manual_seed(0)
-    model = torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.ReLU(), torch.nn.Linear(16, 8))
-    inputs = torch.randn(4, 16)
-    config = {
-        "quant_cfg": [
-            {"quantizer_name": "*", "enable": False},
-            {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
-        ],
-        "algorithm": "max",
-    }
+    num_blocks, block_size = 32, 16
+    x = torch.randn(num_blocks, block_size)
+    amax = x.abs().amax(dim=1)
 
-    def forward_loop(m):
-        m(inputs)
+    def quant_func(x, amax):
+        scale = amax.view(-1, 1) / 7
+        return torch.clamp(torch.round(x / scale), -7, 7) * scale
 
-    def weight_quantizers():
+    cal = calib.NVFP4MSECalibrator(amax=amax, global_amax=amax.max(), axis=0, quant_func=quant_func)
+
+    def block_sized_tensors():
         return [
-            q
-            for n, q in model.named_modules()
-            if isinstance(q, TensorQuantizer) and n.endswith("weight_quantizer")
+            v for v in vars(cal).values() if isinstance(v, torch.Tensor) and v.numel() >= num_blocks
         ]
 
-    def check():
-        assert len(weight_quantizers()) == 2
-        for quantizer in weight_quantizers():
-            assert type(quantizer._calibrator) is calib.MaxCalibrator
-            assert quantizer._calibrator._calib_amax is None
+    assert cal._initial_amax is None
+    assert block_sized_tensors() == []
 
-    mtq.quantize(model, config, forward_loop=forward_loop)
-    algorithm(model, forward_loop, fp8_scale_sweep=False)
-    check()
-    searched = [q.amax.clone() for q in weight_quantizers()]
+    cal.collect(x)
+    first = cal.compute_amax().clone()
+    assert first.shape == amax.shape
+    assert not torch.equal(first, amax)
 
-    algorithm(model, forward_loop, fp8_scale_sweep=False)
-    check()
-    for quantizer, amax in zip(weight_quantizers(), searched):
-        assert torch.equal(quantizer.amax, amax)
-
-    mtq.calibrate(model, algorithm="max", forward_loop=forward_loop)
-    assert all(q.amax is not None for q in weight_quantizers())
+    cal.reset()
+    assert block_sized_tensors() == []
+    cal.collect(x)
+    assert torch.equal(cal.compute_amax(), first)
