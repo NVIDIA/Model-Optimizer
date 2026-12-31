@@ -302,7 +302,12 @@ def prepare_for_loading(checkpoint_path: str, trust_remote_code: bool, *, model_
     local_path = _resolve_checkpoint_path(checkpoint_path)
     layout = _get_mtp_layout(local_path)
     config_path = local_path / "config.json"
-    config = json.loads(config_path.read_text()) if config_path.exists() else {}
+    config = {}
+    if config_path.exists():
+        try:
+            config = json.loads(config_path.read_text())
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Failed to parse checkpoint config JSON at {config_path}: {e}") from e
     if not trust_remote_code and _has_puzzle_language_model(config):
         # transformers' own Omni class cannot hold its layers' differing expert counts.
         raise ValueError(
