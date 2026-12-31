@@ -28,7 +28,7 @@ from transformers import AutoConfig
 
 from modelopt.recipe import load_recipe
 from modelopt.recipe.presets import QUANT_CFG_CHOICES
-from modelopt.torch.export import has_spec_opt, off_index_safetensors_files
+from modelopt.torch.export import has_spec_opt
 from modelopt.torch.export.trtllm.enc_dec import is_trtllm_enc_dec_export
 from modelopt.torch.export.unified_export_hf import _backends_to_convert
 from modelopt.torch.models import get_ptq_spec, hf_model_type
@@ -88,11 +88,20 @@ def _is_pack_quantized(config) -> bool:
 
 
 def _validate_save_pretrained_source(source: str, config) -> None:
-    """Reject sources that a model-only save cannot reproduce before loading their weights."""
+    """Reject unsupported checkpoint layouts before loading their weights."""
     if _is_pack_quantized(config):
         raise ValueError("--save_pretrained_path does not support packed quantized checkpoints.")
-    if checkpoint_has_mtp(config.model_type, source) or off_index_safetensors_files(source):
-        raise ValueError("--save_pretrained_path does not support MTP or off-index weight files.")
+    # A custom primary weight file would be mistaken for an auxiliary file and copied unchanged.
+    if getattr(config, "transformers_weights", None) not in (
+        None,
+        "model.safetensors",
+        "model.safetensors.index.json",
+    ):
+        raise ValueError("--save_pretrained_path requires standard Hugging Face weight filenames.")
+    if checkpoint_has_mtp(config.model_type, source):
+        raise ValueError(
+            "--save_pretrained_path does not support a model with a built-in MTP head."
+        )
 
 
 def validate_fsdp2_supported(args, config):

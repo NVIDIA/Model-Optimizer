@@ -23,7 +23,9 @@ import torch
 import torch.nn as nn
 from _test_utils.torch.opt.utils import apply_mode_with_sampling
 from _test_utils.torch.transformers_models import (
+    _TinyQwen35Tokenizer,
     create_tiny_llama_dir,
+    create_tiny_qwen3_5_moe_vl_dir,
     create_tiny_qwen3_moe_dir,
     get_tiny_qwen3vl,
     tf_modelopt_state_and_output_tester,
@@ -184,6 +186,27 @@ def test_save_pretrained_quantized_fused_experts(tmp_path, weight_cfg):
     torch.testing.assert_close(model_test.state_dict(), model_ref.state_dict(), rtol=0, atol=0)
     if weight_cfg["num_bits"] == 8:  # NVFP4 fake quant needs a GPU
         tf_modelopt_state_and_output_tester(model_ref, model_test)
+
+
+def test_save_pretrained_quantized_packed_vlm_experts(tmp_path):
+    """Packed expert weights and their per-expert ranges retain the names used on reload."""
+    source = create_tiny_qwen3_5_moe_vl_dir(
+        tmp_path,
+        tokenizer=_TinyQwen35Tokenizer(),
+        num_hidden_layers=1,
+        layer_types=["full_attention"],
+        use_cache=False,
+    )
+    model = _quantize_experts(AutoModelForImageTextToText.from_pretrained(source))
+    saved = tmp_path / "quantized"
+    model.save_pretrained(saved)
+
+    tensors = load_file(saved / "model.safetensors")
+    experts = "model.language_model.layers.0.mlp.experts"
+    assert f"{experts}.gate_up_proj" in tensors
+    assert f"{experts}.gate_up_proj_weight_quantizers.0._amax" in tensors
+    restored = AutoModelForImageTextToText.from_pretrained(saved)
+    torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
 
 
 def test_save_pretrained_quantized_fused_experts_in_overlapping_saves(tmp_path):

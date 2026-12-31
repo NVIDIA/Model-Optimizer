@@ -70,11 +70,14 @@ from modelopt.recipe.presets import (
     RecipeSupersededAction,
 )
 from modelopt.torch.export import (
+    copy_off_index_safetensors,
     export_hf_checkpoint,
     export_hf_vllm_fq_checkpoint,
     export_speculative_decoding,
     has_spec_opt,
+    indexed_weight_map,
     locate_source_keys,
+    off_index_safetensors_files,
     save_expert_token_count_table,
 )
 from modelopt.torch.export.layerwise_export import LayerwiseExporter
@@ -86,6 +89,7 @@ from modelopt.torch.export.model_utils import (
 from modelopt.torch.export.trtllm import export_tensorrt_llm_checkpoint
 from modelopt.torch.export.unified_export_hf import (
     _sanitize_generation_config_for_save,
+    carry_over_unplaced_weights,
     unplaced_keys_for,
 )
 from modelopt.torch.models import get_ptq_spec, hf_model_type
@@ -96,6 +100,7 @@ from modelopt.torch.models.hf import (
     prepare_model_for_calibration,
 )
 from modelopt.torch.opt.conversion import ModeloptStateManager
+from modelopt.torch.opt.plugins.huggingface import _MODELOPT_STATE_SAVE_NAME
 from modelopt.torch.quantization.config import need_calibration
 from modelopt.torch.quantization.plugins.accelerate import init_quantized_weights
 from modelopt.torch.quantization.utils import is_quantized
@@ -702,14 +707,18 @@ def _run_auto_quantize_recipe(
     return True
 
 
-def _tokenizer_files(source: Path, tokenizer: PreTrainedTokenizerBase | None) -> set[str]:
-    """Check before calibration that the copier can carry the original tokenizer settings."""
+def _checkpoint_assets(
+    source: Path, model: torch.nn.Module, tokenizer: PreTrainedTokenizerBase | None
+) -> tuple[set[str], set[str]]:
+    """Validate the source before calibration and return required files and unplaced tensor names."""
     if tokenizer is None:
         raise ValueError("--save_pretrained_path requires a text tokenizer.")
-    # These files must survive the copy. Transformers also discovers tokenizer assets
-    # outside the tokenizer class's declared vocabulary files.
+    # Transformers discovers tokenizer and processor assets beyond the vocabulary files.
     names = {
         *tokenizer.vocab_files_names.values(),
+        "processor_config.json",
+        "preprocessor_config.json",
+        "video_preprocessor_config.json",
         "tokenizer.json",
         "tokenizer_config.json",
         "tokenizer.model",
@@ -742,13 +751,18 @@ def _tokenizer_files(source: Path, tokenizer: PreTrainedTokenizerBase | None) ->
     if path := getattr(tokenizer, "_tokenizer_path", None):
         names.add(Path(path).name)
     files = {name for name in names if name and (source / name).is_file()}
-    for name in files:
+    files.update(off_index_safetensors_files(source))
+    unplaced = unplaced_keys_for(model, source)
+    locations = locate_source_keys(source, unplaced)
+    if missing := set(unplaced).difference(locations):
+        raise ValueError(f"Cannot locate source weights: {sorted(missing)}")
+    for name in files.union(locations.values()):
         resolve_checkpoint_file(source, name, max_bytes=None)
-    return files
+    return files, set(locations)
 
 
 def _save_pretrained(
-    args: argparse.Namespace, model: torch.nn.Module, tokenizer_files: set[str]
+    args: argparse.Namespace, model: torch.nn.Module, required_files: set[str], unplaced: set[str]
 ) -> None:
     # The HF hook writes the weights before checking the state. Reject an unusable save up front.
     try:
@@ -760,12 +774,28 @@ def _save_pretrained(
     if not converted or not is_quantized(model):
         raise ValueError("--save_pretrained_path requires a quantized model with ModelOpt state.")
 
-    with _sanitize_generation_config_for_save(model, args.save_pretrained_path):
-        model.save_pretrained(args.save_pretrained_path)
-    # Preserve the original tokenizer settings and any assets needed for offline re-export.
-    copied = copy_non_model_files(args.local_checkpoint_path, args.save_pretrained_path)
-    if missing := tokenizer_files.difference(copied):
-        raise OSError(f"Failed to save required tokenizer files: {sorted(missing)}")
+    destination = Path(args.save_pretrained_path)
+    try:
+        with _sanitize_generation_config_for_save(model, destination):
+            model.save_pretrained(destination)
+        # Deployment export tolerates missing auxiliary weights. A training checkpoint must
+        # retain both tensors skipped by the model and files outside the HF weight index.
+        if unplaced:
+            if overlap := unplaced.intersection(indexed_weight_map(destination)):
+                raise ValueError(
+                    f"Source weights conflict with calibrated tensors: {sorted(overlap)}"
+                )
+            carried = carry_over_unplaced_weights(destination, model)
+            if missing := unplaced - carried:
+                raise OSError(f"Failed to save source weights: {sorted(missing)}")
+        copied = copy_off_index_safetensors(args.local_checkpoint_path, destination)
+        copied.extend(copy_non_model_files(args.local_checkpoint_path, destination))
+        if missing := required_files.difference(copied):
+            raise OSError(f"Failed to save required checkpoint files: {sorted(missing)}")
+    except Exception:
+        # Do not let ModelOpt restore a partially written checkpoint.
+        (destination / _MODELOPT_STATE_SAVE_NAME).unlink(missing_ok=True)
+        raise
     if args.skip_export:
         args.checkpoint_exported = True
     print(f"Calibrated model saved to {args.save_pretrained_path}")
@@ -1138,28 +1168,33 @@ def quantize_main(
 
     if args.kld_eval or args.save_pretrained_path:
         flag = "--kld_eval" if args.kld_eval else "--save_pretrained_path"
-        if is_multimodal_model(full_model) or get_ptq_spec(model_type).vlm_wrapper:
-            raise ValueError(f"{flag} does not support multimodal models.")
+        if get_ptq_spec(model_type).vlm_wrapper:
+            raise ValueError(f"{flag} does not support models that use a VLM wrapper.")
+        if args.kld_eval and is_multimodal_model(full_model):
+            raise ValueError("--kld_eval does not support multimodal models.")
         if aq_config is not None and aq_config.finalize_algorithm is not None and not finalizing:
             raise ValueError(
                 f"{flag} does not support an AutoQuantize search that defers calibration."
             )
 
     if args.save_pretrained_path:
-        source = args.local_checkpoint_path
+        if language_model is not full_model or (recipe is None and is_multimodal_model(full_model)):
+            raise ValueError(
+                "Use --recipe to quantize and save the full vision-language model with "
+                "--save_pretrained_path."
+            )
         refusals = {
             "an already quantized model": is_quantized(full_model),
             "layerwise export": args.layerwise_export,
             "CPU or disk offload": has_accelerate_offload(full_model),
             "speculative decoding": has_spec_opt(full_model),
-            "weights the model did not load": locate_source_keys(
-                source, unplaced_keys_for(full_model, source)
-            ),
         }
         for what, refused in refusals.items():
             if refused:
                 raise ValueError(f"--save_pretrained_path does not support {what}.")
-        tokenizer_files = _tokenizer_files(Path(source), tokenizer)
+        required_files, unplaced = _checkpoint_assets(
+            Path(args.local_checkpoint_path), full_model, tokenizer
+        )
 
     if args.kld_eval:
         # Refuse before calibrating, so a run that cannot be scored costs nothing.
@@ -1373,7 +1408,7 @@ def quantize_main(
 
     # Export packs the calibrated weights in place. Save before scoring and the generation preview.
     if args.save_pretrained_path and args.dist_state.is_main:
-        _save_pretrained(args, full_model, tokenizer_files)
+        _save_pretrained(args, full_model, required_files, unplaced)
 
     kld_failure = None
     if kld_reference is not None:
@@ -1469,7 +1504,7 @@ def parse_args() -> argparse.Namespace:
         "--save_pretrained_path",
         metavar="DIR",
         help="Save the calibrated model and ModelOpt state before export in a new or empty "
-        "Hugging Face checkpoint directory (single-process text models only). "
+        "Hugging Face checkpoint directory (single process, use --recipe for vision-language models). "
         "Non-model files are copied too. Keep private data outside the source directory.",
     )
     parser.add_argument(
