@@ -157,32 +157,15 @@ def save_sharded_modelopt_state(
         sharded_strategy: configures sharded tensors saving behavior and backend
         prefix: the prefix to add to the modelopt_state keys ("model." for NeMo)
     """
-    modelopt_state = None
-
-    def prepare():
-        nonlocal modelopt_state
-        if not mto.ModeloptStateManager.is_converted(model[0]):
-            return False
-        if len(model) > 1:
-            raise ValueError("sharded_modelopt_state does not support virtual pipeline parallel!")
-        modelopt_state = copy.deepcopy(mto.modelopt_state(model[0]))
-        remove_per_module_state.__wrapped__(modelopt_state)
-        return True
-
-    def agree(prepared):
-        if any(prepared) and not all(prepared):
-            raise RuntimeError("ModelOpt checkpoint state is present on only some ranks.")
-        return all(prepared)
-
-    # Exchange readiness only. Each rank keeps its own prepared metadata for the writer.
-    if not dist.all_reduce("Prepare sharded ModelOpt state", prepare, agree):
+    if not mto.ModeloptStateManager.is_converted(model[0]):
         return
-    assert modelopt_state is not None
+    if len(model) > 1:
+        raise ValueError("sharded_modelopt_state does not support virtual pipeline parallel!")
     modelopt_checkpoint_name = f"{checkpoint_name}/modelopt_state"
-    dist.broadcast_from(
-        "Create sharded ModelOpt state directory",
-        lambda: os.makedirs(modelopt_checkpoint_name, exist_ok=True),
-    )
+    if dist.is_master():
+        os.makedirs(modelopt_checkpoint_name, exist_ok=True)
+    modelopt_state = copy.deepcopy(mto.modelopt_state(model[0]))
+    remove_per_module_state.__wrapped__(modelopt_state)
     dist_checkpointing.save(modelopt_state, modelopt_checkpoint_name, sharded_strategy)
 
 

@@ -2030,21 +2030,16 @@ class _QuantCoreAttention(QuantModule):
 class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
     """Quantize sparse attention operands and keep the native indexer checkpoint layout."""
 
-    modelopt_calibration_quantizer_names = ("q_bmm_quantizer", "k_bmm_quantizer", "v_bmm_quantizer")
-
-    def _setup(self):
-        super()._setup()
-        self.register_state_dict_pre_hook(self._validate_operand_state_dict)
+    _operand_quantizer_names = ("q_bmm_quantizer", "k_bmm_quantizer", "v_bmm_quantizer")
 
     def _operand_quantizers(self):
-        return tuple(getattr(self, name) for name in self.modelopt_calibration_quantizer_names)
+        return tuple(getattr(self, name) for name in self._operand_quantizer_names)
 
-    @classmethod
-    def modelopt_validate_calibration(cls, preview, *, rank_local, uses_awq):
+    def modelopt_validate_calibration(self, *, rank_local, uses_awq):
         """Reject operand statistics that calibration or checkpointing cannot preserve."""
         replicas = get_pg_size(_core_attention_data_parallel_group()) if rank_local else 1
-        for name in cls.modelopt_calibration_quantizer_names:
-            operand = getattr(preview, name)
+        for name in self._operand_quantizer_names:
+            operand = getattr(self, name)
             stages = operand if isinstance(operand, SequentialQuantizer) else (operand,)
             for index, quantizer in enumerate(stages):
                 if not quantizer.is_enabled:
@@ -2057,9 +2052,20 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
                     )
                 if quantizer._use_constant_amax or quantizer._constant_amax is not None:
                     continue
-                needs_amax = not quantizer._dynamic and not quantizer.is_mx_format
-                has_channel_axis = isinstance(quantizer.axis, int) or bool(quantizer.axis)
-                if needs_amax and (has_channel_axis or quantizer.is_static_block_quant):
+                # Native SSA passes [sequence, batch, head, channel] operands to QDQ.
+                alias_axis = quantizer._axis_from_block_sizes(4) if quantizer.fake_quant else None
+                needs_amax = not quantizer._dynamic and (
+                    alias_axis is not None or not quantizer.is_mx_format
+                )
+                if alias_axis is not None:
+                    non_scalar_layout = bool(alias_axis)
+                else:
+                    non_scalar_layout = (
+                        isinstance(quantizer.axis, int)
+                        or bool(quantizer.axis)
+                        or quantizer.is_static_block_quant
+                    )
+                if needs_amax and non_scalar_layout:
                     raise NotImplementedError(
                         f"Sparse attention {name} stage {index + 1} requires scalar calibrated amax. "
                         "Use a per-tensor or dynamic-block KV-cache recipe such as nvfp4."
@@ -2079,7 +2085,7 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
 
     def modelopt_check_saved_tensors(self, saved, layout=None):
         """Reject saved operand buffers that the checkpoint metadata did not reconstruct."""
-        prefixes = tuple(f"{name}." for name in self.modelopt_calibration_quantizer_names)
+        prefixes = tuple(f"{name}." for name in self._operand_quantizer_names)
         orphaned = {key for key in saved if key.startswith(prefixes)} - dict(
             self.named_buffers()
         ).keys()
@@ -2093,11 +2099,8 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
     def set_extra_state(self, state):
         quant_module_set_extra_state(self, state)
 
-    def _validate_operand_state_dict(self, _module, _prefix, _keep_vars):
-        self.modelopt_validate_checkpoint()
-
-    def modelopt_validate_checkpoint(self):
-        """Reject non-scalar operand state before serializing checkpoint metadata or tensors."""
+    def _validate_scalar_operand_state(self):
+        """Reject non-scalar operand buffers at the SSA checkpoint boundary."""
         if any(
             value.numel() != 1
             for quantizer in self._operand_quantizers()
@@ -2108,12 +2111,12 @@ class _QuantSimplifiedSparseAttentionCore(_QuantCoreAttention):
             )
 
     def modelopt_post_restore(self, name=""):
-        self.modelopt_validate_checkpoint()
+        self._validate_scalar_operand_state()
         for quantizer in self._operand_quantizers():
             quantizer.to(device=self.device)
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        self.modelopt_validate_checkpoint()
+        self._validate_scalar_operand_state()
         # The base quantized core flattens leaf state. The native core delegates to its indexer.
         return self.original_cls.sharded_state_dict(self, prefix, sharded_offsets, metadata)
 

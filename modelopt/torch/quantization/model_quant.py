@@ -41,18 +41,11 @@ from modelopt.torch.opt.utils import forward_with_reshard
 from modelopt.torch.quantization.config import QuantizeConfig
 from modelopt.torch.quantization.conversion import (
     _validate_linear_attention_quantizers,
-    _validate_quantizer_calibration,
     preserve_quantizer_attributes_context,
     set_quantizer_attributes_partial,
     set_quantizer_by_cfg,
 )
-from modelopt.torch.utils import (
-    atomic_print,
-    restore_training_modes,
-    safe_load,
-    safe_save,
-    unwrap_model,
-)
+from modelopt.torch.utils import atomic_print, restore_training_modes, safe_load, safe_save
 from modelopt.torch.utils.moe import expert_parallel_mesh
 
 from . import model_calib
@@ -72,7 +65,7 @@ from .algorithms import (
     merge_auto_quantize_shards,
 )
 from .algorithms import get_auto_quantize_config as _get_auto_quantize_config
-from .config import QuantizeAlgoCfgType
+from .config import AWQClipCalibConfig, AWQLiteCalibConfig, QuantizeAlgoCfgType
 from .kv_cache_auto_quant import (
     _KV_QUANTIZER_ATTRS,
     AutoQuantizeKVSearcher,
@@ -85,6 +78,7 @@ from .lora import has_quant_lora
 from .mode import (
     CalibrateModeRegistry,
     QuantizeModeRegistry,
+    _iter_calibration_configs,
     _rank_local_calibrations,
     get_modelike_from_algo_cfg,
 )
@@ -363,25 +357,34 @@ def _refuse_awq_on_a_sharded_fsdp2_model(
         )
 
 
-def _preflight_quantization(validate: Callable[[], None] | None = None) -> None:
-    """Validate quantization configuration and environment before changing the model.
+def _validate_quantization_environment() -> None:
+    """Parse environment options before quantization or calibration changes the model."""
+    env.skip_weight_quant_check()
+    env.tegrouped_compile_weight_loop()
+    env.nvfp4_triton_sweep()
 
-    Weight checks, conversion and calibration read environment options after the model has begun
-    to change. Check those options and rank-local recipe constraints here so a validation error
-    on one rank does not leave its peers waiting in calibration.
-    """
 
-    def check() -> None:
-        env.skip_weight_quant_check()
-        env.tegrouped_compile_weight_loop()
-        env.nvfp4_triton_sweep()
-        if validate is not None:
-            validate()
+def _validate_operand_calibration(model: nn.Module, algorithm: QuantizeAlgoCfgType) -> None:
+    """Check the effective settings of configured attention operand quantizers."""
+    validators = [
+        module.modelopt_validate_calibration
+        for module in model.modules()
+        if isinstance(module, QuantModule) and hasattr(module, "modelopt_validate_calibration")
+    ]
+    if not validators:
+        return
 
-    if dist.is_distributed_run():
-        dist.all_reduce("Validate quantization configuration", check, combine=lambda _: None)
-    else:
-        check()
+    rank_local = []
+    uses_awq = False
+    for _, config in _iter_calibration_configs(algorithm):
+        uses_awq |= isinstance(config, (AWQLiteCalibConfig, AWQClipCalibConfig))
+        # A later rank-local weight refinement can still start with a synced activation pass.
+        distributed_sync = getattr(config, "distributed_sync", True)
+        if not distributed_sync:
+            rank_local.append(f"{config.method} with distributed_sync={distributed_sync}")
+
+    for validate in validators:
+        validate(rank_local=rank_local, uses_awq=uses_awq)
 
 
 # TODO: Descriptors for the supported algorithms
@@ -415,11 +418,9 @@ def calibrate(
     """
     _refuse_awq_on_a_sharded_fsdp2_model(model, algorithm)
     _refuse_unsupported_distributed_calibration(model, algorithm)
-    _preflight_quantization(
-        (lambda: _validate_quantizer_calibration(model, None, algorithm))
-        if algorithm is not None
-        else None
-    )
+    with dist.fail_together("Validate calibration configuration"):
+        _validate_quantization_environment()
+        _validate_operand_calibration(model, algorithm)
     _refuse_packed_weights_in_calibration(model, algorithm)
     if forward_loop is not None:
         # get the number of arguments of forward_loop
@@ -690,7 +691,8 @@ def quantize(
     ``forward_loop`` is used to forward data through the model and gather statistics for calibration.
 
     If the model is already quantized, the provided ``config`` is applied to the existing
-    quantizers and calibration is run.
+    quantizers and calibration is run. Configuration changes are in-place. A validation
+    error before calibration may leave the model converted or its quantizers reconfigured.
 
     Args:
         model: A pytorch model
@@ -779,15 +781,9 @@ def quantize(
     algorithm = config.get("algorithm")
     _refuse_awq_on_a_sharded_fsdp2_model(model, algorithm)
     _refuse_unsupported_distributed_calibration(model, algorithm)
-    already_quantized = False
-
-    def validate() -> None:
-        nonlocal already_quantized
+    with dist.fail_together("Validate quantization configuration"):
+        _validate_quantization_environment()
         already_quantized = is_quantized(model)
-        target = model if already_quantized else unwrap_model(model, force_unwrap=True)
-        _validate_quantizer_calibration(target, quantize_config.quant_cfg, algorithm)
-
-    _preflight_quantization(validate)
     if not already_quantized:
         model = apply_mode(model, mode=[("quantize", dict(config))], registry=QuantizeModeRegistry)
     else:
@@ -1503,7 +1499,8 @@ def auto_quantize(
             raise TypeError("`quantization_formats` must be a sequence of formats.")
         quantization_formats = list(quantization_formats)
     plan = dist.recorded_distribution_plan(model)
-    _preflight_quantization()
+    with dist.fail_together("Validate quantization configuration"):
+        _validate_quantization_environment()
 
     method_name, method_config = _parse_auto_quantize_method(method)
     is_kv_search = constraints is not None and constraints.get("cost_model") == COST_MODEL_KV_CACHE
