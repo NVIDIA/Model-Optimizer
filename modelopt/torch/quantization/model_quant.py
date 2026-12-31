@@ -65,7 +65,7 @@ from .algorithms import (
     merge_auto_quantize_shards,
 )
 from .algorithms import get_auto_quantize_config as _get_auto_quantize_config
-from .config import QuantizeAlgoCfgType
+from .config import AWQClipCalibConfig, AWQLiteCalibConfig, QuantizeAlgoCfgType
 from .kv_cache_auto_quant import (
     _KV_QUANTIZER_ATTRS,
     AutoQuantizeKVSearcher,
@@ -78,6 +78,7 @@ from .lora import has_quant_lora
 from .mode import (
     CalibrateModeRegistry,
     QuantizeModeRegistry,
+    _iter_calibration_configs,
     _rank_local_calibrations,
     get_modelike_from_algo_cfg,
 )
@@ -361,21 +362,35 @@ def _refuse_a_malformed_variable() -> None:
 
     Their readers (the weight check, module conversion, calibration) run once the model has begun
     to change, so the entry points call this before they change it. In a distributed run each rank
-    parses its own environment, and every rank raises if one fails: a rank raising alone would
-    leave the others waiting for it in calibration.
+    parses its own environment, and the caller's failure check propagates errors to every rank
+    before calibration can start.
     """
+    env.skip_weight_quant_check()
+    env.tegrouped_compile_weight_loop()
+    env.nvfp4_triton_sweep()
 
-    def parse() -> None:
-        env.skip_weight_quant_check()
-        env.tegrouped_compile_weight_loop()
-        env.nvfp4_triton_sweep()
 
-    # all_reduce refuses a distributed launch with no process group, where each rank quantizes on
-    # its own.
-    if dist.is_distributed_run():
-        dist.all_reduce("its MODELOPT_* variables", parse, combine=lambda _: None)
-    else:
-        parse()
+def _validate_operand_calibration(model: nn.Module, algorithm: QuantizeAlgoCfgType) -> None:
+    """Check the effective settings of configured attention operand quantizers."""
+    validators = [
+        module.modelopt_validate_calibration
+        for module in model.modules()
+        if isinstance(module, QuantModule) and hasattr(module, "modelopt_validate_calibration")
+    ]
+    if not validators:
+        return
+
+    rank_local = []
+    uses_awq = False
+    for _, config in _iter_calibration_configs(algorithm):
+        uses_awq |= isinstance(config, (AWQLiteCalibConfig, AWQClipCalibConfig))
+        # A later rank-local weight refinement can still start with a synced activation pass.
+        distributed_sync = getattr(config, "distributed_sync", True)
+        if not distributed_sync:
+            rank_local.append(f"{config.method} with distributed_sync={distributed_sync}")
+
+    for validate in validators:
+        validate(rank_local=rank_local, uses_awq=uses_awq)
 
 
 # TODO: Descriptors for the supported algorithms
@@ -409,7 +424,9 @@ def calibrate(
     """
     _refuse_awq_on_a_sharded_fsdp2_model(model, algorithm)
     _refuse_unsupported_distributed_calibration(model, algorithm)
-    _refuse_a_malformed_variable()
+    with dist.fail_together("Validate calibration configuration"):
+        _refuse_a_malformed_variable()
+        _validate_operand_calibration(model, algorithm)
     _refuse_packed_weights_in_calibration(model, algorithm)
     if forward_loop is not None:
         # get the number of arguments of forward_loop
@@ -680,7 +697,8 @@ def quantize(
     ``forward_loop`` is used to forward data through the model and gather statistics for calibration.
 
     If the model is already quantized, the provided ``config`` is applied to the existing
-    quantizers and calibration is run.
+    quantizers and calibration is run. Configuration changes are in-place. A validation
+    error before calibration may leave the model converted or its quantizers reconfigured.
 
     Args:
         model: A pytorch model
@@ -766,10 +784,13 @@ def quantize(
     Returns: A pytorch model which has been quantized and calibrated.
     """
     quantize_config = QuantizeConfig(**dict(config))
-    _refuse_awq_on_a_sharded_fsdp2_model(model, config.get("algorithm"))
-    _refuse_unsupported_distributed_calibration(model, config.get("algorithm"))
-    _refuse_a_malformed_variable()
-    if not is_quantized(model):
+    algorithm = config.get("algorithm")
+    _refuse_awq_on_a_sharded_fsdp2_model(model, algorithm)
+    _refuse_unsupported_distributed_calibration(model, algorithm)
+    with dist.fail_together("Validate quantization configuration"):
+        _refuse_a_malformed_variable()
+        already_quantized = is_quantized(model)
+    if not already_quantized:
         model = apply_mode(model, mode=[("quantize", dict(config))], registry=QuantizeModeRegistry)
     else:
         with dist.fail_together("ModelOpt router weighting placement"):
@@ -780,7 +801,7 @@ def quantize(
     # Fail before calibration rather than after exporting an unquantized checkpoint.
     _check_weight_quantization_took_effect(model, quantize_config)
     _check_plugin_quantization_took_effect(model, quantize_config)
-    return calibrate(model, config.get("algorithm"), forward_loop=forward_loop)
+    return calibrate(model, algorithm, forward_loop=forward_loop)
 
 
 # TODO: create a config interface for auto_quantize and expose setting
@@ -1484,7 +1505,8 @@ def auto_quantize(
             raise TypeError("`quantization_formats` must be a sequence of formats.")
         quantization_formats = list(quantization_formats)
     plan = dist.recorded_distribution_plan(model)
-    _refuse_a_malformed_variable()
+    with dist.fail_together("Validate quantization configuration"):
+        _refuse_a_malformed_variable()
 
     method_name, method_config = _parse_auto_quantize_method(method)
     is_kv_search = constraints is not None and constraints.get("cost_model") == COST_MODEL_KV_CACHE

@@ -579,28 +579,64 @@ def test_deepseek_v4_engine_version_gates(
 
 
 @pytest.mark.parametrize(
-    ("installed_version", "should_skip"),
+    ("test_fn", "model_id", "min_version", "installed_version", "should_skip"),
     [
-        ("1.4.0rc6", True),
-        ("1.4.0rc7", False),
-        ("1.4.0rc8", False),
-        ("1.4.0rc7.dev20261215", False),
+        (deploy.test_minimax_h3, "nvidia/MiniMax-H3-NVFP4", "1.4.0rc7", "1.4.0rc6", True),
+        (deploy.test_minimax_h3, "nvidia/MiniMax-H3-NVFP4", "1.4.0rc7", "1.4.0rc7", False),
+        (deploy.test_minimax_h3, "nvidia/MiniMax-H3-NVFP4", "1.4.0rc7", "1.4.0rc8", False),
+        (
+            deploy.test_minimax_h3,
+            "nvidia/MiniMax-H3-NVFP4",
+            "1.4.0rc7",
+            "1.4.0rc7.dev20261215",
+            False,
+        ),
+        (
+            deploy.test_wan2_2_t2v_a14b_diffusers_nvfp4,
+            "nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4",
+            "1.4.0rc0",
+            "1.3.0",
+            True,
+        ),
+        (
+            deploy.test_wan2_2_t2v_a14b_diffusers_nvfp4,
+            "nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4",
+            "1.4.0rc0",
+            "1.4.0rc0",
+            False,
+        ),
+        (
+            deploy.test_wan2_2_t2v_a14b_diffusers_fp8,
+            "nvidia/Wan2.2-T2V-A14B-Diffusers-FP8",
+            "1.4.0rc0",
+            "1.3.0",
+            True,
+        ),
+        (
+            deploy.test_wan2_2_t2v_a14b_diffusers_fp8,
+            "nvidia/Wan2.2-T2V-A14B-Diffusers-FP8",
+            "1.4.0rc0",
+            "1.4.0rc8",
+            False,
+        ),
     ],
 )
-def test_minimax_h3_engine_version_gate(monkeypatch, tmp_path, installed_version, should_skip):
+def test_video_deploy_engine_version_gates(
+    monkeypatch, tmp_path, test_fn, model_id, min_version, installed_version, should_skip
+):
     monkeypatch.setattr(importlib.metadata, "version", lambda _package: installed_version)
     ran = []
     command = SimpleNamespace(
-        model_id="nvidia/MiniMax-H3-NVFP4",
+        model_id=model_id,
         backend="trtllm",
-        config={"engine_version": "1.4.0rc7"},
+        config={"engine_version": min_version},
         run=lambda output_dir: ran.append(output_dir),
     )
 
     if should_skip:
         with pytest.raises(pytest.skip.Exception):
-            deploy.test_minimax_h3(command, tmp_path)
+            test_fn(command, tmp_path)
         assert not ran
     else:
-        deploy.test_minimax_h3(command, tmp_path)
+        test_fn(command, tmp_path)
         assert ran == [tmp_path]

@@ -28,6 +28,10 @@ class EagleModel(DynamicModule):
     def _setup(self):
         self._register_temp_attribute("eagle_module", None)
 
+    @classmethod
+    def check_config(cls, model, config):
+        """Raise if ``config`` can't convert ``model``; runs before conversion modifies it."""
+
     def modify(
         self,
         config,
