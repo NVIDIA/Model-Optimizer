@@ -916,13 +916,14 @@ def get_act_to_weight_map_and_act_to_wa_pack_map(
         act_tensor, weight_tensor, do_transpose, gemm_io_type, _ = wa_pack[i]
         # wa_pack index is stored in map to represent quant nodes
         act_to_wa_pack_map.setdefault(act_tensor.name, []).append(i)
-        act_to_quant_nodes_weight_shape_map.setdefault(act_tensor.name, []).append(
-            weight_tensor.dims
-        )
+        # Store shapes as [K, N] so they line up with the activation, also for a Gemm with
+        # transB=1 whose weight is stored as [N, K].
+        weight_shape = list(weight_tensor.dims)
+        if do_transpose:
+            weight_shape.reverse()
+        act_to_quant_nodes_weight_shape_map.setdefault(act_tensor.name, []).append(weight_shape)
         if len(act_to_quant_nodes_weight_shape_map[act_tensor.name]) > 1:
-            assert (
-                weight_tensor.dims[0] == act_to_quant_nodes_weight_shape_map[act_tensor.name][0][0]
-            )
+            assert weight_shape[0] == act_to_quant_nodes_weight_shape_map[act_tensor.name][0][0]
 
     return act_to_wa_pack_map, act_to_quant_nodes_weight_shape_map
 
