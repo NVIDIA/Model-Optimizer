@@ -27,25 +27,28 @@ __all__ = ["fused_amax", "is_prq_quantizer", "prq_backend", "scale_anchor"]
 _EXTRA_ARGS = {"sign_scale"}
 
 
-def fused_amax(quantizer) -> torch.Tensor | None:
+def fused_amax(quantizer, device=None) -> torch.Tensor | None:
     """The calibrated per-tensor amax, raised to its fused group's ``_fused_amax``; ``None`` if unset.
 
     A configured ``constant_amax`` is returned as set, whatever calibration or a sync wrote since.
     """
+    if quantizer._use_constant_amax:
+        return torch.full((), torch.finfo(torch.float8_e4m3fn).max, device=device)
     amax = getattr(quantizer, "amax", None)
     if getattr(quantizer, "_constant_amax", None) is not None:
-        device = None if amax is None else amax.device
+        if device is None and amax is not None:
+            device = amax.device
         return torch.full((), float(quantizer._constant_amax), device=device)
     if amax is None or amax.numel() != 1:
         return None
     amax = amax.detach().float().reshape(())
-    shared = None if quantizer._use_constant_amax else getattr(quantizer, "_fused_amax", None)
+    shared = getattr(quantizer, "_fused_amax", None)
     return amax if shared is None else torch.maximum(amax, shared.detach().to(amax).reshape(()))
 
 
 def scale_anchor(quantizer, weight: torch.Tensor) -> torch.Tensor | None:
     """:func:`fused_amax`, never below ``weight``'s own amax: the anchor of its scale grid."""
-    amax = fused_amax(quantizer)
+    amax = fused_amax(quantizer, weight.device)
     if amax is None:
         return None
     own = torch.linalg.vector_norm(weight.detach(), float("inf")).float()  # no full-size abs()

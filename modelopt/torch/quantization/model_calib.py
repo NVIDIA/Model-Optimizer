@@ -558,6 +558,10 @@ def max_calibrate(
     See :class:`MaxCalibConfig <modelopt.torch.quantization.config.MaxCalibConfig>` for
     details on the remaining arguments.
     """
+    # A previous calibration may have used different groups or ranges.
+    for module in model.modules():
+        if isinstance(module, TensorQuantizer):
+            module._buffers.pop("_fused_amax", None)
     # Discover fusible sibling groups by name regex and attach the (initially empty) shared
     # state up front, so parent-level runtime hooks can be installed by future concrete
     # states. Discovery is structural (a pattern over the module tree), so it needs no
@@ -863,9 +867,6 @@ def _share_weight_amax(model: nn.Module, encoders, shared_states=None) -> None:
     ``shared_states`` override; the defaults add Qwen linear attention and keep cross-attention q
     apart, as export does), so neither the calibration forward, routing nor rank changes them.
     """
-    for module in model.modules():
-        if isinstance(module, TensorQuantizer) and id(module) in encoders:
-            module._buffers.pop("_fused_amax", None)
     patterns = SharedWeightGlobalAmaxState.resolve_patterns(shared_states=shared_states)
     if patterns == list(SharedWeightGlobalAmaxState.default_patterns):
         patterns = [*_CROSS_ATTN_FUSED_PATTERNS, *patterns, *_LINEAR_ATTN_FUSED_PATTERNS]
@@ -882,9 +883,10 @@ def _share_weight_amax(model: nn.Module, encoders, shared_states=None) -> None:
         amaxes = [quantizer.amax for quantizer in quantizers]
         if len(quantizers) < 2 or any(a is None or a.numel() != 1 for a in amaxes):
             continue
-        shared = max(float(a) for a in amaxes)
+        device = amaxes[0].device
+        shared = torch.stack([a.detach().reshape(()).to(device).float() for a in amaxes]).amax()
         for quantizer, amax in zip(quantizers, amaxes):
-            quantizer._set_buffer("_fused_amax", torch.full_like(amax, shared, dtype=torch.float32))
+            quantizer._set_buffer("_fused_amax", shared.to(amax.device, copy=True).reshape_as(amax))
 
 
 def _is_nvfp4_dynamic_activation_quantizer(module: nn.Module) -> bool:

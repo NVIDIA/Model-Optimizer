@@ -209,10 +209,11 @@ def pack_weight(
     pinned them at. Returns the tensors of :func:`encode_weight`, from a pin valid at that amax.
     """
     # Local: the pinning module imports this one.
+    from .backend import fused_amax
     from .pinning import pinned_encoding
 
     check_weight_packable(weight.shape[-1], quantizer, input_quantizer)
-    amax = quantizer.amax
+    amax = fused_amax(quantizer, weight.device)
     if amax is None or amax.numel() != 1:
         raise RuntimeError(
             "The PRQ weight quantizer has no per-tensor amax; calibrate it with max."

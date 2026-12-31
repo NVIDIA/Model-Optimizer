@@ -223,3 +223,18 @@ def test_decode_and_row_keys_are_chunk_size_independent(monkeypatch):
         decode_weight(**packed, fmt="prq3", in_features=64, dtype=torch.bfloat16), whole
     )
     assert torch.equal(pinning._weight_keys(weight), keys)
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"), [({"use_constant_amax": True}, 448.0), ({"constant_amax": 2.0}, 2.0)]
+)
+def test_configured_prq_range_without_calibration(config, expected):
+    from modelopt.torch.quantization.prq.backend import scale_anchor
+
+    q = _quantizer("prq3", 16, {}, "dynamic")
+    q.set_from_attribute_config(config)
+    weight = torch.ones(2, 16)
+    assert scale_anchor(q, weight).item() == expected
+    assert torch.equal(
+        q(weight), decode_weight(**pack_weight(weight, q), fmt="prq3", in_features=16)
+    )
