@@ -18,6 +18,7 @@
 import copy
 from contextlib import contextmanager
 from functools import partial
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -33,6 +34,7 @@ import modelopt.torch.quantization as mtq
 import modelopt.torch.quantization.model_calib as model_calib
 from modelopt.torch.opt.dynamic import _pytorch_managed
 from modelopt.torch.quantization.nn import StaticBlockScaleQuantizer, TensorQuantizer
+from modelopt.torch.quantization.prq.pinning import _entry
 from modelopt.torch.quantization.utils import (
     enable_weight_access_and_writeback,
     persistent_materialization,
@@ -295,10 +297,6 @@ _PRQ_MAX = {"quant_cfg": [{"quantizer_name": "*", "enable": False}, _PRQ_ON], "a
 
 def _test_layerwise_prq_max_leaves_fsdp2_weights_unpinned(rank, size):
     """A PRQ pin is not sharded, so forwards pin only the weights FSDP2 does not own."""
-    from unittest.mock import patch
-
-    from modelopt.torch.quantization.prq.pinning import _entry
-
     torch.manual_seed(1)
     model = _SimpleTransformerModel(n_layers=2, dim=32).cuda()
     inputs = torch.randn(2, 2, 32).cuda()

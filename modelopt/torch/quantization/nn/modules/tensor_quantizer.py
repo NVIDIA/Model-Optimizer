@@ -1652,8 +1652,11 @@ class TensorQuantizer(nn.Module):
         # Imported here: ggml/__init__ imports its backend, which imports this module.
         from ...ggml.common import PINNED_IMPORTANCE_PREFIX
 
-        if hasattr(self._quantizer_cache, "invalidate"):  # PRQ pins, which a move or cast stales
-            self._quantizer_cache.invalidate()
+        cache = self._quantizer_cache
+        if cache is not None and hasattr(
+            cache, "invalidate"
+        ):  # PRQ pins, which a move or cast stales
+            cache.invalidate()
 
         importance = {
             key: value

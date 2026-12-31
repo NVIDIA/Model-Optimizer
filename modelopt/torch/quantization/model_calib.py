@@ -94,7 +94,11 @@ from .utils.calib_utils import (
     track_calib_forward_memory,
     update_expert_weights,
 )
-from .utils.core_utils import _get_enclosing_fsdp_module, has_accelerate_offload
+from .utils.core_utils import (
+    _get_accelerate_offload_hook,
+    _get_enclosing_fsdp_module,
+    has_accelerate_offload,
+)
 from .utils.moe_router import _router_weighting
 
 __all__ = [
@@ -776,6 +780,24 @@ def max_calibrate(
     _finalize_with_shared_state(model, weight_patterns)
 
 
+def _offloaded_by_ancestor(module: nn.Module, names) -> bool:
+    """Whether an ancestor's accelerate hook offloads ``module``'s weights with its own.
+
+    Accelerate's ``preload_module_classes`` hooks the parent with ``place_submodules`` and leaves
+    the child unhooked.
+    """
+    parts = names.module_to_name.get(id(module), "").split(".")
+    ancestors = [names.name_to_module.get(".".join(parts[:i])) for i in range(len(parts))]
+    try:
+        hooks = [
+            _get_accelerate_offload_hook(getattr(a, "_hf_hook", None), include_suspended=True)
+            for a in ancestors
+        ]
+    except ImportError:
+        return False
+    return any(getattr(hook, "place_submodules", False) for hook in hooks)
+
+
 @torch.no_grad()
 def max_calibrate_with_encoders(
     model: nn.Module, forward_loop: ForwardLoop | None = None, **kwargs
@@ -796,6 +818,7 @@ def max_calibrate_with_encoders(
             requires_weight_materialization(module, model, names)
             or _get_enclosing_fsdp_module(module, model, names) is not None
             or has_accelerate_offload(module, include_suspended=True)
+            or _offloaded_by_ancestor(module, names)
             or any(p.numel() == 0 for p in module.parameters(recurse=False))
             or (multi_rank and not is_quantized_parallel_linear(module))
         )

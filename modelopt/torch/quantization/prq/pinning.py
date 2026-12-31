@@ -161,10 +161,12 @@ def cached_encoding(quantizer, weight: torch.Tensor) -> dict[str, torch.Tensor] 
         return pinned
     seen = cache.entry
     now = _seen(quantizer, weight, keys, _anchor(quantizer, weight))
-    # nn.DataParallel replicas share one quantizer state, and so one cache, across devices.
-    stable = seen is not None and seen["row_keys"].device == keys.device
-    stable = stable and (seen["layout"], seen["amax"]) == (now["layout"], now["amax"])
-    if not (stable and torch.equal(seen["row_keys"], keys)):
+    stable = seen is not None and (
+        seen["row_keys"].device == keys.device  # nn.DataParallel replicas share one cache
+        and (seen["layout"], seen["amax"]) == (now["layout"], now["amax"])
+        and torch.equal(seen["row_keys"], keys)
+    )
+    if not stable:
         cache.entry = now  # also frees a pin of values this weight no longer has
         return None
     free, total = torch.cuda.mem_get_info(weight.device)

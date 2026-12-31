@@ -168,6 +168,24 @@ def test_inference_forwards_pin_codes_that_later_forwards_and_export_reuse(fmt, 
     assert prq.pinned_encoding(quantizer, linear.weight) is None  # its new values seen once
 
 
+@torch.no_grad()
+def test_weights_offloaded_by_an_ancestor_hook_are_not_pinned():
+    accelerate_hooks = pytest.importorskip("accelerate.hooks")
+    block = nn.Sequential(nn.Linear(64, 64))
+    model = nn.Sequential(block, nn.Linear(64, 64)).cuda()
+    weights = {k: v.cpu() for k, v in block.state_dict().items()}
+    hook = accelerate_hooks.AlignDevicesHook(
+        execution_device=0, offload=True, weights_map=weights, place_submodules=True
+    )
+    accelerate_hooks.add_hook_to_module(block, hook)  # as preload_module_classes leaves block[0]
+    x = torch.randn(2, 64, device="cuda")
+
+    mtq.quantize(model, _config(), lambda m: m(x))
+
+    assert not block[0].weight_quantizer._quantizer_cache.enabled
+    assert model[1].weight_quantizer._quantizer_cache.enabled
+
+
 def test_pinned_forward_of_a_trainable_expert_weight_holds_no_full_size_temporary():
     weight = nn.Parameter(torch.randn(32, 4096, 1024, device="cuda", dtype=torch.bfloat16))
     quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits="prq3", **_PRQ)).cuda()
