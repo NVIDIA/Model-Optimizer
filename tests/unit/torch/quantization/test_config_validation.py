@@ -731,3 +731,83 @@ class TestFourOverSixBlockSizes:
 def test_gptq_block_size_must_be_positive(block_size):
     with pytest.raises(ValidationError):
         GPTQCalibConfig(block_size=block_size)
+
+
+class TestNVFP4BlockSizeValidation:
+    """NVFP4 block_size must be constrained to {16, 32} per Blackwell MMA tile geometry."""
+
+    def test_nvfp4_block_16_accepted(self):
+        cfg = QuantizeConfig(
+            quant_cfg=[
+                {
+                    "quantizer_name": "*weight_quantizer",
+                    "cfg": {
+                        "num_bits": (2, 1),
+                        "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
+                    },
+                },
+            ],
+            algorithm="max",
+        )
+        assert cfg.quant_cfg[0]["cfg"]["block_sizes"][-1] == 16
+
+    def test_nvfp4_block_32_accepted(self):
+        cfg = QuantizeConfig(
+            quant_cfg=[
+                {
+                    "quantizer_name": "*weight_quantizer",
+                    "cfg": {
+                        "num_bits": (2, 1),
+                        "block_sizes": {-1: 32, "type": "dynamic", "scale_bits": (4, 3)},
+                    },
+                },
+            ],
+            algorithm="max",
+        )
+        assert cfg.quant_cfg[0]["cfg"]["block_sizes"][-1] == 32
+
+    @pytest.mark.parametrize("bad_size", [8, 64, 128, 4, 256])
+    def test_nvfp4_illegal_block_size_rejected(self, bad_size):
+        with pytest.raises(ValidationError, match="NVFP4 block_size must be 16 or 32"):
+            QuantizeConfig(
+                quant_cfg=[
+                    {
+                        "quantizer_name": "*weight_quantizer",
+                        "cfg": {
+                            "num_bits": (2, 1),
+                            "block_sizes": {-1: bad_size, "scale_bits": (4, 3)},
+                        },
+                    },
+                ],
+                algorithm="max",
+            )
+
+    def test_non_nvfp4_block_size_unaffected(self):
+        cfg = QuantizeConfig(
+            quant_cfg=[
+                {
+                    "quantizer_name": "*weight_quantizer",
+                    "cfg": {
+                        "num_bits": 4,
+                        "block_sizes": {-1: 128, "type": "static"},
+                    },
+                },
+            ],
+            algorithm="max",
+        )
+        assert cfg.quant_cfg[0]["cfg"]["block_sizes"][-1] == 128
+
+    def test_nvfp4_without_scale_bits_unaffected(self):
+        cfg = QuantizeConfig(
+            quant_cfg=[
+                {
+                    "quantizer_name": "*weight_quantizer",
+                    "cfg": {
+                        "num_bits": (2, 1),
+                        "block_sizes": {-1: 128, "type": "dynamic", "scale_bits": (8, 0)},
+                    },
+                },
+            ],
+            algorithm=None,
+        )
+        assert cfg.quant_cfg[0]["cfg"]["block_sizes"][-1] == 128

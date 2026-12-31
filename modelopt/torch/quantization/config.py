@@ -572,6 +572,14 @@ class QuantizerAttributeConfig(ModeloptBaseConfig):
                 assert _k in _BLOCK_SIZES_STR_KEYS
             else:
                 assert isinstance(_k, int) and (_v is None or isinstance(_v, int))
+        # NVFP4 (Blackwell MMA): block_size must be 16 or 32
+        if info.data.get("num_bits") == (2, 1) and v.get("scale_bits") == (4, 3):
+            for _k, _v in v.items():
+                if isinstance(_k, int) and _v is not None:
+                    if _v not in (16, 32):
+                        raise ValueError(
+                            f"NVFP4 block_size must be 16 or 32 (Blackwell MMA tile), got {_v}"
+                        )
         return v
 
     @field_validator("bias")
