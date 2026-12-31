@@ -112,6 +112,40 @@ class HFEagleModel(EagleModel):
             or self.config
         )
 
+    @classmethod
+    def check_config(cls, model, config):
+        """Reject a draft width ``model`` can't take, before conversion modifies it in place."""
+        base = (
+            getattr(model.config, "text_config", None)
+            or getattr(model.config, "llm_config", None)
+            or model.config
+        )
+        arch_config = config.eagle_architecture_config
+        hidden_size = arch_config.get("hidden_size")
+        if hidden_size is None:
+            return
+        if isinstance(hidden_size, bool) or not isinstance(hidden_size, int) or hidden_size <= 0:
+            raise ValueError(
+                "eagle_architecture_config.hidden_size must be a positive integer, "
+                f"got {hidden_size!r}."
+            )
+        if hidden_size == base.hidden_size:
+            return
+        # The base lm_head reads the base width, so the draft must train its own.
+        draft_vocab_size = arch_config.get("draft_vocab_size") or base.vocab_size
+        has_lm_head = arch_config.get("has_lm_head") or draft_vocab_size < base.vocab_size
+        if not (
+            config.eagle_decoder_type == "llama"
+            and arch_config.get("use_aux_hidden_state")
+            and has_lm_head
+        ):
+            raise ValueError(
+                f"eagle_architecture_config.hidden_size={hidden_size} differs from the base "
+                f"model's ({base.hidden_size}); that needs the llama decoder, EAGLE-3 "
+                "(use_aux_hidden_state=True) and the draft's own lm_head "
+                "(draft_vocab_size below the base vocab size, or has_lm_head=True)."
+            )
+
     def _nvtx_range(self, name):
         """Optionally create an NVTX range for the given name when config.eagle_enable_nvtx is set."""
         if not self.eagle_enable_nvtx:
@@ -366,7 +400,10 @@ class HFEagleModel(EagleModel):
 
         # Populate base-model-dependent fields before constructing PretrainedConfig,
         # since transformers validates rope_scaling during __init__.
-        arch_config["hidden_size"] = self._base_llm_config.hidden_size
+        # A draft may set its own width (validated by check_config).
+        arch_config["hidden_size"] = (
+            arch_config.get("hidden_size") or self._base_llm_config.hidden_size
+        )
         arch_config["vocab_size"] = self._base_llm_config.vocab_size
         arch_config["max_position_embeddings"] = self._base_llm_config.max_position_embeddings
         rope_scaling = arch_config.get("rope_scaling")
@@ -378,6 +415,7 @@ class HFEagleModel(EagleModel):
         base_config_cls = type(self._base_llm_config)
         self.eagle_config = base_config_cls.from_dict(arch_config)
         self.eagle_config.eagle_decoder_type = self.eagle_decoder_type
+        self.eagle_config.target_hidden_size = self._base_llm_config.hidden_size
         self.eagle_config.draft_vocab_size = getattr(
             self.eagle_config, "draft_vocab_size", self.eagle_config.vocab_size
         )

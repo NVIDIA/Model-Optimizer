@@ -61,6 +61,7 @@ Changelog
 - Add ``examples/speculative_decoding/collect_hidden_states/compute_sparse_policy_vllm.py``: it generates the target's responses with vLLM and records its top-k policy in the same pass, writing the shards external draft training reads, so the target no longer runs a second time to score its own responses.
 - Add ``dflash_lilicorr_w_tv`` (default ``0.0``, off), a LiLiCorr loss term that maximizes the expected number of accepted draft tokens.
 - Add ``modelopt.torch.speculative.hlm`` to train a hierarchical LM head for an existing draft: the draft's LM head stays frozen and a small router picks which vocabulary clusters to score each step. Exports a draft checkpoint that vLLM serves; validated on NemotronH MTP (Nemotron-3.5-Lightning). See `examples/speculative_decoding/hlm <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/speculative_decoding/hlm>`_.
+- An EAGLE-3 draft may now set ``eagle_architecture_config.hidden_size`` to a width other than the base model's (previously ignored), if it trains its own ``lm_head``. See "Draft Width" in ``examples/speculative_decoding/README.md``.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
@@ -105,6 +106,7 @@ Changelog
 - Removed ``modelopt.torch.export.import_mcore_gpt_from_hf``, deprecated in 0.49.0. Load Hugging Face checkpoints into Megatron with Megatron-Bridge instead: ``modelopt.torch.utils.plugins.mbridge.load_mbridge_model_from_hf`` builds a model with the checkpoint's weights, and ``AutoBridge.from_hf_pretrained(path).load_hf_weights(model_chunks)`` loads them into a model Megatron-Bridge already built.
 - The launcher's data synthesis (``tools/launcher/common/query.py``) no longer saves rows whose response stopped at ``--max-tokens`` or that got no response; pass ``--keep-length-limited`` to keep the former. ``common/vllm/query.sh`` now passes the server's ``--max-model-len`` to ``query.py`` as ``--max-total-length`` (default 8192) unless one is given after ``--``.
 - ModelOpt's Megatron-Bridge examples and Megatron-Core integrations now need the ``nvcr.io/nvidia/nemo:26.12`` container (Megatron-Bridge 0.8, Megatron-Core 0.21) or newer; support for older containers such as ``nemo:26.10`` was removed.
+- ``get_dataset_dataloader`` and ``get_dataset_samples`` now take a seeded random sample of each dataset split instead of its first rows, so calibration data and PTQ or pruning results change slightly; ``shuffle_seed=None`` restores first-row selection only. With ``pack=True`` (``examples/megatron_bridge/prune_minitron.py`` and ``quantize.py``), each dataset is packed into its own stream of up to ``num_samples`` full, unpadded rows instead of one pooled stream that weighted datasets by mean document length; documents are truncated to four rows, and a dataset with less than one row of text raises an error.
 
 **Deprecations**
 
@@ -144,6 +146,7 @@ Changelog
 - Static NVFP4 weight calibration with the FP8 scale sweep (``mse`` with ``fp8_scale_sweep`` since 0.45.0, ``local_hessian`` since 0.46.0) now finds the right block scales for a weight of more than ``2**31`` elements, such as a large embedding table; the blocks past the first ``2**31`` elements of such a weight were calibrated on the wrong values. Re-quantize affected checkpoints.
 - Fix AWQ Lite and AWQ Clip calibration with data parallelism overwriting synchronized KV-cache and output quantizer ``amax`` values with rank-local statistics. Recalibrate affected checkpoints.
 - Hugging Face export now shares the global weight scale across compatible Q, K and V projections in skipped multi-token prediction (MTP) heads for NVFP4, W4A8 AWQ and PRQ. Re-export affected checkpoints for engines that fuse these projections.
+- HF PTQ automatic device placement now rejects disk offload before loading weights unless ``--offload_folder`` is set. Set ``--offload_folder`` (without ``--use_seq_device_map``), or free device memory before retrying.
 
 
 *ONNX*

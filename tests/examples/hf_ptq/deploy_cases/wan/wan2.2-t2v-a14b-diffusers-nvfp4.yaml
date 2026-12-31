@@ -13,12 +13,41 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Source: https://huggingface.co/nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4
+# Wan2.2-T2V-A14B MoE (dual NVFP4 denoiser transformers + BF16 VAE/UMT5); TRT-LLM VisualGen >= 1.4.0rc0.
 test_wan2_2_t2v_a14b_diffusers_nvfp4:
   - model_id: nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4
+    task: video-generation
+    revision: fa39ec9ba9c9d88ce2a42be69af9f7bc91e8a864
+    pipeline_class: WanPipeline
+    quant_algo: NVFP4
     tensor_parallel_size: 1
     mini_sm: 100
+    input_config:
+      prompt: >-
+        A cat and a dog baking a cake together in a cozy kitchen. The cat carefully
+        measures flour while the dog stirs batter in a glass bowl, sunlight through
+        the window, smooth cinematic camera motion.
     backends:
       trtllm:
-        template: pytorch
-      sglang:
-        template: modelopt_fp4
+        engine_version: 1.4.0rc0
+        sm_versions: [100, 103]
+        engine_kwargs:
+          attention_config:
+            backend: VANILLA
+          parallel_config:
+            cfg_size: 1
+            ulysses_size: 1
+          cuda_graph_config:
+            enable: false
+          compilation_config:
+            skip_warmup: true
+        sampling_kwargs:
+          height: 480
+          width: 832
+          num_frames: 81
+          frame_rate: 16.0
+          num_inference_steps: 40
+          guidance_scale: 4.0
+          seed: 42
+          num_images_per_prompt: 1
