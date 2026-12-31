@@ -30,23 +30,30 @@ with contextlib.suppress(ImportError):
     _hf_constants.HF_HUB_OFFLINE = True
 
 
-@pytest.fixture(scope="session")
-def _cpu_pools():
+def _pools_shut_down_at_teardown():
     pools = {}
     yield pools
     for pool in pools.values():
         pool.shutdown()
 
 
-@pytest.fixture
-def cpu_dist_workers(_cpu_pools):
-    """Two persistent gloo ranks shared by every multi-rank unit test.
+@pytest.fixture(scope="session")
+def _cpu_pools():
+    yield from _pools_shut_down_at_teardown()
 
-    A fresh spawn per test re-imports torch and transformers in each child (~10-20s on CI), so the
-    workers start once (a killed pool is rebuilt). Jobs must leave the process group intact and
-    undo any global state they set. The workers reseed after each job, so every job starts from
-    the seed a freshly spawned rank gets.
+
+@pytest.fixture(scope="module")
+def _cpu_pools_x4():
+    """The four-rank pool of one test module, shut down with it.
+
+    An idle rank keeps what its jobs imported and built, about 0.6 GB after one job. Four of them
+    kept to the end of the session, as the two ranks are, left the CI runner short of memory in
+    the tests that ran later.
     """
+    yield from _pools_shut_down_at_teardown()
+
+
+def _cpu_pool(pools, world_size):
     if platform.system() == "Windows":
         pytest.skip("Multi-rank tests are not run on Windows")
     # Lazy: the onnx-only partial-install job has no torch.
@@ -58,9 +65,30 @@ def cpu_dist_workers(_cpu_pools):
 
     # Replaced if an earlier test hung and killed it, so one hang fails one test.
     return get_live_pool(
-        _cpu_pools,
-        2,
+        pools,
+        world_size,
         lambda: DistributedWorkerPool(
-            world_size=2, backend="gloo", teardown_fn=reseeding_worker_teardown
+            world_size=world_size, backend="gloo", teardown_fn=reseeding_worker_teardown
         ),
     )
+
+
+@pytest.fixture
+def cpu_dist_workers(_cpu_pools):
+    """Two persistent gloo ranks shared by every multi-rank unit test.
+
+    A fresh spawn per test re-imports torch and transformers in each child (~10-20s on CI), so the
+    workers start once (a killed pool is rebuilt). Jobs must leave the process group intact and
+    undo any global state they set. The workers reseed after each job, so every job starts from
+    the seed a freshly spawned rank gets.
+    """
+    return _cpu_pool(_cpu_pools, 2)
+
+
+@pytest.fixture
+def cpu_dist_workers_x4(_cpu_pools_x4):
+    """Four such ranks, for the tests that need two groups of replicas.
+
+    They start on the first use in a test module and stop when the module ends.
+    """
+    return _cpu_pool(_cpu_pools_x4, 4)

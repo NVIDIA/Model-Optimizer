@@ -283,21 +283,25 @@ def _valid_static_scale(scale, suffix, weight_shape, quant_algo):
     return True
 
 
-def _check_static_nvfp4(snapshot, directory, expected_quant_algo="NVFP4"):
-    """Check static NVFP4 or FP8 weight metadata and scale values in the active checkpoint files."""
-    # Only the visual worker needs safetensors.
-    from safetensors import safe_open
+def _transformer_components(snapshot):
+    components = ["transformer"]
+    has_second = (snapshot / "transformer_2").is_dir()
+    model_index_path = snapshot / "model_index.json"
+    if not has_second and model_index_path.is_file():
+        entry = json.loads(model_index_path.read_text(encoding="utf-8")).get("transformer_2")
+        has_second = isinstance(entry, list) and any(item is not None for item in entry)
+    if has_second:
+        components.append("transformer_2")
+    return components
 
-    assert expected_quant_algo in _SCALE_DTYPES_BY_ALGO, (
-        f"Unsupported expected quantization algorithm: {expected_quant_algo}"
-    )
-    component = snapshot / "transformer"
+
+def _check_component_static_scales(component, name, directory, expected_quant_algo, safe_open):
     config = json.loads((component / "config.json").read_text(encoding="utf-8"))
-    _write_json(directory / "transformer-config.json", config)
+    _write_json(directory / f"{name}-config.json", config)
     quant = config.get("quantization_config", {})
     quant_algo = quant.get("quant_algo")
     assert quant_algo == expected_quant_algo, (
-        f"Expected published {expected_quant_algo} metadata, got {quant}"
+        f"Expected published {expected_quant_algo} metadata in {name}, got {quant}"
     )
     groups = quant.get("config_groups", {})
     assert groups and all(
@@ -305,7 +309,7 @@ def _check_static_nvfp4(snapshot, directory, expected_quant_algo="NVFP4"):
         and group.get("weights", {}).get("dynamic") is False
         and group.get("input_activations", {}).get("dynamic") is False
         for group in groups.values()
-    ), f"Published {quant_algo} must contain static Linear weights and input activations"
+    ), f"Published {quant_algo} in {name} must contain static Linear weights and input activations"
     scale_dtypes = _SCALE_DTYPES_BY_ALGO[quant_algo]
     weight_dtype = _WEIGHT_DTYPE_BY_ALGO[quant_algo]
     shards = set(component.glob("*.safetensors"))
@@ -329,13 +333,13 @@ def _check_static_nvfp4(snapshot, directory, expected_quant_algo="NVFP4"):
                 )
                 entries[tensor_name] = opened[component / filename]
         packed = sorted(
-            name.removesuffix(".weight")
-            for name, shard in entries.items()
-            if name.endswith(".weight")
-            and shard.get_slice(name).get_dtype() == weight_dtype
-            and len(shard.get_slice(name).get_shape()) == 2
+            tensor_name.removesuffix(".weight")
+            for tensor_name, shard in entries.items()
+            if tensor_name.endswith(".weight")
+            and shard.get_slice(tensor_name).get_dtype() == weight_dtype
+            and len(shard.get_slice(tensor_name).get_shape()) == 2
             and not any(
-                fnmatch.fnmatchcase(name.removesuffix(".weight"), pattern)
+                fnmatch.fnmatchcase(tensor_name.removesuffix(".weight"), pattern)
                 for pattern in quant.get("ignore", [])
             )
         )
@@ -354,21 +358,70 @@ def _check_static_nvfp4(snapshot, directory, expected_quant_algo="NVFP4"):
                     entries[key].get_tensor(key), suffix, shape, quant_algo
                 ):
                     invalid.append(key)
-    _write_json(
-        directory / "static-activation-scales.json",
-        {
-            "quant_algo": quant_algo,
-            "packed_modules": packed,
-            "missing_scales": missing,
-            "invalid_scales": invalid,
-            "unreferenced_shards": sorted(path.name for path in shards - active_files),
-        },
+    return {
+        "packed_modules": packed,
+        "missing_scales": missing,
+        "invalid_scales": invalid,
+        "unreferenced_shards": sorted(path.name for path in shards - active_files),
+    }
+
+
+def _check_static_nvfp4(snapshot, directory, expected_quant_algo="NVFP4"):
+    """Check static NVFP4 or FP8 weight metadata and scale values in the active checkpoint files."""
+    # Only the visual worker needs safetensors.
+    from safetensors import safe_open
+
+    assert expected_quant_algo in _SCALE_DTYPES_BY_ALGO, (
+        f"Unsupported expected quantization algorithm: {expected_quant_algo}"
     )
-    assert packed, f"Published checkpoint contains no static {quant_algo} Linear modules"
-    assert not any(missing.values()), (
-        f"Published {quant_algo} checkpoint is missing scales: {missing}"
-    )
-    assert not invalid, f"Published {quant_algo} checkpoint has invalid scales: {invalid}"
+    components = _transformer_components(snapshot)
+    results = {
+        name: _check_component_static_scales(
+            snapshot / name, name, directory, expected_quant_algo, safe_open
+        )
+        for name in components
+    }
+    if len(components) == 1:
+        evidence = {"quant_algo": expected_quant_algo, **results[components[0]]}
+    else:
+        evidence = {
+            "quant_algo": expected_quant_algo,
+            "components": results,
+            "packed_modules": [
+                f"{name}.{module}"
+                for name, item in results.items()
+                for module in item["packed_modules"]
+            ],
+            "missing_scales": {
+                suffix: [
+                    f"{name}.{module}"
+                    for name, item in results.items()
+                    for module in item["missing_scales"][suffix]
+                ]
+                for suffix in _SCALE_DTYPES_BY_ALGO[expected_quant_algo]
+            },
+            "invalid_scales": [
+                f"{name}.{key}" for name, item in results.items() for key in item["invalid_scales"]
+            ],
+            "unreferenced_shards": [
+                f"{name}/{shard}"
+                for name, item in results.items()
+                for shard in item["unreferenced_shards"]
+            ],
+        }
+    _write_json(directory / "static-activation-scales.json", evidence)
+    for name, item in results.items():
+        assert item["packed_modules"], (
+            f"Published checkpoint {name} contains no static {expected_quant_algo} Linear modules"
+        )
+        assert not any(item["missing_scales"].values()), (
+            f"Published {expected_quant_algo} checkpoint {name} is missing scales: "
+            f"{item['missing_scales']}"
+        )
+        assert not item["invalid_scales"], (
+            f"Published {expected_quant_algo} checkpoint {name} has invalid scales: "
+            f"{item['invalid_scales']}"
+        )
 
 
 def _generate_sglang(config, snapshot, directory):
