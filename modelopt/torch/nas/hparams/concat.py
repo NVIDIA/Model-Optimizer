@@ -269,11 +269,14 @@ class ConcatTracedHp(TracedHp):
         for sym_in in set(sym.input_syms):
             mapping.pop(sym_in)
 
+        # compute sum_to_combo values first since they are needed to set active for constant symbols
+        self._sum_to_combo = self._get_sum_to_combo()
+
         # resolve regular dependencies
         mapping.update(super()._resolve_dependencies(sym, get_hp))
 
-        # compute sum_to_combo values and make sure they are consistent with choices
-        sum_to_combo = {s: val for s, val in self._get_sum_to_combo().items() if s in self.choices}
+        # make sure sum_to_combo values are consistent with choices
+        sum_to_combo = {s: val for s, val in self._sum_to_combo.items() if s in self.choices}
         self._sum_to_combo = sum_to_combo
         self.choices = list(self._sum_to_combo)
 

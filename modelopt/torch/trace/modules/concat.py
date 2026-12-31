@@ -330,6 +330,17 @@ class ConcatNodeProcessor(NodeProcessor):
 
     def post_process(self) -> None:
         """Revert back to original symbols."""
+        # grouped convs other than depthwise convs cannot slice their weight according to the active
+        # channels of a concat. Disable those concats before they replace any symbol below.
+        for mod in self._model.modules():
+            for _, sym in self.named_in_symbols(mod):
+                if (
+                    isinstance(sym.parent, ConcatSymbol)
+                    and sym._dependencies
+                    and not sym._is_sortable
+                ):
+                    sym.parent.disable()
+
         # re-assign ConcatSymbol as incoming symbol to relevant modules and remove the modules'
         # original incoming symbols. Note that we are doing reassignments, so we need to iterate
         # over a copy of the list!
@@ -352,6 +363,12 @@ class ConcatNodeProcessor(NodeProcessor):
                 self._sym_map.pop(concat_mod)
                 delattr(self._model, concat_mod_name)
                 parent._dependencies.remove(sym)
+
+                # symbols linked to the replaced symbol, e.g., out_channels of a depthwise conv, now
+                # depend on the concat symbol instead
+                for dep in sym._dependencies:
+                    dep._parent = parent
+                    parent._dependencies.append(dep)
                 del sym
 
                 # flatten potentially nested concats next
