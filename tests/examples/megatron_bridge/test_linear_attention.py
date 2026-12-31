@@ -46,7 +46,7 @@ def state_hf_model(tmp_path_factory):
         vocab_size=128,
         hidden_size=64,
         intermediate_size=128,
-        num_hidden_layers=1,
+        num_hidden_layers=2,
         num_attention_heads=2,
         num_key_value_heads=2,
         head_dim=32,
@@ -54,7 +54,7 @@ def state_hf_model(tmp_path_factory):
         linear_num_value_heads=2,
         linear_key_head_dim=128,
         linear_value_head_dim=128,
-        layer_types=["linear_attention"],
+        layer_types=["linear_attention"] * 2,
         max_position_embeddings=128,
         eos_token_id=tokenizer.eos_token_id,
         pad_token_id=tokenizer.pad_token_id,
@@ -111,6 +111,22 @@ def test_state_qad_refuses_a_student_it_cannot_export(state_hf_model, tmp_path):
     )
     with pytest.raises(ValueError, match=r"cannot preserve .*mlp.*weight_quantizer"):
         run_example_command(command, example_path="megatron_bridge")
+
+
+def test_state_qad_pipeline_parallel(state_hf_model, tmp_path, need_2_gpus):
+    """The first stage starts a microbatch before the backward of the previous one."""
+    recipe = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").model_dump(
+        exclude={"metadata": {"recipe_type"}}
+    )
+    command = _distill_command(
+        state_hf_model, recipe, tmp_path, "--use_mock_data", "--prefill_tokens", "8"
+    )
+    command[command.index("--nproc_per_node=1")] = "--nproc_per_node=2"
+    # Without recomputation, the pending backward reads the states that its forward saved.
+    command.remove("--recompute_gdn")
+    command[command.index("--gbs") + 1] = "2"
+    run_example_command([*command, "--pp_size", "2"], example_path="megatron_bridge")
+    assert has_modelopt_state(str(tmp_path / "qad/checkpoints"))
 
 
 @pytest.mark.parametrize("prompt_data", [False, True], ids=["sn-fixed", "zbsr-sft"])
