@@ -47,6 +47,7 @@ from ..conversion import register
 from ..nn import QuantModule, QuantModuleRegistry, TensorQuantizer
 from ..nn.modules.quant_linear import _QuantLinear
 from ..nn.modules.tensor_quantizer import _try_stacked_fake_quant
+from ..prq.pinning import release_if_trainable
 from ..utils import replace_function, sync_moe_expert_amax
 from ..utils.layerwise_calib import LayerActivationCollector
 from .attention import register_attention_for_kv_quant
@@ -629,6 +630,7 @@ def _transposed_quantize(inputs, quantizer):
     # The custom Function cannot track repair masters carried inside the quantizer object.
     if any(getattr(module, "_local_repair_active", False) for module in quantizer.modules()):
         return quantizer(inputs.transpose(-1, -2).contiguous()).transpose(-1, -2)
+    release_if_trainable(quantizer, inputs)  # the Function quantizes a copy with grad disabled
     return _TransposedQuantization.apply(inputs, quantizer)
 
 

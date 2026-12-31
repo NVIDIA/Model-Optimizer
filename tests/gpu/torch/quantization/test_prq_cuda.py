@@ -26,8 +26,9 @@ from modelopt.torch.export.moe_utils import _export_fused_experts
 from modelopt.torch.quantization import prq
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import QuantModuleRegistry, TensorQuantizer
+from modelopt.torch.quantization.plugins.huggingface import _transposed_quantize
 from modelopt.torch.quantization.prq import PRQ_FORMATS, prq_encode, prq_fake_quant
-from modelopt.torch.quantization.prq.pinning import pin_weight
+from modelopt.torch.quantization.prq.pinning import _PRQCache, pin_weight
 from modelopt.torch.quantization.prq.reference import prq_encode_reference, prq_fake_quant_reference
 
 
@@ -184,6 +185,23 @@ def test_weights_offloaded_by_an_ancestor_hook_are_not_pinned():
 
     assert not block[0].weight_quantizer._quantizer_cache.enabled
     assert model[1].weight_quantizer._quantizer_cache.enabled
+
+
+def test_transposed_expert_forwards_pin_only_when_they_cannot_train_the_weight():
+    weight = nn.Parameter(torch.randn(2, 128, 256, device="cuda", dtype=torch.bfloat16))
+    transposed = weight.detach().transpose(-1, -2).contiguous()
+    quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits="prq3", **_PRQ)).cuda()
+    quantizer.amax = transposed.abs().amax().float()
+    quantizer._quantizer_cache = _PRQCache(enabled=True)
+
+    for _ in range(3):
+        _transposed_quantize(weight, quantizer).sum().backward()
+    trained = prq.pinned_encoding(quantizer, transposed)
+    with torch.no_grad():
+        _transposed_quantize(weight, quantizer), _transposed_quantize(weight, quantizer)
+
+    assert trained is None
+    assert prq.pinned_encoding(quantizer, transposed) is not None
 
 
 def test_pinned_forward_of_a_trainable_expert_weight_holds_no_full_size_temporary():

@@ -56,6 +56,19 @@ class _PRQCache:
         return copy
 
 
+def release_if_trainable(quantizer, weight: torch.Tensor) -> bool:
+    """Whether this forward can train ``weight``; if so, frees the pin forwards made for it.
+
+    A caller that quantizes a copy of ``weight`` with grad disabled (as an ``autograd.Function``
+    does) calls it with the original weight first.
+    """
+    trainable = weight.requires_grad and torch.is_grad_enabled()
+    cache = getattr(quantizer, "_quantizer_cache", None)
+    if trainable and isinstance(cache, _PRQCache) and cache.enabled:
+        cache.invalidate()
+    return trainable
+
+
 def _entry(quantizer) -> dict | None:
     cache = getattr(quantizer, "_quantizer_cache", None)
     return cache.entry if isinstance(cache, _PRQCache) else None
@@ -152,8 +165,7 @@ def cached_encoding(quantizer, weight: torch.Tensor) -> dict[str, torch.Tensor] 
         return None  # the search runs without host syncs; matching a pin does not
     if not (isinstance(cache, _PRQCache) and cache.enabled and weight.is_cuda):
         return _pinned_views(quantizer, weight)
-    if weight.requires_grad and torch.is_grad_enabled():
-        cache.invalidate()
+    if release_if_trainable(quantizer, weight):
         return None
     keys = _weight_keys(weight)
     pinned = _pinned_views(quantizer, weight, keys=keys)
