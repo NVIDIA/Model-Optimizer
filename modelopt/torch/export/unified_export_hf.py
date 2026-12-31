@@ -2465,6 +2465,21 @@ def export_hf_checkpoint(
             runtime compatibility; other diffusion components omit them.
             Transformers components always retain them for KV-cache scales.
     """
+    # Dispatch before Transformers infers missing weights. AutoModel owns its sharding and
+    # stacks expert parameters, so the original split HF keys would appear to be missing
+    # and the source weights would overwrite the trained, packed experts.
+    if any(
+        cls.__name__ == "HFCheckpointingMixin" and cls.__module__.startswith("nemo_automodel.")
+        for cls in type(model).__mro__
+    ) and any(hasattr(m, "_export_hf_experts") for m in model.modules()):
+        from .plugins.nemo_automodel import export_automodel_checkpoint
+
+        if save_modelopt_state:
+            raise NotImplementedError("Save AutoModel training state with the native KD recipe.")
+        return export_automodel_checkpoint(
+            model, dtype, export_dir, max_shard_size, extra_state_dict
+        )
+
     # Weights the model never loaded (MTP head, auxiliary tower, ...) are copied straight from the
     # source so the exported checkpoint is the complete model. Merged here, ahead of the path
     # dispatch, so the gather and no-gather writers behave identically. An explicit extra_state_dict

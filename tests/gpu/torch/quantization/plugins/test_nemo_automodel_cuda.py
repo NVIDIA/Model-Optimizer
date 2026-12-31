@@ -52,6 +52,21 @@ def _nvfp4_qdq(tensor, amax):
     )
 
 
+def test_fp8_grouped_forward_matches_per_expert_reference():
+    torch.manual_seed(0)
+    experts = get_tiny_grouped_experts(hidden=128, inter=64, dtype=torch.bfloat16, device="cuda")
+    x, mask, weights, indices = get_routed_inputs(experts)
+    mtq.quantize(experts, mtq.FP8_DEFAULT_CFG, lambda m: m(x, mask, weights, indices))
+
+    def fp8_qdq(tensor, amax):
+        return tensor_quant.scaled_e4m3(tensor, amax, None, 4, 3)
+
+    with torch.no_grad():
+        actual = experts(x, mask, weights, indices)
+        expected = reference_quantized_forward(experts, x, weights, indices, fp8_qdq)
+        assert (actual - expected).float().norm() / expected.float().norm() < 0.02
+
+
 def test_nvfp4_forward_matches_per_expert_reference(monkeypatch):
     torch.manual_seed(0)
     experts = get_tiny_grouped_experts(
@@ -199,3 +214,87 @@ def test_nvfp4_checkpoint_block_scales_stay_fixed_in_training(monkeypatch):
     for key, tensor in initial.items():
         if not key.endswith(".weight"):
             assert torch.equal(trained[key], tensor), key
+
+    # A hook must see the actual forward once, even if the layer requests recomputation.
+    calls = []
+    student.recompute_fake_quant_weights = True
+    q = student.down_proj_weight_quantizers[0]
+    with q.register_forward_hook(lambda *_: calls.append(1)):
+        student(*inputs).float().sum().backward()
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("fmt", ["NVFP4", "FP8"])
+@pytest.mark.filterwarnings("error:Expert .* weight quantizer was not calibrated")
+def test_native_student_hf_export_after_update(fmt, tmp_path):
+    """The public writer should accept a trained AutoModel root and preserve dense weights."""
+    import json
+
+    from nemo_automodel.components.models.common import BackendConfig
+    from nemo_automodel.components.models.qwen3_moe.model import Qwen3MoeForCausalLM
+    from safetensors.torch import load_file, save_file
+    from transformers import Qwen3MoeConfig
+
+    from modelopt.torch.export import export_hf_checkpoint
+
+    torch.manual_seed(0)
+    config = Qwen3MoeConfig(
+        architectures=["Qwen3MoeForCausalLM"],
+        vocab_size=256,
+        num_hidden_layers=1,
+        hidden_size=128,
+        intermediate_size=256,
+        moe_intermediate_size=64,
+        num_experts=4,
+        num_experts_per_tok=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        dtype=torch.bfloat16,
+    )
+    model = Qwen3MoeForCausalLM(
+        config,
+        backend=BackendConfig(
+            attn="sdpa",
+            linear="torch",
+            rms_norm="torch",
+            experts="torch_mm",
+            dispatcher="torch",
+            rope_fusion=False,
+            enable_hf_state_dict_adapter=True,
+        ),
+        moe_overrides={"apply_router_weight_after_down": True},
+    ).cuda()
+    model.model.init_weights()
+    prefix = "model.layers.0.mlp.experts"
+    experts = model.get_submodule(prefix)
+    inputs = get_routed_inputs(experts, num_tokens=64)
+    mtq.quantize(experts, getattr(mtq, f"{fmt}_DEFAULT_CFG"), lambda m: m(*inputs))
+    optimizer = torch.optim.SGD(experts.parameters(), lr=0.01)
+    experts(*inputs).float().square().sum().backward()
+    optimizer.step()
+    expected = export_hf_experts(experts, prefix)
+
+    # A standard ModelOpt linear can coexist with the grouped experts in the same checkpoint.
+    proj = model.get_submodule("model.layers.0.self_attn.q_proj")
+    x = torch.randn(32, proj.in_features, device="cuda", dtype=proj.weight.dtype)
+    mtq.quantize(proj, getattr(mtq, f"{fmt}_DEFAULT_CFG"), lambda layer: layer(x))
+    before = proj.weight.detach().clone()
+    # AutoModel stacks these HF parameters. A source key must never overwrite the trained copy.
+    source = tmp_path / "source"
+    source.mkdir()
+    model.config._name_or_path = str(source)
+    key = f"{prefix}.0.down_proj.weight"
+    save_file({key: torch.zeros_like(expected[key])}, source / "model.safetensors")
+    export_hf_checkpoint(model, dtype=torch.bfloat16, export_dir=tmp_path)
+    metadata = json.loads((tmp_path / "hf_quant_config.json").read_text())["quantization"]
+    assert metadata["quant_algo"] == fmt
+    assert "lm_head" in metadata["exclude_modules"]
+    assert not any(name.startswith(prefix) for name in metadata["exclude_modules"])
+    written = load_file(tmp_path / "model.safetensors", device="cuda")
+    torch.testing.assert_close(written["lm_head.weight"], model.lm_head.weight)
+    torch.testing.assert_close(proj.weight, before)
+    assert "model.layers.0.self_attn.q_proj.weight_scale" in written
+    assert not any("quantizer" in key for key in written)
+    actual = {k: v for k, v in written.items() if k.startswith(prefix)}
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
