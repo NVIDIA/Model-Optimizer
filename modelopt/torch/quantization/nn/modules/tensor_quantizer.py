@@ -1176,34 +1176,28 @@ class TensorQuantizer(nn.Module):
             outputs = outputs[self._slices]
         return outputs
 
-    def _block_sizes_to_axis(self, x: torch.Tensor):
-        """Convert block_sizes to axis in per-channel/tensor quantization.
-
-        For example, for input tensor with shape (B, T, H),
-        {"block_sizes": {-1: None, -3: None}} equals to {axis: (-2)}, amax shape: (1, T, 1),
-        {"block_sizes": {-1: None, -2: None, -3: None}} equals to {axis: None}, amax shape: (1, T, 1)
-        """
+    def _axis_from_block_sizes(self, ndim: int) -> tuple[int, ...] | None:
+        """Return retained axes for an all-None block layout, or None for other layouts."""
         block_sizes = self._block_sizes
-        if block_sizes is None:
-            return
+        if block_sizes is None or any(
+            size is not None for dim, size in block_sizes.items() if isinstance(dim, int)
+        ):
+            return None
+        reduced_axes = {
+            dim if dim >= 0 else dim + ndim for dim in block_sizes if isinstance(dim, int)
+        }
+        return tuple(dim for dim in range(ndim) if dim not in reduced_axes)
 
-        def _check_per_channel_block_sizes(block_sizes):
-            # Check per-channel/block quant
-            return all(v is None for k, v in block_sizes.items() if isinstance(k, int))
-
-        if _check_per_channel_block_sizes(block_sizes):
-            # Convert block_sizes to axis
+    def _block_sizes_to_axis(self, x: torch.Tensor):
+        """Convert an all-None block layout to per-channel or per-tensor quantization."""
+        axis = self._axis_from_block_sizes(x.dim())
+        if axis is not None:
             assert self.axis is None, "Axis and block_sizes are both set."
-            axis = tuple(k if k >= 0 else k + x.dim() for k in block_sizes if isinstance(k, int))
-            self.axis = tuple(i for i in range(x.dim()) if i not in axis) or None
+            self.axis = axis or None
 
-            # remove block_sizes, keeping them for the tensor-parallel amax sync and for a later
-            # configuration, so that both treat this quantizer as on a rank that never ran this
-            # forward and still holds them: the axis can read per-tensor (block sizes spanning
-            # every dimension). They are saved with the quantizer's state, so a restored
-            # quantizer keeps them too.
+            # Keep the original layout for TP amax sync and later reconfiguration.
+            self._consumed_block_sizes = self._block_sizes
             self._block_sizes = None
-            self._consumed_block_sizes = block_sizes
 
     def _sanitize_export_amax(self, amax: torch.Tensor) -> torch.Tensor:
         """Replace zero/NaN amax entries with ``maxbound`` so exported scales stay positive.

@@ -1895,6 +1895,16 @@ def awq(
                 max_calibrate(module, lambda linear: linear.weight_quantizer(module.weight))
 
 
+def _finish_awq_stats_collection(model: nn.Module) -> None:
+    # Load local stats before syncing activation amax so they cannot overwrite the shared values.
+    finish_stats_collection(model)
+    with set_quantizer_by_cfg_context(
+        model,
+        [{"quantizer_name": "*weight_quantizer", "enable": False}],
+    ):
+        max_calibrate(model, lambda model: None, distributed_sync=True)
+
+
 @torch.no_grad()
 def awq_lite(
     model: nn.Module,
@@ -2085,14 +2095,7 @@ def awq_lite(
     enable_stats_collection(model)
     forward_loop(model)
 
-    # Load the amax values collected during the caching mode forward pass
-    # This will also perform distributed amax sync for input_quantizers
-    with set_quantizer_by_cfg_context(
-        model,
-        [{"quantizer_name": "*weight_quantizer", "enable": False}],
-    ):
-        max_calibrate(model, lambda model: None, distributed_sync=True)
-    finish_stats_collection(model)
+    _finish_awq_stats_collection(model)
 
     def sync_act_scale_across_dp(module, data_parallel_group):
         """Sync activation scale across Data Parallel (DP)."""
@@ -2414,6 +2417,7 @@ def awq_clip(
 
     # Pre-compute the name maps to avoid O(n^2) complexity in enable_weight_access_and_writeback
     names = module_name_maps(model)
+    inputs_to_restore = []
     for name, module in model.named_modules():
         if (
             is_quantized_linear(module)
@@ -2423,21 +2427,18 @@ def awq_clip(
             bind_forward_method(module, partial(forward, name), "_forward_no_awq")
             with enable_weight_access_and_writeback(module, model, names):
                 module.awq_clip = AWQClipHelper(module)
+                if module.awq_clip.is_input_quantized:
+                    inputs_to_restore.append(module.input_quantizer)
 
     print_rank_0("awq_clip: Estimating parameters...")
+    # Lets enable stats collection
+    # This will collect amax for input_quantizers and KV quantizers during the caching mode forward pass
     enable_stats_collection(model)
     forward_loop(model)
     # Restore inputs before the shared sync, even on ranks where an expert saw no tokens.
-    for module in model.modules():
-        if hasattr(module, "awq_clip") and module.awq_clip.is_input_quantized:
-            module.input_quantizer.enable()
-    # Loading local ranges after the reduction would overwrite the shared maxima.
-    finish_stats_collection(model)
-    with set_quantizer_by_cfg_context(
-        model,
-        [{"quantizer_name": "*weight_quantizer", "enable": False}],
-    ):
-        max_calibrate(model, lambda model: None, distributed_sync=True)
+    for quantizer in inputs_to_restore:
+        quantizer.enable()
+    _finish_awq_stats_collection(model)
 
     def postprocess(module):
         update_best_params(module)
