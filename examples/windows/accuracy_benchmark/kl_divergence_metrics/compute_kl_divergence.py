@@ -116,7 +116,7 @@ def compute_kl_divergence(log_probs_ref, log_probs_tar):
         log_probs_ref_i = np.array(log_probs_ref[i])
         log_probs_tar_i = np.array(log_probs_tar[i])
         prob_ref_i = np.exp(log_probs_ref_i)
-        kl_divergence += np.sum(prob_ref_i * np.abs(log_probs_ref_i - log_probs_tar_i))
+        kl_divergence += np.sum(prob_ref_i * (log_probs_ref_i - log_probs_tar_i))
     kl_divergence = kl_divergence / log_probs_ref.shape[0]
     return kl_divergence
 
@@ -854,8 +854,8 @@ VRAM Requirements:
         # Save results if output file specified
         if args.output:
             print(f"\n[INFO] Saving results to: {args.output}")
-        with open(args.output, "w") as f:
-            json.dump(final_results, f, indent=2)
+            with open(args.output, "w") as f:
+                json.dump(final_results, f, indent=2)
             print("[INFO] Results saved successfully")
 
         print("\n" + "=" * 80)
