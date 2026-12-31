@@ -18,6 +18,14 @@
 from functools import cache, lru_cache
 
 import torch
+from packaging.version import Version
+
+_VLLM_VERSION = "0.30.0"
+_INSTALL_HINT = (
+    "In a container with its own torch, install only the package, cbor2, which its kernels import, "
+    "and a Triton release that still compiles them: "
+    f"python -m pip install --no-deps vllm=={_VLLM_VERSION} cbor2 triton==3.8.0"
+)
 
 
 @cache
@@ -27,12 +35,15 @@ def _kernels(precision):
         import vllm
     except ImportError as error:
         raise ImportError(
-            "Linear-attention serving profiles require the optional vLLM dependency: "
-            "vllm==0.30.0 for 'vllm'."
+            f"Linear-attention vLLM profiles require vllm=={_VLLM_VERSION}. {_INSTALL_HINT}"
         ) from error
 
-    if vllm.__version__ != "0.30.0":
-        raise ImportError("Linear-attention vLLM profiles require vllm==0.30.0")
+    # A local label such as +cu134 names a build of the same release.
+    if Version(vllm.__version__).public != _VLLM_VERSION:
+        raise ImportError(
+            f"Linear-attention vLLM profiles require vllm=={_VLLM_VERSION}, found "
+            f"{vllm.__version__}. {_INSTALL_HINT}"
+        )
     from vllm.third_party.flash_linear_attention import ops as gdn_ops
     from vllm.third_party.flash_linear_attention.ops import kda as kda_ops
 
