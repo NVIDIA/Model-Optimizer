@@ -471,6 +471,7 @@ def test_quantize_graph_qat_save_restore():
     assert all(param.grad is not None for param in model.parameters())
     copied = copy.deepcopy(graph_module)  # in train mode
     graph_module.eval()
+    train_batch = example
     example = torch.randn(1, 3, 48, 48)  # the batch and image size are dynamic
     expected = graph_module(example)
     torch.testing.assert_close(copied.eval()(example), expected)
@@ -481,3 +482,13 @@ def test_quantize_graph_qat_save_restore():
     restored_model, _ = build_se_residual_model()
     restored = mto.restore(restored_model, buffer)
     torch.testing.assert_close(restored(example), expected, rtol=0, atol=0)
+
+    # The restored model resumes QAT: train mode works, trains the restored model's parameters and
+    # the update changes the eval output.
+    restored.train()
+    optimizer = torch.optim.SGD(restored_model.parameters(), lr=0.1)
+    restored(train_batch).square().mean().backward()
+    assert all(param.grad is not None for param in restored_model.parameters())
+    optimizer.step()
+    restored.eval()
+    assert not torch.equal(restored(example), expected)
