@@ -98,9 +98,12 @@ target's own samples. [Data Synthesis](../README.md#data-synthesis) covers gener
 Generate the responses at the sampling parameters the draft will be deployed with, usually the
 target model's recommended ones.
 
-The saved policy and every loss use temperature-1 probabilities: the dump applies the top-k and
-top-p filter but no temperature. At a deployment temperature other than 1, the draft learns the
-temperature-1 distribution rather than the one the server samples from.
+The losses apply no temperature. `compute_sparse_policy_hf.py` saves the temperature-1 policy, so at
+a deployment temperature other than 1 the draft learns the temperature-1 distribution rather than
+the one the server samples from. `compute_sparse_policy_vllm.py --temperature T` saves the target's
+policy at `T`, and the draft learns it as its own temperature-1 distribution: serve the draft at
+temperature 1 to propose from it. A draft sampled at `T` as well proposes from a sharper
+distribution than the target's when `T < 1`, and a flatter one when `T > 1`.
 
 For a simple first attempt at draft training we tend to use 100-200k training samples taken from `nvidia/Nemotron-Post-Training-Dataset-v2`, we recommend initially trying an even split of datasets. If a user has a specific deployment use case then training data should be specialized toward that, however, we do still recommend maintaining a mix of subjects in the training data. Ideally some component of the training data should also match the context size that you intend to deploy the draft-target pair at.
 
@@ -124,8 +127,8 @@ padding and under-sizing drops the long conversations from the dump.
 If you have prompts but no target responses yet, `compute_sparse_policy_vllm.py` generates the
 responses and records the policy in the same vLLM pass, so the target runs once instead of twice.
 It takes the same input, drops each conversation's final assistant turn if there is one, and
-generates a new one at temperature 1 with the given top-k and top-p. The output is the same shard
-format, and no generation-tag chat template is needed. It needs vLLM 0.10.2 or later.
+generates a new one at the given temperature (default 1), top-k and top-p. The output is the same
+shard format, and no generation-tag chat template is needed. It needs vLLM 0.10.2 or later.
 
 ```bash
 python collect_hidden_states/compute_sparse_policy_vllm.py \

@@ -20,6 +20,7 @@ import importlib.util
 import json
 import math
 import sys
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -151,6 +152,28 @@ def test_vllm_record_round_trips(tmp_path):
         for t in (3, 4)
     }
     assert got == {3: {5: 0.7, 7: 0.3}, 4: {9: 0.6, 4: 0.4}}
+
+
+@pytest.mark.parametrize("temperature", [0.6, 0.0, math.nan])
+def test_vllm_samples_at_the_given_temperature(tmp_path, monkeypatch, temperature):
+    """The policy is recorded at --temperature; at 0 vLLM would skip top-k and top-p."""
+    sampling = {}
+    fake_vllm = types.ModuleType("vllm")
+    fake_vllm.LLM = lambda *args, **kwargs: SimpleNamespace()
+    fake_vllm.SamplingParams = lambda **kwargs: sampling.update(kwargs)
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+    monkeypatch.setattr(vllm_producer, "load_tokenizer", lambda args: None)
+    monkeypatch.setattr(vllm_producer, "load_conversations", lambda *args: [])
+    argv = ["x", "--model", "m", "--input-data", "in.jsonl", "--output-dir", str(tmp_path)]
+    monkeypatch.setattr(sys, "argv", [*argv, "--temperature", str(temperature)])
+    args = vllm_producer.parse_args()
+    if temperature > 0:
+        vllm_producer.main(args)
+        assert sampling["temperature"] == temperature
+    else:
+        with pytest.raises(ValueError, match="--temperature"):
+            vllm_producer.main(args)
+        assert sampling == {}
 
 
 def test_shard_writer_publishes_only_complete_shards(tmp_path):
