@@ -178,9 +178,11 @@ def export_int8(
         inputs.type().with_dtype(torch_dtype_map[trt_high_precision_dtype]).with_sizes(output_shape)
     )
 
-    # custom ops, so cast the output if needed.
+    # Cast the output back to the input dtype if needed.
     if trt_high_precision_dtype != input_type:
-        inputs = g.op("Cast", inputs, to_i=onnx_dtype_map[input_type])
+        out = g.op("Cast", out, to_i=onnx_dtype_map[input_type]).setType(
+            out.type().with_dtype(torch_dtype_map[input_type]).with_sizes(output_shape)
+        )
 
     return out
 

@@ -16,6 +16,7 @@
 import inspect
 import io
 
+import onnx
 import onnxruntime
 import torch
 
@@ -69,13 +70,21 @@ def onnx_export_tester(model, device, num_bits, per_channel_quantization, consta
         **kwargs,
     )
 
+    if num_bits == 8:
+        expected_elem_type = {
+            torch.float32: onnx.TensorProto.FLOAT,
+            torch.float16: onnx.TensorProto.FLOAT16,
+            torch.bfloat16: onnx.TensorProto.BFLOAT16,
+        }[dtype]
+        exported_model = onnx.load_model_from_string(buffer.getvalue())
+        assert exported_model.graph.output[0].type.tensor_type.elem_type == expected_elem_type
+
     # TODO: ort output correctness check for fp8
     # ONNXRuntime does not seem to be supporting bf16 gemms for cpu
     # TODO: Setup correctness check on GPU. ORT on GPU requires removing onnxruntime and installing onnxruntime_gpu
     if num_bits == 8 and dtype != torch.bfloat16 and device == "cpu":
-        buffer.seek(0)
         providers = ["CUDAExecutionProvider"] if device != "cpu" else ["CPUExecutionProvider"]
-        ort_session = onnxruntime.InferenceSession(buffer.read(), providers=providers)
+        ort_session = onnxruntime.InferenceSession(buffer.getvalue(), providers=providers)
         ort_result = ort_session.run([], {"input": dummy_input.cpu().numpy()})
         ort_result = torch.tensor(ort_result[0]).to(device)
         torch_result = model(dummy_input)

@@ -23,7 +23,7 @@ import pytest
 import torch
 
 onnx = pytest.importorskip("onnx")
-pytest.importorskip("onnxruntime")
+ort = pytest.importorskip("onnxruntime")
 from _test_utils.torch.misc import set_seed
 from _test_utils.torch.quantization.models import SimpleLinear
 from _test_utils.torch.quantization.onnx_export import TEST_MODELS, onnx_export_tester
@@ -48,6 +48,19 @@ def _export_to_onnx(model, sample_input, **kwargs):
     return onnx.load_model_from_string(buffer.read())
 
 
+def _assert_ort_matches_eager(exported_model, model, sample_input, atol=1e-2, rtol=1e-2):
+    ort_session = ort.InferenceSession(
+        exported_model.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    (ort_out,) = ort_session.run(None, {"input": sample_input.numpy()})
+    ort_tensor = torch.from_numpy(ort_out)
+    with torch.no_grad():
+        expected = model(sample_input)
+    assert ort_tensor.dtype == sample_input.dtype
+    assert ort_tensor.shape == expected.shape
+    assert torch.allclose(ort_tensor, expected, atol=atol, rtol=rtol)
+
+
 @pytest.mark.parametrize("model_cls", TEST_MODELS)
 @pytest.mark.parametrize(
     ("num_bits", "per_channel_quantization", "constant_folding"),
@@ -66,6 +79,149 @@ def test_onnx_export_cpu(model_cls, num_bits, per_channel_quantization, constant
     onnx_export_tester(
         model_cls(), "cpu", num_bits, per_channel_quantization, constant_folding, dtype
     )
+
+
+class _ResidualLinear(torch.nn.Module):
+    def __init__(self, features=16):
+        super().__init__()
+        self.fc = torch.nn.Linear(features, features)
+
+    def forward(self, x):
+        return x + self.fc(x)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "expected_elem_type"),
+    [
+        (torch.float16, TensorProto.FLOAT16),
+        (torch.bfloat16, TensorProto.BFLOAT16),
+    ],
+)
+def test_int8_export_preserves_input_dtype(dtype, expected_elem_type):
+    set_seed(0)
+    model = _ResidualLinear().to(dtype).eval()
+    sample_input = torch.randn(2, 16, dtype=dtype)
+    model = mtq.quantize(
+        model,
+        mtq.INT8_DEFAULT_CFG,
+        forward_loop=lambda quantized_model: quantized_model(sample_input),
+    )
+
+    exported_model = _export_to_onnx(
+        model,
+        sample_input,
+        input_names=["input"],
+        output_names=["output"],
+        opset_version=17,
+    )
+    graph = exported_model.graph
+    assert graph.input[0].type.tensor_type.elem_type == expected_elem_type
+    assert graph.output[0].type.tensor_type.elem_type == expected_elem_type
+
+    initializers = {tensor.name: tensor for tensor in graph.initializer}
+    (gemm,) = [node for node in graph.node if node.op_type == "Gemm"]
+    assert initializers[gemm.input[2]].data_type == expected_elem_type
+
+    (add,) = [node for node in graph.node if node.op_type == "Add"]
+    assert "input" in add.input
+
+    onnx.checker.check_model(exported_model, full_check=True)
+
+    if dtype == torch.float16:
+        _assert_ort_matches_eager(exported_model, model, sample_input)
+
+
+def test_int8_fp16_conv_and_dynamic_axes_export():
+    set_seed(0)
+    model = torch.nn.Conv2d(3, 4, 3).half().eval()
+    sample_input = torch.randn(2, 3, 6, 6, dtype=torch.float16)
+    model = mtq.quantize(
+        model,
+        mtq.INT8_DEFAULT_CFG,
+        forward_loop=lambda quantized_model: quantized_model(sample_input),
+    )
+
+    exported_model = _export_to_onnx(
+        model,
+        sample_input,
+        input_names=["input"],
+        output_names=["output"],
+        dynamic_axes={"input": {0: "batch"}, "output": {0: "batch"}},
+        opset_version=17,
+    )
+    graph = exported_model.graph
+    assert graph.input[0].type.tensor_type.elem_type == TensorProto.FLOAT16
+    assert graph.output[0].type.tensor_type.elem_type == TensorProto.FLOAT16
+    assert graph.output[0].type.tensor_type.shape.dim[0].dim_param == "batch"
+
+    initializers = {tensor.name: tensor for tensor in graph.initializer}
+    (conv,) = [node for node in graph.node if node.op_type == "Conv"]
+    assert initializers[conv.input[2]].data_type == TensorProto.FLOAT16
+
+    onnx.checker.check_model(exported_model, full_check=True)
+
+    dynamic_input = torch.randn(3, 3, 6, 6, dtype=torch.float16)
+    _assert_ort_matches_eager(exported_model, model, dynamic_input)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "trt_high_precision_dtype", "expected_elem_type", "opset_version"),
+    [
+        (torch.float32, "Float", TensorProto.FLOAT, 17),
+        (torch.float16, "Half", TensorProto.FLOAT16, 19),
+        (torch.bfloat16, "BFloat16", TensorProto.BFLOAT16, 19),
+    ],
+)
+def test_int8_matching_trt_high_precision_dtype_emits_no_casts(
+    dtype, trt_high_precision_dtype, expected_elem_type, opset_version
+):
+    set_seed(0)
+    model = torch.nn.Linear(16, 8).to(dtype).eval()
+    sample_input = torch.randn(2, 16, dtype=dtype)
+    quant_cfg = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {
+                "quantizer_name": "*weight_quantizer",
+                "cfg": {
+                    "num_bits": 8,
+                    "axis": 0,
+                    "trt_high_precision_dtype": trt_high_precision_dtype,
+                },
+            },
+            {
+                "quantizer_name": "*input_quantizer",
+                "cfg": {
+                    "num_bits": 8,
+                    "axis": None,
+                    "trt_high_precision_dtype": trt_high_precision_dtype,
+                },
+            },
+        ],
+        "algorithm": "max",
+    }
+    model = mtq.quantize(
+        model,
+        quant_cfg,
+        forward_loop=lambda quantized_model: quantized_model(sample_input),
+    )
+
+    exported_model = _export_to_onnx(
+        model,
+        sample_input,
+        input_names=["input"],
+        output_names=["output"],
+        opset_version=opset_version,
+    )
+    graph = exported_model.graph
+    assert graph.input[0].type.tensor_type.elem_type == expected_elem_type
+    assert graph.output[0].type.tensor_type.elem_type == expected_elem_type
+    assert not any(node.op_type == "Cast" for node in graph.node)
+    onnx.checker.check_model(exported_model, full_check=True)
+
+    if dtype != torch.bfloat16:
+        tol = 1e-2 if dtype == torch.float16 else 1e-4
+        _assert_ort_matches_eager(exported_model, model, sample_input, atol=tol, rtol=tol)
 
 
 def test_fp8_conv_export_preserves_custom_qdq_and_kernel_shape():
