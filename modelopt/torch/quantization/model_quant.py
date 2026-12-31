@@ -660,9 +660,15 @@ def _targets_linear_attention_quantizer(
 
 def _names_plugin_quantizer(pattern: str, quantizer_name: str) -> bool:
     """A selector must identify a plugin quantizer more precisely than a catch-all."""
-    leaf = pattern.rsplit(".", 1)[-1]
-    return leaf.strip("*") not in ("", "quantizer", "_quantizer") and fnmatch.fnmatchcase(
-        quantizer_name, leaf
+    if quantizer_name in pattern:
+        return True
+    # ``*`` also matches dots, so the part from any ``*`` on can select the quantizer's own name.
+    tails = [pattern.rsplit(".", 1)[-1]]
+    tails += [pattern[i:] for i, char in enumerate(pattern) if char == "*"]
+    return any(
+        tail.strip("*") not in ("", "quantizer", "_quantizer")
+        and fnmatch.fnmatchcase(quantizer_name, tail)
+        for tail in tails
     )
 
 

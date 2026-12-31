@@ -353,7 +353,14 @@ def test_fp4_state_recipe_selects_one_family(by_parent):
 
 
 @pytest.mark.parametrize(
-    "pattern", ["*.gdn_state_quantizer", "0.gdn_state_quantizer", "*gdn*quantizer"]
+    "pattern",
+    [
+        "*.gdn_state_quantizer",
+        "0.gdn_state_quantizer",
+        "*gdn*quantizer",
+        "*layers.1*gdn_state_quantizer",
+        "*layers.1*state_quantizer",
+    ],
 )
 def test_fp4_state_requires_matching_family(pattern):
     config = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").quantize

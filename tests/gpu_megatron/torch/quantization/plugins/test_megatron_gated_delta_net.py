@@ -185,9 +185,8 @@ def _test_fp4_state_policy(rank, size):
     config = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").quantize
     model = mtq.quantize(_make_model(size, key_dim=128), config).train()
     layer = next(m for m in model.modules() if isinstance(m, _QuantGatedDeltaNet))
-    layer.linear_attention_config = (
-        load_recipe("general/ptq/gdn_state_e2m1_k128_zbsr").quantize.linear_attention[0].cfg
-    )
+    zbsr = load_recipe("general/ptq/gdn_state_e2m1_k128_zbsr").quantize.linear_attention[0].cfg
+    layer.linear_attention_config = zbsr
     other = layer.get_extra_state()
     layer.linear_attention_config = config.linear_attention[0].cfg
     saved = layer.get_extra_state()
@@ -208,6 +207,20 @@ def _test_fp4_state_policy(rank, size):
             loss.backward()
         layer.gdn_state_quantizer.enable()
         layer.gdn_state_quantizer.enable_quant()
+
+    # The recompute must reuse the random ZBSR draws of the forward pass.
+    layer.linear_attention_config = zbsr
+    states, gated_norm = [], layer._apply_gated_norm
+
+    def record(x, gate):
+        states.append(x.detach().clone())
+        return gated_norm(x, gate)
+
+    layer._apply_gated_norm = record
+    with linear_attention_training_phase(model, [0]):
+        forward(model).mean().backward()
+    computed, recomputed = states
+    assert torch.equal(computed, recomputed)
 
 
 def test_fp4_state_policy_during_restore_and_recompute(dist_workers_size_1):
