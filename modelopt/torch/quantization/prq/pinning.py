@@ -27,7 +27,7 @@ import torch
 
 from ..ggml.common import _row_keys
 from ..utils.calib_utils import MaxEncoder, register_max_encoder
-from .backend import is_prq_quantizer, scale_anchor
+from .backend import is_prq_quantizer
 from .packing import check_packable, encode_weight
 
 __all__ = ["pin_weight", "pinned_encoding"]
@@ -83,10 +83,8 @@ def _weight_keys(weight: torch.Tensor) -> torch.Tensor:
 
 
 def _anchor(quantizer, weight: torch.Tensor) -> float:
-    anchor = scale_anchor(quantizer, weight)
-    return float(
-        torch.linalg.vector_norm(weight.detach(), float("inf")) if anchor is None else anchor
-    )
+    # The fake quantizer's anchor: the tensor's own amax, without a full-size abs().
+    return float(torch.linalg.vector_norm(weight.detach(), float("inf")))
 
 
 def pin_weight(weight: torch.Tensor, quantizer, keys: torch.Tensor | None = None) -> dict:
@@ -181,8 +179,6 @@ def cached_encoding(quantizer, weight: torch.Tensor) -> dict[str, torch.Tensor] 
 
 class _PRQMaxEncoder(MaxEncoder):
     """Lets each resident PRQ weight keep the encoding its forwards search."""
-
-    share_fused_amax = True  # PRQ shares weight_scale_2 across fused weights, as NVFP4 does
 
     def accepts(self, quantizer) -> bool:
         return is_prq_quantizer(quantizer)

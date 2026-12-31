@@ -1852,9 +1852,7 @@ def _unify_weight_amax(modules: list[torch.nn.Module]):
             return
         ranges.append((quantizer, attr, amax))
 
-    # A configured range stays on the device it was set on, maybe not its siblings'.
-    device = next((a.device for _, _, a in ranges if a.device.type != "cpu"), ranges[0][2].device)
-    shared = torch.stack([amax.reshape(()).to(device) for _, _, amax in ranges]).max()
+    shared = torch.stack([amax.reshape(()) for _, _, amax in ranges]).max()
     for quantizer, attr, amax in ranges:
         setattr(quantizer, attr, shared.reshape_as(amax))
 
