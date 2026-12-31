@@ -17,7 +17,7 @@
 
 The dataset is a plain ``torch.utils.data.Dataset``: DDP sharding is HF Trainer's
 job (``DistributedSampler``), so there is no rank/dispatch logic to test here.
-These tests cover the ``__getitem__`` contract: resampling unfit rows, fetch retries, the
+These tests cover the ``__getitem__`` contract: resample-on-miss, the
 consecutive-failure circuit breaker, and the vLLM RDMA wire-format -> batch-dict
 chain. Hidden states move over NIXL RDMA; the end-to-end tests inject a fake
 ``nixl`` agent (the library is not a test dependency) and route the sidecar HTTP
@@ -88,6 +88,8 @@ def test_getitem_resamples_past_unfit_entries():
 
         def _fetch(self, sample):
             fetched_cids.append(int(sample["cid"]))
+            if len(fetched_cids) == 1:
+                raise httpx.ReadTimeout("simulated timeout")
             return {"ok": True}
 
         def _format(self, fetched):
@@ -97,7 +99,7 @@ def test_getitem_resamples_past_unfit_entries():
     # idx 0 is unfit -> resamples forward to idx 1.
     out = ds[0]
     assert out == {"sentinel": 1}
-    assert fetched_cids == [1]
+    assert fetched_cids == [1, 1]
     # An already-fit index is returned directly.
     assert ds[3] == {"sentinel": 3}
 
@@ -312,13 +314,9 @@ def _rdma_sidecar_handler(seq, n_layers, hidden, *, on_completion=None, done_val
     (False emulates the ring lapping the slot mid-read).
     ``token_ids`` mirrors the client prompt verbatim (no drift)."""
 
-    token_ids = list(range(seq))
-
     def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal token_ids
         path = request.url.path
         if path == "/v1/completions":
-            token_ids = json.loads(request.content)["prompt"]
             if on_completion is not None:
                 on_completion(request)
             return httpx.Response(200, json={"kv_transfer_params": {"hs_req_id": "req-1"}})
@@ -332,7 +330,7 @@ def _rdma_sidecar_handler(seq, n_layers, hidden, *, on_completion=None, done_val
                     "hs_descs": base64.b64encode(b"d").decode(),
                     "hs_shape": [seq, n_layers, hidden],
                     "hs_dtype": "float32",
-                    "token_ids": token_ids,
+                    "token_ids": list(range(seq)),
                     "slot": 0,
                 },
             )
@@ -425,36 +423,11 @@ def test_fetch_round_robins_across_server_urls(monkeypatch):
     assert hosts == ["a", "b", "a", "b"]
 
 
-@pytest.mark.parametrize("failure", ["overwrite", "timeout"])
-def test_transient_failure_preserves_sample(monkeypatch, tiny_tokenizer, failure):
-    """If the first server fails, the next server should still receive conversation A."""
-    first = _rdma_sidecar_handler(2, 3, 16, done_valid=False)
-    second = _rdma_sidecar_handler(2, 3, 16)
-
-    def handler(request):
-        if request.url.host == "a":
-            if failure == "timeout":
-                raise httpx.ReadTimeout("simulated timeout")
-            return first(request)
-        return second(request)
-
-    _mock_rdma(monkeypatch, handler)
-    tiny_tokenizer.chat_template = "{{ messages[0]['content'] }}"
-    ds = EagleVllmStreamingDataset(
-        entries=[
-            {"conversation_id": text, "messages": [{"role": "user", "content": text}]}
-            for text in ("AA", "BB")
-        ],
-        tokenizer=tiny_tokenizer,
-        config=EagleVllmStreamingConfig(
-            server_urls=["http://a:8000", "http://b:8000"], model="mock-model", max_seq_len=2
-        ),
-    )
-    assert tiny_tokenizer.decode(ds[0]["input_ids"]) == "AA"
-
-
-def test_repeated_slot_overwrites_trip_circuit_breaker(monkeypatch):
-    """Stop retrying stale reads even when the corpus contains only one sample."""
+def test_lapped_slot_is_treated_as_miss(monkeypatch):
+    """If /done reports valid=False (the ring overwrote the slot mid-read), the fetched
+    bytes are stale and must be discarded as a miss -- not returned as training data.
+    Here every read is reported lapped, so __getitem__ exhausts and raises rather than
+    silently yielding corrupt hidden states."""
     seq, n_layers, hidden = 8, 3, 16
     _mock_rdma(monkeypatch, _rdma_sidecar_handler(seq, n_layers, hidden, done_valid=False))
 

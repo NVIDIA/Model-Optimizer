@@ -31,9 +31,10 @@ Keep ``num_workers`` modest so the per-server in-flight request count
 (``ranks-hitting-a-server x num_workers``) stays near the server's ``max_num_seqs``;
 flooding a cold server can stall a worker past vLLM's execute-model timeout.
 
-The base class :class:`StreamingDataset` handles tokenization, bounded fetch retries
-and loss_mask alignment. Subclasses override :meth:`_fetch` (backend) and
-:meth:`_format` (algorithm).
+The base class :class:`StreamingDataset` owns the backend-/algorithm-agnostic
+plumbing (tokenization, the retry-on-failure ``__getitem__`` loop, the
+consecutive-failure circuit breaker, loss_mask alignment); subclasses override
+:meth:`_fetch` (backend) and :meth:`_format` (algorithm).
 """
 
 import base64
@@ -203,7 +204,8 @@ class StreamingConfig(BaseModel):
     # Token-level cap applied during tokenization (right-truncation). Must hold
     # ``max_seq_len <= vllm.max_model_len``. ``None`` disables truncation.
     max_seq_len: int | None = None
-    # Bound consecutive fetch failures per worker, including retries of the same sample.
+    # Circuit breaker: raise after this many consecutive _fetch failures (per worker
+    # process) so a dead server doesn't silently resample the whole corpus.
     fail_after_consecutive_skips: int = Field(default=16, ge=1)
 
 
@@ -215,8 +217,9 @@ class StreamingDataset(Dataset):
     algorithm-level contract, declared as a ``TypedDict`` in :attr:`fetch_payload_cls`
     and validated against the actual ``_fetch`` output on every sample.
 
-    ``__getitem__`` probes forward past unfit entries. Transient fetch failures retry
-    the same tokenized sample so a transport error cannot change the sampler's selection.
+    ``__getitem__`` must always return a valid sample for the sampler's index, so it
+    retries transient failures and probes forward past unfit entries rather
+    than skipping (a skip would shrink the batch and desync DDP).
     """
 
     config_cls: type[StreamingConfig] = StreamingConfig
@@ -269,7 +272,12 @@ class StreamingDataset(Dataset):
         return len(self.entries)
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
-        """Fetch the sampled entry, skipping only unfit or explicitly rejected rows."""
+        """Tokenize -> fetch -> format the sample at ``idx``, resampling on miss.
+
+        An unfit entry advances to the next index. Transient errors retry the same
+        tokenized sample. Fetch failures count toward
+        the circuit breaker, which raises once ``fail_after_consecutive_skips`` is hit.
+        """
         n = len(self.entries)
         for offset in range(n):
             entry = self.entries[(idx + offset) % n]
@@ -425,8 +433,7 @@ class StreamingDataset(Dataset):
 
         Returns:
             Dict carrying at least the keys declared by :attr:`fetch_payload_cls`,
-            or ``None`` to skip this sample. Raise ``OSError`` or ``httpx.HTTPError``
-            to retry it. Both count toward the circuit breaker.
+            or ``None`` to skip this sample (counts toward the circuit breaker).
         """
         raise NotImplementedError("Subclasses must implement _fetch")
 
@@ -552,7 +559,7 @@ class EagleVllmStreamingDataset(StreamingDataset):
             self._remote_by_host[host] = self._nixl.add_remote_agent(base64.b64decode(m))
         return self._remote_by_host[host]
 
-    def _fetch(self, sample: dict) -> EagleFetchPayload:
+    def _fetch(self, sample: dict) -> EagleFetchPayload | None:
         """Fetch one sample's hidden states from the server over NIXL RDMA.
 
         POST the pre-tokenized prompt (``max_tokens=1``) to get the connector's
@@ -573,6 +580,9 @@ class EagleVllmStreamingDataset(StreamingDataset):
                 "temperature": 0,
             },
         )
+        if r.status_code in (400, 413, 422):
+            warn_rank_0(f"[streaming] rejected prompt {sample['cid']}: HTTP {r.status_code}")
+            return None
         r.raise_for_status()
         kv = r.json().get("kv_transfer_params") or {}
         # Fail loud on undersized pool slots: if the serve connector's max_tokens is below our
@@ -645,7 +655,7 @@ class EagleVllmStreamingDataset(StreamingDataset):
         agent.release_xfer_handle(h)
         hidden_states = view.clone()  # copy out before /done so the gen check brackets the read
         # /done frees the slot + reports valid; valid=False -> ring lapped us mid-read, bytes
-        # stale -> retry. A failed /done can't prove staleness, so default valid=True.
+        # stale -> resample. A failed /done can't prove staleness, so default valid=True.
         try:
             valid = self._http_rdma.get(
                 f"http://{host}:{port}/done", params={"req_id": rid}
