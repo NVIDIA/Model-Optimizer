@@ -469,8 +469,7 @@ def test_sidecar_port_taken_from_response(monkeypatch):
     must address the /meta, /desc and /done sidecar calls at that port (not a hardcoded
     default), so a non-default connector sidecar_port works without an env override."""
     seq, n_layers, hidden = 8, 3, 16
-    advertised_port = 23456
-    seen_ports: set[int] = set()
+    seen_ports = {}
     base = _rdma_sidecar_handler(seq, n_layers, hidden)
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -481,7 +480,7 @@ def test_sidecar_port_taken_from_response(monkeypatch):
                     "kv_transfer_params": {"hs_req_id": "req-1", "hs_sidecar_port": advertised_port}
                 },
             )
-        seen_ports.add(request.url.port)
+        seen_ports[request.url.path] = request.url.port
         return base(request)
 
     _mock_rdma(monkeypatch, handler)
@@ -495,8 +494,10 @@ def test_sidecar_port_taken_from_response(monkeypatch):
             max_seq_len=seq,
         ),
     )
-    ds[0]
-    assert seen_ports == {advertised_port}
+    for advertised_port in (23456, 23457):
+        seen_ports.clear()
+        ds[0]
+        assert seen_ports == dict.fromkeys(("/meta", "/desc", "/done"), advertised_port)
 
 
 # ---------------------------------------------------------------------------
