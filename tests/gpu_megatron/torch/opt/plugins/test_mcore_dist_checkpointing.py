@@ -16,11 +16,36 @@
 import io
 from functools import partial
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from modelopt.torch.opt.plugins import mcore_dist_checkpointing as checkpoint
+
+
+def _test_sharded_save_refuses_on_all_ranks(tmp_path, rank, size):
+    class Stage(torch.nn.Module):
+        def modelopt_validate_checkpoint(self):
+            if rank == 1:
+                raise NotImplementedError("Stage has non-scalar checkpoint state.")
+
+    model = Stage()
+    checkpoint.mto.ModeloptStateManager(model, init_state=True)
+    with (
+        patch.object(
+            checkpoint.dist_checkpointing,
+            "save",
+            side_effect=AssertionError("A peer reached the writer after validation failed."),
+        ),
+        pytest.raises((NotImplementedError, RuntimeError), match="non-scalar checkpoint"),
+    ):
+        checkpoint.save_sharded_modelopt_state.__wrapped__([model], tmp_path)
+    assert not (tmp_path / "modelopt_state").exists()
+
+
+def test_sharded_save_refuses_on_all_ranks(tmp_path, dist_workers_size_2):
+    dist_workers_size_2.run(partial(_test_sharded_save_refuses_on_all_ranks, tmp_path))
 
 
 @pytest.mark.parametrize("read_saved_layout", [False, True], ids=["deferred", "checked"])

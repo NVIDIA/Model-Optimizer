@@ -77,6 +77,7 @@ from modelopt.recipe.presets import (
     RecipeSupersededAction,
 )
 from modelopt.torch.export import ensure_local_checkpoint
+from modelopt.torch.opt.conversion import _validate_checkpoint_state
 from modelopt.torch.utils import print_args, print_rank_0, warn_rank_0
 from modelopt.torch.utils.dataset_utils import get_supported_datasets
 from modelopt.torch.utils.mlflow import Tool, masked_args, resolved_recipe_texts
@@ -499,6 +500,10 @@ def main(args: argparse.Namespace):
     if args.compress:
         mtq.compress(unwrapped_model)
         print_rank_0("Weights are now compressed to low-bit!")
+
+    # Bridge owns the writer collectives, so agree on local checks before calling it.
+    with dist.fail_together("Validate ModelOpt checkpoint state for Bridge PTQ"):
+        _validate_checkpoint_state(unwrapped_model)
 
     # Save the quantizer summary alongside the checkpoint for later inspection. Only the master
     # rank writes the file to avoid a multi-rank race on the same path.

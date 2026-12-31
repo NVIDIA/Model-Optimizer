@@ -41,11 +41,18 @@ from modelopt.torch.opt.utils import forward_with_reshard
 from modelopt.torch.quantization.config import QuantizeConfig
 from modelopt.torch.quantization.conversion import (
     _validate_linear_attention_quantizers,
+    _validate_quantizer_calibration,
     preserve_quantizer_attributes_context,
     set_quantizer_attributes_partial,
     set_quantizer_by_cfg,
 )
-from modelopt.torch.utils import atomic_print, restore_training_modes, safe_load, safe_save
+from modelopt.torch.utils import (
+    atomic_print,
+    restore_training_modes,
+    safe_load,
+    safe_save,
+    unwrap_model,
+)
 from modelopt.torch.utils.moe import expert_parallel_mesh
 
 from . import model_calib
@@ -356,26 +363,25 @@ def _refuse_awq_on_a_sharded_fsdp2_model(
         )
 
 
-def _refuse_a_malformed_variable() -> None:
-    """Parse the ``MODELOPT_*`` variables quantizing reads, which raises on a malformed one.
+def _preflight_quantization(validate: Callable[[], None] | None = None) -> None:
+    """Validate quantization configuration and environment before changing the model.
 
-    Their readers (the weight check, module conversion, calibration) run once the model has begun
-    to change, so the entry points call this before they change it. In a distributed run each rank
-    parses its own environment, and every rank raises if one fails: a rank raising alone would
-    leave the others waiting for it in calibration.
+    Weight checks, conversion and calibration read environment options after the model has begun
+    to change. Check those options and rank-local recipe constraints here so a validation error
+    on one rank does not leave its peers waiting in calibration.
     """
 
-    def parse() -> None:
+    def check() -> None:
         env.skip_weight_quant_check()
         env.tegrouped_compile_weight_loop()
         env.nvfp4_triton_sweep()
+        if validate is not None:
+            validate()
 
-    # all_reduce refuses a distributed launch with no process group, where each rank quantizes on
-    # its own.
     if dist.is_distributed_run():
-        dist.all_reduce("its MODELOPT_* variables", parse, combine=lambda _: None)
+        dist.all_reduce("Validate quantization configuration", check, combine=lambda _: None)
     else:
-        parse()
+        check()
 
 
 # TODO: Descriptors for the supported algorithms
@@ -409,7 +415,11 @@ def calibrate(
     """
     _refuse_awq_on_a_sharded_fsdp2_model(model, algorithm)
     _refuse_unsupported_distributed_calibration(model, algorithm)
-    _refuse_a_malformed_variable()
+    _preflight_quantization(
+        (lambda: _validate_quantizer_calibration(model, None, algorithm))
+        if forward_loop is not None and algorithm is not None
+        else None
+    )
     _refuse_packed_weights_in_calibration(model, algorithm)
     if forward_loop is not None:
         # get the number of arguments of forward_loop
@@ -768,8 +778,20 @@ def quantize(
     quantize_config = QuantizeConfig(**dict(config))
     _refuse_awq_on_a_sharded_fsdp2_model(model, config.get("algorithm"))
     _refuse_unsupported_distributed_calibration(model, config.get("algorithm"))
-    _refuse_a_malformed_variable()
-    if not is_quantized(model):
+    already_quantized = False
+
+    def validate() -> None:
+        nonlocal already_quantized
+        already_quantized = is_quantized(model)
+        target = model if already_quantized else unwrap_model(model, force_unwrap=True)
+        _validate_quantizer_calibration(
+            target,
+            quantize_config.quant_cfg,
+            config.get("algorithm") if forward_loop is not None else None,
+        )
+
+    _preflight_quantization(validate)
+    if not already_quantized:
         model = apply_mode(model, mode=[("quantize", dict(config))], registry=QuantizeModeRegistry)
     else:
         with dist.fail_together("ModelOpt router weighting placement"):
@@ -1484,7 +1506,7 @@ def auto_quantize(
             raise TypeError("`quantization_formats` must be a sequence of formats.")
         quantization_formats = list(quantization_formats)
     plan = dist.recorded_distribution_plan(model)
-    _refuse_a_malformed_variable()
+    _preflight_quantization()
 
     method_name, method_config = _parse_auto_quantize_method(method)
     is_kv_search = constraints is not None and constraints.get("cost_model") == COST_MODEL_KV_CACHE
