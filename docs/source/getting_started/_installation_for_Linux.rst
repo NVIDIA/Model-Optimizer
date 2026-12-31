@@ -98,11 +98,7 @@ optional dependencies pre-installed.
 If you use other suggested docker images, ModelOpt is pre-installed with some of the below optional dependencies.
 Make sure to upgrade to the latest version of ModelOpt (with appropriate optional dependencies you need) using pip as shown below.
 
-.. important::
-
-    On Linux aarch64, if the environment already has ONNX Runtime, follow the
-    :ref:`upgrade steps <Upgrade-ORT-Linux-aarch64>` first. For a CPU-only ONNX Runtime, use the
-    :ref:`CPU-only alternative <CPU-Only-ORT-Linux-aarch64>` instead of ``[all]`` or ``[onnx]``.
+On Linux aarch64, first see :ref:`upgrading ONNX Runtime or installing CPU-only <Upgrade-ORT-Linux-aarch64>`.
 
 .. code-block:: bash
 
@@ -151,60 +147,61 @@ them. Without a usable GPU, ONNX Runtime falls back to the CPU.
 
 .. _Upgrade-ORT-Linux-aarch64:
 
-**Upgrading or switching ONNX Runtime on Linux aarch64**
+.. admonition:: Linux aarch64 — upgrading ONNX Runtime or installing CPU-only
+   :class: dropdown
 
-Earlier ModelOpt releases installed the CPU-only ``onnxruntime`` package on Linux aarch64. It provides
-the same Python module as ``onnxruntime-gpu``, and pip does not remove one when it installs the other.
-Remove both packages before you upgrade an existing environment:
+   **Upgrading or switching ONNX Runtime**
 
-.. code-block:: bash
+   Earlier ModelOpt releases installed the CPU-only ``onnxruntime`` package on Linux aarch64. It provides
+   the same Python module as ``onnxruntime-gpu``, and pip does not remove one when it installs the other.
+   Remove both packages before you upgrade an existing environment:
 
-    pip uninstall -y onnxruntime onnxruntime-gpu
-    pip install -U "nvidia-modelopt[onnx]"
+   .. code-block:: bash
 
-Then run a small model on the GPU. ``get_available_providers()`` is not enough, because it lists
-``CUDAExecutionProvider`` even when the CUDA libraries cannot be loaded. This check fails if ONNX
-Runtime falls back to the CPU:
+       pip uninstall -y onnxruntime onnxruntime-gpu
+       pip install -U "nvidia-modelopt[onnx]"
 
-.. code-block:: bash
+   Then run a small model on the GPU. ``get_available_providers()`` is not enough, because it lists
+   ``CUDAExecutionProvider`` even when the CUDA libraries cannot be loaded. This check fails if ONNX
+   Runtime falls back to the CPU:
 
-    python - <<'EOF'
-    import numpy as np
-    import onnx.parser
-    import onnxruntime as ort
+   .. code-block:: bash
 
-    ort.preload_dlls()  # Load the CUDA and cuDNN libraries installed by pip
-    model = onnx.parser.parse_model(
-        '<ir_version: 9, opset_import: ["": 17]>'
-        "check (float[2,2] x) => (float[2,2] y) { y = MatMul(x, x) }"
-    )
-    options = ort.SessionOptions()
-    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
-    session = ort.InferenceSession(
-        model.SerializeToString(), options, providers=["CUDAExecutionProvider"]
-    )
-    assert "CUDAExecutionProvider" in session.get_providers(), "ONNX Runtime fell back to the CPU"
-    session.disable_fallback()  # Fail instead of retrying on the CPU if the run fails
-    print(session.run(None, {"x": np.eye(2, dtype=np.float32)})[0])
-    EOF
+       python - <<'EOF'
+       import numpy as np
+       import onnx.parser
+       import onnxruntime as ort
 
-.. _CPU-Only-ORT-Linux-aarch64:
+       ort.preload_dlls()  # Load the CUDA and cuDNN libraries installed by pip
+       model = onnx.parser.parse_model(
+           '<ir_version: 9, opset_import: ["": 17]>'
+           "check (float[2,2] x) => (float[2,2] y) { y = MatMul(x, x) }"
+       )
+       options = ort.SessionOptions()
+       options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+       session = ort.InferenceSession(
+           model.SerializeToString(), options, providers=["CUDAExecutionProvider"]
+       )
+       assert "CUDAExecutionProvider" in session.get_providers(), "ONNX Runtime fell back to the CPU"
+       session.disable_fallback()  # Fail instead of retrying on the CPU if the run fails
+       print(session.run(None, {"x": np.eye(2, dtype=np.float32)})[0])
+       EOF
 
-**CPU-only alternative on Linux aarch64**
+   **CPU-only alternative**
 
-To use the CPU-only ONNX Runtime, e.g. with glibc older than 2.34, install the ONNX dependencies
-explicitly instead of using ``[onnx]`` or ``[all]``, which require ``onnxruntime-gpu``. Use the same
-commands to upgrade:
+   To use the CPU-only ONNX Runtime, e.g. with glibc older than 2.34, install the ONNX dependencies
+   explicitly instead of using ``[onnx]`` or ``[all]``, which require ``onnxruntime-gpu``. Use the same
+   commands to upgrade:
 
-.. code-block:: bash
+   .. code-block:: bash
 
-    pip uninstall -y onnxruntime onnxruntime-gpu
-    pip install -U nvidia-modelopt
-    pip install cppimport lief ml_dtypes "onnx-graphsurgeon>=0.6.1" "onnx~=1.21.0" \
-        "onnxconverter-common~=1.16.0" onnxscript "onnxslim>=0.1.78" "polygraphy>=0.53.4" \
-        "onnxruntime~=1.24.2"
+       pip uninstall -y onnxruntime onnxruntime-gpu
+       pip install -U nvidia-modelopt
+       pip install cppimport lief ml_dtypes "onnx-graphsurgeon>=0.6.1" "onnx~=1.21.0" \
+           "onnxconverter-common~=1.16.0" onnxscript "onnxslim>=0.1.78" "polygraphy>=0.53.4" \
+           "onnxruntime~=1.24.2"
 
-Other extras, such as ``nvidia-modelopt[hf]``, can be installed as usual.
+   Other extras, such as ``nvidia-modelopt[hf]``, can be installed as usual.
 
 **CUDA 12.8 alternative on Linux x86-64**
 
