@@ -28,6 +28,7 @@ import torch
 from safetensors.torch import safe_open, save_file
 
 from modelopt.torch.utils import import_plugin
+from modelopt.torch.utils.blockwise import apply_block_scales
 
 with import_plugin("megatron"):
     from megatron.core.parallel_state import (
@@ -478,30 +479,19 @@ def get_safetensor(
             )
             if weight_scale_inv is None:
                 raise ValueError(f"Fail to dequantize [{key}]! weight_scale_inv not found!")
-            else:
-                # [TODO]: may need padding here
-                out_dim, in_dim = tensor.shape
-                blk_out_dim, blk_in_dim = weight_scale_inv.shape
-
-                tensor = tensor.to(torch.bfloat16)
-                if out_dim % 128 > 0 or in_dim % 128 > 0:
-                    padded_tensor = torch.zeros(
-                        blk_out_dim * 128, blk_in_dim * 128, dtype=torch.bfloat16
+            # Aligned weights previously required an exact grid for the reshape.
+            rows, cols = tensor.shape
+            if rows % 128 == 0 and cols % 128 == 0:
+                expected_shape = (rows // 128, cols // 128)
+                if weight_scale_inv.shape != expected_shape:
+                    raise ValueError(
+                        f"Invalid scale grid for [{key}]: expected {expected_shape}, "
+                        f"got {tuple(weight_scale_inv.shape)}"
                     )
-                    padded_tensor[:out_dim, :in_dim] = tensor
-                else:
-                    padded_tensor = tensor
-
-                padded_tensor = padded_tensor.reshape(blk_out_dim, 128, blk_in_dim, 128)
-                weight_scale_inv = weight_scale_inv.to(torch.bfloat16)
-                weight_scale_inv = weight_scale_inv.reshape(blk_out_dim, 1, blk_in_dim, 1)
-                padded_tensor = padded_tensor * weight_scale_inv
-                padded_tensor = padded_tensor.view(blk_out_dim * 128, blk_in_dim * 128)
-
-                if out_dim % 128 > 0 or in_dim % 128 > 0:
-                    tensor = padded_tensor[:out_dim, :in_dim]
-                else:
-                    tensor = padded_tensor
+            # Preserve the legacy BF16 multiplication, including scale rounding.
+            tensor = apply_block_scales(
+                tensor.to(torch.bfloat16), weight_scale_inv.to(torch.bfloat16), (128, 128)
+            )
 
     return tensor.contiguous()
 

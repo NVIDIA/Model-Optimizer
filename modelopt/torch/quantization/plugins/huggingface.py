@@ -40,6 +40,7 @@ from modelopt.torch.kernels.quantization.gemm import IS_AVAILABLE as IS_TRITON_A
 from modelopt.torch.models import import_model_modules
 from modelopt.torch.opt.dynamic import DynamicModule
 from modelopt.torch.utils import warn_rank_0
+from modelopt.torch.utils.blockwise import apply_block_scales
 from modelopt.torch.utils.distributed import ParallelState, recorded_distribution_plan
 
 from ..algorithms import AutoQuantizeGradientSearcher
@@ -1268,8 +1269,7 @@ class _QuantFP8Experts(_QuantFusedExperts):
         dtype = dtype or self._materialized_dtype()
         scales = self._local_experts(getattr(self, f"{name}_scale_inv"))[idx].float()
         rows, cols = self.block_size or (weight.shape[0] // scales.shape[0], weight.shape[1])
-        scales = scales.repeat_interleave(rows, 0).repeat_interleave(cols, 1)
-        return (weight.float() * scales[: weight.shape[0], : weight.shape[1]]).to(dtype)
+        return apply_block_scales(weight.float(), scales, (rows, cols)).to(dtype)
 
     def linear(self, input, weight, weight_scale_inv, activation_scale=None):
         # Preserve the FP8 view's storage offset for the per-expert quantizer lookup.
