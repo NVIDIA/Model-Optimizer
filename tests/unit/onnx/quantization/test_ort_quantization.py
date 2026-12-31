@@ -28,7 +28,7 @@ from onnxruntime.quantization.calibrate import (
     TensorsData,
 )
 
-from modelopt.onnx.quantization import ort_calibration_per_node, ort_patches
+from modelopt.onnx.quantization import ort_calibration_per_node, ort_patches, quantize
 from modelopt.onnx.quantization.ort_calibration import (
     _collect_value,
     _prepare_histogram_data,
@@ -360,3 +360,128 @@ def test_single_node_calibration_end_to_end(
             np.testing.assert_allclose(
                 per_node_scales[name], std_scales[name], rtol=1e-5, atol=1e-6
             )
+
+
+@pytest.mark.parametrize("quantize_mode", ["int8", "fp8"])
+@pytest.mark.parametrize("calibration_method", ["entropy", "max"])
+def test_single_node_calibration_rmsnorm(tmp_path, monkeypatch, quantize_mode, calibration_method):
+    """Check that the square and the division can both consume the first MatMul output.
+
+    Args:
+        tmp_path: Directory for input and quantized models.
+        monkeypatch: Fixture to restore ORT patches after calibration.
+        quantize_mode: Quantization format.
+        calibration_method: Range collection method.
+
+    Returns:
+        None.
+
+    Raises:
+        AssertionError: If quantizers are missing or CPU outputs differ or are nonfinite.
+    """
+    _snapshot_ort_patch_targets(monkeypatch)
+    monkeypatch.setattr(ort_calibration_per_node.gc, "collect", lambda: 0)
+    rng = np.random.default_rng(0)
+    graph = helper.make_graph(
+        [
+            helper.make_node("MatMul", ["x", "W1"], ["h"], name="mm1"),
+            helper.make_node("Mul", ["h", "h"], ["sq"], name="square"),
+            helper.make_node("ReduceMean", ["sq", "axes"], ["var"], name="mean", keepdims=1),
+            helper.make_node("Add", ["var", "eps"], ["v"], name="add"),
+            helper.make_node("Sqrt", ["v"], ["rms"], name="sqrt"),
+            helper.make_node("Div", ["h", "rms"], ["h_norm"], name="norm"),
+            helper.make_node("MatMul", ["h_norm", "W2"], ["y"], name="mm2"),
+        ],
+        "rmsnorm",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [4, 16])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [4, 16])],
+        [
+            numpy_helper.from_array(rng.uniform(-0.5, 0.5, (16, 16)).astype(np.float32), "W1"),
+            numpy_helper.from_array(rng.uniform(-0.5, 0.5, (16, 16)).astype(np.float32), "W2"),
+            numpy_helper.from_array(np.array([-1], dtype=np.int64), "axes"),
+            numpy_helper.from_array(np.array(1e-5, dtype=np.float32), "eps"),
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 19)], ir_version=10)
+    model_path = tmp_path / "rmsnorm.onnx"
+    onnx.save(model, model_path)
+    data = rng.uniform(-1, 1, (4, 16)).astype(np.float32)
+    # ORT can fuse FP8 Q/DQ into MatMulIntegerToFloat, which only accepts integer inputs.
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    outputs = []
+    for per_node in (False, True):
+        output_path = tmp_path / f"quantized_{per_node}.onnx"
+        quantize(
+            str(model_path),
+            output_path=str(output_path),
+            quantize_mode=quantize_mode,
+            calibration_method=calibration_method,
+            calibration_data=data,
+            calibration_eps=["cpu"],
+            high_precision_dtype="fp32",
+            calibrate_per_node=per_node,
+        )
+        result = onnx.load(output_path)
+        onnx.checker.check_model(result, full_check=True)
+        q_inputs = sorted(n.input[0] for n in result.graph.node if n.op_type == "QuantizeLinear")
+        assert q_inputs == ["W1", "W2", "h_norm", "x"]
+        session = ort.InferenceSession(output_path, options, providers=["CPUExecutionProvider"])
+        output = session.run(None, {"x": data})[0]
+        assert np.isfinite(output).all()
+        outputs.append(output)
+    np.testing.assert_allclose(outputs[1], outputs[0], rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "calibrater", [ort_patches.MinMaxCalibrater, ort_patches.HistogramCalibrater]
+)
+@pytest.mark.parametrize(
+    ("op", "operands", "inputs", "initializers"),
+    [
+        ("Sum", ["z", "x", "z"], ["z", "x"], []),
+        ("Mul", ["c", "c"], [], ["c"]),
+        ("Clip", ["sq", "", "upper"], ["sq", "upper"], []),
+    ],
+)
+def test_single_node_calibration_inputs(
+    tmp_path, monkeypatch, calibrater, op, operands, inputs, initializers
+):
+    """Check that subgraph definitions are unique while operand positions are preserved.
+
+    Args:
+        tmp_path: Directory for the single-node models.
+        monkeypatch: Fixture to restore ORT patches.
+        calibrater: ORT calibrator class.
+        op: Operator to extract.
+        operands: Positional node inputs.
+        inputs: Expected graph inputs in first-use order.
+        initializers: Expected constant names.
+
+    Returns:
+        None.
+
+    Raises:
+        AssertionError: If dependencies, definitions or operands change.
+    """
+    _snapshot_ort_patch_targets(monkeypatch)
+    patch_ort_modules(True)
+    graph = helper.make_graph(
+        [helper.make_node(op, operands, ["y"])],
+        "single_node",
+        [helper.make_tensor_value_info(name, TensorProto.FLOAT, []) for name in inputs],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [])],
+        [numpy_helper.from_array(np.array(2, dtype=np.float32), name) for name in initializers],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 19)], ir_version=10)
+    model_path = tmp_path / "model.onnx"
+    onnx.save(model, model_path)
+    collector = calibrater(model_path, [], str(tmp_path / "augmented.onnx"))
+    collector.augment_graph()
+    ((path, (dependencies, _)),) = collector.single_node_model_path_map.items()
+    subgraph = onnx.load(path)
+    assert dependencies == inputs
+    assert [i.name for i in subgraph.graph.input] == inputs
+    assert [i.name for i in subgraph.graph.initializer] == initializers
+    assert list(subgraph.graph.node[0].input) == operands
+    onnx.checker.check_model(subgraph, full_check=True)
