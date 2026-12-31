@@ -1730,17 +1730,21 @@ def _fused_experts_wrapper(module):
 def _is_fused_experts_module(module):
     """Check if a module is a fused MoE expert container compatible with _QuantFusedExperts.
 
-    That is one :func:`_fused_experts_wrapper` detects, or one whose class registered a subclass of
-    it, as Nemotron-H's non-gated experts and transformers' FP8 experts do.
-    Transposed containers match too, though registration skips them:
-    :func:`normalize_experts_impl_on_the_fly` must still find them, to keep GPT-OSS's own wrapper on
-    eager, the only forward on which it quantizes ``down_proj``'s input (it intercepts the eager
-    forward's ``bmm``/``matmul``).
+    Explicit wrappers such as GPT-OSS still match their own layout so backend normalization can
+    select the forward they intercept.
     """
-    if _fused_experts_wrapper(module) is not None:
-        return True
     wrapper = QuantModuleRegistry.get(type(module)) if hasattr(module, "num_experts") else None
-    return wrapper is not None and issubclass(wrapper, _QuantFusedExperts)
+    if wrapper is None or issubclass(wrapper, _QuantAutoFusedExperts):
+        return _QuantAutoFusedExperts._can_quantize(module)
+    return issubclass(wrapper, _QuantFusedExperts) or _fused_experts_wrapper(module) is not None
+
+
+class _QuantAutoFusedExperts(_QuantFusedExperts):
+    @classmethod
+    def _can_quantize(cls, module):
+        return _fused_experts_wrapper(module) is not None and not _has_transposed_expert_weights(
+            module
+        )
 
 
 def register_fused_experts_on_the_fly(model):
@@ -1753,17 +1757,15 @@ def register_fused_experts_on_the_fly(model):
     Skips modules that are already registered (e.g. Llama4TextExperts, GptOssExperts
     have their own explicit registrations with different quantization strategies).
     """
-    visited_types = set()
     for name, module in model.named_modules():
         mod_type = type(module)
-
-        if mod_type in visited_types or QuantModuleRegistry.get(mod_type) is not None:
+        registered = QuantModuleRegistry.get(mod_type)
+        if registered is not None and not issubclass(registered, _QuantAutoFusedExperts):
             continue
 
-        visited_types.add(mod_type)
-
-        wrapper = _fused_experts_wrapper(module)
-        if wrapper is not None and _transposed_experts([module]):
+        if _fused_experts_wrapper(module) is None:
+            continue
+        if _has_transposed_expert_weights(module):
             # `_fused_experts_wrapper` matches on parameter SHAPE only, so it also claims a
             # transposed `(num_experts, in_dim, out_dim)` container. The fused-experts export
             # (export/moe_utils.py) then splits gate/up by slicing dim 1 at `intermediate_dim`, the
@@ -1777,12 +1779,24 @@ def register_fused_experts_on_the_fly(model):
                 "Llama4TextExperts have."
             )
             continue
-        if wrapper is not None:
+        if registered is None:
             print(
                 f"\033[1mDetected fused MoE experts '{name}' of type {mod_type.__name__}, "
-                f"registering with {wrapper.__name__}.\033[0m"
+                f"registering with {_QuantAutoFusedExperts.__name__}.\033[0m"
             )
-            QuantModuleRegistry.register({mod_type: f"hf.{mod_type.__name__}"})(wrapper)
+            QuantModuleRegistry.register({mod_type: f"hf.{mod_type.__name__}"})(
+                _QuantAutoFusedExperts
+            )
+
+
+def _has_transposed_expert_weights(module) -> bool:
+    if getattr(module, "is_transposed", False):
+        return True
+    wrapper = _fused_experts_wrapper(module)
+    return (
+        wrapper is not None
+        and getattr(module, wrapper._first_proj_attr).shape[-1] != module.down_proj.shape[1]
+    )
 
 
 def _transposed_experts(modules) -> list[str]:
@@ -1795,15 +1809,7 @@ def _transposed_experts(modules) -> list[str]:
     wrapper is responsible for the layout.
     """
     return sorted(
-        {
-            type(module).__name__
-            for module in modules
-            if getattr(module, "is_transposed", False)
-            or (
-                (wrapper := _fused_experts_wrapper(module)) is not None
-                and getattr(module, wrapper._first_proj_attr).shape[-1] != module.down_proj.shape[1]
-            )
-        }
+        {type(module).__name__ for module in modules if _has_transposed_expert_weights(module)}
     )
 
 

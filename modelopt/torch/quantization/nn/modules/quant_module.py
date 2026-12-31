@@ -48,9 +48,17 @@ class QuantModule(DynamicModule):
     _parallel_state: ParallelState
 
     @classmethod
+    def _can_quantize(cls, module: nn.Module) -> bool:
+        return True
+
+    @classmethod
     @torch.no_grad()
     def convert(cls, module: nn.Module, **setup_kwargs: Any) -> "QuantModule":
         """Convert the module to a dynamic module."""
+        if not cls._can_quantize(module):
+            raise NotImplementedError(
+                f"{cls.__name__} cannot quantize this {type(module).__name__} instance."
+            )
         module = super().convert(module, **setup_kwargs)
 
         # setup parallel state now that the module is converted
