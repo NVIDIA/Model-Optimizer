@@ -785,6 +785,10 @@ def _save_pretrained(
                 raise ValueError(
                     f"Source weights conflict with calibrated tensors: {sorted(overlap)}"
                 )
+            # Transformers prefers a bare model.safetensors over the index for both shards.
+            single = destination / "model.safetensors"
+            if single.is_file():
+                single.rename(destination / "model-00001-of-00002.safetensors")
             carried = carry_over_unplaced_weights(destination, model)
             if missing := unplaced - carried:
                 raise OSError(f"Failed to save source weights: {sorted(missing)}")

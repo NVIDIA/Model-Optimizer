@@ -939,6 +939,13 @@ def test_save_pretrained_refuses_before_calibrating(monkeypatch, tmp_path, unsup
 def test_save_pretrained_preserves_unloaded_weights(monkeypatch, tmp_path, case):
     """An MTP tensor in a model shard and a separate weight file must both survive calibration."""
     if case == "vlm":
+        from transformers import (
+            AutoProcessor,
+            Qwen2VLImageProcessor,
+            Qwen3VLProcessor,
+            Qwen3VLVideoProcessor,
+        )
+
         source = create_tiny_qwen3_5_moe_vl_dir(
             tmp_path,
             tokenizer=_TinyQwen35Tokenizer(),
@@ -946,7 +953,11 @@ def test_save_pretrained_preserves_unloaded_weights(monkeypatch, tmp_path, case)
             layer_types=["full_attention"],
             use_cache=False,
         )
-        get_tiny_tokenizer().save_pretrained(source)
+        Qwen3VLProcessor(
+            image_processor=Qwen2VLImageProcessor(patch_size=16),
+            video_processor=Qwen3VLVideoProcessor(),
+            tokenizer=get_tiny_tokenizer(),
+        ).save_pretrained(source)
     else:
         source = create_tiny_qwen3_dir(tmp_path, with_tokenizer=True)
     shard = source / "model.safetensors"
@@ -990,16 +1001,37 @@ def test_save_pretrained_preserves_unloaded_weights(monkeypatch, tmp_path, case)
     weights = indexed_weight_map(saved)
     assert torch.equal(load_file(saved / weights[key])[key], mtp)
     assert (saved / "mtp.safetensors").read_bytes() == (source / "mtp.safetensors").read_bytes()
+    source.rename(tmp_path / "original_source")
     if case == "vlm":
         # Older Transformers saves the vision tower under model.language_model.visual.
         assert any(".visual." in name for name in weights)
         assert "lm_head.weight" in weights
-    model = loaded[0]
+        processor = AutoProcessor.from_pretrained(saved, local_files_only=True)
+        assert processor.image_processor.patch_size == 16
+    else:
+        # Transformers must see the indexed MTP key even though Qwen3 has no MTP head.
+        _, info = AutoModelForCausalLM.from_pretrained(
+            saved, output_loading_info=True, local_files_only=True
+        )
+        assert key in info["unexpected_keys"]
+        assert "mtp.fc.weight" not in info["unexpected_keys"]
+    export = tmp_path / "export"
+    _, retry = _parse_hf_ptq_args(
+        monkeypatch,
+        *("--pyt_ckpt_path", str(saved), "--recipe", args.recipe),
+        *("--skip_generate", "--export_path", str(export)),
+    )
+    retry.local_checkpoint_path = str(saved)
+    reloaded = hf_ptq.load_model(retry)
+    model, restored = loaded[0], reloaded[0]
     assert mto.load_modelopt_state(saved / "modelopt_state.pth") == mto.modelopt_state(model)
-    restored = hf_ptq.get_model(str(saved), device="cpu")
     assert restored._modelopt_unplaced_source_keys == [key]
     torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
     torch.testing.assert_close(model(**batch).logits, restored(**batch).logits, rtol=0, atol=0)
+
+    hf_ptq.quantize_main(retry, *reloaded)
+    assert torch.equal(load_file(export / indexed_weight_map(export)[key])[key], mtp)
+    assert (export / "mtp.safetensors").read_bytes() == (saved / "mtp.safetensors").read_bytes()
 
 
 @pytest.mark.parametrize(

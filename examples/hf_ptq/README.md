@@ -917,7 +917,9 @@ during calibration.
 The checkpoint preserves the original chat templates, parser plugins and processor files.
 It also keeps weights that Transformers did not load, including multi-token prediction
 (MTP) tensors in the main shards and separate files such as `mtp.safetensors`.
-These weights remain uncalibrated and are available for later export.
+These weights remain uncalibrated. Re-exporting the checkpoint with `hf_ptq.py` preserves
+them. The `llm_qat/train.py` and `llm_qat/export.py` scripts do not carry unloaded MTP
+weights or standalone MTP files forward.
 
 Saving runs in a single process, which can spread the model across several GPUs.
 Use standard Hugging Face weight filenames. A custom `transformers_weights` filename
@@ -938,10 +940,27 @@ python hf_ptq.py --pyt_ckpt_path Qwen/Qwen3.6-35B-A3B \
     --save_pretrained_path ./calibrated-vlm --skip_export --skip_generate
 ```
 
-Reload with the full model class named in `config.json` or a compatible auto class such as
-`AutoModelForImageTextToText`. The causal-LM training and evaluation commands above apply
-only to text models. Use Transformers 5.21 or later to reload Qwen3-VL-MoE checkpoints.
-Models that require custom code may also need `--trust_remote_code` when reloading.
+For image inputs, start from a complete snapshot that includes the processor files.
+Text-only calibration copies the available files without loading or validating the image processor.
+
+In a fresh Python process, enable ModelOpt checkpointing before loading the full model
+so that Transformers restores the quantizers and their calibrated ranges.
+
+```python
+from transformers import AutoModelForImageTextToText, AutoProcessor
+
+import modelopt.torch.opt as mto
+
+mto.enable_huggingface_checkpointing()
+model = AutoModelForImageTextToText.from_pretrained(
+    "./calibrated-vlm", dtype="auto", device_map="auto"
+)
+processor = AutoProcessor.from_pretrained("./calibrated-vlm")
+```
+
+You can also use the full model class named in `config.json`. The causal-LM training and
+evaluation commands above apply only to text models. Use Transformers 5.21 or later to
+reload Qwen3-VL-MoE checkpoints. Models with custom code may need `trust_remote_code=True`.
 The language-only `--qformat` path and models that use a separate VLM wrapper do not
 support vision-language checkpoint saving.
 
