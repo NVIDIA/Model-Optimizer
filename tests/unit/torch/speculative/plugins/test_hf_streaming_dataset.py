@@ -445,6 +445,38 @@ def test_lapped_slot_is_treated_as_miss(monkeypatch):
         ds[0]
 
 
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [("overwrite", "A"), (429, "A"), (503, "A"), (400, "B"), (413, "B"), (422, "B")],
+)
+def test_vllm_retries_or_skips_prompt(monkeypatch, tiny_tokenizer, failure, expected):
+    tiny_tokenizer.chat_template = "{{ messages[0]['content'] }}"
+    entries = [
+        {"conversation_id": text, "messages": [{"role": "user", "content": text}]}
+        for text in ("A", "B")
+    ]
+    sidecar = _rdma_sidecar_handler(seq=1, n_layers=3, hidden=16)
+    prompts = []
+
+    def handler(request):
+        if request.url.path == "/v1/completions":
+            prompts.append(json.loads(request.content)["prompt"])
+            if len(prompts) == 1 and failure != "overwrite":
+                return httpx.Response(failure)
+        if request.url.path == "/desc":
+            return httpx.Response(200, json={**sidecar(request).json(), "token_ids": prompts[-1]})
+        if request.url.path == "/done" and len(prompts) == 1:
+            return httpx.Response(200, json={"valid": False})
+        return sidecar(request)
+
+    _mock_rdma(monkeypatch, handler)
+    config = EagleVllmStreamingConfig(server_urls="http://mock:8000", model="mock", max_seq_len=8)
+    ds = EagleVllmStreamingDataset(entries, tiny_tokenizer, config)
+
+    assert tiny_tokenizer.decode(ds[0]["input_ids"]) == expected
+    assert tiny_tokenizer.batch_decode(prompts) == ["A", expected]
+
+
 def test_oversize_server_response_raises(monkeypatch):
     """If the server captured more tokens than max_seq_len (its connector max_tokens >
     our recv buffer), reading would silently truncate the slice; fail loud instead so the
