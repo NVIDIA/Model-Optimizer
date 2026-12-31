@@ -16,6 +16,7 @@
 import copy
 
 import pytest
+import torch
 from _test_utils.torch.misc import compare_outputs
 from _test_utils.torch.nas_prune.models import BaseExampleModel, get_example_models
 from torch import nn
@@ -120,3 +121,17 @@ def test_unsupported_pattern():
     model = nn.Sequential(nn.Linear(32, 16))
     with pytest.raises(AssertionError, match="Unsupported pattern 4:8 sparsity for sparsity"):
         mts.sparsify(model, "sparse_magnitude", {"pattern": "4:8 sparsity"})
+
+
+@pytest.mark.parametrize("algo", algos, ids=[a[0] for a in algos])
+def test_conv2d_2_4_groups_along_input_channels(algo):
+    """Conv2d weights (K, C, R, S) must be 2:4 sparse along C for every (k, r, s)."""
+    _set_deterministic_seed(0)
+    model = nn.Sequential(nn.Conv2d(16, 8, 3, padding=1, bias=False))
+    data = [torch.randn(2, 16, 6, 6) for _ in range(8)]
+    sparse = mts.sparsify(
+        model, algo[0], {**algo[1], "forward_loop": lambda m: [m(x) for x in data]}
+    )
+
+    nonzeros = (sparse[0].weight != 0).reshape(8, 4, 4, 3, 3).sum(dim=2)
+    assert (nonzeros == 2).all()
