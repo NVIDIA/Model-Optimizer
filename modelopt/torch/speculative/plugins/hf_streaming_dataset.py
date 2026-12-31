@@ -652,14 +652,9 @@ class EagleVllmStreamingDataset(StreamingDataset):
             time.sleep(0.0002)
         agent.release_xfer_handle(h)
         hidden_states = view.clone()  # copy out before /done so the gen check brackets the read
-        # /done frees the slot + reports valid; valid=False -> ring lapped us mid-read, bytes
-        # stale -> resample. A failed /done can't prove staleness, so default valid=True.
-        try:
-            valid = self._http_rdma.get(
-                f"http://{host}:{port}/done", params={"req_id": rid}
-            ).json()["valid"]
-        except Exception:
-            valid = True
+        response = self._http_rdma.get(f"http://{host}:{port}/done", params={"req_id": rid})
+        response.raise_for_status()
+        valid = response.json()["valid"] is True
         if not valid:
             warn_rank_0(f"[streaming] slot lapped mid-read for {sample['cid']}; resampling")
             return None
