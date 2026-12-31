@@ -19,17 +19,8 @@ import pytest
 import torch
 
 from modelopt.torch.kernels.quantization.linear_attention.decode_window import decode_window
-from modelopt.torch.quantization.linear_attention._compiled_decode import compiled_window
 from modelopt.torch.quantization.linear_attention.decode import _fused_window_decode
 from modelopt.torch.quantization.linear_attention.utils import forward_value
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _release_compiled_windows():
-    yield
-    # Captured graphs hold private CUDA pools that later allocator tests cannot reuse.
-    compiled_window.cache_clear()
-    torch.compiler.reset()
 
 
 def _qdq(state):
@@ -114,16 +105,6 @@ def test_norm_window_matches_independent_recurrence(lengths, per_key):
             for i, row in enumerate(replayed):
                 torch.testing.assert_close(row, expected[i, : lengths[i]], rtol=0, atol=0)
             v.neg_()
-
-
-def test_bf16_read_preserves_transposed_strides_under_fake_tensor():
-    q = torch.randn(2, 3, 5, 128, device="cuda").transpose(1, 2)
-    op = torch.ops.modelopt.fp4_window_bf16_read.default
-    actual = op(q, q, q)
-    with torch._subclasses.fake_tensor.FakeTensorMode() as mode:
-        fake = mode.from_tensor(q)
-        expected = op(fake, fake, fake)
-    assert [x.stride() for x in expected] == [x.stride() for x in actual]
 
 
 def test_short_window_rejects_int32_state_offset_overflow():
@@ -218,42 +199,8 @@ def test_norm_window_contracts_a_repeated_erase_across_checkpoints():
     torch.testing.assert_close(dq[0, -1, 0], expected, atol=0, rtol=1e-4)
 
 
-def test_compiled_window_preserves_bf16_reads_and_gradients(monkeypatch):
-    torch.manual_seed(5)
-    q, k = [
-        torch.nn.functional.normalize(torch.randn(1, 17, 2, 128, device="cuda"), dim=-1)
-        for _ in range(2)
-    ]
-    v = torch.randn_like(q) * 0.2
-    g = torch.full((1, 17, 2), -0.1, device="cuda")
-    beta = torch.full_like(g, 0.25)
-    state = torch.randn(1, 2, 128, 128, device="cuda") * 0.05
-    lengths = torch.tensor([17], device="cuda", dtype=torch.int32)
-    probe = torch.randn_like(v)
-    replays = []
-    replay = torch.cuda.CUDAGraph.replay
-
-    def counted_replay(graph):
-        replays.append(1)
-        return replay(graph)
-
-    monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", counted_replay)
-    for _ in range(3):
-        torch.compiler.cudagraph_mark_step_begin()
-        results = []
-        for fn in (compiled_window(q.device), decode_window):
-            args = [x.detach().clone().requires_grad_() for x in (q, k, v, g, beta, state)]
-            out = fn(*args, lengths, 128**-0.5)
-            grads = torch.autograd.grad((out * probe).sum(), args)
-            results.append((out, *grads))
-        for actual, expected in zip(*results):
-            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    assert replays
-
-
 @pytest.mark.parametrize("per_key", [False, True])
-@pytest.mark.parametrize("compiled", [False, True])
-def test_zbsr_window_reuses_forward_draws(per_key, compiled):
+def test_zbsr_window_reuses_forward_draws(per_key):
     # Even steps replace the first key row. An odd step and its query gradient read the
     # sampled state exactly. Test padding and recomputation over a chunk boundary.
     torch.manual_seed(53)
@@ -271,11 +218,9 @@ def test_zbsr_window_reuses_forward_draws(per_key, compiled):
     v[:, ::2] = 0.375
     state[:, :, 1] = 6
     lengths = torch.tensor([steps, 3], device=q.device, dtype=torch.int32)
-    fn = compiled_window(q.device) if compiled else decode_window
 
     def sample():
-        torch.compiler.cudagraph_mark_step_begin()
-        out = fn(q, k, v, g, beta, state, lengths, 1.0, rounding="zbsr")
+        out = decode_window(q, k, v, g, beta, state, lengths, 1.0, rounding="zbsr")
         (dq,) = torch.autograd.grad(out.sum(), q)
         torch.testing.assert_close(dq[..., 0], out.sum(-1), rtol=0, atol=0)
         return out.detach().clone()
@@ -287,9 +232,6 @@ def test_zbsr_window_reuses_forward_draws(per_key, compiled):
     assert not out[1, 3:].count_nonzero()
     teacher = decode_window(q.detach(), k, v, g, beta, state, lengths, 1.0, rounding=None)
     assert (teacher[0] == 0.375).all()
-    # Warm up graph capture before simulating the RNG checkpoint boundary.
-    sample()
-    sample()
     rng = torch.cuda.get_rng_state()
     expected = sample()
     assert not torch.equal(expected, sample())

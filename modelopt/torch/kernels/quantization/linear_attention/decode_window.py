@@ -155,175 +155,53 @@ _BV = 32
 _CHUNK = 64
 
 
-@torch.library.custom_op("modelopt::fp4_window_forward", mutates_args=())
-def _forward(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
-    state: torch.Tensor,
-    lengths: torch.Tensor,
-    seeds: torch.Tensor,
-    rounding: str,
-    scale: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    n, t, heads, dk = q.shape
-    dv = v.shape[-1]
-    out = torch.zeros_like(v)
-    chunks = triton.cdiv(max(t, 1), _CHUNK)
-    checkpoints = q.new_empty(n, chunks, heads, dk, dv)
-    # Flatten the grid so batches with more than 65,535 sequence/head pairs fit.
-    with torch.cuda.device(q.device):
-        _window_fwd[(n * heads * (dv // _BV),)](
-            q,
-            k,
-            v,
-            g,
-            beta,
-            state,
-            out,
-            checkpoints,
-            lengths,
-            seeds,
-            scale,
-            t,
-            chunks,
-            HEADS=heads,
-            DK=dk,
-            DV=dv,
-            BV=_BV,
-            CHUNK=_CHUNK,
-            PER_KEY=g.ndim == 4,
-            ROUNDING=rounding,
-            num_warps=4,
-        )
-    return out.to(torch.bfloat16).float(), checkpoints
-
-
-@_forward.register_fake
-def _forward_fake(q, k, v, g, beta, state, lengths, seeds, rounding, scale):
-    n, t, heads, dk = q.shape
-    return (
-        v.new_empty(v.shape),
-        q.new_empty(n, (max(t, 1) + _CHUNK - 1) // _CHUNK, heads, dk, v.shape[-1]),
-    )
-
-
-@torch.library.custom_op("modelopt::fp4_window_backward", mutates_args=())
-def _backward(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
-    qr: torch.Tensor,
-    kr: torch.Tensor,
-    vr: torch.Tensor,
-    gr: torch.Tensor,
-    br: torch.Tensor,
-    checkpoints: torch.Tensor,
-    lengths: torch.Tensor,
-    seeds: torch.Tensor,
-    grad_out: torch.Tensor,
-    rounding: str,
-    scale: float,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    n, t, heads, dk = q.shape
-    dv = v.shape[-1]
-    tiles = dv // _BV
-    programs = n * heads * tiles
-    scratch = q.new_empty(programs, min(t, _CHUNK), dk, _BV)
-    dq = q.new_zeros(tiles, n, t, heads, dk)
-    dk_ = torch.zeros_like(dq)
-    dg = g.new_zeros((tiles, *g.shape))
-    db = beta.new_zeros((tiles, *beta.shape))
-    dv_ = torch.zeros_like(v)
-    dh0 = q.new_empty(n, heads, dk, dv)
-    with torch.cuda.device(q.device):
-        _window_bwd[(programs,)](
-            q,
-            k,
-            v,
-            g,
-            beta,
-            qr,
-            kr,
-            vr,
-            gr,
-            br,
-            checkpoints,
-            scratch,
-            grad_out,
-            dq,
-            dk_,
-            dv_,
-            dg,
-            db,
-            dh0,
-            lengths,
-            seeds,
-            scale,
-            t,
-            n,
-            checkpoints.shape[1],
-            scratch.stride(0),
-            HEADS=heads,
-            DK=dk,
-            DV=dv,
-            BV=_BV,
-            CHUNK=_CHUNK,
-            PER_KEY=g.ndim == 4,
-            ROUNDING=rounding,
-            num_warps=4,
-        )
-    return dq.sum(0), dk_.sum(0), dv_, dg.sum(0), db.sum(0), dh0
-
-
-@_backward.register_fake
-def _backward_fake(
-    q, k, v, g, beta, qr, kr, vr, gr, br, checkpoints, lengths, seeds, grad_out, rounding, scale
-):
-    return (
-        q.new_empty(q.shape),
-        k.new_empty(k.shape),
-        v.new_empty(v.shape),
-        g.new_empty(g.shape),
-        beta.new_empty(beta.shape),
-        q.new_empty(q.shape[0], q.shape[2], q.shape[3], v.shape[3]),
-    )
-
-
 class _DecodeWindow(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, g, beta, state, lengths, scale, read, seeds, rounding):
         q, k, v, g, beta, state = (x.float().contiguous() for x in (q, k, v, g, beta, state))
         read = [x.float().contiguous() for x in read]
-        out, checkpoints = _forward(*read, state, lengths, seeds, rounding, scale)
+        n, t, heads, dk = q.shape
+        dv = v.shape[-1]
+        out = torch.zeros_like(v)
+        chunks = triton.cdiv(max(t, 1), _CHUNK)
+        checkpoints = q.new_empty(n, chunks, heads, dk, dv)
+        # Flatten the grid so batches with more than 65,535 sequence/head pairs fit.
+        with torch.cuda.device(q.device):
+            _window_fwd[(n * heads * (dv // _BV),)](
+                *read, state, out, checkpoints, lengths, seeds, scale, t, chunks,
+                HEADS=heads, DK=dk, DV=dv, BV=_BV, CHUNK=_CHUNK, PER_KEY=g.ndim == 4,
+                ROUNDING=rounding, num_warps=4,
+            )  # fmt: skip
         ctx.save_for_backward(q, k, v, g, beta, *read, checkpoints, lengths, seeds)
         ctx.rounding = rounding
         ctx.scale = scale
-        return out
+        return out.to(torch.bfloat16).float()
 
     @staticmethod
     def backward(ctx, grad_out):
-        grads = _backward(
-            *ctx.saved_tensors, grad_out.float().contiguous(), ctx.rounding, ctx.scale
-        )
+        *operands, checkpoints, lengths, seeds = ctx.saved_tensors
+        q, _, v, g, beta = operands[:5]
+        n, t, heads, dk = q.shape
+        dv = v.shape[-1]
+        tiles = dv // _BV
+        programs = n * heads * tiles
+        scratch = q.new_empty(programs, min(t, _CHUNK), dk, _BV)
+        dq = q.new_zeros(tiles, n, t, heads, dk)
+        dk_ = torch.zeros_like(dq)
+        dg = g.new_zeros((tiles, *g.shape))
+        db = beta.new_zeros((tiles, *beta.shape))
+        dv_ = torch.zeros_like(v)
+        dh0 = q.new_empty(n, heads, dk, dv)
+        with torch.cuda.device(q.device):
+            _window_bwd[(programs,)](
+                *operands, checkpoints, scratch, grad_out.float().contiguous(),
+                dq, dk_, dv_, dg, db, dh0, lengths, seeds,
+                ctx.scale, t, n, checkpoints.shape[1], scratch.stride(0),
+                HEADS=heads, DK=dk, DV=dv, BV=_BV, CHUNK=_CHUNK, PER_KEY=g.ndim == 4,
+                ROUNDING=ctx.rounding, num_warps=4,
+            )  # fmt: skip
+        grads = dq.sum(0), dk_.sum(0), dv_, dg.sum(0), db.sum(0), dh0
         return *grads, None, None, None, None, None
-
-
-@torch.library.custom_op("modelopt::fp4_window_bf16_read", mutates_args=())
-def _bf16_read(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    # AOT can otherwise elide the BF16 round trip before the native recurrence.
-    return tuple(x.bfloat16().float() for x in (q, k, v))
-
-
-@_bf16_read.register_fake
-def _bf16_read_fake(q, k, v):
-    return tuple(torch.empty_like(x, dtype=torch.float32) for x in (q, k, v))
 
 
 def decode_window(q, k, v, g, beta, state, lengths, scale, *, read=None, rounding="rne_norm"):
@@ -360,13 +238,12 @@ def decode_window(q, k, v, g, beta, state, lengths, scale, *, read=None, roundin
     if max(v.shape[-1] // _BV * q.numel(), v.numel(), state.numel()) >= 2**31:
         raise ValueError("Decode window exceeds int32 offsets; use a smaller batch/window")
     if read is None:
-        read = (*_bf16_read(q.detach(), k.detach(), v.detach()), g.detach(), beta.detach())
+        read = (*(x.detach().bfloat16().float() for x in (q, k, v)), g.detach(), beta.detach())
     elif len(read) != 5 or any(
         value.shape != x.shape or value.device != q.device
         for value, x in zip(read, (q, k, v, g, beta))
     ):
         raise ValueError("Decode read operands must match the input shapes and device")
-    # Drawing outside the custom ops lets CUDA graphs and checkpointing manage RNG state.
     seeds = _rounding_seeds(q.device, t, "rne_norm" if rounding is None else rounding)
     return _DecodeWindow.apply(
         q,

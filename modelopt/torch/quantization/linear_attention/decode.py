@@ -15,14 +15,9 @@
 
 """Differentiable recurrent state quantization for QAT."""
 
-from contextvars import ContextVar
-
 import torch
 
 __all__ = []
-
-
-_compile_recurrent_decode = ContextVar("compile_gdn_decode", default=False)
 
 
 def normalized(value):
@@ -35,10 +30,6 @@ def _fused_window_decode(
     """Run valid suffixes in a single differentiable K128 window."""
     from ...kernels.quantization.linear_attention.decode_window import decode_window
 
-    if _compile_recurrent_decode.get():
-        from ._compiled_decode import compiled_window
-
-        decode_window = compiled_window(suffixes[0][0].device)
     lengths = [len(s[0]) for s in suffixes]
     q, k, v, g, beta, *raw = (
         torch.nn.utils.rnn.pad_sequence(parts, batch_first=True)
