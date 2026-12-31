@@ -1,6 +1,89 @@
-# Experimental NeMo AutoModel NVFP4 expert adapter
+# NeMo AutoModel grouped experts for QAD
 
-This example adds fixed-scale W4A4 fake quantization to NeMo AutoModel's native
+Use the ModelOpt plugin for NVFP4 or FP8 QAD with grouped GEMMs. The separate experimental
+reference adapter below demonstrates the per-expert PyTorch loop.
+
+## Use the ModelOpt plugin with grouped experts
+
+For an AutoModel KD student built with
+`BackendConfig(experts="torch_mm", enable_hf_state_dict_adapter=True)` and
+`apply_router_weight_after_down=True`, install ModelOpt and NeMo AutoModel and use
+the registered plugin on the student's routed experts. The example below
+uses a mapping of HF scales from the matching NVFP4 checkpoint. Finish
+model dtype casts and set up expert parallelism before loading scales so
+the plugin keeps FP32 ranges and stores block scales only for local experts.
+This path was tested with AutoModel commit `d433bc85e8d3f3bcdcf36d763aa5063ce055305f`.
+
+```python
+import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization.plugins.nemo_automodel import load_nvfp4_expert_scales
+
+# Repeat for each routed expert module in the student, using its HF key prefix.
+experts = layer.mlp.experts
+prefix = "model.language_model.layers.0.mlp.experts"
+mtq.quantize(experts, {**mtq.NVFP4_DEFAULT_CFG, "algorithm": None})
+load_nvfp4_expert_scales(experts, hf_scales, prefix, freeze_block_scales=False)
+```
+
+The optimizer updates the floating-point weights. Gate and up share one global
+weight scale per expert and retain separate rows of block scales. Each grouped
+projection shares an input scale across experts. The loader takes the maximum
+of each shared group and warns if its values disagree.
+All scales must be finite and positive. Block scales use FP8 E4M3 with
+shape `[out, in/16]`. Global weight and input scales are FP32 scalars.
+The plugin rejects interleaved Quick-GEGLU. Export requires bias-free experts.
+
+Choose one setup per student.
+
+| Desired behavior | Setup |
+|---|---|
+| Dynamic NVFP4 with checkpoint ranges | The example above reads only `weight_scale_2` and `input_scale`. Each forward recomputes the block scales from the current weights. |
+| Fixed NVFP4 weight blocks | Omit `freeze_block_scales=False` to also load and freeze `weight_scale`. Activation blocks remain dynamic. |
+| Dynamic NVFP4 with calibrated ranges | Use the calibration example below without calling the loader. |
+| FP8 with calibrated ranges | Use `mtq.FP8_DEFAULT_CFG` in the calibration example below without calling the NVFP4 scale loader. |
+
+```python
+# Run the full student on representative tokens so FSDP2 initializes at the root.
+mtq.quantize(experts, mtq.NVFP4_DEFAULT_CFG, lambda _: student(input_ids=tokens))
+```
+
+NVFP4 keeps one global weight `amax` per expert per grouped projection. FP8
+uses calibrated tensor ranges. For calibration with pipeline parallelism, call
+`set_data_parallel_group(model, device_mesh)` on every stage before quantizing.
+
+In the AutoModel KD recipe, install the quantizers after student construction
+and before restoring training state. For example, override `load_checkpoint`
+to prepare each student expert module as above before calling
+`super().load_checkpoint(restore_from)`. Repeat this setup on restart so the
+checkpoint loader finds the same quantizer classes and scale buffers.
+The teacher stays unquantized.
+
+After QAD, call ModelOpt's HF writer on the native student on **every rank**.
+Use a fresh directory on a shared filesystem and the forward compute dtype.
+
+```python
+import torch
+from modelopt.torch.export import export_hf_checkpoint
+
+export_hf_checkpoint(student, dtype=torch.bfloat16, export_dir="trained-hf")
+```
+
+The native writer uses AutoModel's HF state dict adapter for dense parameters
+and ModelOpt's fused expert packer for split per-expert weights and scales.
+Each EP partition writes once. The full student must be present across the
+participating ranks with the same layers on each rank (PP=1). Use the KD
+recipe's training checkpoint to resume. For just one module, call
+`export_hf_experts(experts, prefix)` on every rank in the same order. It
+gathers sharded features and returns only local experts with global IDs.
+
+When FSDP2 shards the experts, backward quantizes their weights again instead of
+keeping a fake-quantized copy of every expert on each rank. Otherwise it reuses the
+forward's copy, which is faster. Set `experts.recompute_fake_quant_weights` to `True`
+or `False` to choose.
+
+## Reference adapter for the torch loop
+
+The reference adapter adds fixed-scale W4A4 fake quantization to NeMo AutoModel's native
 `GroupedExperts` for QAD. It trains floating-point master weights with a
 straight-through gradient and preserves published FP8 block scales and FP32
 weight/input multipliers, including across module dtype casts.
@@ -11,7 +94,7 @@ Python expert loop, not a fused training kernel. The forward pass chunks packing
 work for large tensors; activations and quantized weights needed for backward
 remain live. Export packs one complete projection at a time.
 
-## Requirements and scope
+### Reference requirements and scope
 
 Use a CUDA PyTorch environment with ModelOpt installed from this repository and
 [NeMo AutoModel](https://github.com/NVIDIA-NeMo/Automodel) installed separately.
@@ -33,45 +116,7 @@ This is an expert-module integration, not a complete model-training or export
 pipeline. It does not convert attention, shared experts, vision, PLE, or MTP;
 it does not establish full-model accuracy improvement or serving compatibility.
 
-## Use the ModelOpt plugin with grouped experts
-
-For an AutoModel KD student built with `BackendConfig(experts="torch_mm")` and
-`apply_router_weight_after_down=True`, use the registered plugin in place of the
-torch loop adapter below. This example assumes one unsharded, materialized
-student and a mapping of HF scales from its matching NVFP4 checkpoint.
-Finish any model dtype casts before loading scales so the input ranges stay
-in FP32.
-
-```python
-import modelopt.torch.quantization as mtq
-from modelopt.torch.quantization.plugins.nemo_automodel import (
-    export_hf_experts,
-    load_nvfp4_expert_scales,
-)
-
-# Repeat for each routed expert module in the student, using its HF key prefix.
-experts = layer.mlp.experts
-prefix = "model.language_model.layers.0.mlp.experts"
-mtq.quantize(experts, mtq.NVFP4_DEFAULT_CFG)
-load_nvfp4_expert_scales(experts, hf_scales, prefix)
-
-# Run the existing AutoModel KD loop with the prepared student and unchanged teacher.
-# After training, export this module using the forward compute dtype (BF16 by default).
-expert_tensors = export_hf_experts(experts, prefix)
-```
-
-The optimizer updates the floating-point weights. Gate and up share one global
-weight scale per expert and retain separate rows of block scales. Each grouped
-projection shares an input scale across experts. The loader takes the maximum
-of each shared group, so use matching scales within a group for checkpoint parity.
-Weight block scales must be finite and strictly positive.
-
-When FSDP2 shards the experts, backward quantizes their weights again instead of
-keeping a fake-quantized copy of every expert on each rank. Otherwise it reuses the
-forward's copy, which is faster. Set `experts.recompute_fake_quant_weights` to `True`
-or `False` to choose.
-
-## Attach the reference adapter to native torch loop experts
+### Attach the reference adapter to native torch loop experts
 
 Configure AutoModel with its torch experts and dispatcher, and
 `moe_overrides={"apply_router_weight_after_down": True}`. Load the floating-point
@@ -101,7 +146,7 @@ the native forward casts them to the activation dtype before quantization.
 Save both model and optimizer state for exact resume. Construct the same
 adapter and FSDP2 layout before restoring that state.
 
-## Export one expert module
+### Export one expert module
 
 Gather full state collectively before exporting. Every rank must participate in
 the gather; only rank 0 needs to pack and write the result:
@@ -132,7 +177,7 @@ extra state and meta tensors outside the selected expert module.
 Merge these tensors with the other model components and the appropriate
 quantization configuration using a separately validated full-model exporter.
 
-## Integration tests
+### Reference integration tests
 
 With the optional AutoModel dependency installed, run from the repository root:
 
@@ -147,7 +192,7 @@ contiguous and transposed tensors, fixed and dynamic block scales, and exact
 straight-through gradients across all three supported compute dtypes.
 The FSDP2 test uses all visible GPUs.
 
-## Full-model experiment
+### Separate full-model experiment
 
 A separate Qwen3.8-Flash-Next workspace experiment extended this adapter with a
 streaming loader, mixed-format exporter, and serving-matched forward kernels with
