@@ -54,6 +54,22 @@ def _step(model, teacher, optimizer, inputs):
     optimizer.step()
 
 
+def test_quant_lora_recalibration_covers_the_adapter_delta():
+    """Max recalibration takes the weight range from the combined weight the forward quantizes."""
+    torch.manual_seed(42)
+    model = nn.Sequential(nn.Linear(16, 16))
+    inputs = torch.randn(4, 16)
+    mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(inputs))
+    mtq.enable_quant_lora(model, {"rank": 4, "alpha": 4})
+    layer = model[0]
+    with torch.no_grad():  # a trained adapter, larger than the base weight
+        layer.lora_A.fill_(0.5)
+        layer.lora_B.fill_(1.0)
+    mtq.calibrate(model, "max", lambda m: m(inputs))
+    merged = layer.weight + layer.lora_scale * layer.lora_B @ layer.lora_A
+    torch.testing.assert_close(layer.weight_quantizer.amax, merged.abs().amax(dim=1, keepdim=True))
+
+
 def test_quant_lora_training_restore_and_merge():
     """Preserve training across restore and quantized outputs across adapter merge."""
     torch.manual_seed(42)
