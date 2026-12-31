@@ -37,6 +37,7 @@ from modelopt.torch.quantization.linear_attention import (
 )
 from modelopt.torch.quantization.plugins.linear_attention import validate_state_recipe
 from modelopt.torch.quantization.utils import is_quantized
+from modelopt.torch.utils.plugins.mbridge import get_language_model
 
 __all__ = ["linear_attention_training"]
 
@@ -76,16 +77,18 @@ def linear_attention_training(
     with ExitStack() as phases:
 
         def prepare_student(models):
+            # Only the language model of a VLM is distilled and saved.
+            students = [get_language_model(model)[0] for model in unwrap_model(models)]
             # Restore the saved policy before quantization and before the QAD conversion hook.
             if resume:
-                load_modelopt_state(models, config.checkpoint.load)
+                load_modelopt_state(students, config.checkpoint.load)
             kda_types = (
                 (gated_delta_net.KimiDeltaAttention,)
                 if hasattr(gated_delta_net, "KimiDeltaAttention")
                 else ()
             )
             layer_types = (gated_delta_net.GatedDeltaNet, *kda_types)
-            for student in unwrap_model(models):
+            for student in students:
                 layers = [m for m in student.modules() if isinstance(m, layer_types)]
                 if not layers:
                     raise ValueError(
@@ -160,7 +163,8 @@ def linear_attention_training(
             def prepare_teacher(models):
                 teacher_config = quant_config.model_dump()
                 teacher_config["quant_cfg"] = [{"quantizer_name": "*", "enable": False}]
-                for teacher in unwrap_model(models):
+                for model in unwrap_model(models):
+                    teacher = get_language_model(model)[0]
                     mtq.quantize(teacher, teacher_config)
                     if get_linear_attention_layers(teacher, enabled_only=True):
                         raise ValueError("The QAD teacher must use full-precision states")

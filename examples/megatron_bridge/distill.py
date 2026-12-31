@@ -1066,9 +1066,6 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
         # Ordinary QAD does not need the GDN/KDA layers and their dependencies.
         from linear_attention import linear_attention_training
 
-        if is_vlm:
-            raise ValueError("Linear-attention QAD currently requires a text-only checkpoint.")
-
         def distill(config, **kwargs):
             with linear_attention_training(
                 config,

@@ -464,8 +464,10 @@ The distilled checkpoint retains the ModelOpt quantization state, so it can be c
 
 #### FP4 recurrent-state QAD
 
-Use `distill.py` for a Qwen Gated DeltaNet (GDN) or Kimi-Linear (KDA) text model.
-Select one of these recipes for the student. The teacher keeps its original state precision.
+Use `distill.py` for a Qwen Gated DeltaNet (GDN) or Kimi-Linear (KDA) language model. For
+Qwen3.5, use a vision-language checkpoint. Its vision tower stays unchanged. Megatron-Bridge 0.8
+cannot build a text-only Qwen3.5 checkpoint for `distill.py`. Select one of these recipes for the
+student. The teacher keeps its original state precision.
 
 | Layer | State normalization (SN) | Zero-biased stochastic rounding (ZBSR) |
 | --- | --- | --- |
@@ -481,10 +483,11 @@ the state into four-bit storage.
 State QAD needs `vllm==0.30.0` for the native prefill kernels and `fla-core>=0.5.2,<0.6.1` for
 backward. Megatron-Core 0.21 cannot import its FLA modules from 0.6.1 or later. The
 `nemo:26.12` container has a matching FLA but no vLLM. Install vLLM without its dependencies,
-which would change the container's PyTorch, and add `cbor2`, which the kernels import:
+which would change the container's PyTorch. Add `cbor2`, which the kernels import, and Triton
+3.8, because the kernels use block pointers, which Triton 3.9 removed:
 
 ```bash
-python -m pip install --no-deps vllm==0.30.0 cbor2
+python -m pip install --no-deps vllm==0.30.0 cbor2 triton==3.8.0
 ```
 
 Only the prefill kernels are used from this installation. Serve the exported model from a vLLM
@@ -493,7 +496,7 @@ Only the prefill kernels are used from this installation. Serve the exported mod
 The state policy must be the only enabled quantization of the student. `distill.py` refuses a
 recipe that also quantizes weights or activations, because the export cannot preserve both.
 
-Use `--sft_dataset_root` with prompt-completion JSONL data. This example uses a Qwen text
+Use `--sft_dataset_root` with prompt-completion JSONL data. This example uses a Qwen3.5
 checkpoint, four GPUs and a maximum of 8,192 recurrent steps per response.
 
 ```bash

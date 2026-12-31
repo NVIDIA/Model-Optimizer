@@ -21,12 +21,12 @@ import torch
 import yaml
 from _test_utils.examples.megatron_example_runner import reset_megatron_global_state
 from _test_utils.examples.run_command import extend_cmd_parts, run_example_command
-from _test_utils.torch.transformers_models import get_tiny_tokenizer
+from _test_utils.torch.transformers_models import get_tiny_qwen3_5_vl_offline, get_tiny_tokenizer
 from megatron.bridge.training.post_training.checkpointing import has_modelopt_state
-from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
 from modelopt.recipe import load_recipe
 from modelopt.torch.utils.plugins.mbridge import (
+    get_language_model,
     load_mbridge_model_from_hf,
     load_modelopt_megatron_checkpoint,
 )
@@ -42,24 +42,17 @@ def state_hf_model(tmp_path_factory):
     hf_model = tmp_path_factory.mktemp("gdn_hf")
     tokenizer = get_tiny_tokenizer()
     tokenizer.save_pretrained(hf_model)
-    config = Qwen3_5TextConfig(
-        vocab_size=128,
-        hidden_size=64,
-        intermediate_size=128,
+    get_tiny_qwen3_5_vl_offline(
+        vocab_size=256,
         num_hidden_layers=2,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-        head_dim=32,
-        linear_num_key_heads=2,
+        layer_types=["linear_attention"] * 2,
         linear_num_value_heads=2,
         linear_key_head_dim=128,
         linear_value_head_dim=128,
-        layer_types=["linear_attention"] * 2,
         max_position_embeddings=128,
         eos_token_id=tokenizer.eos_token_id,
         pad_token_id=tokenizer.pad_token_id,
-    )
-    Qwen3_5ForCausalLM(config).to(torch.bfloat16).save_pretrained(hf_model)
+    ).save_pretrained(hf_model)
     return hf_model
 
 
@@ -185,16 +178,18 @@ def test_standard_distill_linear_attention_resume(state_hf_model, tmp_path, prom
             init_model_parallel=True,
             load_weights=True,
         )
-        before_mlp = student.decoder.layers[0].mlp.linear_fc2.weight.detach().clone()
+        # The hybrid decoder keeps the mixer and the MLP of a block in separate layers.
+        mixer, mlp = get_language_model(student)[0].decoder.layers[:2]
+        before_mlp = mlp.mlp.linear_fc2.weight.detach().clone()
         load_modelopt_megatron_checkpoint(models, str(checkpoint / "iter_0000002"))
-        attention = student.decoder.layers[0].self_attention
+        attention = mixer.self_attention
         assert attention.linear_attention_config.precision == "vllm"
         assert attention.gdn_state_quantizer.is_enabled
         assert attention.gdn_state_quantizer.block_sizes == {-1: 128}
         assert attention.linear_attention_config.rounding == rounding
         assert torch.isfinite(attention.out_proj.weight).all()
         # The standard QAD default trains the whole student, including its MLP.
-        mlp_weight = student.decoder.layers[0].mlp.linear_fc2.weight
+        mlp_weight = mlp.mlp.linear_fc2.weight
         assert not torch.equal(mlp_weight, before_mlp)
         if not prompt_data:
             # The new run must have started from the requested student and kept its MLP frozen.
@@ -202,6 +197,6 @@ def test_standard_distill_linear_attention_resume(state_hf_model, tmp_path, prom
             load_modelopt_megatron_checkpoint(
                 models, str(init_dir / "iter_0000001"), restore_modelopt_state=False
             )
-            assert torch.equal(student.decoder.layers[0].mlp.linear_fc2.weight, trained_mlp)
+            assert torch.equal(mlp.mlp.linear_fc2.weight, trained_mlp)
     finally:
         reset_megatron_global_state()
