@@ -16,12 +16,14 @@
 """Tests for the vLLM fake-quant exporter's checkpoint-weight carry-over."""
 
 import json
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors import safe_open
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
+from transformers import AutoModelForCausalLM, LlamaConfig, Qwen3MoeConfig
 
 import modelopt.torch.quantization as mtq
 from modelopt.torch.export.layerwise_export import assert_layerwise_export_supported
@@ -33,6 +35,7 @@ from modelopt.torch.export.unified_export_hf import (
     _prepare_model_for_export,
 )
 from modelopt.torch.quantization.prq import pack_weight
+from modelopt.torch.utils import safe_load
 
 
 def test_carry_over_unplaced_weights_writes_extra_shard_and_reindexes(tmp_path, monkeypatch):
@@ -302,13 +305,6 @@ def test_resmooth_finds_awq_groups_behind_a_prq_layer():
 def test_export_hf_vllm_fq_checkpoint_sequential_weight_quantizers(
     tmp_path, is_moe_model, inplace_mem_efficient
 ):
-    from copy import deepcopy
-
-    from safetensors.torch import load_file
-    from transformers import AutoModelForCausalLM, LlamaConfig, Qwen3MoeConfig
-
-    from modelopt.torch.utils import safe_load
-
     def _seq_fq(seq_q, w):
         for stage in seq_q:
             w = stage(w.float()).to(w.dtype)
