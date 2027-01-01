@@ -24,6 +24,7 @@ Changelog
 - FSDP2 weight access accepts opt-in ``rollback=True`` to isolate staged aliases and coordinate recoverable local failures; callers retain backups to restore any values already published.
 - ``max`` calibration, and the algorithms that start from it, calibrate each weight once instead of again on every calibration batch, which cut Llama-3.1-8B's calibration time by a quarter with ``NVFP4_DEFAULT_CFG`` and by more than half with static NVFP4 or MSE-searched weights. Scales are unchanged, except that a native FP8 checkpoint's per-tensor-scaled weights now take theirs only from the float32-scaled weight that export encodes, as they already did without a forward loop.
 - Add experimental GPTQ-initialized Gumbel-Softmax refinement for the five native IQ formats. Call ``modelopt.torch.quantization.ggml.gsq.quantize_iq_gsq`` with an IQ GPTQ config, then activate a refinement budget, or the paired GPTQ baseline, on the returned result.
+- ``local_hessian`` calibration now runs on a model distributed over several ranks, such as ``hf_ptq.py --use_fsdp2`` on several GPUs: with ``distributed_sync`` on (the default) it sums each weight's Hessian over the data-parallel ranks holding that weight, so they all pick the same weight scales. It is still refused with ``distributed_sync: false``.
 
 *Quantization - QAT / QAD*
 
@@ -41,6 +42,7 @@ Changelog
 - Added shared checkpoint utilities for converting native DeepSeek-V4 FP8 weights with UE8M0 block scales to BF16 and back. The DeepSeek-V4 PTQ example now uses the shared decoder.
 - ``examples/hf_ptq/hf_ptq.py`` now quantizes Kimi-K3 expert-parallel: each rank decompresses only its own share of the packed MXFP4 routed experts to bf16 as they load, and the model is calibrated with the chosen recipe. It needs ``--trust_remote_code``, transformers 5.13 or newer and compressed-tensors 0.16 or newer; the calibration-free streaming converter in ``examples/kimi`` remains the way to reproduce ``nvidia/Kimi-K3-NVFP4``.
 - ``examples/hf_ptq/hf_ptq.py`` (``modelopt.torch.models.hf.prepare_model_for_calibration``) now calibrates a multi-token-prediction (MTP) head that the model's forward skips, so it can be exported quantized, for models whose decoder exposes ``get_mtp_hidden_states(input_ids, hidden_states, attention_mask)`` and whose model type has no calibration hook of its own. A recipe that quantizes the head re-enables its ``*mtp.*`` quantizers.
+- Use ``--save_pretrained_path DIR`` in ``examples/hf_ptq/hf_ptq.py`` to save a calibrated text model for QAT or later export without recalibration. Add ``--skip_export`` to write only that checkpoint.
 
 *Quantization - Recipes*
 
@@ -106,6 +108,10 @@ Changelog
 - Removed ``modelopt.torch.export.import_mcore_gpt_from_hf``, deprecated in 0.49.0. Load Hugging Face checkpoints into Megatron with Megatron-Bridge instead: ``modelopt.torch.utils.plugins.mbridge.load_mbridge_model_from_hf`` builds a model with the checkpoint's weights, and ``AutoBridge.from_hf_pretrained(path).load_hf_weights(model_chunks)`` loads them into a model Megatron-Bridge already built.
 - The launcher's data synthesis (``tools/launcher/common/query.py``) no longer saves rows whose response stopped at ``--max-tokens`` or that got no response; pass ``--keep-length-limited`` to keep the former. ``common/vllm/query.sh`` now passes the server's ``--max-model-len`` to ``query.py`` as ``--max-total-length`` (default 8192) unless one is given after ``--``.
 - ModelOpt's Megatron-Bridge examples and Megatron-Core integrations now need the ``nvcr.io/nvidia/nemo:26.12`` container (Megatron-Bridge 0.8, Megatron-Core 0.21) or newer; support for older containers such as ``nemo:26.10`` was removed.
+- On Linux aarch64 (including WSL), the ``onnx`` and ``all`` extras now install ONNX Runtime GPU 1.32.x and ``cupy-cuda13x`` instead of CPU-only ONNX Runtime 1.24.x, and need glibc 2.34 or later. Uninstall ``onnxruntime`` before you upgrade an existing environment.
+- On Linux x86-64, the ``onnx`` and ``all`` extras now install ONNX Runtime GPU 1.32.x instead of 1.30.x.
+- On Windows ARM64, the ``onnx`` and ``all`` extras now install TensorRT-RTX ABI EP 0.5.1 (TensorRT-RTX 1.8) instead of 0.4.0. The EP now registers as ``NvTensorRTRTXExecutionProvider`` instead of ``nv_tensorrt_rtx``, so update any code that uses the old name.
+- On Linux aarch64 and Windows ARM64, the ONNX Runtime packages that the ``onnx`` and ``all`` extras install now send usage data to Microsoft by default. Set ``ORT_DISABLE_TELEMETRY=1`` to turn this off.
 - ``get_dataset_dataloader`` and ``get_dataset_samples`` now take a seeded random sample of each dataset split instead of its first rows, so calibration data and PTQ or pruning results change slightly; ``shuffle_seed=None`` restores first-row selection only. With ``pack=True`` (``examples/megatron_bridge/prune_minitron.py`` and ``quantize.py``), each dataset is packed into its own stream of up to ``num_samples`` full, unpadded rows instead of one pooled stream that weighted datasets by mean document length; documents are truncated to four rows, and a dataset with less than one row of text raises an error.
 
 **Deprecations**
@@ -147,6 +153,7 @@ Changelog
 - Fix AWQ Lite and AWQ Clip calibration with data parallelism overwriting synchronized KV-cache and output quantizer ``amax`` values with rank-local statistics. Recalibrate affected checkpoints.
 - Hugging Face export now shares the global weight scale across compatible Q, K and V projections in skipped multi-token prediction (MTP) heads for NVFP4, W4A8 AWQ and PRQ. Re-export affected checkpoints for engines that fuse these projections.
 - HF PTQ automatic device placement now rejects disk offload before loading weights unless ``--offload_folder`` is set. Set ``--offload_folder`` (without ``--use_seq_device_map``), or free device memory before retrying.
+- ``export_hf_checkpoint`` now preserves the model's generation settings. Exporting a model with sampling disabled and ``top_k`` or ``top_p`` set no longer enables sampling.
 - AWQ Clip now synchronizes linear input quantizer ``amax`` across data-parallel replicas. Recalibrate affected checkpoints.
 
 
@@ -163,6 +170,8 @@ Changelog
 - Fix INT4 ONNX quantization with ``awq_clip`` or ``awq_lite`` of ``Gemm`` nodes with ``transB=1`` (what ``torch.onnx.export`` writes for ``nn.Linear`` on a 2-D input) whose weight is left at 8 bit by mixed quantization: the per-channel scales were applied along the input dimension, so square weights gave wrong outputs with no error. Re-quantize affected models.
 - Fix INT4 ONNX quantization with ``use_column_major=True`` and ``awq_clip`` or ``rtn_dq`` for a weight shared by several ``MatMul`` or ``Gemm`` nodes: only the first consumer was rewritten for the transposed storage, so the model failed to run. Weights left at 8 bit by mixed quantization on ``MatMul`` or ``Gemm`` nodes with ``transB=0`` now also get their per-channel scales on the output dimension in column-major mode (square weights gave wrong outputs with no error). Asymmetric ``awq_lite`` (``use_zero_point=True``) on ``Gemm`` nodes with ``transB=1`` now also runs in column-major mode, since its zero points follow the scales. Column-major ``awq_lite`` also no longer drops the inverse pre-quant scale on ``MatMul``/``Gemm`` nodes fed directly by a graph input, which gave wrong outputs with no error.
 - Fix ONNX AutoTune benchmarking every candidate with one uniform Q/DQ scale, which enabled TensorRT fusions that the final quantized model (with real scales) cannot use, so it could run slower than measured. Candidates now get different activation scales, set so that their measured latency matches the final quantized model as closely as possible (``use_varied_activation_scales=False`` in the AutoTune ``Config`` restores the previous behavior); AutoTune CLI runs (``python -m modelopt.onnx.quantization.autotune``) resumed from an older state file keep the previous behavior.
+- Fix ONNX Runtime GenAI 0.20 compatibility on Windows ARM64: the ``onnx`` extra now installs ONNX Runtime 1.32.x (previously 1.26.x).
+- Fix TensorRT custom-layer discovery, which ONNX AutoCast's ``convert_to_f16`` runs on models with custom ops, failing with ``Failed to parse ONNX file`` on in-memory models of 2 GiB or more that have zero-size initializers. They now stay in the temporary model file instead of its external-data file, from which TensorRT cannot import them.
 
 *Speculative Decoding*
 
