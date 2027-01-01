@@ -236,6 +236,25 @@ def remove_output_initializers(graph: gs.Graph, graph_initializers: list):
         logger.info(f"Removed output initializers: {init_names_removed}")
 
 
+def _collect_subgraph_tensor_names(graph: onnx.GraphProto) -> set[str]:
+    """Return tensor names referenced as inputs or outputs inside nested subgraphs."""
+    names: set[str] = set()
+    for node in graph.node:
+        for attr in node.attribute:
+            if attr.type == onnx.AttributeProto.GRAPH:
+                subgraphs = [attr.g]
+            elif attr.type == onnx.AttributeProto.GRAPHS:
+                subgraphs = list(attr.graphs)
+            else:
+                continue
+            for subgraph in subgraphs:
+                for sub_node in subgraph.node:
+                    names.update(sub_node.input)
+                names.update(out.name for out in subgraph.output)
+                names.update(_collect_subgraph_tensor_names(subgraph))
+    return names
+
+
 def remove_redundant_cast_nodes(graph: onnx.GraphProto) -> None:
     """Remove redundant Cast nodes from the ONNX graph to optimize model performance.
 
@@ -247,10 +266,11 @@ def remove_redundant_cast_nodes(graph: onnx.GraphProto) -> None:
 
     2. Cast nodes that can be fused with initializers
        - Before: (initializer) t1 (dtype=fp32) -> cast (to=fp16) -> t2 -> Op
-       - After:  (initializer) t1 (dtype=fp16) -> Op
+       - After:  (initializer) t1 (dtype=fp16) -> Op (in-place when unshared, or a
+         new initializer named ``t2`` when ``t1`` has other consumers)
 
     The function preserves Cast nodes that:
-    - Have outputs that are graph outputs
+    - Have outputs that are graph outputs or referenced by nested subgraphs
     - Are necessary for type conversion
     - Have dynamic inputs (not initializers)
 
@@ -266,26 +286,53 @@ def remove_redundant_cast_nodes(graph: onnx.GraphProto) -> None:
     initializers = {init.name: init for init in graph.initializer}
     tensor_consumers = get_tensor_consumer_nodes(graph)
     value_info_map = {info.name: info for info in graph.value_info}
-    cast_indices = []
+    input_names = {inp.name for inp in graph.input}
     output_names = {output.name for output in graph.output}
+    subgraph_tensors = _collect_subgraph_tensor_names(graph)
+    cast_indices: list[int] = []
+    cloned_initializers: set[str] = set()
 
     def _get_tensor_type(tensor_name: str) -> int | None:
         """Get the tensor type for a given tensor name."""
-        if tensor_name in value_info_map:
-            return value_info_map[tensor_name].type.tensor_type.elem_type
         if tensor_name in initializers:
             return initializers[tensor_name].data_type
+        if tensor_name in value_info_map:
+            return value_info_map[tensor_name].type.tensor_type.elem_type
         return None
+
+    def _remove_consumer(tensor_name: str, consumer: onnx.NodeProto) -> None:
+        consumers = tensor_consumers.get(tensor_name)
+        if consumers is None:
+            return
+        for idx, candidate in enumerate(consumers):
+            if candidate is consumer:
+                del consumers[idx]
+                break
+
+    def _rewire_consumers(old_name: str, new_name: str, removed_node: onnx.NodeProto) -> None:
+        _remove_consumer(new_name, removed_node)
+        seen_consumer_ids: set[int] = set()
+        for consumer in tensor_consumers.pop(old_name, []):
+            if id(consumer) in seen_consumer_ids:
+                continue
+            seen_consumer_ids.add(id(consumer))
+            for i, input_tensor in enumerate(consumer.input):
+                if input_tensor == old_name:
+                    consumer.input[i] = new_name
+                    tensor_consumers[new_name].append(consumer)
 
     for node_idx, node in enumerate(graph.node):
         if node.op_type != "Cast":
             continue
 
-        # Skip if output is a graph output
-        if any(out_name in output_names for out_name in node.output):
+        # Skip if output is a graph output or referenced inside a nested subgraph
+        if any(
+            out_name in output_names or out_name in subgraph_tensors for out_name in node.output
+        ):
             continue
 
         input_name = node.input[0]
+        output_name = node.output[0]
         input_type = _get_tensor_type(input_name)
         if input_type is None:
             continue
@@ -298,24 +345,69 @@ def remove_redundant_cast_nodes(graph: onnx.GraphProto) -> None:
         # Pattern 1: Input and output types are the same
         if input_type == attr.i:
             cast_indices.append(node_idx)
+            _rewire_consumers(output_name, input_name, node)
         # Pattern 2: Convert and fuse Cast node for initializers
         elif input_name in initializers:
-            cast_indices.append(node_idx)
-            cast_input = onnx.numpy_helper.to_array(initializers[input_name])
-            dtype = onnx.helper.tensor_dtype_to_np_dtype(attr.i)
-            converted_tensor = onnx.numpy_helper.from_array(cast_input.astype(dtype), input_name)
-            initializers[input_name].CopyFrom(converted_tensor)
-        else:
-            continue
+            init = initializers[input_name]
+            saturate_attr = next((a for a in node.attribute if a.name == "saturate"), None)
+            if (
+                input_name in input_names
+                or init.data_location == onnx.TensorProto.EXTERNAL
+                or onnx.TensorProto.STRING in {input_type, attr.i}
+                or (saturate_attr is not None and saturate_attr.i == 0)
+            ):
+                continue
 
-        # Update consumer nodes
-        for consumer in tensor_consumers.get(node.output[0], []):
-            for i, input_tensor in enumerate(consumer.input):
-                if input_tensor == node.output[0]:
-                    consumer.input[i] = input_name
-                    break
+            # Drop dead Cast nodes without mutating or cloning the initializer.
+            if not tensor_consumers.get(output_name):
+                cast_indices.append(node_idx)
+                _remove_consumer(input_name, node)
+                continue
+
+            cast_input = onnx.numpy_helper.to_array(init)
+            dtype = onnx.helper.tensor_dtype_to_np_dtype(attr.i)
+            can_mutate_in_place = (
+                len(tensor_consumers.get(input_name, [])) == 1
+                and input_name not in output_names
+                and input_name not in subgraph_tensors
+            )
+
+            if can_mutate_in_place:
+                converted_tensor = onnx.numpy_helper.from_array(
+                    cast_input.astype(dtype), input_name
+                )
+                init.CopyFrom(converted_tensor)
+                if input_name in value_info_map:
+                    value_info_map[input_name].type.tensor_type.elem_type = attr.i
+                cast_indices.append(node_idx)
+                _rewire_consumers(output_name, input_name, node)
+            elif output_name not in initializers:
+                # Preserve the original initializer for its other consumers; materialize the cast
+                # directly under output_name so downstream consumers need no rewiring.
+                converted_tensor = onnx.numpy_helper.from_array(
+                    cast_input.astype(dtype), output_name
+                )
+                graph.initializer.append(converted_tensor)
+                initializers[output_name] = graph.initializer[-1]
+                cast_indices.append(node_idx)
+                _remove_consumer(input_name, node)
+                cloned_initializers.add(input_name)
 
     # Remove Cast nodes in reverse order
     logger.info(f"Removing {len(cast_indices)} redundant Cast nodes")
     for node_idx in sorted(cast_indices, reverse=True):
         del graph.node[node_idx]
+
+    # Drop cloned source initializers that no longer have any consumers
+    dead_initializers = {
+        name
+        for name in cloned_initializers
+        if not tensor_consumers.get(name)
+        and name not in input_names
+        and name not in output_names
+        and name not in subgraph_tensors
+    }
+    if dead_initializers:
+        for init_idx in range(len(graph.initializer) - 1, -1, -1):
+            if graph.initializer[init_idx].name in dead_initializers:
+                del graph.initializer[init_idx]

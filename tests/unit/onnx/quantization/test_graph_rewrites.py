@@ -237,3 +237,223 @@ def test_remove_redundant_cast_nodes_folds_and_preserves_required_casts():
     )
     for out_before, out_after in zip(before, after):
         np.testing.assert_array_equal(out_before, out_after)
+
+
+def test_remove_redundant_cast_nodes_preserves_shared_initializers():
+    x_f32 = helper.make_tensor_value_info("x_f32", TensorProto.FLOAT, [2])
+    x_f16 = helper.make_tensor_value_info("x_f16", TensorProto.FLOAT16, [2])
+    x_i64 = helper.make_tensor_value_info("x_i64", TensorProto.INT64, [2])
+    outputs = [
+        helper.make_tensor_value_info("y_f32", TensorProto.FLOAT, [2]),
+        helper.make_tensor_value_info("y_f16", TensorProto.FLOAT16, [2]),
+        helper.make_tensor_value_info("y_multi_f16", TensorProto.FLOAT16, [2]),
+        helper.make_tensor_value_info("y_multi_i64", TensorProto.INT64, [2]),
+        helper.make_tensor_value_info("y_chain_f32", TensorProto.FLOAT, [2]),
+        helper.make_tensor_value_info("y_chain_f16", TensorProto.FLOAT16, [2]),
+        helper.make_tensor_value_info("y_shared_chain_direct", TensorProto.FLOAT, [2]),
+        helper.make_tensor_value_info("y_shared_chain_cast", TensorProto.FLOAT, [2]),
+    ]
+    inits = [
+        numpy_helper.from_array(np.array([1.5, -2.5], dtype=np.float32), name="shared_w"),
+        numpy_helper.from_array(np.array([3.0, -4.0], dtype=np.float32), name="multi_cast_w"),
+        numpy_helper.from_array(np.array([0.25, 0.75], dtype=np.float32), name="chain_w"),
+        numpy_helper.from_array(np.array([1.0001, -2.5], dtype=np.float32), name="shared_chain_w"),
+    ]
+    nodes = [
+        # Shared between a direct FP32 consumer and a Cast-to-FP16 consumer.
+        helper.make_node("Add", ["x_f32", "shared_w"], ["y_f32"], name="add_f32"),
+        helper.make_node(
+            "Cast", ["shared_w"], ["shared_w_f16"], name="cast_shared", to=TensorProto.FLOAT16
+        ),
+        helper.make_node("Add", ["x_f16", "shared_w_f16"], ["y_f16"], name="add_f16"),
+        # Shared between two Casts targeting different dtypes.
+        helper.make_node(
+            "Cast", ["multi_cast_w"], ["mc_f16"], name="cast_mc_f16", to=TensorProto.FLOAT16
+        ),
+        helper.make_node(
+            "Cast", ["multi_cast_w"], ["mc_i64"], name="cast_mc_i64", to=TensorProto.INT64
+        ),
+        helper.make_node("Add", ["x_f16", "mc_f16"], ["y_multi_f16"], name="add_mc_f16"),
+        helper.make_node("Add", ["x_i64", "mc_i64"], ["y_multi_i64"], name="add_mc_i64"),
+        # Identity Cast followed by fan-out into an FP32 consumer and a Cast-to-FP16 consumer.
+        helper.make_node(
+            "Cast", ["chain_w"], ["chain_w_id"], name="cast_chain_id", to=TensorProto.FLOAT
+        ),
+        helper.make_node("Add", ["x_f32", "chain_w_id"], ["y_chain_f32"], name="add_chain_f32"),
+        helper.make_node(
+            "Cast", ["chain_w_id"], ["chain_w_f16"], name="cast_chain_f16", to=TensorProto.FLOAT16
+        ),
+        helper.make_node("Add", ["x_f16", "chain_w_f16"], ["y_chain_f16"], name="add_chain_f16"),
+        # Shared initializer cloned into a chained FP32 -> FP16 -> FP32 Cast sequence.
+        helper.make_node(
+            "Add", ["x_f32", "shared_chain_w"], ["y_shared_chain_direct"], name="add_sc_direct"
+        ),
+        helper.make_node(
+            "Cast", ["shared_chain_w"], ["sc_f16"], name="cast_sc_f16", to=TensorProto.FLOAT16
+        ),
+        helper.make_node(
+            "Cast", ["sc_f16"], ["sc_back_f32"], name="cast_sc_f32", to=TensorProto.FLOAT
+        ),
+        helper.make_node(
+            "Add", ["x_f32", "sc_back_f32"], ["y_shared_chain_cast"], name="add_sc_cast"
+        ),
+    ]
+    model = helper.make_model(
+        helper.make_graph(nodes, "shared_inits", [x_f32, x_f16, x_i64], outputs, initializer=inits),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    model.ir_version = 10
+    feeds = {
+        "x_f32": np.array([1.0, 2.0], dtype=np.float32),
+        "x_f16": np.array([1.0, 2.0], dtype=np.float16),
+        "x_i64": np.array([10, 20], dtype=np.int64),
+    }
+    before = ort.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, feeds)
+
+    remove_redundant_cast_nodes(model.graph)
+
+    onnx.checker.check_model(model)
+    assert not any(n.op_type == "Cast" for n in model.graph.node)
+    after = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, feeds
+    )
+    for out_before, out_after in zip(before, after):
+        np.testing.assert_array_equal(out_before, out_after)
+
+
+def test_remove_redundant_cast_nodes_chained_init_cast_with_value_info():
+    x_f32 = helper.make_tensor_value_info("x_f32", TensorProto.FLOAT, [2])
+    y_f32 = helper.make_tensor_value_info("y_f32", TensorProto.FLOAT, [2])
+    # 1.0001 rounds differently in FP16, so FP32 -> FP16 -> FP32 must preserve that rounding.
+    w = numpy_helper.from_array(np.array([1.0001, -2.5], dtype=np.float32), name="w_vi")
+    graph = helper.make_graph(
+        [
+            helper.make_node("Cast", ["w_vi"], ["w_f16"], name="cast1", to=TensorProto.FLOAT16),
+            helper.make_node("Cast", ["w_f16"], ["w_back_f32"], name="cast2", to=TensorProto.FLOAT),
+            helper.make_node("Add", ["x_f32", "w_back_f32"], ["y_f32"], name="add_f32"),
+        ],
+        "chained_init_cast",
+        [x_f32],
+        [y_f32],
+        initializer=[w],
+        value_info=[
+            helper.make_tensor_value_info("w_vi", TensorProto.FLOAT, [2]),
+            helper.make_tensor_value_info("w_f16", TensorProto.FLOAT16, [2]),
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 10
+    feeds = {"x_f32": np.array([1.0, 2.0], dtype=np.float32)}
+    before = ort.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, feeds)
+
+    remove_redundant_cast_nodes(model.graph)
+
+    onnx.checker.check_model(model)
+    assert not any(n.op_type == "Cast" for n in model.graph.node)
+    after = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, feeds
+    )
+    np.testing.assert_array_equal(before[0], after[0])
+
+
+def test_remove_redundant_cast_nodes_preserves_subgraph_and_overridable_inputs():
+    cond = helper.make_tensor_value_info("cond", TensorProto.BOOL, [])
+    x_f16 = helper.make_tensor_value_info("x_f16", TensorProto.FLOAT16, [2])
+    overridable_w_in = helper.make_tensor_value_info("overridable_w", TensorProto.FLOAT, [2])
+    outputs = [
+        helper.make_tensor_value_info("y_f16", TensorProto.FLOAT16, [2]),
+        helper.make_tensor_value_info("y_if", TensorProto.FLOAT, [2]),
+        helper.make_tensor_value_info("y_sub_cast", TensorProto.FLOAT16, [2]),
+        helper.make_tensor_value_info("y_override", TensorProto.FLOAT16, [2]),
+    ]
+    inits = [
+        numpy_helper.from_array(np.array([1.0, 2.0], dtype=np.float32), name="w_sub"),
+        numpy_helper.from_array(np.array([3.0, 4.0], dtype=np.float32), name="overridable_w"),
+    ]
+    then_g = helper.make_graph(
+        [helper.make_node("Identity", ["w_sub"], ["then_out"])],
+        "then_branch",
+        [],
+        [helper.make_tensor_value_info("then_out", TensorProto.FLOAT, [2])],
+    )
+    else_g = helper.make_graph(
+        [helper.make_node("Identity", ["w_sub"], ["else_out"])],
+        "else_branch",
+        [],
+        [helper.make_tensor_value_info("else_out", TensorProto.FLOAT, [2])],
+    )
+    then_cast_g = helper.make_graph(
+        [helper.make_node("Identity", ["x_id_sub"], ["tc_out"])],
+        "then_cast",
+        [],
+        [helper.make_tensor_value_info("tc_out", TensorProto.FLOAT16, [2])],
+    )
+    else_cast_g = helper.make_graph(
+        [helper.make_node("Identity", ["x_id_sub"], ["ec_out"])],
+        "else_cast",
+        [],
+        [helper.make_tensor_value_info("ec_out", TensorProto.FLOAT16, [2])],
+    )
+    nodes = [
+        helper.make_node(
+            "Cast", ["w_sub"], ["w_sub_f16"], name="cast_sub_init", to=TensorProto.FLOAT16
+        ),
+        helper.make_node("Add", ["x_f16", "w_sub_f16"], ["y_f16"], name="add_f16"),
+        helper.make_node(
+            "If", ["cond"], ["y_if"], name="if_init", then_branch=then_g, else_branch=else_g
+        ),
+        helper.make_node(
+            "Cast", ["x_f16"], ["x_id_sub"], name="cast_for_sub", to=TensorProto.FLOAT16
+        ),
+        helper.make_node(
+            "If",
+            ["cond"],
+            ["y_sub_cast"],
+            name="if_cast",
+            then_branch=then_cast_g,
+            else_branch=else_cast_g,
+        ),
+        helper.make_node(
+            "Cast",
+            ["overridable_w"],
+            ["overridable_f16"],
+            name="cast_override",
+            to=TensorProto.FLOAT16,
+        ),
+        helper.make_node("Add", ["x_f16", "overridable_f16"], ["y_override"], name="add_override"),
+    ]
+    model = helper.make_model(
+        helper.make_graph(
+            nodes,
+            "subgraph_and_overridable",
+            [cond, x_f16, overridable_w_in],
+            outputs,
+            initializer=inits,
+            value_info=[helper.make_tensor_value_info("x_f16", TensorProto.FLOAT16, [2])],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    model.ir_version = 10
+    feeds = {
+        "cond": np.array(True),
+        "x_f16": np.array([1.0, 2.0], dtype=np.float16),
+        "overridable_w": np.array([10.0, 20.0], dtype=np.float32),
+    }
+    before = ort.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, feeds)
+
+    remove_redundant_cast_nodes(model.graph)
+
+    onnx.checker.check_model(model)
+    remaining_casts = {n.name for n in model.graph.node if n.op_type == "Cast"}
+    assert remaining_casts == {"cast_for_sub", "cast_override"}
+    after = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, feeds
+    )
+    for out_before, out_after in zip(before, after):
+        np.testing.assert_array_equal(out_before, out_after)
