@@ -19,6 +19,7 @@ import json
 import shutil
 import threading
 import warnings
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -30,6 +31,7 @@ from _test_utils.torch.misc import ContendedLock
 from huggingface_hub import constants as hub_constants
 from safetensors.torch import load_file, save_file
 from transformers import (
+    AutoConfig,
     AutoModelForCausalLM,
     PretrainedConfig,
     PreTrainedModel,
@@ -734,3 +736,21 @@ def test_puzzle_omni_loads_and_saves_its_checkpoint_names(tmp_path, monkeypatch)
     # The checkpoint's code, not transformers' port of its Omni class, can hold a puzzle model.
     remote = type("Config", (PretrainedConfig,), {"__module__": "transformers_modules.bolt.cfg"})
     assert hf.prefers_bundled_code("nemotron_h_omni", remote(llm_config=llm_config), tmp_path, {})
+
+
+def test_nemotron_h_prefers_bundled_code_for_unsupported_block_type(monkeypatch):
+    """A built-in config that parses but names a block type the built-in model lacks needs the
+    checkpoint's bundled code."""
+    modeling = pytest.importorskip("transformers.models.nemotron_h.modeling_nemotron_h")
+    remote_cls = type("_Config", (SimpleNamespace,), {"__module__": "transformers_modules.c.cfg"})
+    hf_config = remote_cls(model_type="nemotron_h")
+    monkeypatch.setattr(
+        AutoConfig,
+        "from_pretrained",
+        lambda *a, **k: SimpleNamespace(layers_block_type=["mamba", "mlp"]),
+    )
+
+    monkeypatch.setattr(modeling, "MIXER_TYPES", {"mamba": object})
+    assert hf.prefers_bundled_code("nemotron_h", hf_config, "ckpt", {})
+    monkeypatch.setattr(modeling, "MIXER_TYPES", {"mamba": object, "mlp": object})
+    assert not hf.prefers_bundled_code("nemotron_h", hf_config, "ckpt", {})

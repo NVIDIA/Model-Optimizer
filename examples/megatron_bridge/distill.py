@@ -22,13 +22,15 @@ See `README.md` in this directory for example usage and data preparation instruc
 
 import argparse
 import contextlib
-import inspect
 import os
 from pathlib import Path
 
 import torch
 from export_distilled_megatron_to_hf import export_llm_to_hf, save_vlm_to_hf
 from megatron.bridge import AutoBridge
+from megatron.bridge.data.builders import DirectHFSFTDatasetConfig
+from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
+from megatron.bridge.data.sources import HFDatasetSourceConfig
 from megatron.bridge.models.distillation_provider import convert_to_distillation_provider
 from megatron.bridge.recipes.utils.optimizer_utils import (
     distributed_fused_adam_with_cosine_annealing,
@@ -51,16 +53,6 @@ from megatron.bridge.training.distill import distill
 from megatron.bridge.training.post_training.checkpointing import has_modelopt_state
 from megatron.bridge.training.post_training.distillation import ModelOptDistillConfig
 from megatron.bridge.utils.vocab_utils import calculate_padded_vocab_size
-from trainable_params import configure_trainable_parameters
-
-try:
-    from megatron.bridge.data.builders import DirectHFSFTDatasetConfig
-    from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
-    from megatron.bridge.data.sources import HFDatasetSourceConfig
-
-    HAS_DIRECT_HF_SFT = True
-except ImportError:
-    HAS_DIRECT_HF_SFT = False
 from megatron.core import parallel_state
 from megatron.core.datasets.gpt_dataset import GPTDataset
 from megatron.core.datasets.indexed_dataset import IndexedDataset
@@ -77,6 +69,7 @@ from mlflow_utils import (
     record_checkpoint_provenance,
     resolve_mlflow_args,
 )
+from trainable_params import configure_trainable_parameters
 from transformers import AutoTokenizer
 
 import modelopt.torch.distill as mtd
@@ -89,6 +82,7 @@ from modelopt.torch.utils.mlflow import Tool, masked_args
 from modelopt.torch.utils.plugins.mbridge import (
     is_vlm_config,
     load_modelopt_megatron_checkpoint,
+    resolve_megatron_moe_layout,
     set_moe_expert_layout,
     use_moe_grouped_gemm,
 )
@@ -167,8 +161,7 @@ def get_args():
         action="store_true",
         help=(
             "Force SequentialMLP for MoE experts instead of the fused TEGroupedMLP (grouped GEMM). "
-            "By default grouped GEMM is used unless the architecture cannot export it to "
-            "HuggingFace, in which case SequentialMLP is selected automatically."
+            "A quantized student must match the expert layout saved in its checkpoint."
         ),
     )
     parser.add_argument(
@@ -350,6 +343,13 @@ def get_args():
         "CUDA context, which fails when the training process already fills the GPU.",
     )
     parser.add_argument(
+        "--logit_kl_chunk_size",
+        type=_positive_int,
+        default=None,
+        help="Sequence positions per full-vocabulary KL chunk. Each chunk processes up to "
+        "chunk size * micro-batch size token rows.",
+    )
+    parser.add_argument(
         "--logit_kl_top_k",
         type=int,
         default=None,
@@ -526,10 +526,6 @@ def get_args():
     if args.sft_hf_dataset:
         if not args.sft:
             raise ValueError("--sft_hf_dataset requires --sft.")
-        if not HAS_DIRECT_HF_SFT:
-            raise ValueError(
-                "--sft_hf_dataset needs a newer Megatron-Bridge (DirectHFSFTDatasetConfig)."
-            )
         if args.eval_iters > 0 and not args.sft_hf_validation:
             raise ValueError("--sft_hf_dataset with --eval_iters > 0 needs --sft_hf_validation.")
     elif args.sft_hf_validation or args.sft_loss_mode != "assistant" or args.sft_in_batch_packing:
@@ -634,14 +630,6 @@ def _load_batch_on_every_pp_stage() -> None:
     otherwise fail on ``position_ids=None``. Later stages also load these two fields, but not the
     full batch.
     """
-    if not hasattr(gpt_step, "_middle_pp_stage_needs_batch") or (
-        "include_full_batch_fields"
-        not in inspect.signature(gpt_step.get_batch_from_iterator).parameters
-    ):
-        raise ValueError(
-            "Pipeline-parallel distillation of an mRoPE model needs a newer Megatron-Bridge, "
-            "such as the one in nvcr.io/nvidia/nemo:26.10."
-        )
     get_batch_from_iterator = gpt_step.get_batch_from_iterator
 
     def _get_batch_from_iterator(*args, **kwargs):
@@ -686,24 +674,19 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
     )
     # NullTokenizer's EOD defaults to vocab_size - 1, which pre-tokenized data never contains.
     eod_id = _document_eod_id(args) if args.document_boundaries else None
-    student_has_modelopt_state = args.student_megatron_path is not None and has_modelopt_state(
-        args.student_megatron_path
-    )
+    student_path = args.student_megatron_path
+    checkpoint_layout = None
+    if student_path:
+        student_path, checkpoint_layout = resolve_megatron_moe_layout(student_path)
+    student_has_modelopt_state = student_path is not None and has_modelopt_state(student_path)
     if args.fake_quant_weight_cache and not student_has_modelopt_state:
         raise ValueError("--fake_quant_weight_cache needs a quantized --student_megatron_path.")
-    if args.fake_quant_weight_cache and "callbacks" not in inspect.signature(distill).parameters:
-        raise ValueError("--fake_quant_weight_cache needs a newer Megatron-Bridge; see the README.")
-    # A quantized student pins the layout: it must match what quantize.py wrote, so reuse the same
-    # data-driven choice. An unquantized (e.g. pruned) student exports via Megatron-Bridge, which
-    # reads either layout, so it keeps the faster grouped GEMM.
-    moe_grouped_gemm = (
-        use_moe_grouped_gemm(
-            args.student_local_checkpoint_path,
-            trust_remote_code=args.trust_remote_code,
-            force_sequential=args.no_moe_grouped_gemm,
-        )
-        if student_has_modelopt_state
-        else not args.no_moe_grouped_gemm
+    moe_grouped_gemm = use_moe_grouped_gemm(
+        args.student_local_checkpoint_path,
+        trust_remote_code=args.trust_remote_code,
+        force_sequential=args.no_moe_grouped_gemm,
+        checkpoint_layout=checkpoint_layout,
+        quantized=student_has_modelopt_state,
     )
     checkpoint_dir = os.path.join(args.output_dir, "checkpoints")
     tensorboard_dir = os.path.join(args.output_dir, "tb_logs")
@@ -746,7 +729,6 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
     # The student structure is always built from --student_hf_path. When --student_megatron_path is
     # given, the HF weights are skipped (they are overwritten by the Megatron checkpoint, loaded into
     # the built student inside the patched provide() below).
-    # Only the student's layout is pinned -- it must match --student_megatron_path (see quantize.py).
     student_provider = _build_model_provider(
         args.student_local_checkpoint_path,
         load_weights=args.student_megatron_path is None,
@@ -778,6 +760,7 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
 
     kd_config = ModelOptDistillConfig(
         kd_loss_alpha=args.kd_loss_alpha,
+        logit_kl_chunk_size=args.logit_kl_chunk_size,
         logit_kl_topk=args.logit_kl_top_k,
         logit_kl_top_p=args.logit_kl_top_p,
         logit_kl_top_p_min_k=args.logit_kl_top_p_min_k,
@@ -818,21 +801,19 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
 
         distill_provider.register_pre_wrap_hook(_select_trainable_student_hook, prepend=True)
 
-    if args.student_megatron_path:
+    if student_path:
         # QAD: restore the quantized student weights + ModelOpt state before the KD conversion (a no-op
         # once converted). Prepend so this runs before the provider's KD-conversion pre-wrap hook.
         if student_has_modelopt_state:
             print_rank_0(
-                f"Detected ModelOpt state in {args.student_megatron_path}; "
+                f"Detected ModelOpt state in {student_path}; "
                 "restoring quantizers for Quantization Aware Distillation (QAD)."
             )
 
         def _restore_student_hook(model_chunks):
-            print_rank_0(
-                f"Loading student weights from Megatron checkpoint {args.student_megatron_path}"
-            )
+            print_rank_0(f"Loading student weights from Megatron checkpoint {student_path}")
             student = unwrap_model(model_chunks[0])
-            loaded = load_modelopt_megatron_checkpoint([student], args.student_megatron_path)
+            loaded = load_modelopt_megatron_checkpoint([student], student_path)
             if is_vlm and student_has_modelopt_state and loaded[0] is student:
                 # PTQ stores the state on the VLM root (it quantizes and saves the whole VLM), but
                 # only ``language_model`` is distilled and checkpointed here, so move it there to
@@ -851,10 +832,8 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
             num_layers = args.recompute_num_layers_per_stage[
                 parallel_state.get_pipeline_model_parallel_rank()
             ]
-            student = unwrap_model(model_chunks[0])
-            if is_vlm:
-                student = student.language_model
-            config = student.decoder.config
+            # Runs after the KD conversion, which leaves only the distilled language model for VLMs.
+            config = unwrap_model(model_chunks[0]).decoder.config
             config.recompute_granularity = "full" if num_layers > 0 else None
             config.recompute_num_layers = num_layers
             return model_chunks
@@ -1014,10 +993,9 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
     # Before training: a resumed run starts with the previous run's checkpoint in place, so
     # only a move in this marker shows that this run saved one of its own.
     saved_before = checkpoint_marker(args, DISTILL)
-    # Only a newer Megatron-Bridge's distill() takes callbacks, so pass them only when needed.
-    distill_kwargs = {"callbacks": [FakeQuantWeightCache()]} if args.fake_quant_weight_cache else {}
+    callbacks = [FakeQuantWeightCache()] if args.fake_quant_weight_cache else None
     try:
-        distill(config, **distill_kwargs)
+        distill(config, callbacks=callbacks)
     finally:
         # In a finally: when --exit_interval or --exit_duration_in_mins fires -- which is how
         # a Slurm run usually ends -- Megatron-Bridge calls sys.exit() from inside train(),

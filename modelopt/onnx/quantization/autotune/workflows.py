@@ -174,18 +174,26 @@ def _region_matches_filter(region, graph, filter_patterns: list[str]) -> bool:
     return False
 
 
+def _sorted_names(names: list[str] | None) -> list[str] | None:
+    """Node names in a canonical order for the state file, or None when there are none."""
+    return sorted(set(names)) if names else None
+
+
 def region_pattern_autotuning_workflow(
     model_or_path: str | onnx.ModelProto,
     output_dir: Path | None = None,
     num_schemes_per_region: int = 30,
     pattern_cache_file: str | None = None,
     state_file: str | None = None,
-    quant_type: str = "int8",
+    quant_type: str | None = None,
     default_dq_dtype: str = "float32",
     qdq_baseline_model: str | None = None,
     node_filter_list: list[str] | None = None,
     verbose: bool = False,
     model_transform: Callable[[onnx.ModelProto], onnx.ModelProto] | None = None,
+    concat_elimination: bool | None = None,
+    final_nodes_to_quantize: list[str] | None = None,
+    final_nodes_to_exclude: list[str] | None = None,
 ) -> QDQAutotuner:
     """Run automated Q/DQ (Quantization/Dequantization) optimization on an ONNX model.
 
@@ -221,8 +229,8 @@ def region_pattern_autotuning_workflow(
                            from previous runs. Enables warm-start optimization (default: None)
         state_file: Optional path to state file for checkpoint/resume. If None, automatically
                    uses <output_dir>/autotuner_state.yaml (default: None)
-        quant_type: Quantization data type - "int8" for INT8 quantization (default),
-                   "fp8" for FP8 quantization
+        quant_type: Quantization data type - "int8" or "fp8". When None (default),
+                   inherits the saved type from an explicit state_file or defaults to "int8".
         default_dq_dtype: Dtype for DequantizeLinear output; "float32" (default), "float16", or "bfloat16".
         qdq_baseline_model: Optional path to a pre-quantized ONNX model. If provided,
                            extracts Q/DQ insertion patterns and adds them to pattern cache
@@ -231,23 +239,37 @@ def region_pattern_autotuning_workflow(
                          without any matching nodes are skipped during autotuning (default: None)
         verbose: Enable verbose logging in Config for detailed autotuner output (default: False)
         model_transform: Optional transform applied to every model before benchmarking.
+        concat_elimination: Whether the final quantization applies the concat_elimination pass
+            (per-node calibration does not), so candidates share Concat scales the same way.
+            None (default) means True. Resuming without model_transform keeps the state file's
+            value instead, and raises ValueError if another value is passed; resuming with
+            model_transform re-profiles with the value passed.
+        final_nodes_to_quantize: Node names the final quantization is given as
+            nodes_to_quantize, if any; candidates share Concat scales over them instead of the
+            nodes their placement implies. Resumes as concat_elimination.
+        final_nodes_to_exclude: Node names the final quantization excludes (patterns already
+            expanded); candidates treat them as unquantized, as the final quantization does.
+            Resumes as concat_elimination.
 
     Returns:
         QDQAutotuner instance after autotuning
     """
     output_dir_is_temp = output_dir is None
-    if not output_dir:
-        output_dir = Path(tempfile.mkdtemp())
+    if output_dir is not None:
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        logs_dir = output_dir / "logs"
+        logs_dir.mkdir(exist_ok=True)
+        models_dir = output_dir / "region_models"
+        models_dir.mkdir(exist_ok=True)
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    logs_dir = output_dir / "logs"
-    logs_dir.mkdir(exist_ok=True)
-    models_dir = output_dir / "region_models"
-    models_dir.mkdir(exist_ok=True)
-
-    if state_file is None:
-        state_file = str(output_dir / "autotuner_state.yaml")
-    state_path = Path(state_file)
+    state_path = (
+        Path(state_file)
+        if state_file is not None
+        else (output_dir / "autotuner_state.yaml" if output_dir is not None else None)
+    )
+    requested_quant_type = quant_type if state_file is not None else (quant_type or "int8")
+    effective_quant_type = requested_quant_type or "int8"
 
     if isinstance(model_or_path, str):
         logger.info(f"Loading model: {model_or_path}")
@@ -268,20 +290,34 @@ def region_pattern_autotuning_workflow(
             logger.warning(f"Pattern cache not found: {pattern_cache_file}")
 
     logger.info(
-        f"Initializing autotuner (quant_type={quant_type}, default_dq_dtype={default_dq_dtype})"
+        f"Initializing autotuner (quant_type={effective_quant_type}, default_dq_dtype={default_dq_dtype})"
     )
     config = Config(
-        default_quant_type=quant_type,
+        default_quant_type=effective_quant_type,
         default_dq_dtype=default_dq_dtype,
         verbose=verbose,
+        concat_elimination=True if concat_elimination is None else concat_elimination,
+        final_nodes_to_quantize=_sorted_names(final_nodes_to_quantize),
+        final_nodes_to_exclude=_sorted_names(final_nodes_to_exclude),
     )
 
     autotuner = QDQAutotuner(model)
     autotuner.initialize(config, pattern_cache)
 
-    if state_path.exists():
+    if state_path is not None and state_path.exists():
         logger.info(f"Resuming from checkpoint: {state_path}")
         autotuner.load_state(str(state_path))
+        if (
+            model_transform is None
+            and requested_quant_type is not None
+            and autotuner.config.default_quant_type != requested_quant_type
+        ):
+            raise ValueError(
+                f"Checkpoint quant_type={autotuner.config.default_quant_type} does not match "
+                f"requested quant_type={requested_quant_type}. "
+                "Request the checkpoint's quant_type to resume, or start fresh with a new "
+                "output_dir (and omit or change state_file when set)."
+            )
         if model_transform is not None:
             for pattern_schemes in autotuner.profiled_patterns:
                 for scheme in pattern_schemes.schemes:
@@ -292,10 +328,50 @@ def region_pattern_autotuning_workflow(
                     autotuner.pattern_cache.add_pattern_schemes(pattern_schemes)
             autotuner.profiled_patterns.clear()
             autotuner.baseline_latency_ms = None
+            config.default_quant_type = requested_quant_type or autotuner.config.default_quant_type
             autotuner.config = config
             logger.info("Re-profiling checkpoint measurements for transformed models")
+        elif not autotuner.config.use_varied_activation_scales:
+            logger.warning(
+                f"{state_path} was measured with the uniform activation scale, which this run "
+                "keeps; delete it to tune with varied activation scales"
+            )
+        else:
+            # The settings that decide which scales candidates share; a state keeps its own
+            # unless the caller asks for another, which its measurements do not reflect.
+            requested = {
+                "concat_elimination": concat_elimination,
+                "final_nodes_to_quantize": final_nodes_to_quantize,
+                "final_nodes_to_exclude": final_nodes_to_exclude,
+            }
+            # Compare in the same canonical form; a state saved through the API may hold an
+            # unsorted or empty list.
+            saved = {
+                "concat_elimination": autotuner.config.concat_elimination,
+                "final_nodes_to_quantize": _sorted_names(autotuner.config.final_nodes_to_quantize),
+                "final_nodes_to_exclude": _sorted_names(autotuner.config.final_nodes_to_exclude),
+            }
+            changed = [
+                f"{key}={saved[key]!r} (requested {value!r})"
+                for key, value in requested.items()
+                if value is not None and getattr(config, key) != saved[key]
+            ]
+            if changed:
+                raise ValueError(
+                    f"{state_path} was measured with {', '.join(changed)}; "
+                    "pass the same values or delete the state file"
+                )
     else:
         logger.info("Starting new autotuning session")
+
+    if output_dir is None:
+        output_dir = Path(tempfile.mkdtemp())
+        logs_dir = output_dir / "logs"
+        logs_dir.mkdir(exist_ok=True)
+        models_dir = output_dir / "region_models"
+        models_dir.mkdir(exist_ok=True)
+        if state_path is None:
+            state_path = output_dir / "autotuner_state.yaml"
 
     if qdq_baseline_model:
         qdq_baseline_path = Path(qdq_baseline_model)

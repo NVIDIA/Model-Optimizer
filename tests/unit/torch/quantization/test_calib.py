@@ -333,6 +333,27 @@ def test_awq_clip_picks_the_same_clips_on_every_rank(cpu_dist_workers):
     cpu_dist_workers.run(_awq_clip_on_every_rank_job)
 
 
+def _awq_clip_output_amax_job(rank, size):
+    output = nn.Linear(16, 4, bias=False)
+    with torch.no_grad():
+        output.weight.fill_(1 / 16)
+    output._parallel_state = ParallelState(data_parallel_group=dist.group.WORLD)
+    model = nn.Sequential(output)
+    set_distribution_plan(model, DistributionPlan(size))
+    config = get_awq_config("awq_clip")
+    config["quant_cfg"].append(
+        {"quantizer_name": "*output_quantizer", "cfg": {"num_bits": 8, "axis": None}}
+    )
+
+    inputs = torch.full((4, 16), 3.0 * (rank + 1))
+    mtq.quantize(model, config, lambda module: module(inputs))
+    assert output.output_quantizer.amax.item() == 3.0 * size
+
+
+def test_awq_clip_preserves_synchronized_output_amax(cpu_dist_workers):
+    cpu_dist_workers.run(_awq_clip_output_amax_job)
+
+
 @pytest.mark.parametrize("use_weight_scale", [None, False])
 def test_awq_full(use_weight_scale):
     """Test awq."""
@@ -729,6 +750,34 @@ def test_max_calib_runs_forward_when_activation_needs_data():
     )
     assert calls == [1]
     assert lin.input_quantizer.amax is not None
+
+
+def test_max_calib_takes_weight_stats_from_the_weight_pass():
+    """Each weight is calibrated once, on the weight itself, not again on every calibration batch."""
+    lin = _make_quant_linear(QuantizerAttributeConfig(num_bits=8))
+    weight_amax = lin.weight.abs().amax()
+
+    def forward_loop(model):
+        with torch.no_grad():
+            model.weight.mul_(2)  # a weight only the forward sees
+        model(torch.randn(4, 16))
+        with torch.no_grad():
+            model.weight.div_(2)
+
+    max_calibrate(lin, forward_loop, distributed_sync=False)
+    assert torch.equal(lin.weight_quantizer.amax, weight_amax)
+
+
+def test_max_calib_collects_a_partitioned_weight_in_the_forward():
+    """A weight empty outside the forward, like a ZeRO-3 partition, still calibrates there."""
+    lin = _make_quant_linear(QuantizerAttributeConfig(num_bits=8))
+    full = lin.weight.data
+    lin.weight.data = torch.empty(0)
+    lin.register_forward_pre_hook(lambda module, _: setattr(module.weight, "data", full))
+    lin.register_forward_hook(lambda module, *_: setattr(module.weight, "data", torch.empty(0)))
+
+    max_calibrate(lin, lambda model: model(torch.randn(4, 16)), distributed_sync=False)
+    assert torch.equal(lin.weight_quantizer.amax, full.abs().amax())
 
 
 def test_max_calib_default_does_not_skip_forward():

@@ -176,6 +176,12 @@ def _bmm_qdq_from_layer(layer, attr: str, default_amax: float | None):
         and (quantizer.block_sizes or {}).get(-1) == 16
     ):
         mode = "nvfp4"
+        if getattr(quantizer, "is_nvfp4_fp8_upcast", False):
+            # The kernel's NVFP4 V QDQ blocks along keys, as NVFP4 P @ V would; an fp8_upcast KV
+            # cache blocks each token along head_dim, as the V quantizer does at module level.
+            if attr != "v_bmm_quantizer" or getattr(layer, "_value_quant_in_kernel", False):
+                raise NotImplementedError(f"{attr} with fp8_upcast is not supported in the kernel")
+            return None, default_amax
     elif getattr(quantizer, "num_bits", None) == (4, 3) and not getattr(
         quantizer, "block_sizes", None
     ):

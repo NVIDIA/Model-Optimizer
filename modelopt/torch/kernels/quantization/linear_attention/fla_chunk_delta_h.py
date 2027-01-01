@@ -928,7 +928,7 @@ def chunk_gated_delta_rule_bwd_dhu(
             chunk_offsets = prepare_chunk_offsets(cu_seqlens, BT)
 
     if use_graph:
-        # [ModelOpt] Imported here: fla.ops.utils.graph is absent from released fla versions.
+        # [ModelOpt] Imported here: fla.ops.utils.graph is absent before fla-core 0.6.
         from fla.ops.utils.graph import get_static_buffer
 
         if state_v_first:

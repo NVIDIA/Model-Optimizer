@@ -65,7 +65,7 @@ Distillation uses the **30% Pretraining (Code 5, General 20, MATH 5) + 70% Post-
 
 ## Steps to Reproduce
 
-**Environment:** Results below were produced with container `nvcr.io/nvidia/nemo:26.04` and ModelOpt 0.45.0, where pruning Nemotron models additionally required `python -m pip install "transformers<5"` for the pruned-HF save. Current ModelOpt requires `nvcr.io/nvidia/nemo:26.10` (no `transformers<5` needed). See the [Megatron-Bridge README](../../README.md) for environment setup (including ModelOpt mount path) and container usage.
+**Environment:** Results below were produced with container `nvcr.io/nvidia/nemo:26.04` and ModelOpt 0.45.0, where pruning Nemotron models additionally required `python -m pip install "transformers<5"` for the pruned-HF save. Current ModelOpt requires `nvcr.io/nvidia/nemo:26.12` (no `transformers<5` needed). See the [Megatron-Bridge README](../../README.md) for environment setup (including ModelOpt mount path) and container usage.
 
 ### 1. Data Preparation
 
@@ -514,10 +514,10 @@ torchrun --nproc_per_node 1 /opt/Model-Optimizer/examples/megatron_bridge/export
 The exported HuggingFace checkpoint is directly deployable with [vLLM](https://github.com/vllm-project/vllm), [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) and [SGLang](https://github.com/sgl-project/sglang).
 
 > [!TIP]
-> Run text generation on sample prompts to sanity-check the quantized checkpoint generates reasonable output:
+> Run text generation on sample prompts to sanity-check the quantized checkpoint generates reasonable output, in a vLLM environment (`nemo:26.12` has no vLLM; see the [Megatron-Bridge README](../../README.md#pre-requisites)):
 >
 > ```bash
-> python /opt/Model-Optimizer/examples/megatron_bridge/generate_vllm.py \
+> python3 /opt/Model-Optimizer/examples/megatron_bridge/generate_vllm.py \
 >     --model /path/to/distill_output_phase2_32k/checkpoints/hf_iter_0000800_fp8 \
 >     --trust_remote_code
 > ```
@@ -531,7 +531,7 @@ See FP8 vs BF16 results in the [Results](#results) section above.
 
 ### 6. vLLM Inference Benchmarking
 
-Benchmark throughput using [vLLM](https://github.com/vllm-project/vllm) on a single H100 GPU.
+Benchmark throughput using [vLLM](https://github.com/vllm-project/vllm) on a single H100 GPU, in a vLLM environment (see the [Megatron-Bridge README](../../README.md#pre-requisites)).
 
 <details>
 <summary>vLLM benchmark commands (ISL=32768, OSL=1024) (click to expand)</summary>

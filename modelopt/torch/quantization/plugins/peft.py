@@ -40,6 +40,10 @@ class _QuantLoraLinear(QuantModule):
     def _is_compressed_weight(self, weight):
         return isinstance(weight, QTensorWrapper)
 
+    def iter_weight_quantizers_calibrated_in_forward(self):
+        # The forward quantizes the base weight plus the active adapters' delta.
+        yield self.weight_quantizer
+
     def forward(self, x, *args, **kwargs):
         adapter_names = kwargs.pop("adapter_names", None)
         if self.disable_adapters or adapter_names is not None or self.merged:
@@ -113,6 +117,13 @@ class _QuantLoraLinear(QuantModule):
 class _QuantParamWrapper(QuantModule):
     def _setup(self):
         pass
+
+    def iter_weight_quantizers_calibrated_in_forward(self):
+        # The base layer's forward quantizes the base parameter plus the adapters' delta, with one
+        # quantizer or with per-expert ones. Keeping all of its weight quantizers covers either.
+        base_layer = self.get_base_layer()
+        if isinstance(base_layer, QuantModule):
+            yield from base_layer.iter_weight_quantizers_for_calibration()
 
     @contextmanager
     def _activate_lora(self, active_adapters: list[str]):

@@ -17,6 +17,7 @@
 
 import importlib
 import json
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,6 +33,7 @@ from modelopt.recipe.presets import QUANT_CFG_CHOICES
 from modelopt.torch.export import export_hf_checkpoint
 from modelopt.torch.quantization.config import QuantizeConfig
 from modelopt.torch.utils.dataset_utils import get_max_batch_size
+from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
 
 
 @pytest.fixture
@@ -331,9 +333,15 @@ def test_kl_padding_exclusion_is_scoped_to_kv_autoquant(
     assert observed["shape"] == expected_shape
 
 
+@pytest.mark.parametrize("use_fsdp2", [True, False], ids=["use_fsdp2", "replicated"])
 @pytest.mark.parametrize("domain", ["weight", "kv_cache"])
-def test_autoquant_retains_fsdp2_warning(autoquant_utils, monkeypatch, domain):
+def test_autoquant_scores_a_batch_per_rank_and_retains_fsdp2_warning(
+    autoquant_utils, monkeypatch, domain, use_fsdp2
+):
+    """Every rank of a distributed plan scores a batch of its own shard per step, so the score
+    steps cover the recipe's score size together; --use_fsdp2 keeps its warning."""
     model = torch.nn.Module()
+    set_distribution_plan(model, DistributionPlan(2, dense="fsdp" if use_fsdp2 else "replicate"))
     inputs = {
         "search_domain": domain,
         "constraints": {"effective_bits": 8.0},
@@ -355,17 +363,18 @@ def test_autoquant_retains_fsdp2_warning(autoquant_utils, monkeypatch, domain):
         return search_model, {}
 
     monkeypatch.setattr(autoquant_utils.mtq, "auto_quantize", search)
-    monkeypatch.setattr(autoquant_utils, "world_size", lambda: 2)
     args = SimpleNamespace(
         calib_with_images=False,
         inference_pipeline_parallel=1,
-        use_fsdp2=True,
+        use_fsdp2=use_fsdp2,
         batch_size=1,
         auto_quantize_checkpoint=None,
     )
 
-    with pytest.warns(UserWarning, match="experimental"):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         assert autoquant_utils.auto_quantize(args, model, [None] * 8, SimpleNamespace()) is model
+    assert any("experimental" in str(warning.message) for warning in caught) is use_fsdp2
     assert observed["num_calib_steps"] == 8
     assert observed["num_score_steps"] == 4
 
@@ -469,12 +478,14 @@ def test_w4a8_awq_recipe_large_head(autoquant_utils, tmp_path, decoder_only):
     model = get_tiny_qwen3_5_vl_offline(
         vocab_size=4096,
         hidden_size=128,
-        intermediate_size=512,
-        num_hidden_layers=1,
+        intermediate_size=256,
+        num_hidden_layers=2,
         head_dim=32,
         num_key_value_heads=4,
-        layer_types=["full_attention"],
-        use_cache=False,  # Transformers 5.5 expects a linear-attention layer in a Qwen3.5 cache.
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        layer_types=["linear_attention", "full_attention"],
+        use_cache=False,
     ).eval()
     head = model.lm_head.weight.detach().clone()
     decoder_weights = {
@@ -507,6 +518,11 @@ def test_w4a8_awq_recipe_large_head(autoquant_utils, tmp_path, decoder_only):
         quant = json.loads((tmp_path / "hf_quant_config.json").read_text())["quantization"]
         assert "lm_head" not in quant.get("quantized_layers", {})
         assert "lm_head" in quant["exclude_modules"]
+        prefix = "model.language_model.layers.0.linear_attn"
+        qkv = weights[f"{prefix}.in_proj_qkv.weight"]
+        z = weights[f"{prefix}.in_proj_z.weight"]
+        assert qkv.dtype == z.dtype
+        assert qkv.dtype in (torch.float8_e4m3fn, torch.bfloat16)
     else:
         decoder_weights["lm_head.weight"] = head.numel()
     packed_bits = sum(weights[key].nbytes * 8 for key in decoder_weights)

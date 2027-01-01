@@ -21,9 +21,10 @@ import math
 import sys
 import time
 import warnings
+import weakref
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import Any, TypeAlias
 
@@ -31,6 +32,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.tensor import DTensor, Shard
 from tqdm import tqdm
 
 from modelopt.torch.models import list_all_possible
@@ -42,13 +44,31 @@ from modelopt.torch.quantization.utils.layerwise_calib import (
     _OutsideQuantizerCalibrator,
     _reconcile_export_with_resume,
 )
-from modelopt.torch.utils import clear_cuda_cache, print_rank_0, warn_rank_0
-from modelopt.torch.utils.distributed import DistributedProcessGroup, ParallelState, is_master
+from modelopt.torch.utils import (
+    clear_cuda_cache,
+    get_available_gpu_memory,
+    print_rank_0,
+    warn_rank_0,
+)
+from modelopt.torch.utils.distributed import (
+    DistributedProcessGroup,
+    ParallelState,
+    allgather,
+    fail_together,
+    is_master,
+    recorded_distribution_plan,
+)
 from modelopt.torch.utils.distributed import is_initialized as dist_is_initialized
 from modelopt.torch.utils.distributed import size as dist_size
 from modelopt.torch.utils.network import bind_forward_method, unpatch_forward_method
 
-from .calib import MseCalibrator, NVFP4ActHeadroomCalibrator, NVFP4MSECalibrator, _Calibrator
+from .calib import (
+    MaxCalibrator,
+    MseCalibrator,
+    NVFP4ActHeadroomCalibrator,
+    NVFP4MSECalibrator,
+    _Calibrator,
+)
 from .conversion import create_and_replace_svdquant_linear_on_the_fly, set_quantizer_by_cfg_context
 from .nn import (
     AnyQuantizer,
@@ -58,6 +78,7 @@ from .nn import (
     StaticBlockScaleQuantizer,
     TensorQuantizer,
 )
+from .nn.modules.tensor_quantizer import _collective_device
 from .utils import (
     SHARED_PATTERNS,
     ModuleNames,
@@ -81,10 +102,13 @@ from .utils.calib_utils import (
     _LOCAL_HESSIAN_ENCODER_REGISTRY,
     GPTQHelper,
     bfloat16_hessian_gemm,
+    forward_and_gemm_input,
     run_on_each_gpu,
     track_calib_forward_memory,
     update_expert_weights,
 )
+from .utils.core_utils import _group_ranks
+from .utils.moe_router import _router_weighting
 
 __all__ = [
     "CalibratorFactory",
@@ -308,6 +332,32 @@ def weight_only_quantize(model: nn.Module):
         seen_modules.add(module)
 
 
+def _stop_weight_stats_after_weight_pass(model: nn.Module):
+    """Stop the weight quantizers collecting statistics once :func:`weight_only_quantize` has run.
+
+    The forward loop feeds them the same weights again, so collecting there would recompute the
+    weight statistics for every calibration batch. Their calibrators keep the weight pass's, which
+    :func:`finish_stats_collection` loads. Quantizers fed something else in the forward
+    (:meth:`QuantModule.iter_weight_quantizers_calibrated_in_forward`) keep collecting, and so do
+    those of modules whose weights the pass could not read.
+    """
+    modules = [module for module in model.modules() if isinstance(module, QuantModule)]
+    in_forward = {
+        id(leaf)
+        for module in modules
+        for quantizer in module.iter_weight_quantizers_calibrated_in_forward()
+        for leaf in _iter_leaf_quantizers(quantizer)
+    }
+    for module in modules:
+        # A ZeRO-3 partition is empty outside the forward, so the weight pass collected nothing.
+        if any(param.numel() == 0 for param in module.parameters(recurse=False)):
+            continue
+        for quantizer in module.iter_weight_quantizers_for_calibration():
+            for leaf in _iter_leaf_quantizers(quantizer):
+                if isinstance(leaf, TensorQuantizer) and id(leaf) not in in_forward:
+                    leaf.disable_calib()
+
+
 def _run_and_load_max_stats(model: nn.Module, forward_loop: ForwardLoop | None = None):
     """Run max-stat collection and load collected stats without post-processing."""
     enable_stats_collection(model)
@@ -436,6 +486,53 @@ def _needs_activation_forward_for_max_calib(model: nn.Module) -> bool:
     return False
 
 
+# Whether every rank of the run calibrates in step, which _every_rank_calibrating sets.
+_EVERY_RANK_CALIBRATES = False
+
+
+@contextmanager
+def _every_rank_calibrating() -> Generator[None, None, None]:
+    """Promise that, within the block, every rank of the run calibrates the model alike and in step.
+
+    As the AutoQuantize search does, whose setup collective every rank joins. On an expert-parallel
+    plan, an expert-parallel group's refusal in sharing its experts' input amax then raises on every
+    rank. Elsewhere, as for a calibration only some ranks run, each group refuses on its own ranks.
+    """
+    global _EVERY_RANK_CALIBRATES
+    every_rank_calibrates, _EVERY_RANK_CALIBRATES = _EVERY_RANK_CALIBRATES, True
+    try:
+        yield
+    finally:
+        _EVERY_RANK_CALIBRATES = every_rank_calibrates
+
+
+# The modules of each model being calibrated, as they were when its calibration began: _calibrating holds them
+# until the calibration returns or raises.
+_CALIBRATING: dict[object, weakref.WeakSet] = {}
+
+
+@contextmanager
+def _calibrating(model: nn.Module) -> Generator[None, None, None]:
+    """Mark ``model`` as being calibrated for the block, which ends with it even when it raises.
+
+    A forward that only calibration should trigger, such as the MTP head that a model's forward skips, checks
+    :func:`_calibration_running` instead of quantizer state that a failed calibration may leave set.
+    """
+    key = object()
+    _CALIBRATING[key] = weakref.WeakSet(model.modules())
+    try:
+        yield
+    finally:
+        del _CALIBRATING[key]
+
+
+def _calibration_running(module: nn.Module | None = None) -> bool:
+    """Whether a calibration (:func:`_calibrating`) is running: of any model, or of one that holds ``module``."""
+    if module is None:
+        return bool(_CALIBRATING)
+    return any(module in modules for modules in tuple(_CALIBRATING.values()))
+
+
 @torch.no_grad()
 def max_calibrate(
     model: nn.Module,
@@ -480,6 +577,7 @@ def max_calibrate(
     # (MSE, AWQ, export) then no longer need to patch in a missing ``_amax``.
     enable_stats_collection(model)
     weight_only_quantize(model)
+    _stop_weight_stats_after_weight_pass(model)
     if forward_loop is not None:
         if skip_forward_without_activation_calib and not _needs_activation_forward_for_max_calib(
             model
@@ -516,20 +614,30 @@ def max_calibrate(
     # quantizers only, as expert weight shards differ per rank. Runs before the completeness check
     # below, and only for modules that opt in (``_share_input_amax_across_ep``): Megatron's experts
     # keep main's check-then-sync.
-    for name, module in model.named_modules():
-        if (
-            isinstance(module, QuantModule)
-            and getattr(module, "_share_input_amax_across_ep", False)
-            and _has_expert_parallelism(module)
-        ):
+    sharing = [
+        module
+        for module in model.modules()
+        if isinstance(module, QuantModule)
+        and getattr(module, "_share_input_amax_across_ep", False)
+        and _has_expert_parallelism(module)
+    ]
+
+    # A group's refusal, of a per-channel scale some of its ranks lack after routing gave their experts
+    # no tokens, would leave the ranks of the other expert-parallel groups waiting in the syncs below:
+    # where every rank calibrates in step on an expert-parallel plan, every rank refuses it together.
+    # Elsewhere which ranks calibrate together is the caller's to know, as a recorded plan does not.
+    plan = recorded_distribution_plan(model)
+    every_rank_calibrates = _EVERY_RANK_CALIBRATES and plan is not None and plan.is_expert_parallel
+    with fail_together("expert input amax share") if every_rank_calibrates else nullcontext():
+        for module in sharing:
             assert module.parallel_state is not None  # _has_expert_parallelism checked it
             ep_group = module.parallel_state.expert_model_parallel_group
             device = _quantizer_state_device(module)
             for child_name, child in module.named_children():
                 if isinstance(child, AnyQuantizer) and "input_quantizer" in child_name:
                     for leaf in _iter_leaf_quantizers(child):
-                        # Only enabled quantizers, and every rank must agree on which: a quantizer one
-                        # rank skips and another syncs pairs mismatched tensors in every later
+                        # Only enabled quantizers, and every rank must agree on which: a quantizer
+                        # one rank skips and another syncs pairs mismatched tensors in every later
                         # all_reduce, which NCCL hangs on rather than reporting.
                         if leaf.is_enabled:
                             leaf.sync_amax_across_distributed_group(ep_group, device)
@@ -948,6 +1056,7 @@ def mse_calibrate(
     # max_calibrate initializes activations and weights; MSE only refines weights below.
     max_calibrate(model, forward_loop, distributed_sync, shared_states=shared_states)
     names = module_name_maps(model)
+    _free_weight_max_stats(names)
     _mse_calibrate_weights(
         model,
         names,
@@ -1045,10 +1154,14 @@ class _LocalHessianAccumulator:
         bf16 = bfloat16_hessian_gemm(self.input_dtype, input_tensor)
         x = input_tensor.reshape(-1, self.cin).to(torch.bfloat16 if bf16 else torch.float32).T
         x = x.reshape(self.num_blocks_per_cin, self.block_size, -1)
-        if bf16:
-            hessian_batch = torch.bmm(x, x.transpose(-1, -2), out_dtype=torch.float32)
-        else:
-            hessian_batch = x @ x.transpose(-1, -2)
+        # Outside any autocast the forward runs under, which would run the float32 GEMM in its own
+        # dtype and leave a bfloat16 or float16 Hessian: less precise, and not the float32 one a
+        # rank that never fed this weight adds to the same sum (see _sync_local_hessians).
+        with torch.autocast(input_tensor.device.type, enabled=False):
+            if bf16:
+                hessian_batch = torch.bmm(x, x.transpose(-1, -2), out_dtype=torch.float32)
+            else:
+                hessian_batch = x @ x.transpose(-1, -2)
         if self.hessian_per_block is None:
             self.hessian_per_block = hessian_batch
         else:
@@ -1131,7 +1244,10 @@ def _is_quant_fused_experts(module: nn.Module) -> bool:
     """Whether ``module`` is a converted HF fused-MoE-experts wrapper with per-expert quantizers."""
     first_proj_attr = getattr(module, "_first_proj_attr", "gate_up_proj")
     return hasattr(module, "_current_expert_idx") and hasattr(
-        module, f"{first_proj_attr}_weight_quantizers"
+        module,
+        getattr(
+            module, "_first_proj_weight_quantizers_attr", f"{first_proj_attr}_weight_quantizers"
+        ),
     )
 
 
@@ -1147,7 +1263,9 @@ def _fused_expert_projections(module: nn.Module):
     for weight_name, quantizers_name, input_q_name in (
         (
             first_proj_attr,
-            f"{first_proj_attr}_weight_quantizers",
+            getattr(
+                module, "_first_proj_weight_quantizers_attr", f"{first_proj_attr}_weight_quantizers"
+            ),
             f"{first_proj_attr}_input_quantizer",
         ),
         ("down_proj", "down_proj_weight_quantizers", "down_proj_input_quantizer"),
@@ -1179,20 +1297,32 @@ def _warn_if_fused_experts_skipped(model: nn.Module, algorithm: str) -> None:
                         return
 
 
-def _refuse_packed_fused_expert_weights(name, module, method, updates):
-    """Refuse fused experts that store a projection ``method`` updates in 8 bits.
+def _refuse_packed_weights(name, module, method, updates):
+    """Refuse a linear or fused experts that store a weight ``method`` updates in 8 bits.
 
-    Such experts (native FP8 experts) hand calibration dequantized copies of their weights, so an
-    in-place update would land in a temporary and be lost. ``updates(quantizer)`` says whether
-    ``method`` writes the weight that quantizer belongs to.
+    Such modules (native FP8 linears and experts) hand calibration dequantized copies of their
+    weights, so an in-place update would land in a temporary and be lost. ``updates(quantizer)``
+    says whether ``method`` writes the weight that quantizer belongs to.
     """
-    for weight_name, weight, quantizers, _ in _fused_expert_projections(module):
-        if weight.element_size() == 1 and any(updates(q) for q in quantizers):
+    if _is_quant_fused_experts(module):
+        stored = [(n, w, qs) for n, w, qs, _ in _fused_expert_projections(module)]
+    else:
+        quantizer = getattr(module, "weight_quantizer", None)
+        stored = [("weight", getattr(module, "weight", None), [quantizer])]
+    for weight_name, weight, quantizers in stored:
+        if weight is not None and weight.element_size() == 1 and any(map(updates, quantizers)):
             raise ValueError(
                 f"{method} updates {name}.{weight_name} in place, but it is stored in 8 bits "
-                "(native FP8 experts), so the update would be lost. Call unpack_weight() on the "
-                "module before calibrating."
+                f"({weight.dtype}), so the update would be lost. Call unpack_weight() on the "
+                "module, or load the checkpoint dequantized, before calibrating."
             )
+
+
+def _refuse_packed_gptq_weights(model: nn.Module) -> None:
+    """Refuse the packed weights GPTQ would update, before any calibration state changes."""
+    for name, module in model.named_modules():
+        if _is_quant_fused_experts(module) or is_quantized_linear(module):
+            _refuse_packed_weights(name, module, "GPTQ", lambda q: q.is_enabled)
 
 
 def _expert_slices(offs: torch.Tensor, num_experts: int, rows: int):
@@ -1221,16 +1351,19 @@ def _expert_slices(offs: torch.Tensor, num_experts: int, rows: int):
 
 
 class _WeightInputHook:
-    """Identify active input collectors so auxiliary modules can request a calibration forward."""
+    """Identify active input collectors so auxiliary modules can request a calibration forward.
+
+    Wraps a forward pre-hook or forward hook and discards its result, so it never replaces inputs or outputs.
+    """
 
     def __init__(self, hook: Callable):
         self.hook = hook
 
-    def __call__(self, module, args):
-        self.hook(module, args)
+    def __call__(self, module, *args):
+        self.hook(module, *args)
 
 
-def _register_weight_input_hooks(model, names, capture, on_weight=None):
+def _register_weight_input_hooks(model, names, capture, on_weight=None, owners=None):
     """Register forward hooks feeding each weight's input activations to ``capture``.
 
     ``capture(weight_quantizer, weight, inputs)`` runs on every forward of a weight whose quantizer
@@ -1238,7 +1371,9 @@ def _register_weight_input_hooks(model, names, capture, on_weight=None):
     input quantizers, keyed by the active expert (``_current_expert_idx``) when eager, or split per
     expert by ``_grouped_offs`` under ``grouped_mm``. Weights without a hook (conv,
     SequentialQuantizer) are never captured. ``on_weight(name, weight, weight_quantizer)``, if
-    given, is called once per hooked weight. Returns removable handles.
+    given, is called once per hooked weight. ``owners``, if given, maps the id of every weight
+    quantizer a hook can capture to the module holding its weight, whether or not tokens reach it.
+    Returns removable handles.
     """
     handles: list = []
 
@@ -1283,6 +1418,25 @@ def _register_weight_input_hooks(model, names, capture, on_weight=None):
                     continue
                 if on_weight is not None:
                     on_weight(name, weight, module.weight_quantizer)
+            if owners is not None:
+                owners[id(module.weight_quantizer)] = module
+
+            if getattr(module, "_fused_input_norm", False):
+                # The GEMM reads the normalized input, which the forward's first call of the
+                # input quantizer receives (see ``forward_and_gemm_input``).
+                armed = [False]
+
+                def _arm(_linear, _args, armed=armed):
+                    armed[0] = True
+
+                def _gemm_input_hook(_input_quantizer, args, linear=module, armed=armed):
+                    if armed[0] and args:
+                        armed[0] = False
+                        capture(linear.weight_quantizer, linear.weight, args[0])
+
+                handles.append(module.register_forward_pre_hook(_WeightInputHook(_arm)))
+                handles.append(module.input_quantizer.register_forward_pre_hook(_gemm_input_hook))
+                continue
 
             def _dense_hook(linear, args):
                 if args:
@@ -1305,6 +1459,8 @@ def _register_weight_input_hooks(model, names, capture, on_weight=None):
                     enabled = {i for i, q in enumerate(quantizers) if q.is_enabled}
                     if not enabled:
                         continue
+                    if owners is not None:
+                        owners.update((id(quantizers[i]), module) for i in enabled)
                     module._weight_input_capture = True
                     handles.append(
                         input_quantizer.register_forward_pre_hook(
@@ -1314,6 +1470,339 @@ def _register_weight_input_hooks(model, names, capture, on_weight=None):
                         )
                     )
     return handles
+
+
+def _ranks_holding_other_experts(module: nn.Module, weight: torch.Tensor):
+    """The ranks holding other experts than this rank's shard of ``weight``, and what names them.
+
+    Transformers 5.16 and later keep an expert-parallel weight as a DTensor sharded over the
+    experts, whose mesh names those ranks. Earlier releases keep a plain tensor of this rank's
+    experts, which only a seeded expert-parallel group tells from a whole weight: its other ranks
+    hold the other shards. ``None`` for a weight holding every expert, which has nothing to mix up.
+    """
+    if isinstance(weight, DTensor):
+        if weight.shape[0] == module.num_experts:  # every expert, as FSDP2 shards them
+            return None
+        mesh, here = weight.device_mesh.mesh, weight.device_mesh.get_coordinate()
+        sharded = [
+            dim
+            for dim, placement in enumerate(weight.placements)
+            if isinstance(placement, Shard) and placement.dim == 0
+        ]
+        others = {
+            rank
+            for rank in mesh.flatten().tolist()
+            if any((mesh == rank).nonzero()[0].tolist()[dim] != here[dim] for dim in sharded)
+        }
+        return others, "its device mesh"
+    group = module.parallel_state.expert_model_parallel_group
+    if not group.is_initialized() or group.world_size() == 1:
+        return None
+    return set(_group_ranks(group)) - {dist.get_rank()}, "its expert-parallel group"
+
+
+def _refuse_expert_shards_pooled_over_ranks(names: ModuleNames) -> None:
+    """Refuse fused experts sharded over the ranks whose data-parallel group holds several ranks.
+
+    Under expert parallelism each rank holds a shard of the experts, so the same quantizer slot
+    quantizes a different expert on each rank holding another shard, and those Hessians must not be
+    summed; :func:`_ranks_holding_other_experts` names those ranks for either form a shard takes.
+    local_hessian sums each weight's Hessian over its module's data-parallel group, which is every
+    rank unless the experts' ``ParallelState`` was seeded, as the expert-parallel load does; such a
+    group is refused before anything is calibrated.
+
+    A group seeded with the replicas of one shard would sum the right Hessians, and is refused for
+    now all the same. With only the experts quantized the groups of replicas share no rank, so a
+    group that refused for want of memory (see :func:`_sync_local_hessians`) would leave the others
+    calibrating on, to wait for it in a later collective over the experts' mesh. Every rank decides
+    alike, from the layout alone.
+    """
+    for name, module in names.name_to_module.items():
+        if not _is_quant_fused_experts(module):
+            continue
+        group = module.parallel_state.data_parallel_group
+        if not group.is_initialized() or group.world_size() == 1:
+            continue
+        members = set(_group_ranks(group))
+        for weight_name, weight, quantizers, _ in _fused_expert_projections(module):
+            if not any(q.is_enabled for q in quantizers):
+                continue
+            shards = _ranks_holding_other_experts(module, weight)
+            if shards is None:
+                continue
+            others, where = shards
+            sharded = f"its experts are sharded over the ranks of {where}"
+            if pooled := sorted(members & others):
+                raise NotImplementedError(
+                    f"local_hessian cannot sum the Hessians of {name}.{weight_name}: {sharded}, "
+                    "and its data-parallel group, over which each weight's Hessian is summed, "
+                    f"holds rank {pooled[0]}, which holds other experts. Set the experts' "
+                    "ParallelState to name, as their data-parallel group, only the ranks holding "
+                    "the same experts, as the expert-parallel load does, or calibrate with "
+                    "distributed_sync off."
+                )
+            raise NotImplementedError(
+                f"local_hessian cannot yet sum the Hessians of {name}.{weight_name}: {sharded}, "
+                "and each shard is replicated over the ranks of its data-parallel group, "
+                f"{sorted(members)}. A group of replicas that refused for want of memory would "
+                "not reach the other groups, which would wait for it. Load the model with as many "
+                "expert shards as ranks, so that no shard is replicated."
+            )
+
+
+def _staging_buffer(numel: int, device: torch.device, buffer_numel: int) -> torch.Tensor | None:
+    """The buffer :func:`_all_reduce_through` stages ``numel`` elements through, if there are any.
+
+    At most ``buffer_numel`` elements, and float32 whatever the tensors staged through it hold, so
+    every rank of a group passes the same dtype to the same collective.
+    """
+    if numel == 0:
+        return None
+    return torch.empty(min(numel, buffer_numel), dtype=torch.float32, device=device)
+
+
+def _new_hessian(acc: _LocalHessianAccumulator, device: torch.device) -> torch.Tensor:
+    """A zero Hessian for a weight this rank never fed: float32, as ``accumulate()`` makes it."""
+    return torch.zeros(
+        acc.num_blocks_per_cin, acc.block_size, acc.block_size, dtype=torch.float32, device=device
+    )
+
+
+@torch.no_grad()
+def _all_reduce_through(tensors: list[torch.Tensor], group, buffer: torch.Tensor | None) -> None:
+    """Sum each of ``tensors`` over ``group`` in place, through the staging ``buffer``.
+
+    Staging never takes more memory than the buffer (see :func:`_staging_buffer`), however many
+    tensors there are or however large one is: a tensor larger than the free space is
+    split across flushes. The chunks depend only on the tensors' sizes, which every rank of the
+    group agrees on, so every rank issues the same collectives wherever its tensors are stored
+    and whatever their dtype.
+    """
+    if buffer is None:
+        return
+    pending: list[tuple[torch.Tensor, int, int, int]] = []  # (flat tensor, start, offset, length)
+    filled = 0
+
+    def flush():
+        dist.all_reduce(buffer[:filled], group=group)
+        for flat, start, offset, length in pending:
+            flat[start : start + length].copy_(buffer[offset : offset + length])
+        pending.clear()
+
+    for tensor in tensors:
+        flat, start = tensor.view(-1), 0
+        while start < flat.numel():
+            length = min(flat.numel() - start, buffer.numel() - filled)
+            buffer[filled : filled + length].copy_(flat[start : start + length])
+            pending.append((flat, start, filled, length))
+            filled, start = filled + length, start + length
+            if filled == buffer.numel():
+                flush()
+                filled = 0
+    if filled:
+        flush()
+
+
+def _free_weight_max_stats(names: ModuleNames) -> None:
+    """Reset the max calibrators of weight quantizers once their amax is loaded.
+
+    A MaxCalibrator keeps the amax it collected after ``load_calib_amax`` copies it to the
+    quantizer: for a static block-scale weight that is a second per-block copy, as large as the
+    loaded amax (one float32 per 16 weights). The weight searches that follow replace these
+    calibrators, so free the stats before their forward and search.
+    """
+    for name, module in names.name_to_module.items():
+        if (
+            isinstance(module, TensorQuantizer)
+            and isinstance(module._calibrator, MaxCalibrator)
+            and any(
+                part.endswith(("weight_quantizer", "weight_quantizers")) for part in name.split(".")
+            )
+        ):
+            module._calibrator.reset()
+
+
+def _free_bytes(device: torch.device) -> int | None:
+    """Bytes a new tensor can take on ``device``, or ``None`` where that is not known (the CPU)."""
+    if device.type != "cuda":
+        return None
+    return get_available_gpu_memory(device.index)
+
+
+def _hessian_bytes_short(plans: list[tuple], buffer_numel: int) -> tuple[int, str]:
+    """Bytes this rank lacks to sum its groups' Hessians, 0 if it has room, and its need in words.
+
+    ``plans`` holds, for each data-parallel group this rank sums over, the group, its collective
+    device, its weights' accumulators and those whose Hessian this rank must create because only
+    other ranks fed the weight, each with the device the Hessian goes to. A rank keeps the
+    Hessians it creates until their weights are encoded or searched, on top of the ones it
+    captured: with sparsely routed experts that can be most of the model's. It also stages each
+    group's sum through a buffer of at most ``buffer_numel`` floats on the group's collective
+    device, one group at a time (see :func:`_all_reduce_through`).
+    """
+    created: dict[torch.device, int] = defaultdict(int)
+    staging: dict[torch.device, int] = defaultdict(int)
+    count = 0
+    for _, device, ordered, missing in plans:
+        numel = sum(acc.num_blocks_per_cin * acc.block_size**2 for acc in ordered)
+        staging[device] = max(staging[device], 4 * min(numel, buffer_numel))
+        for acc, home in missing:
+            created[home] += 4 * acc.num_blocks_per_cin * acc.block_size**2
+            count += 1
+    short = 0
+    for home in created.keys() | staging.keys():
+        free = _free_bytes(home)
+        if free is not None:
+            short = max(short, created.get(home, 0) + staging.get(home, 0) - free)
+    return short, (
+        f"{count} Hessians its calibration data never reached, "
+        f"{math.ceil(sum(created.values()) / 2**20)} MiB, next to a buffer of "
+        f"{math.ceil(max(staging.values(), default=0) / 2**20)} MiB"
+    )
+
+
+@torch.no_grad()
+def _sync_local_hessians(
+    names: ModuleNames,
+    accumulators: dict,
+    owners: dict[int, nn.Module],
+    input_dtype: torch.dtype,
+    buffer_numel: int = 1 << 24,
+) -> None:
+    """Sum every weight quantizer's per-block Hessian and sample count over the ranks holding it.
+
+    ``owners`` maps each hooked weight quantizer's id to the module holding its weight (see
+    :func:`_register_weight_input_hooks`). A weight is reduced over the data-parallel group of that
+    module, as GPTQ's ``sync_hessian_across_dp`` does: every rank under data parallelism or FSDP2,
+    and otherwise only the replicas of a tensor-parallel shard, a pipeline stage or an
+    expert-parallel shard of the experts, whose same-named weights on other ranks are different
+    weights (fused experts so sharded are refused before this while a shard has replicas,
+    see :func:`_refuse_expert_shards_pooled_over_ranks`). Only the groups of hooked weights are
+    reduced, whether or not tokens reached them, so a module whose quantizers are all disabled joins
+    no collective, as in max calibration's amax sync, and no Hessian sum leaves one pipeline stage
+    waiting for another. Groups are reduced in the order of their ranks, so every rank issues them
+    alike. Within a group, the ranks agree on the weights and their order through quantizer names
+    gathered with tensor collectives (loaded ``weights_only``); a rank that never fed a weight (an
+    expert none of its tokens reached) adds a zero Hessian, so every rank issues the same
+    collectives. Hessians are summed through a staging buffer of at most ``buffer_numel`` floats on
+    the group's collective device (see :func:`_all_reduce_through`); a rank keeps each Hessian where
+    it accumulated it, and creates a missing one where the weight quantizer's calibrated amax lives,
+    the device its weight search runs on.
+
+    Every group is planned before any Hessian is created or summed, so a rank knows whether it has
+    room for the Hessians it creates and the buffers over all its groups (see
+    :func:`_hessian_bytes_short`). Each group then agrees on a verdict, in one collective before
+    it creates or sums a Hessian, and refuses together if a rank of it is short. That verdict is an
+    estimate, so the group's ranks then create their missing Hessians and the staging buffer, and
+    agree in a second collective that every one of them could, before the sum: a rank whose
+    allocation fails all the same (out of memory, say) raises that error, and its peers refuse
+    instead of waiting for it. A rank that
+    refuses reports so in the verdict of every group it has left and sums none of them, so the
+    ranks of those groups refuse with it instead of waiting for it in a sum. No collective here
+    spans groups: ranks that share no group with a refusing rank calibrate on, and a calibration
+    only some ranks run waits for no other rank.
+    """
+    groups: dict[tuple[int, ...], DistributedProcessGroup] = {}
+    owner_keys: dict[int, tuple[int, ...] | None] = {}  # id(owner) -> its group's key
+    for owner in owners.values():
+        if id(owner) in owner_keys:
+            continue
+        group, key = owner.parallel_state.data_parallel_group, None
+        if group.is_initialized() and group.world_size() > 1:
+            key = tuple(sorted(_group_ranks(group)))
+            groups.setdefault(key, group)
+        owner_keys[id(owner)] = key
+    local: dict[tuple[int, ...], dict[str, tuple[int, int, int]]] = defaultdict(dict)
+    for qid, acc in accumulators.items():
+        name = names.module_to_name.get(qid)
+        key = owner_keys[id(owners[qid])] if qid in owners else None
+        if name is not None and key is not None and acc.is_enabled:
+            local[key][name] = (acc.cout, acc.cin, acc.block_size)
+
+    # Per group: its process group, its collective device, its weights in the order the ranks agree
+    # on, and those whose Hessian this rank has to create, each with the device it goes to.
+    plans: list[tuple] = []
+    for key in sorted(groups):
+        group = groups[key]
+        device = _collective_device(group.group)
+        shapes: dict[str, tuple[int, int, int]] = {}
+        for rank_shapes in allgather(local.get(key, {}), group=group.group):
+            shapes.update(rank_shapes)
+        if not shapes:
+            continue
+        ordered = []
+        missing: list[tuple[_LocalHessianAccumulator, torch.device]] = []
+        for name in sorted(shapes):
+            quantizer = names.name_to_module[name]
+            acc = accumulators.get(id(quantizer))
+            if acc is None:
+                acc = _LocalHessianAccumulator(*shapes[name], input_dtype)
+                accumulators[id(quantizer)] = acc
+            if acc.hessian_per_block is None:
+                amax = getattr(quantizer, "_amax", None)
+                home = amax.device if isinstance(amax, torch.Tensor) else None
+                if home is None and id(quantizer) in owners:
+                    home = _quantizer_state_device(owners[id(quantizer)])
+                missing.append((acc, home or device))
+            ordered.append(acc)
+        plans.append((group.group, device, ordered, missing))
+
+    short, need = _hessian_bytes_short(plans, buffer_numel)
+    failed = 0.0  # whether an allocation failed, here or on a rank of a group this rank has summed
+    error: Exception | None = None
+    for process_group, device, ordered, missing in plans:
+        # The group's verdict: this rank's shortfall and whether an allocation failed, or what a
+        # peer reported of either in an earlier group.
+        worst = torch.tensor([float(short), failed], dtype=torch.float64, device=device)
+        dist.all_reduce(worst, op=dist.ReduceOp.MAX, group=process_group)
+        short, failed = int(worst[0].item()), worst[1].item()
+        if short > 0 or failed:
+            continue
+        buffer = None
+        try:
+            for acc, home in missing:
+                acc.hessian_per_block = _new_hessian(acc, home)
+            numel = sum(a.hessian_per_block.numel() for a in ordered)
+            buffer = _staging_buffer(numel, device, buffer_numel)
+        except Exception as e:  # out of memory, whatever the estimate said
+            error = e
+            for acc, _ in missing:
+                acc.hessian_per_block = None
+        # Whether every rank of the group has what the sum needs, in the tensor of the verdict
+        # above: a rank that could not allocate has no room for another.
+        worst[0], worst[1] = 0.0, float(error is not None)
+        dist.all_reduce(worst, op=dist.ReduceOp.MAX, group=process_group)
+        failed = worst[1].item()
+        if failed:
+            continue
+
+        _all_reduce_through([a.hessian_per_block for a in ordered], process_group, buffer)
+        del buffer
+        counts = torch.tensor(
+            [float(a.num_samples) for a in ordered], device=device, dtype=torch.float64
+        )
+        dist.all_reduce(counts, group=process_group)
+        for acc, count in zip(ordered, counts.tolist()):
+            acc.num_samples = int(count)
+            acc._normalized_hessian = None
+    if error is not None:
+        raise error
+    if failed:
+        raise RuntimeError(
+            "local_hessian: a rank sharing a data-parallel group with this one could not allocate "
+            "the Hessians or the staging buffer to sum the group's Hessians (see its error; most "
+            "likely it ran out of memory). Enable layerwise calibration to hold one layer's "
+            "Hessians at a time, or give each rank more memory."
+        )
+    if short > 0:
+        raise RuntimeError(
+            f"local_hessian: a rank is {math.ceil(short / 2**20)} MiB short of the memory to sum "
+            "the Hessians over its data-parallel groups. Every rank holds the Hessian of each "
+            "weight a rank of the weight's group fed, until that weight is encoded or searched, "
+            f"and stages each sum through a buffer; this rank has to create {need}. Enable "
+            "layerwise calibration to hold one layer's Hessians at a time, or give each rank more "
+            "memory."
+        )
 
 
 @torch.no_grad()
@@ -1381,8 +1870,11 @@ def local_hessian_calibrate(
         warnings.warn("forward_loop must be provided for local_hessian; skipping local_hessian")
         return
 
+    names = module_name_maps(model)
+    if distributed_sync and dist_is_initialized() and dist_size() > 1:
+        _refuse_expert_shards_pooled_over_ranks(names)
     encoded_modules, encoders = _encoder_targets(
-        module_name_maps(model), _LOCAL_HESSIAN_ENCODER_REGISTRY, "local_hessian"
+        names, _LOCAL_HESSIAN_ENCODER_REGISTRY, "local_hessian"
     )
 
     # Phase 1: max-calibrate (also bootstraps dead experts + promotes/syncs NVFP4 static). The
@@ -1397,6 +1889,7 @@ def local_hessian_calibrate(
     )
 
     names = module_name_maps(model)
+    _free_weight_max_stats(names)
 
     # Hessians keyed by id(weight_quantizer); modules pair weights<->activations via the hook.
     accumulators: dict[int, _LocalHessianAccumulator] = {}
@@ -1425,7 +1918,10 @@ def local_hessian_calibrate(
     # Phase 2: capture each weight's input activations during a forward with weight fake-quant
     # disabled (so H = ΣXᵀX reflects full-precision weights); input quantizers are left as-is.
     warned: set = set()
-    handles = _register_weight_input_hooks(model, names, capture, on_weight=warn_fallback)
+    owners: dict[int, nn.Module] = {}  # id(weight_quantizer) -> module holding its weight
+    handles = _register_weight_input_hooks(
+        model, names, capture, on_weight=warn_fallback, owners=owners
+    )
     print_rank_0("local_hessian: Caching activations and computing local Hessian...")
     try:
         with set_quantizer_by_cfg_context(
@@ -1436,13 +1932,17 @@ def local_hessian_calibrate(
         for handle in handles:
             handle.remove()
 
-    # TODO(fridah-nv): the per-block Hessian is not synced across TP/DP ranks (max_calibrate's
-    # amax sync runs before this), so refined amaxes can diverge. All-reduce Hessian / re-sync.
+    # Each rank accumulated H over its own data: sum H and the sample counts over each weight's
+    # data-parallel replicas, so the weight search below sees the Hessian of all their calibration
+    # data and picks the same scales on every replica.
     if dist_is_initialized() and dist_size() > 1:
-        warn_rank_0(
-            "local_hessian: Hessian is not synced across ranks; refined weight amaxes may "
-            "diverge under tensor/data parallelism. Treat local_hessian as single-rank for now."
-        )
+        if distributed_sync:
+            _sync_local_hessians(names, accumulators, owners, getattr(torch, hessian_input_dtype))
+        else:
+            warn_rank_0(
+                "local_hessian: distributed_sync=False leaves each rank's Hessian local; refined "
+                "weight amaxes may diverge across ranks."
+            )
 
     # Phase 3a: encode the weights an encoder takes, freeing each Hessian once it is used.
     def encode(weight, quantizer):
@@ -1765,6 +2265,16 @@ def awq(
                 max_calibrate(module, lambda linear: linear.weight_quantizer(module.weight))
 
 
+def _finish_awq_stats_collection(model: nn.Module) -> None:
+    # Load local stats before syncing activation amax so they cannot overwrite the shared values.
+    finish_stats_collection(model)
+    with set_quantizer_by_cfg_context(
+        model,
+        [{"quantizer_name": "*weight_quantizer", "enable": False}],
+    ):
+        max_calibrate(model, lambda model: None, distributed_sync=True)
+
+
 @torch.no_grad()
 def awq_lite(
     model: nn.Module,
@@ -1892,7 +2402,9 @@ def awq_lite(
             delattr(self.input_quantizer, "_pre_quant_scale")
         if hasattr(self.weight_quantizer, "_pre_quant_scale"):
             delattr(self.weight_quantizer, "_pre_quant_scale")
-        out_actual = self._forward_no_awq(input, *args, **kwargs)
+        out_actual, gemm_input = forward_and_gemm_input(
+            self, self._forward_no_awq, input, *args, **kwargs
+        )
         self.weight_quantizer.enable()
 
         if input.numel() == 0 or not self.awq_lite.is_enabled:
@@ -1901,16 +2413,18 @@ def awq_lite(
 
         if AWQLiteHelper.cache_mode:
             # Get local tensor from Dtensor
-            input = input.to_local() if hasattr(input, "to_local") else input
+            gemm_input = gemm_input.to_local() if hasattr(gemm_input, "to_local") else gemm_input
 
-            self.awq_lite.act_scale += get_act_scale(self.input_quantizer(input))
+            self.awq_lite.act_scale += get_act_scale(self.input_quantizer(gemm_input))
             self.awq_lite.num_cache_steps += 1
-            self.awq_lite.num_tokens += input.numel() / input.shape[-1]
+            self.awq_lite.num_tokens += gemm_input.numel() / gemm_input.shape[-1]
             if self.awq_lite.is_input_quantized:
                 with set_quantizer_by_cfg_context(
                     self.input_quantizer, [{"quantizer_name": "*", "enable": True}]
                 ):
-                    max_calibrate(self.input_quantizer, lambda quantizer: quantizer(input), False)
+                    max_calibrate(
+                        self.input_quantizer, lambda quantizer: quantizer(gemm_input), False
+                    )
             return out_actual
 
         for alpha in self.awq_lite.loss:
@@ -1951,14 +2465,7 @@ def awq_lite(
     enable_stats_collection(model)
     forward_loop(model)
 
-    # Load the amax values collected during the caching mode forward pass
-    # This will also perform distributed amax sync for input_quantizers
-    with set_quantizer_by_cfg_context(
-        model,
-        [{"quantizer_name": "*weight_quantizer", "enable": False}],
-    ):
-        max_calibrate(model, lambda model: None, distributed_sync=True)
-    finish_stats_collection(model)
+    _finish_awq_stats_collection(model)
 
     def sync_act_scale_across_dp(module, data_parallel_group):
         """Sync activation scale across Data Parallel (DP)."""
@@ -2253,6 +2760,8 @@ def awq_clip(
     def forward(name, self, input, *args, **kwargs):
         # input shape : (..., cin)
         # weight shape : (cout, cin)
+        # The forward runs first: a fused-norm linear's GEMM input is known only after it.
+        out, input = forward_and_gemm_input(self, self._forward_no_awq, input, *args, **kwargs)
         if self.awq_clip.is_input_quantized:
             self.input_quantizer.enable()
             max_calibrate(self.input_quantizer, lambda input_quantizer: input_quantizer(input))
@@ -2274,7 +2783,7 @@ def awq_clip(
 
         # Disable quantization
         self.weight_quantizer.disable()
-        return self._forward_no_awq(input, *args, **kwargs)
+        return out
 
     # Pre-compute the name maps to avoid O(n^2) complexity in enable_weight_access_and_writeback
     names = module_name_maps(model)
@@ -2293,14 +2802,7 @@ def awq_clip(
     # This will collect amax for input_quantizers and KV quantizers during the caching mode forward pass
     enable_stats_collection(model)
     forward_loop(model)
-    # Load the amax values collected during the caching mode forward pass
-    # This will also perform distributed amax sync for input_quantizers
-    with set_quantizer_by_cfg_context(
-        model,
-        [{"quantizer_name": "*weight_quantizer", "enable": False}],
-    ):
-        max_calibrate(model, lambda model: None, distributed_sync=True)
-    finish_stats_collection(model)
+    _finish_awq_stats_collection(model)
 
     def postprocess(module):
         update_best_params(module)
@@ -2512,6 +3014,7 @@ def layerwise_calibrate(
         save_every=save_every,
         calib_mutates_weights=calib_mutates_weights,
         save_layer_state=exporter is None,
+        moe_router_weight_after_fc2=bool(_router_weighting(model)),
     )
     start_layer = ckpt.start_layer if ckpt else 0
 
@@ -2690,8 +3193,7 @@ def gptq(
     total_start = time.time()
 
     fused_experts = [(n, m) for n, m in model.named_modules() if _is_quant_fused_experts(m)]
-    for name, module in fused_experts:
-        _refuse_packed_fused_expert_weights(name, module, "GPTQ", lambda q: q.is_enabled)
+    _refuse_packed_gptq_weights(model)
 
     # TODO: Add support for other scale setting strateiges like weight-mse or local-hessian
     # The Hessian pass below is GPTQ's own forward; max only runs one if activations need amax.
@@ -2743,17 +3245,15 @@ def gptq(
             log_mse=log_mse,
         )
 
-    gptq_handles = {name: _make_gptq_handle(name, m) for name, m in quantized_layers}
-    for handle in gptq_handles.values():
-        handle.setup()
+    names = module_name_maps(model)
+    gptq_handles: dict[str, GPTQHelper] = {}
+    expert_handles: dict[int, GPTQHelper] = {}  # id(expert weight quantizer) -> helper
+    helpers: list[GPTQHelper] = []  # every helper made, freed however the run ends
+    hooks = []
 
     # HF fused-MoE experts: one helper per expert and projection, fed only the tokens routed to that
     # expert. The projection's shared input quantizer runs once per expert forward, so its output is
     # exactly what the expert's F.linear consumes, the input-quantized input dense GPTQ also uses.
-    names = module_name_maps(model)
-    expert_handles: dict[int, GPTQHelper] = {}  # id(expert weight quantizer) -> helper
-    hooks = []
-
     def _make_expert_hook(experts, per_expert):
         def _expert_hook(_input_quantizer, _args, output):
             if experts._grouped_offs is not None:
@@ -2772,39 +3272,54 @@ def gptq(
 
         return _expert_hook
 
-    for name, module in fused_experts:
-        with enable_weight_access_and_writeback(module, model, names):
-            for weight_name, weight, quantizers, input_quantizer in _fused_expert_projections(
-                module
-            ):
-                # This rank's experts, in quantizer order: an expert-parallel weight is a DTensor
-                # whose index names a global expert and all-gathers every expert. An expert's logged
-                # error would cost two full matmuls; gptq() logs a summary.
-                local = module._local_experts(weight)
-                per_expert = {
-                    idx: _make_gptq_handle(
-                        f"{name}.{weight_name}.{idx}", module, q, local[idx], log_mse=False
-                    )
-                    for idx, q in enumerate(quantizers)
-                    if q.is_enabled
-                }
-                if per_expert:
-                    module._weight_input_capture = True
-                    expert_handles.update((id(quantizers[i]), h) for i, h in per_expert.items())
-                    hooks.append(
-                        input_quantizer.register_forward_hook(_make_expert_hook(module, per_expert))
-                    )
+    def _restore_forwards():
+        for hook in hooks:
+            hook.remove()
+        hooks.clear()
+        for handle in gptq_handles.values():
+            handle.cleanup()
 
-    placement = Counter(
-        str(h.hessian.device) for h in [*gptq_handles.values(), *expert_handles.values()]
-    )
-    print_rank_0(
-        f"Computing Hessians for {len(gptq_handles)} linear layers and "
-        f"{len(expert_handles)} fused-expert weights ({expert_hessian_bytes / 2**30:.1f} GiB, "
-        f"on {', '.join(f'{d} x{n}' for d, n in sorted(placement.items()))})..."
-    )
-
+    # One scope from the first patched forward to the last update: any failure, Ctrl-C included,
+    # leaves no linear feeding an abandoned helper and no Hessian alive with the traceback.
     try:
+        for name, m in quantized_layers:
+            handle = gptq_handles[name] = _make_gptq_handle(name, m)
+            helpers.append(handle)
+            handle.setup()
+
+        for name, module in fused_experts:
+            with enable_weight_access_and_writeback(module, model, names):
+                for weight_name, weight, quantizers, input_quantizer in _fused_expert_projections(
+                    module
+                ):
+                    # This rank's experts, in quantizer order: an expert-parallel weight is a
+                    # DTensor whose index names a global expert and all-gathers every expert. An
+                    # expert's logged error would cost two full matmuls; gptq() logs a summary.
+                    local = module._local_experts(weight)
+                    per_expert = {
+                        idx: _make_gptq_handle(
+                            f"{name}.{weight_name}.{idx}", module, q, local[idx], log_mse=False
+                        )
+                        for idx, q in enumerate(quantizers)
+                        if q.is_enabled
+                    }
+                    helpers.extend(per_expert.values())
+                    if per_expert:
+                        module._weight_input_capture = True
+                        expert_handles.update((id(quantizers[i]), h) for i, h in per_expert.items())
+                        hooks.append(
+                            input_quantizer.register_forward_hook(
+                                _WeightInputHook(_make_expert_hook(module, per_expert))
+                            )
+                        )
+
+        placement = Counter(str(h.hessian.device) for h in helpers)
+        print_rank_0(
+            f"Computing Hessians for {len(gptq_handles)} linear layers and "
+            f"{len(expert_handles)} fused-expert weights ({expert_hessian_bytes / 2**30:.1f} GiB, "
+            f"on {', '.join(f'{d} x{n}' for d, n in sorted(placement.items()))})..."
+        )
+
         with (
             set_quantizer_by_cfg_context(
                 model, [{"quantizer_name": "*weight_quantizer", "enable": False}]
@@ -2812,67 +3327,72 @@ def gptq(
             track_calib_forward_memory(),
         ):
             forward_loop(model)
+        _restore_forwards()
+
+        for handle in helpers:
+            handle.sync_hessian_across_dp()
+
+        print_rank_0("Updating weights using GPTQ algorithm...")
+        # Linears whose weights are readable as they are, such as a layerwise run's materialized
+        # layer, whose sequential-MoE experts are each a linear, update spread over the GPUs as
+        # fused experts do below; the rest, tensor-parallel shards included, each open their weight
+        # window.
+        readable = {
+            name: handle
+            for name, handle in gptq_handles.items()
+            if not requires_weight_materialization(handle.module, model, names)
+            and not is_quantized_parallel_linear(handle.module)
+        }
+        # A weight left to its window may also be a later linear's, which the batch would update
+        # first, and before the window opens its storage cannot be compared: all then update in
+        # turn.
+        if len(readable) < len(gptq_handles):
+            readable = {}
+        # Weights in one storage, tied ones or views that may overlap, update in turn, each reading
+        # the last one's result; a sequential MoE's experts each have their own storage and stay
+        # spread.
+        storage = {
+            name: (handle.module.weight.device, handle.module.weight.untyped_storage().data_ptr())
+            for name, handle in readable.items()
+        }
+        shared = Counter(storage.values())
+        readable = {n: h for n, h in readable.items() if shared[storage[n]] == 1}
+        update_expert_weights(
+            [(handle, handle.module.weight) for handle in readable.values()], block_size, perc_damp
+        )
+        for name, handle in gptq_handles.items():
+            if name in readable:
+                continue
+            with enable_weight_access_and_writeback(handle.module, model, names):
+                handle.update_weights(block_size, perc_damp)
+        for name, module in fused_experts:
+            with enable_weight_access_and_writeback(module, model, names):
+                work = [
+                    (expert_handles.pop(id(quantizer)), weight)
+                    for weight, quantizer in module.iter_weights_for_calibration()
+                    if id(quantizer) in expert_handles
+                ]
+                updated = len(work)
+                unreached = sum(handle.n_samples == 0 for handle, _ in work)
+                update_expert_weights(work, block_size, perc_damp)
+                # Its weight slices would keep this module's onloaded weights alive past the window.
+                del work
+            if updated:
+                print_rank_0(
+                    f"[{name}] GPTQ updated {updated} expert weights, {unreached} of them never "
+                    "reached by calibration"
+                )
     finally:
-        for hook in hooks:
-            hook.remove()
-
-    for handle in gptq_handles.values():
-        handle.cleanup()
-    for handle in [*gptq_handles.values(), *expert_handles.values()]:
-        handle.sync_hessian_across_dp()
-
-    print_rank_0("Updating weights using GPTQ algorithm...")
-    # Linears whose weights are readable as they are, such as a layerwise run's materialized
-    # layer, whose sequential-MoE experts are each a linear, update spread over the GPUs as fused
-    # experts do below; the rest, tensor-parallel shards included, each open their weight window.
-    readable = {
-        name: handle
-        for name, handle in gptq_handles.items()
-        if not requires_weight_materialization(handle.module, model, names)
-        and not is_quantized_parallel_linear(handle.module)
-    }
-    # A weight left to its window may also be a later linear's, which the batch would update
-    # first, and before the window opens its storage cannot be compared: all then update in turn.
-    if len(readable) < len(gptq_handles):
-        readable = {}
-    # Weights in one storage, tied ones or views that may overlap, update in turn, each reading the
-    # last one's result; a sequential MoE's experts each have their own storage and stay spread.
-    storage = {
-        name: (handle.module.weight.device, handle.module.weight.untyped_storage().data_ptr())
-        for name, handle in readable.items()
-    }
-    shared = Counter(storage.values())
-    readable = {n: h for n, h in readable.items() if shared[storage[n]] == 1}
-    update_expert_weights(
-        [(handle, handle.module.weight) for handle in readable.values()], block_size, perc_damp
-    )
-    for name, handle in gptq_handles.items():
-        if name in readable:
-            continue
-        with enable_weight_access_and_writeback(handle.module, model, names):
-            handle.update_weights(block_size, perc_damp)
-        handle.free()
-    for name, module in fused_experts:
-        with enable_weight_access_and_writeback(module, model, names):
-            work = [
-                (expert_handles.pop(id(quantizer)), weight)
-                for weight, quantizer in module.iter_weights_for_calibration()
-                if id(quantizer) in expert_handles
-            ]
-            updated = len(work)
-            unreached = sum(handle.n_samples == 0 for handle, _ in work)
-            update_expert_weights(work, block_size, perc_damp)
-            # Its weight slices would keep this module's onloaded weights alive past the window.
-            del work
-        if updated:
-            print_rank_0(
-                f"[{name}] GPTQ updated {updated} expert weights, {unreached} of them never "
-                "reached by calibration"
-            )
-    del gptq_handles, expert_handles
+        _restore_forwards()  # nothing left to restore after a successful calibration
+        for handle in helpers:
+            handle.free()  # each update frees its own helper; this frees those a failure left
 
     clear_cuda_cache()
     print_rank_0(f"GPTQ time: {time.time() - total_start:.2f}s")
+
+
+# calibrate() runs it on the whole model before any requested stage, layerwise or not, runs.
+gptq.check_before_calibration = _refuse_packed_gptq_weights
 
 
 # Calibration rows squared at a time, bounding imatrix's float32 temporaries to this slice of an
@@ -2985,13 +3505,8 @@ def imatrix_calibrate(model: nn.Module, forward_loop: ForwardLoop | None = None)
     print_rank_0(f"imatrix: encoded {encoded} weights")
 
 
-def _encoder_targets(names, registry, algorithm: str):
-    """The modules holding weights a registered encoder accepts, and ``{id(quantizer): encoder}``.
-
-    Taken before a forward disables every weight quantizer. A weight an encoder cannot take is
-    refused here, before any forward or calibration state changes; otherwise it would fail only
-    after calibration, with the earlier weights already encoded.
-    """
+def _encoder_target_modules(names, registry):
+    """The modules holding weights a registered encoder accepts, and ``{id(quantizer): encoder}``."""
     encoders: dict[int, Any] = {}
     target_modules = []
     for name, module in names.name_to_module.items():
@@ -3005,12 +3520,19 @@ def _encoder_targets(names, registry, algorithm: str):
         if accepted:
             target_modules.append((name, module))
             encoders.update(accepted)
+    return target_modules, encoders
 
+
+def _encoder_targets(names, registry, algorithm: str):
+    """The modules holding weights a registered encoder accepts, and ``{id(quantizer): encoder}``.
+
+    Taken before a forward disables every weight quantizer. A weight an encoder cannot take is
+    refused here, before any forward or calibration state changes; otherwise it would fail only
+    after calibration, with the earlier weights already encoded.
+    """
+    target_modules, encoders = _encoder_target_modules(names, registry)
     for name, module in target_modules:
-        if _is_quant_fused_experts(module):
-            _refuse_packed_fused_expert_weights(
-                name, module, algorithm, lambda q: id(q) in encoders
-            )
+        _refuse_packed_weights(name, module, algorithm, lambda q: id(q) in encoders)
         for weight, quantizer in module.iter_weights_for_calibration():
             if id(quantizer) in encoders:
                 try:
@@ -3018,6 +3540,19 @@ def _encoder_targets(names, registry, algorithm: str):
                 except (ValueError, TypeError) as e:
                     raise type(e)(f"{algorithm} cannot encode a weight of {name}: {e}") from e
     return target_modules, encoders
+
+
+def _refuse_packed_imatrix_weights(model: nn.Module) -> None:
+    """Refuse the packed weights imatrix would encode, before any calibration state changes."""
+    target_modules, encoders = _encoder_target_modules(
+        module_name_maps(model), _IMATRIX_ENCODER_REGISTRY
+    )
+    for name, module in target_modules:
+        _refuse_packed_weights(name, module, "imatrix", lambda q: id(q) in encoders)
+
+
+# calibrate() runs it on the whole model before any requested stage, layerwise or not, runs.
+imatrix_calibrate.check_before_calibration = _refuse_packed_imatrix_weights
 
 
 def _encode_weights(model, names, target_modules, targets, encode) -> int:

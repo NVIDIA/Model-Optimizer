@@ -204,8 +204,12 @@ evaluation speed:
   Multiple complete passes can be expensive. If scores vary widely across runs, you need more
   repetitions to reach the same precision.
 - **Question-level: get accurate results quickly for the domain represented by a benchmark.**
-  Use representative questions: compute an average score per question across repetitions, then
-  estimate uncertainty across questions. With sufficiently independent questions, this approach can support faster experimentation.
+  Use representative questions. Draw a seeded random subset, stratified proportionally by
+  category where the benchmark has categories, and freeze the question IDs for both models
+  before looking at results.
+  Compute an average score per question across repetitions, then estimate uncertainty across
+  questions. With sufficiently independent questions, this approach can support faster
+  experimentation.
 
 In both approaches, we produce the same aggregate mean score by averaging across all questions
 and repetitions. Using question-level versus repetition-level analysis only changes how we
@@ -213,8 +217,11 @@ calculate confidence intervals and p-values. What you can compare later depends 
 you use:
 
 - **Within an experiment**, use paired analysis when both checkpoints answer the same questions.
-- **Across experiments**, report an aggregate score per checkpoint. Keep per-question results for
-  paired analysis when you can match the question IDs.
+- **Across experiments.** When checkpoints are evaluated on different days, server versions, or
+  hardware, session-to-session drift can exceed within-session noise. Complete runs
+  (repetition-level) are then the safer unit for uncertainty, and ideally the reference checkpoint
+  is re-run in the same session. Keep per-question results for paired analysis when you can
+  match the question IDs.
 
 Is question-level analysis reliable on real benchmarks compared with repetition-level analysis?
 We compare the two approaches by spending the same response budget on more questions or
@@ -256,6 +263,11 @@ pilot. During experimentation, stopping at the first p < 0.05 can speed up decis
 cost of a higher risk of a false positive. For final evaluation results, set the response count
 after the staged preliminary evaluation and before the final run. Use only responses from that
 run for the final test.
+
+For release evaluations, follow the minimum-run requirements in the
+`ModelOpt results-comparison skill
+<https://github.com/NVIDIA/Model-Optimizer/blob/main/skills/modelopt-compare-results/SKILL.md#comparability-checklist>`__,
+including at least eight valid SciCode runs per checkpoint.
 
 .. image:: images/scicode-cap-data-volume.svg
    :alt: SciCode cap-hit rate evidence excluding the 44 recovery-training subtasks: blue points increase coverage from ten to 294 subtasks with one repetition; green points add repetitions on all 294 subtasks, reaching 2,352 responses per model. The ten-subtask subset has no observed cap hits and no informative bootstrap interval. The lower panel shows permutation p-values.

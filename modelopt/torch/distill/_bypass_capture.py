@@ -1,0 +1,450 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Disjoint boundaries and immediate teacher-to-student replay for ordinary Torch."""
+
+import copy
+import inspect
+import math
+from dataclasses import dataclass, fields, is_dataclass, replace
+from itertools import chain
+from typing import Any
+
+import torch
+from torch.utils._pytree import tree_map
+
+from modelopt.torch.quantization.nn import QuantModule
+from modelopt.torch.quantization.repair import (
+    _iq_quantizer,
+    _offload_ownership_state,
+    _router_modules,
+    _storage_spans,
+    _validate_ownership,
+)
+
+_MSE_CHUNK_ELEMENTS = {"cpu": 1 << 18, "cuda": 1 << 24}
+
+
+@dataclass(frozen=True)
+class BypassUnit:
+    """One disjoint semantic replay boundary in student and teacher."""
+
+    name: str
+    student_path: str
+    teacher_path: str
+
+
+@dataclass(frozen=True)
+class CaptureRecord:
+    """One current microbatch, released immediately after its boundary backward."""
+
+    args: tuple[Any, ...]
+    kwargs: dict[str, Any]
+    target: torch.Tensor
+    valid_mask: torch.Tensor | None = None
+
+
+def select_output(output):
+    """Select a boundary's leading Tensor output."""
+    if isinstance(output, (tuple, list)):
+        output = output[0]
+    if not isinstance(output, torch.Tensor):
+        raise ValueError("A Bypass boundary must select a Tensor output")
+    return output
+
+
+def has_iq_weights(module):
+    """Inspect quantizer metadata without slicing packed or sharded weights."""
+    routers = _router_modules(module)
+    return any(
+        _iq_quantizer(q) is not None
+        for child in module.modules()
+        if isinstance(child, QuantModule) and child not in routers
+        for q in child.iter_weight_quantizers_for_calibration()
+    )
+
+
+def _ownership_tensors(module, backings):
+    seen = set()
+    for owner in module.modules():
+        for name, tensor in chain(owner._parameters.items(), owner._buffers.items()):
+            for value in (tensor, backings.get((owner, name))):
+                if value is not None and id(value) not in seen:
+                    seen.add(id(value))
+                    yield value
+
+
+def validate_unit_ownership(student, teacher, units):
+    """Refuse overlapping boundaries, shared owners, and aliases of teacher storage."""
+    if not units:
+        raise ValueError(
+            "No eligible Bypass boundaries; provide exact modules or quantize IQ weights"
+        )
+    resolved = []
+    for unit in units:
+        try:
+            resolved.append(
+                (
+                    unit,
+                    student.get_submodule(unit.student_path),
+                    teacher.get_submodule(unit.teacher_path),
+                )
+            )
+        except AttributeError as exc:
+            raise ValueError(f"Boundary {unit.name!r} must exist in both models") from exc
+    paths = [unit.student_path for unit in units]
+    routers = _router_modules(student)
+    if any(module in routers for _, module, _ in resolved):
+        raise ValueError("Bypass cannot select a frozen routing gate as a repair boundary")
+    if any(
+        a == b or not a or not b or a.startswith(b + ".") or b.startswith(a + ".")
+        for i, a in enumerate(paths)
+        for b in paths[:i]
+    ):
+        raise ValueError("Bypass boundaries overlap; select disjoint owning modules")
+    backings, slots = {}, {}
+    for root in (student, teacher):
+        retained, publications = _offload_ownership_state(root)
+        backings.update(retained)
+        slots.update(publications)
+    _validate_ownership(
+        (student,),
+        (),
+        write_units=[module for _, module, _ in resolved],
+        whole_units=True,
+        offload_state=(backings, slots),
+    )
+    teacher_storage = {}
+    for tensor in _ownership_tensors(teacher, backings):
+        for key, start, stop in _storage_spans(tensor):
+            teacher_storage.setdefault(key, []).append((start, stop))
+    teacher_slots = {
+        slot
+        for owner in teacher.modules()
+        for name in (*owner._parameters, *owner._buffers)
+        for slot in slots.get((owner, name), ())
+    }
+    # Hooks on one teacher module instance would route its records to every such boundary.
+    if len({id(teacher_module) for _, _, teacher_module in resolved}) < len(resolved):
+        raise ValueError("Bypass boundaries share a teacher module")
+    for _, module, _ in resolved:
+        if any(
+            teacher_slots.intersection(slots.get((owner, name), ()))
+            for owner in module.modules()
+            for name in (*owner._parameters, *owner._buffers)
+        ):
+            raise ValueError("Student Bypass state shares a teacher publication slot")
+        for tensor in _ownership_tensors(module, backings):
+            for key, start, stop in _storage_spans(tensor):
+                if any(start < end and begin < stop for begin, end in teacher_storage.get(key, ())):
+                    raise ValueError("Student Bypass state aliases teacher storage")
+
+
+def _valid_token_mask(batch):
+    """Use explicit loss validity or standard attention masks, not model-owned metadata."""
+    if not isinstance(batch, dict):
+        return None
+    for key in ("valid_mask", "loss_mask"):
+        mask = batch.get(key)
+        if mask is not None:
+            if not isinstance(mask, torch.Tensor) or mask.is_floating_point() or mask.is_complex():
+                raise ValueError(
+                    f"{key} must be a boolean or integer Tensor; Bypass does not weight tokens"
+                )
+            return mask.bool()
+    attention = batch.get("attention_mask")
+    if attention is not None:
+        if (
+            isinstance(attention, torch.Tensor)
+            and attention.ndim == 2
+            and not attention.is_floating_point()
+            and not attention.is_complex()
+        ):
+            return attention.bool()
+        raise ValueError("Provide valid_mask or loss_mask with floating or 4D attention masks")
+    return None
+
+
+class _MaskedMSE(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, prediction, target, mask, features):
+        ctx.save_for_backward(prediction, target, mask)
+        ctx.features = features
+        left, right = prediction.reshape(-1, features), target.reshape(-1, features)
+        valid = None if mask is None else mask.reshape(-1, 1)
+        total = prediction.new_zeros((), dtype=torch.float32)
+        chunk_elements = _MSE_CHUNK_ELEMENTS.get(prediction.device.type, _MSE_CHUNK_ELEMENTS["cpu"])
+        rows = max(1, chunk_elements // features)
+        for start in range(0, len(left), rows):
+            part = slice(start, start + rows)
+            difference = left[part].float() - right[part].float()
+            if valid is not None:
+                difference.masked_fill_(~valid[part], 0)
+            total.add_(difference.square_().sum())
+        return total
+
+    @staticmethod
+    def backward(ctx, gradient):
+        prediction, target, mask = ctx.saved_tensors
+        features = ctx.features
+        left, right = prediction.reshape(-1, features), target.reshape(-1, features)
+        valid = None if mask is None else mask.reshape(-1, 1)
+        dp = torch.empty_like(left) if ctx.needs_input_grad[0] else None
+        dt = torch.empty_like(right) if ctx.needs_input_grad[1] else None
+        chunk_elements = _MSE_CHUNK_ELEMENTS.get(prediction.device.type, _MSE_CHUNK_ELEMENTS["cpu"])
+        rows = max(1, chunk_elements // features)
+        for start in range(0, len(left), rows):
+            part = slice(start, start + rows)
+            difference = (left[part].float() - right[part].float()).mul_(2 * gradient)
+            if valid is not None:
+                difference.masked_fill_(~valid[part], 0)
+            if dp is not None:
+                dp[part] = difference
+            if dt is not None:
+                dt[part] = -difference
+        return (
+            None if dp is None else dp.reshape(prediction.shape),
+            None if dt is None else dt.reshape(target.shape),
+            None,
+            None,
+        )
+
+
+def mse_statistics(prediction, target, valid_mask=None):
+    """FP32 squared error sum and the exact count of valid feature elements."""
+    if prediction.shape != target.shape:
+        raise ValueError("Student and teacher boundary output shapes differ")
+    if valid_mask is not None and (
+        valid_mask.ndim >= target.ndim
+        or tuple(valid_mask.shape) != tuple(target.shape[: valid_mask.ndim])
+    ):
+        raise ValueError("Valid-token masks must match the boundary's token dimensions")
+    features = 1 if valid_mask is None else math.prod(target.shape[valid_mask.ndim :])
+    mask = None if valid_mask is None else valid_mask.to(device=target.device, dtype=torch.bool)
+    count = (
+        target.new_tensor(target.numel(), dtype=torch.int64)
+        if mask is None
+        else mask.sum(dtype=torch.int64) * features
+    )
+    return _MaskedMSE.apply(prediction, target, mask, max(features, 1)), count
+
+
+class ModuleBypassAdapter:
+    """Resolve ordinary callable Torch boundaries without a Transformers dependency."""
+
+    feedforward_names = ("mlp", "moe", "ffn", "block_sparse_moe")
+
+    def resolve_units(self, student, teacher, config):
+        """Use explicit paths or disjoint named MLP/MoE owners containing IQ weights."""
+        paths = config.modules
+        if paths is None:
+            candidates = [
+                name
+                for name, module in student.named_modules()
+                if name.rsplit(".", 1)[-1] in self.feedforward_names and has_iq_weights(module)
+            ]
+            paths = [
+                name
+                for name in candidates
+                if not any(name.startswith(parent + ".") for parent in candidates if parent != name)
+            ]
+        units = [BypassUnit(path, path, path) for path in paths]
+        validate_unit_ownership(student, teacher, units)
+        return units
+
+    def snapshot_inputs(self, args, kwargs):
+        """Snapshot before teacher in-place updates, retaining native communication handles."""
+        tensors = {}
+
+        def snapshot(value):
+            if isinstance(value, torch.Tensor):
+                if id(value) not in tensors:
+                    tensors[id(value)] = value.detach().clone()
+                return tensors[id(value)]
+            if isinstance(
+                value,
+                (
+                    torch.nn.Module,
+                    torch.distributed.ProcessGroup,
+                    torch.distributed.device_mesh.DeviceMesh,
+                ),
+            ):
+                return value
+            if is_dataclass(value) and not isinstance(value, type):
+                return replace(
+                    value,
+                    **{
+                        f.name: tree_map(snapshot, getattr(value, f.name))
+                        for f in fields(value)
+                        if f.init
+                    },
+                )
+            return copy.deepcopy(value)
+
+        return tree_map(snapshot, (args, kwargs))
+
+    def capture(self, unit, args, kwargs, output, batch):
+        """Detach a current target; consumption finishes before teacher forward continues."""
+        return CaptureRecord(args, kwargs, select_output(output).detach(), _valid_token_mask(batch))
+
+    def replay(self, module, record):
+        """Replay once on already detached inputs, avoiding another activation copy."""
+        return select_output(module(*record.args, **record.kwargs))
+
+    def batch_size(self, batch):
+        """Read the sample axis from model inputs rather than arbitrary mask tensors."""
+        if isinstance(batch, torch.Tensor):
+            if not batch.ndim:
+                raise ValueError("Bypass batches need a tensor input with a sample axis")
+            return batch.shape[0]
+        if isinstance(batch, dict):
+            for name in ("input_ids", "inputs_embeds", "hidden_states"):
+                if batch.get(name) is not None:
+                    return self.batch_size(batch[name])
+            batch = batch.values()
+        size = next(
+            (self.batch_size(v) for v in batch if isinstance(v, torch.Tensor) and v.ndim), None
+        )
+        if size is None:
+            raise ValueError("Bypass batches need a tensor input with a sample axis")
+        return size
+
+    def validate_batch(self, batch, config):
+        """Check declared context budgets for tokens or sequence-shaped hidden states."""
+        _valid_token_mask(batch)
+        # Select the same primary input as batch_size, named model inputs first.
+        values = (
+            next(
+                (
+                    batch[name]
+                    for name in ("input_ids", "inputs_embeds", "hidden_states")
+                    if batch.get(name) is not None
+                ),
+                batch.values(),
+            )
+            if isinstance(batch, dict)
+            else batch
+        )
+        if not isinstance(values, torch.Tensor):
+            values = next((v for v in values if isinstance(v, torch.Tensor) and v.ndim), None)
+        length = (
+            values.shape[1]
+            if isinstance(values, torch.Tensor)
+            and values.ndim >= 2
+            and (values.ndim >= 3 or not (values.is_floating_point() or values.is_complex()))
+            else None
+        )
+        if length is not None and length > config.sequence_length:
+            raise ValueError("Input length exceeds Bypass sequence_length")
+        if self.batch_size(batch) < 1:
+            raise ValueError("Bypass batches cannot be empty")
+
+    def microbatches(self, batch, size):
+        """Slice batch-leading inputs and the primary input; other 1D dict metadata stays shared.
+
+        Adapters with other auxiliary sample layouts must override this method.
+        """
+        samples = self.batch_size(batch)
+        mask = _valid_token_mask(batch)
+        if mask is not None and (not mask.ndim or mask.shape[0] != samples):
+            raise ValueError("Bypass loss mask must match the original batch's sample dimension")
+        sample_keys = (
+            "input_ids",
+            "hidden_states",
+            "inputs_embeds",
+            "valid_mask",
+            "loss_mask",
+            "attention_mask",
+            "labels",
+            "sample_ids",
+            "document_ids",
+        )
+        if isinstance(batch, dict) and all(batch.get(name) is None for name in sample_keys[:3]):
+            # batch_size fell back to the first tensor input; slice it even when it is 1D.
+            sample_keys += (
+                next(k for k, v in batch.items() if isinstance(v, torch.Tensor) and v.ndim),
+            )
+        for start in range(0, samples, size):
+
+            def sliced(value, sample_vector=True):
+                return tree_map(
+                    lambda v: (
+                        v[start : start + size]
+                        if isinstance(v, torch.Tensor)
+                        and v.ndim
+                        and v.shape[0] == samples
+                        and (v.ndim > 1 or sample_vector)
+                        else v
+                    ),
+                    value,
+                )
+
+            if isinstance(batch, dict):
+                yield {key: sliced(value, key in sample_keys) for key, value in batch.items()}
+            else:
+                yield sliced(batch)
+
+    def forward_teacher(self, teacher, args, kwargs):
+        """Preserve the supplied callable's real forward and outer hooks."""
+        # Override a supplied use_cache; inject one only when forward declares it, since
+        # **kwargs wrappers may pass it to callees that reject it.
+        if "use_cache" in kwargs or "use_cache" in inspect.signature(teacher.forward).parameters:
+            kwargs = {**kwargs, "use_cache": False}
+        return teacher(*args, **kwargs)
+
+    def teacher_microbatch(self, teacher, units, batch, consume):
+        """Stream detached teacher records; the consumer chooses its replay gradient mode.
+
+        The synchronous consumer runs inside the no-grad teacher forward and enables gradients
+        for training replay or retains no-grad for validation. It must finish before returning.
+        The caller owns the teacher forward until all consumers finish.
+        """
+        handles, pending = [], {}
+
+        def before(unit, module, args, kwargs):
+            pending.setdefault(unit.name, []).append(self.snapshot_inputs(args, kwargs))
+
+        def after(unit, module, args, kwargs, output):
+            args, kwargs = pending[unit.name].pop()
+            consume(unit, self.capture(unit, args, kwargs, output, batch))
+
+        try:
+            for unit in units:
+                module = teacher.get_submodule(unit.teacher_path)
+                handles.append(
+                    module.register_forward_pre_hook(
+                        lambda m, a, k, u=unit: before(u, m, a, k), with_kwargs=True
+                    )
+                )
+                handles.append(
+                    module.register_forward_hook(
+                        lambda m, a, k, o, u=unit: after(u, m, a, k, o), with_kwargs=True
+                    )
+                )
+            if isinstance(batch, dict):
+                args = ()
+                kwargs = {
+                    k: v
+                    for k, v in batch.items()
+                    if k not in ("valid_mask", "labels", "loss_mask", "sample_ids", "document_ids")
+                }
+            else:
+                args, kwargs = batch if isinstance(batch, tuple) else (batch,), {}
+            with torch.no_grad():
+                self.forward_teacher(teacher, args, kwargs)
+        finally:
+            for handle in handles:
+                handle.remove()
+            pending.clear()

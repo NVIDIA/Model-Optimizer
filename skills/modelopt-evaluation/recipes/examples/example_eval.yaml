@@ -9,8 +9,8 @@
 # Includes (default): ns_gpqa (nemo-skills harness, num_repeats=16, AA mcq-4choices).
 # Add more AA tasks per recipes/tasks/aa/ and the AA suite rule in SKILL.md.
 #
-# Usage:
-#   nel run --config recipes/examples/example_eval.yaml \
+# Usage (NEMO_EVALUATOR_TRUST_PRE_CMD: see references/launcher-workflow.md Step 8):
+#   NEMO_EVALUATOR_TRUST_PRE_CMD=<0|1> nel run --config recipes/examples/example_eval.yaml \
 #     -o deployment.checkpoint_path=/path/to/quantized/checkpoint \
 #     -o deployment.served_model_name=my-model-nvfp4 \
 #     -o execution.hostname=<slurm_host> \
@@ -35,11 +35,11 @@
 # `huggingface_hub.snapshot_download`) and point `checkpoint_path` at it.
 #
 # Run a single task:
-#   nel run --config ... -t ns_gpqa
+#   NEMO_EVALUATOR_TRUST_PRE_CMD=<0|1> nel run --config ... -t ns_gpqa
 #
 # Canary (2 samples): use this before a full run to validate logs and tune
 # parallelism.
-#   nel run --config ... -o ++evaluation.nemo_evaluator_config.config.params.limit_samples=2
+#   NEMO_EVALUATOR_TRUST_PRE_CMD=<0|1> nel run --config ... -o ++evaluation.nemo_evaluator_config.config.params.limit_samples=2
 defaults:
   # slurm/default works anywhere; if your install ships a predefined
   # internal/slurm/<cluster> config, prefer it (see SKILL.md Step 4).
@@ -82,23 +82,16 @@ deployment:
   checkpoint_path: ???
   hf_model_handle:
   served_model_name: ???
-  image: vllm/vllm-openai:v0.26.0
-  # NVFP4 on Blackwell B300/GB300 (sm_103) needs a CUDA-13 build — a cu12 build
-  # has no sm_103 FP4 kernel, so the deploy dies at engine init with CUDA
-  # "no kernel image is available". From v0.20.0 on, release tags are CUDA-13
-  # unsuffixed (the tag above) with `-cu129` the CUDA-12 opt-out; v0.19.x and
-  # earlier were the other way round (`-cu130` = CUDA 13), and `-cu130` no longer
-  # exists after v0.20.0. Don't trust the tag name — pick a tag reporting
-  # CUDA_VERSION >= 13 in the config blob of your platform's child manifest
-  # (arm64 Grace/GB300, amd64 x86); TORCH_CUDA_ARCH_LIST differs between the two,
-  # so check your arch against the child you'll actually run.
+  image: vllm/vllm-openai:v0.26.0  # example; pick per launcher-workflow Step 3
+  # NVFP4 on B300/GB300 needs CUDA-13: the default from v0.20.0 (not `-cu129`).
   # Multimodal on sm_103 may also need `--mm-encoder-attn-backend TRITON_ATTN`
   # (ViT flash-attn workaround; drop if the encoder loads without it).
   #
   # `--served-model-name` (in command below) is REQUIRED — else vLLM serves the
   # model as `/checkpoint` and eval requests 404 ("model does not exist").
   # For MoE models, add `--enable-expert-parallel` to the command.
-  # For models with custom code, add `--trust-remote-code` to the command.
+  # For models with custom code, add `--trust-remote-code` only after the user
+  # approves running the checkpoint's code.
   # `--model-loader-extra-config` enables multithreaded checkpoint loading (on by
   # default below) — cuts large-checkpoint load from tens of minutes to a few;
   # tune num_threads to the checkpoint size / shared-FS read bandwidth.

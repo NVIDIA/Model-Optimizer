@@ -116,6 +116,29 @@ def test_stacked_nvfp4_experts_match_per_expert_quantizers(monkeypatch, pass_thr
             assert torch.equal(grad, ref_grads[name]), name
 
 
+def test_fp8_upcast_keeps_per_expert_path(monkeypatch):
+    """The stacked kernel does not simulate fp8_upcast, so such quantizers quantize one by one."""
+    model = get_tiny_qwen3_moe().cuda().train()
+    input_ids = torch.randint(0, model.config.vocab_size, (2, 16), device="cuda")
+    mtq.quantize(model, mtq.NVFP4_DEFAULT_CFG, lambda m: m(input_ids))
+    for module in model.modules():
+        if isinstance(module, hf_plugin._QuantFusedExperts):
+            for quantizer in module.gate_up_proj_weight_quantizers:
+                quantizer.set_from_attribute_config(
+                    {"block_sizes": {**quantizer.block_sizes, "fp8_upcast": True}}
+                )
+    calls = []
+    monkeypatch.setattr(
+        tensor_quant, "stacked_nvfp4_fake_quant", lambda *args: calls.append(1) or None
+    )
+    model.config._experts_implementation = "eager"  # stacks only with autograd on, once a forward
+    model(input_ids, labels=input_ids).loss.backward()
+    # Only the down projections, whose quantizers keep the default rounding, take the kernel.
+    assert calls and len(calls) == sum(
+        isinstance(m, hf_plugin._QuantFusedExperts) for m in model.modules()
+    )
+
+
 def test_quantizer_backward_hooks_keep_per_expert_path():
     """A backward hook on a weight quantizer only fires when that quantizer runs as a module."""
     model = get_tiny_qwen3_moe().cuda().train()

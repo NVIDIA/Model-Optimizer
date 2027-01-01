@@ -484,7 +484,10 @@ class RdmaHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
                             f"this connector assumes."
                         )
                 hs_gpu = extract_from_kv_cache(kv_layer, rsm, n, self._planes_dim)  # [n, *feat]
-                # copy into the pre-registered pool slot (flattened)
+                # Invalidate the previous read before the async copy can change the slot.
+                with self._lock:
+                    gen = self._slot_gen.get(slot, 0) + 1
+                    self._slot_gen[slot] = gen
                 self._pool[slot, :nelems].copy_(hs_gpu.reshape(-1), non_blocking=True)
             ev = torch.cuda.Event()
             ev.record(cs)
@@ -492,8 +495,6 @@ class RdmaHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
             sub = self._pool[slot, :nelems]
             descs = self._nixl.get_serialized_descs(self._nixl.get_xfer_descs([sub]))
             with self._lock:
-                gen = self._slot_gen.get(slot, 0) + 1  # this write's gen
-                self._slot_gen[slot] = gen
                 self._bufs[req.req_id] = {
                     "slot": slot,
                     "descs": descs,

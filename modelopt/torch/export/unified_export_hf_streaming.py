@@ -46,9 +46,11 @@ from modelopt.torch.utils import distributed as _dist
 from .model_utils import _release_exported_tensors, get_export_units
 from .quant_aware_conversion import _build_reverse_rules, build_reverse_name_mapper
 from .quant_utils import (
+    PRQ_EXPORT_UNSUPPORTED,
     _get_kv_cache_postprocess_config,
     _postprocess_single_tensor,
     get_quant_config,
+    uses_prq_quantization,
 )
 from .registry import ExportContext
 from .unified_export_hf import (
@@ -355,6 +357,8 @@ def _export_transformers_checkpoint_streaming(
 
     # Refuses a model that needs an export converter, since it is offloaded, before anything is
     # written.
+    if uses_prq_quantization(model):
+        raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
     _convert_custom_backends(model)
 
     export_dir = Path(export_dir)
@@ -632,6 +636,10 @@ def _export_fsdp2_checkpoint_streaming(
     export_dir = Path(export_dir)
     my_rank, world = _dist.rank(), _dist.size()
 
+    # Only a layer's owner packs it, so a PRQ encode failure there would strand the other ranks in
+    # the next gather.
+    if uses_prq_quantization(model):
+        raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
     # Setup only -- no global packing pass. Each layer is packed below once it has been gathered,
     # so the packer always sees a whole weight exactly as a single-process export would.
     dtype, tied_map, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)

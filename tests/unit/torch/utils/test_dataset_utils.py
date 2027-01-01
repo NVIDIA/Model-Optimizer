@@ -28,6 +28,7 @@ from modelopt.torch.opt.config import ModeloptBaseConfig
 from modelopt.torch.utils import dataset_utils
 from modelopt.torch.utils.dataset_utils import (
     DATASET_COMBOS,
+    DeviceDataLoader,
     _disable_use_cache,
     _forward_loop,
     _iter_use_cache_configs,
@@ -37,8 +38,13 @@ from modelopt.torch.utils.dataset_utils import (
     get_dataset_samples,
     get_max_batch_size,
     prepare_messages_for_chat_template,
+    shard_calib_dataloader,
 )
-from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
+from modelopt.torch.utils.distributed import (
+    DistributionPlan,
+    set_distribution_plan,
+    shard_dataloader,
+)
 
 
 def test_prepare_messages_for_chat_template():
@@ -584,6 +590,7 @@ def test_get_max_batch_size_in_a_distributed_run(cpu_dist_workers, planned):
     cpu_dist_workers.run(_batch_size_job, planned=planned)
 
 
+@pytest.mark.usefixtures("no_shuffle_teardown_sleep")
 def test_get_dataset_samples_with_unsupported_dataset(make_toy_hf_dataset):
     """A dataset not in ``SUPPORTED_DATASET_CONFIG`` loads via the auto-detect path."""
     dataset_name = make_toy_hf_dataset()  # basename never matches a registered key
@@ -630,7 +637,7 @@ class TestLocalJsonlLoading:
             tmp_path / "plain.jsonl",
             [{"text": f"plain {i}"} for i in range(3)],
         )
-        samples = get_dataset_samples(path, num_samples=3)
+        samples = get_dataset_samples(path, num_samples=3, shuffle_seed=None)
         assert samples == ["plain 0", "plain 1", "plain 2"]
 
     def test_messages_column_uses_chat_template(self, tmp_path, chat_tokenizer):
@@ -647,7 +654,9 @@ class TestLocalJsonlLoading:
                 for i in range(3)
             ],
         )
-        samples = get_dataset_samples(path, num_samples=3, tokenizer=chat_tokenizer)
+        samples = get_dataset_samples(
+            path, num_samples=3, tokenizer=chat_tokenizer, shuffle_seed=None
+        )
         assert len(samples) == 3
         assert samples[0] == "user:hello 0 | assistant:hi 0"
         # apply_chat_template must have been invoked once per sample
@@ -689,15 +698,14 @@ class TestLocalJsonlLoading:
         assert samples == ["in\nout"]
 
     def test_num_samples_honored(self, tmp_path):
-        """Loads only the requested number of rows even when the file is larger."""
+        """Loads the requested rows: a seeded random sample by default, else the first rows."""
         pytest.importorskip("datasets")
-        path = _write_jsonl(
-            tmp_path / "many.jsonl",
-            [{"text": f"row {i}"} for i in range(100)],
-        )
+        rows = [f"row {i}" for i in range(100)]
+        path = _write_jsonl(tmp_path / "many.jsonl", [{"text": r} for r in rows])
         samples = get_dataset_samples(path, num_samples=5)
-        assert len(samples) == 5
-        assert samples == [f"row {i}" for i in range(5)]
+        assert len(samples) == 5 and set(samples) <= set(rows) and samples != rows[:5]
+        assert samples == get_dataset_samples(path, num_samples=5)
+        assert get_dataset_samples(path, num_samples=5, shuffle_seed=None) == rows[:5]
 
     def test_tools_forwarded_to_chat_template(self, tmp_path, chat_tokenizer):
         """If a row carries a ``tools`` field, it's passed through to apply_chat_template."""
@@ -745,7 +753,7 @@ class TestLocalJsonlLoading:
             {"text": "row c"},
         ]
         path = _write_jsonl(tmp_path / "sparse.jsonl", rows)
-        samples = get_dataset_samples(path, num_samples=3)
+        samples = get_dataset_samples(path, num_samples=3, shuffle_seed=None)
         # text-only rows fall through to ``text``; the prompt-bearing row uses
         # the prompt+completion path.
         assert samples == ["row a", "ignored\nstuff", "row c"]
@@ -765,7 +773,7 @@ class TestLocalJsonlLoading:
             {"text": "kept"},
         ]
         path = _write_jsonl(tmp_path / "blank.jsonl", rows)
-        samples = get_dataset_samples(path, num_samples=4)
+        samples = get_dataset_samples(path, num_samples=4, shuffle_seed=None)
         # ``{"text": ""}`` produces "" and is filtered by the caller.
         # ``{"prompt": "", "completion": "from-completion"}`` joins to
         # "\nfrom-completion". ``{"input": "", "output": "from-output"}``
@@ -855,6 +863,16 @@ def test_pack_documents_into_rows():
     assert mask[1].sum() == 323
 
 
+def test_pack_documents_into_rows_truncates_long_docs():
+    """A doc longer than four rows is cut to four rows, so later docs still get rows."""
+    ids, _ = _pack_documents_into_rows(
+        ["10", "300", "10"], _FakePackTokenizer(), seq_length=22, num_rows=5
+    )
+    flat = ids.flatten()
+    # 10 + EOS, then the 300-token doc cut to 88 + EOS, then the last doc starts.
+    assert flat[10] == 99 and flat[99] == 99 and (flat[100:110] == 50).all()
+
+
 # ---------------------------------------------------------------------------
 # get_dataset_dataloader — blending across multiple sources
 # ---------------------------------------------------------------------------
@@ -929,43 +947,62 @@ class TestGetDatasetDataloaderBlending:
             )
 
 
-def test_multi_source_pack_shuffles_to_avoid_dominance(monkeypatch, tiny_tokenizer):
-    """With ``pack=True`` and 2+ sources, samples are shuffled so a long-doc source
-    can't silently exhaust the row budget and drop the other sources.
-
-    Without shuffle, source A's 16x-oversampled docs would all come first in
-    ``all_samples`` and (with sufficient row consumption per doc) fill every row.
-    With the deterministic shuffle, both sources appear within the first
-    ``total_rows`` worth of consumed samples.
-    """
+def test_multi_source_pack_gives_each_source_its_row_quota(monkeypatch, tiny_tokenizer):
+    """With ``pack=True`` each source is packed into its own ``num_samples`` rows, so a
+    long-doc source can't take more rows than requested; rows are then interleaved."""
 
     def _fake(name, num_sample, **_kwargs):
-        # Each sample is a short string identifying its source; the tokenizer
-        # will encode each into a few tokens.
-        return [f"{name}_doc{i}" for i in range(num_sample)]
+        # Source Q docs are 10x longer than Z's, which would dominate a pooled stream.
+        tag, reps = ("Q ", 50) if name == "src_q" else ("Z ", 5)
+        return [tag * reps + str(i) for i in range(num_sample)]
 
     monkeypatch.setattr(dataset_utils, "get_dataset_samples", _fake)
 
     loader = get_dataset_dataloader(
-        dataset_name=["src_a", "src_b"],
+        dataset_name=["src_q", "src_z"],
         tokenizer=tiny_tokenizer,
         batch_size=4,
         num_samples=[4, 4],
         max_sample_length=64,
         pack=True,
     )
-    batches = list(loader)
-    # input_ids are present and shaped as (rows, seq_length)
-    all_ids = torch.cat([b["input_ids"] for b in batches], dim=0)
-    assert all_ids.shape[1] == 64
-    # Tokenize the source tags so we can check both sources appear in the packed rows
-    src_a_id = tiny_tokenizer("src_a", add_special_tokens=False).input_ids[0]
-    src_b_id = tiny_tokenizer("src_b", add_special_tokens=False).input_ids[0]
-    flat = all_ids.flatten().tolist()
-    assert src_a_id in flat, "source A tokens missing from packed rows"
-    assert src_b_id in flat, (
-        "source B tokens missing from packed rows — multi-source shuffle broken"
+    ids = torch.cat([b["input_ids"] for b in loader], dim=0)
+    assert ids.shape == (8, 64)
+    is_q = ["Q" in tiny_tokenizer.decode(r) for r in ids]
+    assert sum(is_q) == 4 and all(("Z" in tiny_tokenizer.decode(r)) != q for r, q in zip(ids, is_q))
+    # Interleaved: the first four rows are not all from one source.
+    assert 0 < sum(is_q[:4]) < 4
+
+
+def test_pack_keeps_full_rows_and_rejects_sources_without_one(monkeypatch, tiny_tokenizer):
+    """Short sources give only full rows (Megatron calibration ignores the mask, so pad would
+    skew it); a source with less than one row of text raises; zero quotas give no rows."""
+    texts = {"long": "Q " * 400, "short": "Z " * 100, "tiny": "Z", "blank": ""}
+    monkeypatch.setattr(
+        dataset_utils,
+        "get_dataset_samples",
+        lambda name, n, **_: [texts[name]][:n] if texts[name] else [],
     )
+
+    def load(names, rows):
+        return get_dataset_dataloader(
+            dataset_name=names,
+            tokenizer=tiny_tokenizer,
+            batch_size=4,
+            num_samples=rows,
+            max_sample_length=64,
+            pack=True,
+        )
+
+    batches = list(load(["long", "short"], [4, 4]))
+    ids = torch.cat([b["input_ids"] for b in batches])
+    assert torch.cat([b["attention_mask"] for b in batches]).all()
+    n_long = sum("Q" in tiny_tokenizer.decode(r) for r in ids)
+    assert n_long == 4 and 1 <= ids.shape[0] - n_long < 4
+    for small in ("tiny", "blank"):
+        with pytest.raises(ValueError, match=f"'{small}' has less than one 64-token row"):
+            load(["long", small], [4, 1])
+    assert len(load(["long"], [0])) == 0
 
 
 class TestDatasetCombosExpansion:
@@ -1050,6 +1087,13 @@ class TestDatasetCombosExpansion:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def no_shuffle_teardown_sleep(monkeypatch):
+    """Skip the 5s sleep ``datasets`` adds after each shuffled parquet stream."""
+    datasets = pytest.importorskip("datasets")
+    monkeypatch.setattr(datasets.config, "SLEEP_TIME_ON_THREADS_SHUTDOWN", 0, raising=False)
+
+
 @pytest.fixture(scope="module")
 def make_toy_hf_dataset(tmp_path_factory):
     """Factory returning a local dataset-directory path with ``train``/``test`` splits."""
@@ -1075,6 +1119,7 @@ def _dump_dataset_to_jsonl(name: str, split: str, path) -> str:
     return str(path)
 
 
+@pytest.mark.usefixtures("no_shuffle_teardown_sleep")
 class TestLocalDatasetDirRoundTrips:
     """End-to-end coverage of the auto-detected (non-registered) dataset path."""
 
@@ -1280,3 +1325,22 @@ def test_vlm_collate_inserts_image_token_a_text_only_template_drops(monkeypatch)
     )
     next(iter(loader))
     assert seen["text"] == ["<image>\nWhat?"]
+
+
+def test_the_offline_specdec_loader_is_split_across_ranks_too():
+    """It wraps its DataLoader to move each batch onto the device; each rank still calibrates on
+    its own share, as it would from the bare loader."""
+
+    def loader():
+        return DataLoader(list(range(8)), batch_size=1, collate_fn=lambda b: {"x": torch.tensor(b)})
+
+    wrapped = DeviceDataLoader(loader(), torch.device("cpu"))
+
+    shard = shard_calib_dataloader(wrapped, 1, 2)
+
+    assert isinstance(shard, DeviceDataLoader)
+    assert [b["x"].tolist() for b in shard] == [
+        b["x"].tolist() for b in shard_dataloader(loader(), 1, 2)
+    ]
+    with pytest.raises(NotImplementedError, match="cannot be split"):
+        shard_calib_dataloader(iter(loader()), 1, 2)

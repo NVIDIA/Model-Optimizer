@@ -13,16 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# QuantizerCfgList snippet that enables NVFP4 KV-cache quantizers with constant amax.
-#
-# The deployment kernel upcasts NVFP4 KV values to FP8 before attention, so the
-# scale must land in the FP8 range.
+# QuantizerCfgList snippet that enables NVFP4 KV-cache quantizers with constant amax (448, so the
+# exported k_scale / v_scale is 1) instead of calibrating it. K/V use the same `nvfp4_fp8_upcast`
+# numerics as `kv_nvfp4`: the engine reads the NVFP4 cache as FP8.
 
 # modelopt-schema: modelopt.torch.quantization.config.QuantizerCfgListConfig
 imports:
-  nvfp4: configs/numerics/nvfp4
+  nvfp4_fp8_upcast: configs/numerics/nvfp4_fp8_upcast
 ---
   - quantizer_name: '*[kv]_bmm_quantizer'
     cfg:
-      $import: nvfp4
+      $import: nvfp4_fp8_upcast
       use_constant_amax: true

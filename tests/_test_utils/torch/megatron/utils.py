@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import copy
+import os
 import re
 from collections import defaultdict
 
@@ -36,11 +37,9 @@ from megatron.core.parallel_state import (
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.utils import get_attr_wrapped_model
 
+import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
-from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
-    restore_sharded_modelopt_state,
-    save_sharded_modelopt_state,
-)
+from modelopt.torch.opt.plugins import megatron_hooks
 from modelopt.torch.utils import to_empty_if_meta_device
 
 
@@ -186,6 +185,20 @@ def load_distributed_checkpoint(checkpoint_path, gpt_model):
     return gpt_model
 
 
+def save_sharded_modelopt_state_with_hooks(model, checkpoint_path):
+    """Save ``model``'s modelopt_state as Megatron-LM does through ModelOpt's hooks."""
+    if not mto.ModeloptStateManager.is_converted(model):
+        return
+    modelopt_state = copy.deepcopy(mto.modelopt_state(model))
+    megatron_hooks.strip_per_module_state(modelopt_state)
+    # Per-module metadata is saved with the weights instead; the restore checks the rest.
+    for _, config in modelopt_state["modelopt_state_dict"]:
+        assert "quantizer_state" not in config["metadata"]
+        assert "subnet_config" not in config["metadata"]
+    os.makedirs(f"{checkpoint_path}/modelopt_state", exist_ok=True)
+    dist_checkpointing.save(modelopt_state, f"{checkpoint_path}/modelopt_state")
+
+
 def sharded_state_dict_test_helper(
     tmp_path, model_ref, model_test, forward_fn, meta_device=False, version=None
 ):
@@ -194,13 +207,18 @@ def sharded_state_dict_test_helper(
 
     # Save Megatron-Core checkpoint and modelopt_state with `torch-dist` format.
     save_distributed_checkpoint(tmp_path, model_ref)
-    save_sharded_modelopt_state([model_ref], tmp_path)
+    save_sharded_modelopt_state_with_hooks(model_ref, tmp_path)
 
-    # Restore model_test from `torch-dist`.
-    restore_sharded_modelopt_state([model_test], tmp_path)
+    # Restore model_test from `torch-dist`, as Megatron-LM does through ModelOpt's hooks.
+    chunks = [model_test]
+    megatron_hooks.restore_sharded(chunks, tmp_path)
+    (model_test,) = chunks
     if meta_device:
         to_empty_if_meta_device(model_test, device="cuda")
-    model_test = load_distributed_checkpoint(tmp_path, model_test)
+    try:
+        model_test = load_distributed_checkpoint(tmp_path, model_test)
+    finally:
+        megatron_hooks.forget_checkpoint_layout(chunks)
 
     state_dict_test = model_test.state_dict()
     assert state_dict.keys() == state_dict_test.keys(), (

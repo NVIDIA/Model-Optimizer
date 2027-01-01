@@ -59,6 +59,15 @@ def test_compile_and_profile_lenet5(model, args, kwargs):
     _compile_and_profile(model, args, kwargs)
 
 
+@pytest.mark.parametrize("precision", ["fp16", "bf16"])
+def test_compile_and_inference_low_precision(precision):
+    skip_if_no_trtexec()
+    model, args, kwargs = process_model_and_inputs(LeNet5(), (LeNet5.gen_input(),), {}, on_gpu=True)
+    device_model = compile(model, (*args, kwargs), {**deployment, "precision": precision})
+    assert isinstance(device_model.client, TRTLocalClient)
+    compare_outputs(device_model(*args, **kwargs), model(*args, **kwargs), rtol=2e-2, atol=1e-1)
+
+
 @pytest.mark.manual(reason="slow test, run with --run-manual")
 @pytest.mark.parametrize("get_model_and_input", vision_models.values(), ids=vision_models.keys())
 def test_compile_and_profile_benchmark_models(get_model_and_input):

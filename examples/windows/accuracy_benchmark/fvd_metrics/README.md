@@ -40,10 +40,10 @@ source fvd_env/bin/activate        # Linux/macOS
 pip install -r requirements.txt
 ```
 
-Note: For GPU acceleration, install PyTorch with CUDA support:
+Note: For GPU acceleration on Windows x64 (not applicable to Windows ARM64; requires CUDA 13.2 driver), install PyTorch with CUDA support:
 
 ```bash
-pip install torch --index-url https://download.pytorch.org/whl/cu129
+pip install --force-reinstall "torch>=2.10" --index-url https://download.pytorch.org/whl/cu132
 ```
 
 ## Usage Examples

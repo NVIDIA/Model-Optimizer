@@ -4,7 +4,8 @@
 #   task_0  qualitative split  (nvidia/SPEED-Bench-Internal/qualitative,  80 prompts)
 #   task_1  throughput_32k split (nvidia/SPEED-Bench-Internal/throughput_32k, long context)
 #
-# Both use --speculative_algorithm DFLASH with the exported draft. Acceptance length
+# Both use --speculative_algorithm DFLASH with the exported draft. --block_size is vLLM's
+# num_speculative_tokens, so the block-8 draft takes 7. Acceptance length
 # (AL) is the primary metric; the throughput_32k split checks that AL holds at long
 # context (if it drops, add YaRN/rope_scaling to the draft export).
 #
@@ -38,7 +39,7 @@ pipeline:
       - --engine VLLM
       - --speculative_algorithm DFLASH
       - --draft_model_dir /scratchspace/dflash_minimax_m2.7/exported-checkpoint-final
-      - --block_size 8
+      - --block_size 7
       - --tp_size 4
       - --ep_size 4
       - --concurrency 32
@@ -68,7 +69,7 @@ pipeline:
       - --engine VLLM
       - --speculative_algorithm DFLASH
       - --draft_model_dir /scratchspace/dflash_minimax_m2.7/exported-checkpoint-final
-      - --block_size 8
+      - --block_size 7
       - --tp_size 4
       - --ep_size 4
       - --concurrency 8

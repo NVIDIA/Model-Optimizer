@@ -18,7 +18,6 @@
 import copy
 import json
 import os
-import random
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
@@ -30,7 +29,7 @@ from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 from tqdm import tqdm
 
-from .distributed import all_reduce, recorded_distribution_plan
+from .distributed import all_reduce, recorded_distribution_plan, shard_dataloader
 from .logging import print_rank_0, warn_rank_0
 from .perf import clear_cuda_cache
 
@@ -301,6 +300,11 @@ SUPPORTED_DATASET_CONFIG: dict[str, Any] = {
     },
 }
 
+# HF streaming shuffle buffer used when ``shuffle_seed`` is set.
+_STREAM_SHUFFLE_BUFFER = 2000
+# Under ``pack=True``, truncate each document to this many rows.
+_PACK_MAX_DOC_ROWS = 4
+
 # Named groups of registered datasets, expanded in ``get_dataset_dataloader``.
 # Useful when callers want a single ``--dataset`` token that fans out to several
 # entries; per-dataset ``num_samples`` is split evenly across the members.
@@ -339,6 +343,7 @@ _validate_dataset_combos()
 
 __all__ = [
     "REASONING_CONTENT_MODES",
+    "DeviceDataLoader",
     "ReasoningContentMode",
     "create_forward_loop",
     "download_hf_dataset_as_jsonl",
@@ -348,6 +353,7 @@ __all__ = [
     "get_max_batch_size",
     "get_supported_datasets",
     "prepare_messages_for_chat_template",
+    "shard_calib_dataloader",
 ]
 
 
@@ -457,6 +463,7 @@ def get_dataset_samples(
     apply_chat_template: bool = False,
     tokenizer: "PreTrainedTokenizerBase | None" = None,
     split: str | list[str] | None = None,
+    shuffle_seed: int | None = 0,
 ) -> list[str]:
     """Load a portion of a dataset with the dataset name and a given size.
 
@@ -488,6 +495,8 @@ def get_dataset_samples(
         split: Override the split(s) to load.  Accepts a single split name or a list.
             If ``None``, uses the splits defined in ``SUPPORTED_DATASET_CONFIG`` for
             registered datasets, or ``["train"]`` for unregistered datasets.
+        shuffle_seed: Seed for a buffered shuffle of each streamed split before taking samples.
+            ``None`` takes the first rows of each split.
 
     Returns:
         Samples: The list of samples.
@@ -619,6 +628,12 @@ def get_dataset_samples(
     print_rank_0(f"Loading dataset with {config=} and {splits=} {data_files_tmpl=}")
 
     def _load_split(s: str | None):
+        ds = _open_split(s)
+        if shuffle_seed is not None:
+            ds = ds.shuffle(seed=shuffle_seed, buffer_size=_STREAM_SHUFFLE_BUFFER)
+        return ds
+
+    def _open_split(s: str | None):
         if data_files_tmpl:
             # Raw files via the ``json`` builder: schema is inferred from data, and the
             # file-based builder labels everything as the ``train`` split.
@@ -702,7 +717,9 @@ def _pack_documents_into_rows(
     has_eos_sep = eos_id is not None
     token_stream: list[int] = []
     for s in samples:
-        token_stream.extend(tokenizer.encode(s, add_special_tokens=False))
+        ids = tokenizer.encode(s, add_special_tokens=False)
+        # Truncate so one long document cannot fill most of the rows.
+        token_stream.extend(ids[: _PACK_MAX_DOC_ROWS * seq_length])
         if has_eos_sep:
             token_stream.append(eos_id)
         if len(token_stream) >= num_rows * seq_length:
@@ -721,9 +738,10 @@ def _pack_documents_into_rows(
         rows_ids.append(tail)
         rows_masks.append([1] * real_len + [0] * (seq_length - real_len))
 
+    # reshape keeps the (rows, seq_length) shape when no text was sampled.
     return (
-        torch.tensor(rows_ids, dtype=torch.long),
-        torch.tensor(rows_masks, dtype=torch.long),
+        torch.tensor(rows_ids, dtype=torch.long).reshape(-1, seq_length),
+        torch.tensor(rows_masks, dtype=torch.long).reshape(-1, seq_length),
     )
 
 
@@ -755,6 +773,7 @@ def get_dataset_dataloader(
     pack: bool = False,
     distributed: bool = False,
     sampler_kwargs: dict | None = None,
+    shuffle_seed: int | None = 0,
 ) -> DataLoader:
     """Get a dataloader with the dataset name and tokenizer of the target model.
 
@@ -766,28 +785,27 @@ def get_dataset_dataloader(
         tokenizer: Instance of HuggingFace tokenizer.
         batch_size: Batch size of the returned dataloader.
         num_samples: Number of samples from the dataset (interpreted as number of *output
-            rows* in both ``pack=False`` and ``pack=True`` modes — in packed mode the
-            loader oversamples raw text 16x to ensure enough docs to fill all rows).
+            rows* in both ``pack=False`` and ``pack=True`` modes — in packed mode it is each
+            source's target, which a source short of text may not fill).
         max_sample_length: Maximum length of a sample (or per-row length under ``pack=True``).
         device: Target device for the returned dataloader.
         include_labels: Whether to include labels in the dataloader (ignored when
             ``pack=True``).
         apply_chat_template: Whether to apply the chat template to the samples
             (if supported by the dataset).
-        pack: If True, use global-stream document packing (Megatron-LM pretraining
-            style): all raw samples are concatenated into one EOS-separated token
-            stream and sliced into uniform-length rows. Rows can (and usually do)
-            start mid-document — this matches the distribution Megatron's blended
-            ``.bin``/``.idx`` pretraining uses, so the trained model has seen this
-            pattern extensively. Non-final rows are fully real tokens (no pad); only
-            the trailing partial row (when the stream runs out before reaching
-            ``num_samples`` rows) is padded. Default ``False`` for backwards-compatibility
-            with the prior one-doc-per-row tokenize-and-pad behavior; calibration
-            callers should pass ``True``.
+        pack: If True, use document packing (Megatron-LM pretraining style): each source's
+            raw samples (oversampled 16x, each truncated to four rows) are concatenated into
+            its own EOS-separated token stream and sliced into up to ``num_samples`` full
+            rows, with no pad; rows often start mid-document. Rows of different sources are
+            then interleaved with a fixed seed. Default ``False`` for backwards-compatibility
+            with the prior one-doc-per-row tokenize-and-pad behavior; calibration callers
+            should pass ``True``.
         distributed: If True, shard the dataset across ranks with a ``DistributedSampler``
             (e.g. for data-parallel calibration). ``sampler_kwargs`` supplies ``num_replicas``
             and ``rank``.
         sampler_kwargs: Keyword args for the ``DistributedSampler`` when ``distributed=True``.
+        shuffle_seed: Seed for a buffered shuffle of each dataset split before taking samples.
+            ``None`` takes the first rows of each split.
 
     Returns:
         An instance of dataloader.
@@ -844,34 +862,50 @@ def get_dataset_dataloader(
     # - pack=True:  oversample 16x per source to ensure enough raw docs to fill all rows,
     #               since each row greedily packs multiple docs.
     sample_multiplier = 16 if pack else 1
-    all_samples = []
-    for ds_name, num_sample in zip(dataset_name, num_samples):
-        samples = get_dataset_samples(
+    samples_per_source = [
+        get_dataset_samples(
             ds_name,
             num_sample * sample_multiplier,
             apply_chat_template=apply_chat_template,
             tokenizer=tokenizer,
+            shuffle_seed=shuffle_seed,
         )
-        all_samples.extend(samples)
-
-    # Multi-source pack=True without shuffling would consume all of oversampled source 1's docs
-    # before any of oversampled source 2 are reached
-    if pack and len(dataset_name) > 1:
-        random.Random(0).shuffle(all_samples)
+        for ds_name, num_sample in zip(dataset_name, num_samples)
+    ]
+    all_samples = [sample for samples in samples_per_source for sample in samples]
 
     if pack:
-        total_rows = sum(num_samples)
-        input_ids, attention_mask = _pack_documents_into_rows(
-            all_samples, tokenizer, max_sample_length, total_rows
-        )
-        if input_ids.shape[0] < total_rows:
-            warn_rank_0(
-                f"pack=True produced {input_ids.shape[0]} rows out of {total_rows} requested — "
-                f"raw text exhausted before filling all rows ({sample_multiplier}x oversample of "
-                "num_samples was insufficient). Shorten `max_sample_length` or supply longer, "
-                "more token-dense samples; increasing `num_samples` only helps if the source can "
-                "provide additional useful content."
-            )
+        # Pack each source into its own row quota so every source gets its requested share
+        # of rows; pooling documents first would weight sources by mean document length.
+        packed = []
+        for ds_name, samples, n_rows in zip(dataset_name, samples_per_source, num_samples):
+            if n_rows == 0:
+                continue
+            ids, mask = _pack_documents_into_rows(samples, tokenizer, max_sample_length, n_rows)
+            # Keep full rows only: Megatron calibration ignores the mask, so pad would skew it.
+            full = mask.all(dim=1)
+            ids, mask = ids[full], mask[full]
+            if ids.shape[0] == 0:
+                raise ValueError(
+                    f"pack=True: '{ds_name}' has less than one {max_sample_length}-token row of "
+                    "text. Lower `max_sample_length` or use a source with more text."
+                )
+            if ids.shape[0] < n_rows:
+                warn_rank_0(
+                    f"pack=True produced {ids.shape[0]} of {n_rows} rows requested for "
+                    f"'{ds_name}': its {len(samples)} sampled documents ran out. Lower "
+                    "`max_sample_length` or request fewer rows."
+                )
+            packed.append((ids, mask))
+        if not packed:  # every source has a zero row quota
+            input_ids = attention_mask = torch.empty((0, max_sample_length), dtype=torch.long)
+        else:
+            input_ids = torch.cat([ids for ids, _ in packed])
+            attention_mask = torch.cat([mask for _, mask in packed])
+        if len(packed) > 1:
+            # Interleave sources so consecutive batches mix them.
+            perm = torch.randperm(input_ids.shape[0], generator=torch.Generator().manual_seed(0))
+            input_ids, attention_mask = input_ids[perm], attention_mask[perm]
         if device:
             input_ids = input_ids.to(device)
             attention_mask = attention_mask.to(device)
@@ -1360,8 +1394,8 @@ def model_type_is_enc_dec(model):
     # the lowercased class-name form (no underscores). Calibration then uses
     # `model.generate` to run the full denoising loop.
     #
-    # Note: this list intentionally diverges from ``is_enc_dec`` in
-    # ``examples/hf_ptq/example_utils.py`` (which keys by ``model_type``
+    # Note: this list intentionally diverges from ``generate_excludes_prompt`` in
+    # ``modelopt.torch.utils.plugins.hf_generate`` (which keys by ``model_type``
     # string and is used for preview-decode slicing). DiffusionGemma is
     # included here so calibration uses ``.generate()`` end-to-end, but
     # deliberately excluded there so the preview decode treats its
@@ -1468,3 +1502,46 @@ def download_hf_dataset_as_jsonl(
         jsonl_paths.append(jsonl_file_path)
 
     return jsonl_paths
+
+
+class DeviceDataLoader:
+    """Wrapper around a DataLoader that moves each batch to a target device."""
+
+    def __init__(self, dataloader: DataLoader, device: torch.device):
+        """Wrap ``dataloader``, moving each batch it yields to ``device``."""
+        self.dataloader = dataloader
+        self.device = device
+
+    def __iter__(self):
+        for batch in self.dataloader:
+            yield _move_batch_to_device(batch, self.device)
+
+    def __len__(self):
+        return len(self.dataloader)
+
+
+def _move_batch_to_device(batch: dict, device: torch.device) -> dict:
+    """Recursively move all tensors in a batch dict to the given device."""
+
+    def _to_device(value):
+        if isinstance(value, torch.Tensor):
+            return value.to(device)
+        if isinstance(value, dict):
+            return {k: _to_device(v) for k, v in value.items()}
+        return value
+
+    return {k: _to_device(v) for k, v in batch.items()}
+
+
+def shard_calib_dataloader(calib_dataloader, rank: int, world_size: int):
+    """This rank's share of the calibration data, in the loader type it came in."""
+    if isinstance(calib_dataloader, DeviceDataLoader):
+        return DeviceDataLoader(
+            shard_dataloader(calib_dataloader.dataloader, rank, world_size), calib_dataloader.device
+        )
+    if isinstance(calib_dataloader, DataLoader):
+        return shard_dataloader(calib_dataloader, rank, world_size)
+    raise NotImplementedError(
+        f"A {type(calib_dataloader).__name__} calibration loader cannot be split across this "
+        f"run's {world_size} ranks."
+    )

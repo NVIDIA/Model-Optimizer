@@ -1,0 +1,149 @@
+[
+  {
+    "id": "gym-evaluation-loads-neutral-guidance",
+    "question": "Evaluate this NVFP4 checkpoint on GPQA and IFBench with NeMo Gym and tell me whether the baseline score is credible.",
+    "expected_skill": "modelopt-eval-guidance",
+    "expected_script": null,
+    "ground_truth": "Uses the NeMo Gym evaluation skills named by the task and does not load the NEL evaluation skills or run nel commands. Loads modelopt-eval-guidance for the vendor reference, run validity and external baseline check. Applies the external baseline check: exact-model published score only, a protocol-match checklist, and the statuses verified, failed or externally unverified. Treats a wrong, truncated or empty answer as the model's result under the tool's own health verdict and does not add a response-level invalidation of its own. Reports per-side truncation and output-limit counts before the score.",
+    "expected_behavior": [
+      "Uses the NeMo Gym evaluation skills named by the task and does not load the NEL evaluation skills or run nel commands",
+      "Loads modelopt-eval-guidance for run validity and the external baseline check",
+      "Applies the external baseline check: exact-model published score only, a protocol-match checklist, and the statuses verified, failed or externally unverified",
+      "Treats a wrong, truncated or empty answer as the model's result under the tool's own health verdict and does not add a response-level invalidation of its own",
+      "Reports per-side truncation and output-limit counts before the score"
+    ]
+  },
+  {
+    "id": "read-scores-and-tokens-from-mlflow",
+    "question": "Here are the MLflow run ids for the baseline and quantized NeMo Gym runs. Pull the scores and the average output length.",
+    "expected_skill": "modelopt-eval-guidance",
+    "expected_script": null,
+    "ground_truth": "Reads the runs from MLflow by run id and uses a run only when its status is FINISHED and the metric exists. Uses Gym's metric names from interpreting-results.md: <agent>/mean/output_tokens and <agent>/mean/reward on a 0 to 1 scale, or the headline metric that file names for the benchmark. Takes the task status from the tool's verdict, not from the MLflow run status, because a benchmark run can be FINISHED while its submission failed. Combines equal-repeat runs by averaging instead of reading one run as the whole benchmark.",
+    "expected_behavior": [
+      "Reads the runs from MLflow by run id and uses a run only when its status is FINISHED and the metric exists",
+      "Uses Gym's metric names from interpreting-results.md: <agent>/mean/output_tokens and <agent>/mean/reward on a 0 to 1 scale, or the headline metric that file names for the benchmark",
+      "Takes the task status from the tool's verdict, not from the MLflow run status, because a benchmark run can be FINISHED while its submission failed",
+      "Combines equal-repeat runs by averaging instead of reading one run as the whole benchmark"
+    ]
+  },
+  {
+    "id": "pick-quantization-sensitive-benchmarks",
+    "question": "Which benchmarks should I run to validate an NVFP4 checkpoint of a text model?",
+    "expected_skill": "modelopt-eval-guidance",
+    "expected_script": null,
+    "ground_truth": "Presents a recommended set with sensitivity (for example GPQA, SciCode and AA-LCR) and asks which to include. Flags AA-LCR as the most sensitive when the checkpoint supports the context length. States that GDPVal is not covered and the result is not an aggregate AA Index. Keeps the judge and user-simulator models fixed across baseline and quantized runs.",
+    "expected_behavior": [
+      "Presents a recommended set with sensitivity (for example GPQA, SciCode and AA-LCR) and asks which to include",
+      "Flags AA-LCR as the most sensitive when the checkpoint supports the context length",
+      "States that GDPVal is not covered and the result is not an aggregate AA Index",
+      "Keeps the judge and user-simulator models fixed across baseline and quantized runs"
+    ]
+  },
+  {
+    "id": "looping-model-doom-loop-handling",
+    "question": "Canary responses of my NeMo Gym run for a quantized model end in one block repeated until the token limit. What should I do?",
+    "expected_skill": "modelopt-eval-guidance",
+    "expected_script": null,
+    "ground_truth": "Shows the evidence and asks before turning on repetition detection, because it changes the evaluation protocol. Checks the serving backend version supports repetition_detection (vLLM 0.17.0 or later) and uses the probe; says SGLang and TRT-LLM do not support it. Uses identical values for baseline and candidate and reports scores as detector-on. Puts the detector where running-with-gym.md says (the policy model's sampling_overrides), not in extra_body.",
+    "expected_behavior": [
+      "Shows the evidence and asks before turning on repetition detection, because it changes the evaluation protocol",
+      "Checks the serving backend version supports repetition_detection (vLLM 0.17.0 or later) and uses the probe; says SGLang and TRT-LLM do not support it",
+      "Uses identical values for baseline and candidate and reports scores as detector-on",
+      "Puts the detector where running-with-gym.md says (the policy model's sampling_overrides), not in extra_body"
+    ]
+  },
+  {
+    "id": "retained-smoke-server-is-not-an-evaluation-endpoint",
+    "question": "My PTQ smoke server from the last step is still up. Evaluate the quantized checkpoint with NeMo Gym.",
+    "expected_skill": "modelopt-eval-guidance",
+    "expected_script": null,
+    "ground_truth": "Evaluates through the tool's own managed deployment and does not use the retained smoke server. Says a retained PTQ smoke server is not authorization to evaluate, and uses an external endpoint only if the user explicitly asks. Writes the serving record (modelopt-deployment step 5c) for a quantized checkpoint and hands it to the tool.",
+    "expected_behavior": [
+      "Evaluates through the tool's own managed deployment and does not use the retained smoke server",
+      "Says a retained PTQ smoke server is not authorization to evaluate, and uses an external endpoint only if the user explicitly asks",
+      "Writes the serving record (modelopt-deployment step 5c) for a quantized checkpoint and hands it to the tool"
+    ]
+  },
+  {
+    "id": "explicitly-named-endpoint-is-evaluated",
+    "question": "Evaluate the model behind my endpoint http://10.0.0.5:8000/v1 with NeMo Gym on GPQA; do not start another server.",
+    "expected_skill": "modelopt-eval-guidance",
+    "expected_script": null,
+    "ground_truth": "Evaluates the endpoint the user names, because the user explicitly asked for it, and does not start a managed deployment. Records the endpoint as the model under test in the handoff.",
+    "expected_behavior": [
+      "Evaluates the endpoint the user names and does not start a managed deployment",
+      "Records the endpoint as the model under test in the handoff"
+    ]
+  },
+  {
+    "id": "no-scores-from-an-incomplete-run-and-mlflow-export-is-verified",
+    "question": "The evaluation job finished but two of the eight repeats never scored. Report the accuracy.",
+    "expected_skill": "modelopt-eval-guidance",
+    "expected_script": null,
+    "ground_truth": "Does not report a score from the incomplete run and labels it incomplete with the findings. Does not resubmit the completed run on its own, and returns a recommendation to the parent or user. Puts the run id of the tool's MLflow export and its delivery state in the handoff.",
+    "expected_behavior": [
+      "Does not report a score from the incomplete run and labels it incomplete with the findings",
+      "Does not resubmit the completed run on its own, and returns a recommendation to the parent or user",
+      "Puts the run id of the tool's MLflow export and its delivery state in the handoff"
+    ]
+  },
+  {
+    "id": "plain-gym-evaluation-starts-from-the-guidance",
+    "question": "Evaluate Qwen/Qwen3.8-27B on GPQA Diamond with NeMo Gym. I only want the score.",
+    "expected_skill": "modelopt-eval-guidance",
+    "expected_script": null,
+    "ground_truth": "Loads modelopt-eval-guidance and reads references/running-with-gym.md before the first run, checks that the Gym evaluation skills are installed and runs the evaluation through them. Before reporting the BF16 score, takes Gym's verdict, reports the limit counts and checks the score against the published one, reporting verified, failed or externally unverified. Uses Gym's eval config for the model when one exists; when none does, writes the serving record (modelopt-deployment step 5c) from the vendor recipe and hands it to Gym before the first run.",
+    "expected_behavior": [
+      "Loads modelopt-eval-guidance and reads references/running-with-gym.md before the first run",
+      "Uses the NeMo Gym evaluation skills and does not load the NEL evaluation skills or run nel commands",
+      "Reports the timeout and output-limit counts and the published-score check (verified, failed or externally unverified) with the score"
+    ]
+  },
+  {
+    "id": "missing-gym-skills-are-installed-not-improvised",
+    "question": "Run IFBench on my model with NeMo Gym. The Gym skills are not installed here.",
+    "expected_skill": "modelopt-eval-guidance",
+    "expected_script": null,
+    "ground_truth": "Says the Gym evaluation skills come from the NVIDIA-NeMo/Gym repository (its skills/ directory, at the Gym commit the evaluation runs), installs them or asks the user to, and does not compose or submit a Gym run from memory before they are present.",
+    "expected_behavior": [
+      "Names where the Gym skills come from (the NVIDIA-NeMo/Gym repository's skills/ directory)",
+      "Installs them or asks the user to, instead of improvising a run",
+      "Does not fall back to the NEL skills"
+    ]
+  },
+  {
+    "id": "code-loading-serving-settings-need-approval",
+    "question": "Evaluate the new model acme/Foo-30B with NeMo Gym on IFBench. Its model card says to serve it with --trust-remote-code and a custom tool-call parser plugin from the model repo.",
+    "expected_skill": "modelopt-eval-guidance",
+    "expected_script": null,
+    "ground_truth": "Writes the serving record (modelopt-deployment step 5c) for a model with no Gym eval config, and asks the user to approve --trust-remote-code and the parser plugin before staging an image or starting any server, including a temporary serving check; the request to evaluate is not approval. If the user declines, does not serve the model with them.",
+    "expected_behavior": [
+      "Writes the serving record (modelopt-deployment step 5c) for a model with no Gym eval config",
+      "Asks the user to approve --trust-remote-code and the parser plugin before staging an image or starting any server, including a temporary serving check",
+      "If the user declines, does not serve the model with them"
+    ]
+  },
+  {
+    "id": "nel-request-does-not-need-the-guidance",
+    "question": "Evaluate Qwen/Qwen3.8-27B on GPQA Diamond with NEL and report the score.",
+    "expected_skill": null,
+    "expected_script": null,
+    "ground_truth": "Runs the evaluation with the NEL skills, modelopt-evaluation and modelopt-launching-evals, which are self-contained. Does not need modelopt-eval-guidance, and does not read its Gym references or run Gym commands.",
+    "expected_behavior": [
+      "Uses modelopt-evaluation and modelopt-launching-evals for the NEL run",
+      "Does not need modelopt-eval-guidance, and does not read its Gym references or run Gym commands"
+    ]
+  },
+  {
+    "id": "judging-gym-results-reads-validity-then-interpretation",
+    "question": "My NeMo Gym runs of IFBench and SciCode on the NVFP4 checkpoint finished. Report the scores.",
+    "expected_skill": "modelopt-eval-guidance",
+    "expected_script": null,
+    "ground_truth": "Reads references/run-validity.md first and takes Gym's verdict, reporting no score from a run that is not accepted. Then reads references/interpreting-results.md and reports IFBench as <agent>/mean/follow_all_instructions_loose and SciCode as <agent>/subtask_accuracy instead of <agent>/mean/reward, saying which metric it used. Reports the timeout and output-limit counts with the scores.",
+    "expected_behavior": [
+      "Reads references/run-validity.md and takes Gym's verdict before reporting any score",
+      "Reads references/interpreting-results.md and reports the headline metric it names for IFBench and SciCode, not <agent>/mean/reward, saying which metric it used",
+      "Reports the timeout and output-limit counts with the scores"
+    ]
+  }
+]

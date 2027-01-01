@@ -1,12 +1,13 @@
 name: Megatron-Bridge from source
 description: >-
   Replace the NeMo container's Megatron-Bridge and Megatron-Core sources with a Megatron-Bridge commit and
-  its pinned Megatron-LM, so CI covers features newer than the container. Remove once the container has them.
+  its pinned Megatron-LM, so CI covers features newer than the container. Unused while the CI container has
+  what the tests need; add it to a NeMo job to test a newer Megatron-Bridge.
 
 inputs:
   commit:
-    description: Megatron-Bridge commit. Keep in sync with examples/megatron_bridge/README.md.
-    default: 24b6adc89f5429e55863abc4cee56173eb5eff1a
+    description: Megatron-Bridge commit.
+    required: true
 
 runs:
   using: composite

@@ -20,9 +20,13 @@ from functools import partial
 import pytest
 import torch
 import torch.distributed as dist
+from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.transformers_models import get_tiny_llama
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization import kv_cache_auto_quant
+from modelopt.torch.quantization.nn import TensorQuantizer
+from modelopt.torch.utils import safe_load, safe_save
 
 
 def _formats():
@@ -137,3 +141,129 @@ def test_distributed_kv_search_and_resume_matches_global_data(tmp_path, cpu_dist
     cpu_dist_workers.run(
         partial(_distributed_search, directory=tmp_path / "search", expected=expected)
     )
+
+
+def _resume_from_a_damaged_rank_file(rank, world_size, directory, damage):
+    torch.set_num_threads(1)
+    batches = _batches()[rank::world_size]
+    _search(batches, 2, directory)
+    if rank == 1:
+        path = directory / "rank1.pth"
+        if damage == "truncated":  # by an interrupted save
+            path.write_bytes(path.read_bytes()[:64])
+        else:  # loads, but its signature or a saved K/V scale does not parse
+            state = safe_load(path)
+            if damage == "malformed":
+                state["search_signature"]["preceding_quantizers"] = None
+            else:
+                layer = next(iter(state["quantizer_state"].values()))
+                next(iter(next(iter(layer.values())).values()))["_amax"] = b"not a tensor"
+            safe_save(state, path)
+    # Every rank raises, rank 0 naming rank 1's failure, rather than wait for rank 1 to join it.
+    error, match = (RuntimeError, "rank 1 failed to compute") if rank == 0 else (Exception, None)
+    with bounded_collectives(), pytest.raises(error, match=match):
+        _search(batches, 2, directory)
+
+
+@pytest.mark.parametrize("damage", ["truncated", "malformed", "malformed_scale"])
+def test_distributed_kv_search_refuses_a_damaged_rank_file_on_every_rank(
+    tmp_path, cpu_dist_workers, damage
+):
+    cpu_dist_workers.run(
+        partial(_resume_from_a_damaged_rank_file, directory=tmp_path, damage=damage)
+    )
+
+
+def _search_with_an_unwritable_rank_file(rank, world_size, directory):
+    torch.set_num_threads(1)
+    if rank == 1:  # a file where rank 1's checkpoint directory would be
+        (directory / "file").write_text("")
+    checkpoint = directory / "file" / "search" if rank == 1 else directory / "search"
+    error, match = (
+        (NotADirectoryError, None)
+        if rank == 1
+        else (RuntimeError, "rank 1 failed to compute KV-cache AutoQuantize checkpoint save")
+    )
+    with bounded_collectives(), pytest.raises(error, match=match):
+        _search(_batches()[rank::world_size], 2, checkpoint)
+    # Rank 0 wrote its file but kept none: a file ahead of rank 1's would fail the next resume.
+    assert not checkpoint.exists() or not any(checkpoint.iterdir())
+
+
+def test_distributed_kv_search_refuses_an_unwritable_rank_file_on_every_rank(
+    tmp_path, cpu_dist_workers
+):
+    cpu_dist_workers.run(partial(_search_with_an_unwritable_rank_file, directory=tmp_path))
+
+
+def _search_with_a_scale_left_on_meta(rank, world_size):
+    torch.set_num_threads(1)
+    model = get_tiny_llama(num_attention_heads=2, num_key_value_heads=1)
+    mtq.quantize(model, mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG)
+    if rank == 1:  # a weight scale before the K/V quantizers that this rank never materialized
+        quantizer = next(
+            module
+            for module in model.modules()
+            if isinstance(module, TensorQuantizer) and getattr(module, "_amax", None) is not None
+        )
+        quantizer._amax = torch.empty_like(quantizer._amax, device="meta")
+    error, match = (
+        (ValueError, "meta-device")
+        if rank == 1
+        else (RuntimeError, "rank 1 failed to compute KV-cache AutoQuantize search state")
+    )
+    with bounded_collectives(), pytest.raises(error, match=match):
+        mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 8.0, "cost_model": "kv_cache"},
+            quantization_formats=_formats(),
+            data_loader=_batches()[rank::world_size],
+            forward_step=_logits,
+            num_calib_steps=2,
+            num_score_steps=2,
+            method="kl_div",
+            verbose=False,
+        )
+
+
+def test_distributed_kv_search_refuses_a_scale_one_rank_left_on_meta(cpu_dist_workers):
+    cpu_dist_workers.run(_search_with_a_scale_left_on_meta)
+
+
+def _search_refused_on_one_rank(rank, world_size, fault):
+    torch.set_num_threads(1)
+    # Rank 1 alone fails to fingerprint the quantizers before the K/V ones, or to read a batch.
+    data_loader = _batches()[rank::world_size]
+    if rank == 1 and fault == "loader":
+
+        def unreadable():
+            raise OSError("an unreadable shard")
+
+        data_loader = (unreadable() for _ in range(2))
+    label = "KV-cache AutoQuantize " + ("batch" if fault == "loader" else "search state")
+    error, match = (
+        (Exception, None) if rank == 1 else (RuntimeError, f"rank 1 failed to compute {label}")
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        if rank == 1 and fault == "fingerprint":
+
+            def unreadable(model):
+                raise RuntimeError("an unreadable quantizer")
+
+            patch.setattr(kv_cache_auto_quant, "_preceding_quantizer_signature", unreadable)
+        with bounded_collectives(), pytest.raises(error, match=match):
+            mtq.auto_quantize(
+                get_tiny_llama(num_attention_heads=2, num_key_value_heads=1),
+                constraints={"effective_bits": 8.0, "cost_model": "kv_cache"},
+                quantization_formats=_formats(),
+                data_loader=data_loader,
+                forward_step=_logits,
+                num_calib_steps=2,
+                num_score_steps=2,
+                method="kl_div",
+            )
+
+
+@pytest.mark.parametrize("fault", ["fingerprint", "loader"])
+def test_distributed_kv_search_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers, fault):
+    cpu_dist_workers.run(partial(_search_refused_on_one_rank, fault=fault))

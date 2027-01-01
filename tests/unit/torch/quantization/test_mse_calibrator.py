@@ -798,3 +798,38 @@ class TestStaticNVFP4Promotion:
         for child in (model.q_proj, model.k_proj, model.v_proj):
             assert isinstance(child.weight_quantizer, NVFP4StaticQuantizer)
             assert torch.equal(child.weight_quantizer.global_amax, torch.tensor(6.0))
+
+
+def test_nvfp4_mse_calibrator_keeps_no_block_amax_and_collects_again():
+    """The FP8 scale sweep uses the per-block amax only for its shape, so the calibrator keeps the
+    shape and not the tensor (one float32 per block, for every weight on every rank, since it
+    stays on its quantizer after the search). It can still collect again after a reset, as a later
+    max calibration makes it do."""
+    torch.manual_seed(0)
+    num_blocks, block_size = 32, 16
+    x = torch.randn(num_blocks, block_size)
+    amax = x.abs().amax(dim=1)
+
+    def quant_func(x, amax):
+        scale = amax.view(-1, 1) / 7
+        return torch.clamp(torch.round(x / scale), -7, 7) * scale
+
+    cal = calib.NVFP4MSECalibrator(amax=amax, global_amax=amax.max(), axis=0, quant_func=quant_func)
+
+    def block_sized_tensors():
+        return [
+            v for v in vars(cal).values() if isinstance(v, torch.Tensor) and v.numel() >= num_blocks
+        ]
+
+    assert cal._initial_amax is None
+    assert block_sized_tensors() == []
+
+    cal.collect(x)
+    first = cal.compute_amax().clone()
+    assert first.shape == amax.shape
+    assert not torch.equal(first, amax)
+
+    cal.reset()
+    assert block_sized_tensors() == []
+    cal.collect(x)
+    assert torch.equal(cal.compute_amax(), first)

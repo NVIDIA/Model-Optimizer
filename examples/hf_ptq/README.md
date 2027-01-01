@@ -141,7 +141,7 @@ Please reference our [framework scripts](#framework-scripts) and our [docs](http
 > *<sup>12.</sup>For VLMs, `int8_smoothquant` only supports TensorRT-LLM checkpoint export and is not compatible with the TensorRT-LLM torch backend.* \
 > *<sup>13.</sup>The Nemotron VL model types `NemotronH_Nano_VL_V2`, `NemotronH_Nano_Omni_Reasoning_V3`, `nemotron_h_omni`, `Llama_Nemotron_Nano_VL` and `nemotron_parse` calibrate with image-text pairs by default; other VLMs need `--calib_with_images`. The default does not apply with `--use_fsdp2`, where these types need the flag too, or with an AutoQuantize recipe, whose calibration is text-only. See [VLM calibration with image-text pairs](#vlm-calibration-with-image-text-pairs-eg-nemotron-vl).* \
 > *<sup>14.</sup>Qwen3-VL and dense Qwen3.5 VLM checkpoints support opt-in FP8 vision encoder quantization through model-specific recipes. Vision Linear layers, including primary and deepstack merger Linears where present, are quantized; patch embedding and vision-attention BMMs remain in high precision. MoE variants are not validated by these recipes.* \
-> *<sup>15.</sup>Kimi K3 uses the calibration-free [streaming converter](../kimi/README.md) because its routed experts are released as packed MXFP4 tensors; it does not use the in-memory `hf_ptq.py` flow.*
+> *<sup>15.</sup>Kimi K3's routed experts are released as packed MXFP4 tensors. The calibration-free [streaming converter](../kimi/README.md) casts them to NVFP4 without loading the model; `hf_ptq.py` quantizes Kimi K3 expert-parallel under `torchrun` (see [Kimi K3](#kimi-k3)).*
 
 > *The accuracy loss after PTQ may vary depending on the actual model and the quantization method. Different models may have different accuracy loss and usually the accuracy loss is more significant when the base model is small. If the accuracy after PTQ is not meeting the requirement, please try either modifying [hf_ptq.py](./hf_ptq.py) and disabling the KV cache quantization or using the [QAT](./../llm_qat/README.md) instead. For NVFP4 quantization specifically, we recommend `nvfp4_mlp_only`, `nvfp4_experts_only`, or `nvfp4_omlp_only` to achieve higher accuracy by restricting quantization to the MLP/expert layers (and optionally the `o_proj` layer) while keeping the attention QKV projections unquantized.*
 
@@ -173,7 +173,7 @@ scripts/huggingface_example.sh --model $HF_PATH --quant <QFORMAT> --tp [1|2|4|8]
 
 > *If the Huggingface model calibration fails on a multi-GPU system due to mismatched tensor placement, please try setting CUDA_VISIBLE_DEVICES to a smaller number.*
 
-> *FP8 calibration over a large model with limited GPU memory is not recommended but possible with the [accelerate](https://huggingface.co/docs/accelerate/en/usage_guides/big_modeling) package. Please tune the device_map setting in [`example_utils.py`](./example_utils.py) if needed for model loading and the calibration process can be slow.*
+> *FP8 calibration over a large model with limited GPU memory is not recommended but possible with the [accelerate](https://huggingface.co/docs/accelerate/en/usage_guides/big_modeling) package. Please tune the device_map setting in [`get_model`](../../modelopt/torch/utils/plugins/model_load_utils.py) if needed for model loading and the calibration process can be slow.*
 
 > *Models with linear-attention layers (Qwen3-Next, Qwen3.5, Qwen3.8, GLM-5.x Flash, Kimi Linear, OLMo Hybrid) run those layers through Transformers' slow PyTorch reference kernels unless the [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) kernels are installed: `pip install "fla-core>=0.5.2"` (earlier versions compute packed Gated DeltaNet sequences wrongly). Install it only where these models run on GPU, since Transformers then uses the kernels for CPU tensors too, and they fail there. On GLM-5.3-Flash over 4x GB300 they more than halved layerwise GPTQ calibration, mostly because the fused kernels need far less memory per sample, so a larger calibration batch fits.*
 
@@ -265,9 +265,25 @@ The cast pins each NVFP4 block's `scale_2 = 2^(k_max - 8)` and `_amax = 6 * 2^k_
 
 #### Kimi K3
 
-[PTQ for Kimi K3](../kimi/README.md) shows how to cast the source MXFP4 routed
-experts to NVFP4 and quantize KDA/MLA attention weights to 128x128 block FP8
-without loading the full model or running calibration.
+Kimi K3's routed experts ship packed as MXFP4. There are two ways to quantize it:
+
+- [PTQ for Kimi K3](../kimi/README.md) shows how to cast the source MXFP4 routed
+  experts to NVFP4 and quantize KDA/MLA attention weights to 128x128 block FP8
+  without loading the full model or running calibration. This is the layout of
+  `nvidia/Kimi-K3-NVFP4`.
+- Under `torchrun`, `hf_ptq.py` runs Kimi K3
+  [expert-parallel](#expert-parallel-post-training-quantization-for-moe-models).
+  Each rank decompresses only its own routed experts to bf16 as they load; the
+  model is then calibrated with the `--recipe` you pass, and each rank writes
+  its share of the checkpoint. The experts are quantized again from bf16, not
+  cast from MXFP4. This flow needs:
+  - `--trust_remote_code`, since Kimi K3 runs the checkpoint's own modeling
+    code, which ModelOpt patches for expert parallelism;
+  - transformers 5.13 or newer, compressed-tensors 0.16 or newer to decompress
+    the experts, and flash-linear-attention for the KDA layers;
+  - an expert-parallel degree that divides the 896 routed experts, on enough
+    GPUs to hold each rank's share in bf16: about 85 GB per GPU at EP64. The
+    dense part is FSDP2-sharded when it is large (`MODELOPT_FSDP_SIZE`).
 
 #### VLM quantization
 
@@ -414,14 +430,15 @@ search-disabled layers, and cost-excluded layers — see
 recipes (carrying architecture-specific disabled layers — e.g. VL vision towers) live under
 `modelopt_recipes/model_type/<model>/auto_quantize/`.
 
-For dense Qwen3.5 on TensorRT-LLM 1.3.0, use
-`--recipe model_type/qwen3_5/auto_quantize/w4a8_awq_beta_fp8_at_6p0bits-decoder_only`
-to avoid loading a W4A8 AWQ output head. The 6-bit target applies to the decoder;
-the head stays in its original dtype and does not count toward that target.
-When switching from the general recipe, start from the original weights and omit
-`--auto_quantize_checkpoint` or give it a fresh path: the two searches have different layer choices.
+For dense Qwen3.5 on TensorRT-LLM, use
+`--recipe model_type/qwen3_5/auto_quantize/w4a8_awq_beta_fp8_at_6p0bits-decoder_only`.
+The linear-attention QKV and Z projections share a choice of FP8 or BF16 so TensorRT-LLM can
+fuse them. They count toward the 6-bit decoder target; the unquantized output head does not.
+When switching from the general recipe or an earlier version of this recipe, start from the
+original weights and omit `--auto_quantize_checkpoint` or give it a fresh path.
 
-For non-FSDP2 runs with `--batch_size 0`, automatic sizing probes the recipe's scoring workload.
+For single-process runs without `--use_fsdp2`, automatic sizing with `--batch_size 0` probes the
+recipe's scoring workload.
 Gradient recipes retain gradient activations; KL recipes instead retain reference logits and
 FP32 log-probabilities across candidate forwards and KL computation. Composed recipes probe both
 stages. KL batch sizes can therefore differ from the previous gradient-enabled probe, changing
@@ -736,7 +753,7 @@ torchrun \
 
 See [Recipe-based Quantization](#recipe-based-quantization) for the recipe format and built-in recipe names. The exported checkpoint can be deployed using TensorRT-LLM/ vLLM/ SGLang. For more details refer to the [deployment section](#deployment) of this document.
 
-[AutoQuantize recipes](#autoquantize) use the same `torchrun` launch. With FSDP2, `--batch_size` is per rank and defaults to 1; recipe `score_size` is global. Use shared checkpoint directories and restore all `rank<N>.pth` files together, with the same world size, model, recipe, and data.
+[AutoQuantize recipes](#autoquantize) use the same `torchrun` launch. With FSDP2 or on more than one rank, `--batch_size` is per rank and defaults to 1; recipe `score_size` is global. Use shared checkpoint directories and restore all `rank<N>.pth` files together, with the same world size, model, recipe, and data.
 
 Vision-language checkpoints keep their conditional-generation architecture and vision tower on this path. They calibrate on text by default; `--calib_with_images` calibrates the full model on image-text samples split across ranks, and is required for a model whose forward needs images. The vision tower is quantized only if the recipe enables it. For Qwen3.5 (`qwen3_5`, `qwen3_5_moe`) mixed-format export, linear-attention QKV/Z and B/A projections retain their separate runtime-fusion groups. Weight AutoQuantize with FSDP2 remains experimental.
 
@@ -776,9 +793,26 @@ Two environment variables override the automatic distribution plan:
 
 On more than one rank, `max` and `mse` calibration have run on GPUs; `gptq`, `smoothquant`, `awq_clip` and `nvfp4_act_headroom` are supported but not yet run on GPUs; `awq_lite`, `awq_full`, `svdquant`, `local_hessian` and `imatrix`, and `max` or `mse` with `distributed_sync` off, are refused before quantizing; and an LSQ recipe runs with a warning, since nothing has checked its learnable scales across ranks yet.
 
+[AutoQuantize recipes](#autoquantize), KV-cache searches included, run expert-parallel too, and on a model replicated on every rank: each rank scores its own share of the calibration data, the scores are summed over the ranks, and every rank picks the same format per layer. A candidate that rewrites the weights (GPTQ or imatrix calibration) cannot search the routed experts an expert-parallel load shards over the ranks. Before loading the model, hf_ptq cannot tell which weights a candidate rewrites, so it refuses any such candidate there, also one confined to dense layers: run GPTQ with `MODELOPT_EP_DEGREE=1 MODELOPT_FSDP_SIZE=1` if the whole model fits on each GPU, as FSDP2 shards the weights into DTensors too, and imatrix, or a model that does not fit, in a single process. A weight search on several ranks also refuses the calibrations refused above, such as `awq_lite`, which keep their calibration on each rank, and an activation quantizer using a static bias; on an expert-parallel load, both searches refuse routed experts' inputs with a static bias, or with scales kept per token or in static blocks, whose shape routing changes. [Finalizing saved scores and format shards](#scoring-and-finalizing-autoquantize-in-separate-runs) need a single process, and a launch of several ranks refuses them before loading the model. With `--auto_quantize_checkpoint`, each rank saves and restores a file of its own, named with its rank: resume with the same world size, `MODELOPT_EP_DEGREE`, `MODELOPT_FSDP_SIZE` and transformers release. The KV-cache search's files hold the K/V scales and scores every rank shares, and each rank checks the quantizers before them against its own model, so `--kv_auto_quantize_checkpoint` needs the same world size, and the same `MODELOPT_EP_DEGREE` once a weight search or quantization before it has quantized the experts.
+
+A recipe that quantizes with a custom backend registered with an export converter (`register_quant_backend(..., export_converter=...)`) exports under expert parallelism and FSDP2 alike. The Hugging Face checkpoint export refuses it on a model that accelerate offloads to the CPU or disk (such as with `--offload_folder`), and hf_ptq refuses that before calibrating, apart from an AutoQuantize search. `--vllm_fakequant_export` and the TensorRT-LLM checkpoint export run no converter, so hf_ptq does not refuse them.
+
 A run that cannot shard the model the way the plan asks fails before loading, rather than loading the whole model on every rank. `--use_fsdp2` skips expert parallelism and uses the [FSDP2 path](#multi-node-post-training-quantization-with-fsdp2) instead. Expert parallelism refuses GPT-OSS and Llama-4: their experts are stored transposed, which the expert-parallel export cannot write yet. `--use_fsdp2` refuses their released checkpoints too (GPT-OSS's carry an MXFP4 `quantization_config`, and Llama-4's are multimodal), so quantize those in a single process (without `torchrun`), which spreads the model over the node's GPUs.
 
 ## Evaluate Accuracy
+
+### Conditional top-k KL before export
+
+`--kld_eval` computes, inside `hf_ptq.py` and on the calibrated model before export, the score that [`examples/llm_eval/kld_eval_vllm.py`](../llm_eval/README.md#conditional-top-k-kl-in-vllm) computes on the exported checkpoint in vLLM, with the same `--kld_*` options:
+
+```bash
+python hf_ptq.py --pyt_ckpt_path <model> --recipe general/ptq/nvfp4_default-kv_fp8_cast --kld_eval
+# ... Conditional top-k KL: <score> nats
+```
+
+Before calibration, the original model writes its greedy continuations in batches of `--kld_generation_batch_size` (64) and keeps its top-k log-probabilities in host memory, up to 2.5 GB at the defaults; after calibration, the quantized model is scored against them. The score measures the quantization as `hf_ptq.py` simulates it, not the kernels a serving engine runs. The evaluation writes no artifact of its own, though Hugging Face may cache the dataset, and the flag does not change the exported checkpoint. If scoring fails, the run exports without a score and then warns.
+
+The evaluation runs in a single process (the model may span several GPUs) on text-only, decoder-only models. It refuses `torchrun` launches, layerwise calibration (from `--recipe` or a `--qformat` preset such as `iq2_s`), `--low_memory_mode`, `--offload_folder`, sparsity and offline speculative decoding.
 
 ### TensorRT-LLM Validation
 
@@ -818,6 +852,75 @@ python hf_ptq.py --pyt_ckpt_path <huggingface_model_card> --qformat fp8 --export
 ```
 
 > *For exporting fake-quantized models for vLLM serving (e.g., for research or kernels not yet supported in real-quant), use the `--vllm_fakequant_export` flag. See [vllm_serve/README.md](../vllm_serve/README.md) for details. When every quantizer is a weight quantizer, as in the GGML recipes (IQ, Q8_0), the export is a plain BF16 checkpoint that a stock vLLM image serves directly.*
+
+### Save the calibrated model before export
+
+Use `--save_pretrained_path DIR` to keep a copy of the calibrated model for training or
+evaluation. HF PTQ saves the checkpoint before deployment export packs the weights in place.
+If you used AutoQuantize, the checkpoint preserves the selected formats so you can reuse
+them without repeating the search.
+
+| What you want | Flags to add to `hf_ptq.py` |
+| --- | --- |
+| Save only the calibrated checkpoint | `--save_pretrained_path ./calibrated --skip_export` |
+| Save both checkpoints | `--save_pretrained_path ./calibrated --export_path ./deployed` |
+| Export for deployment only | `--export_path ./deployed` |
+| Skip generation previews with any of the above | `--skip_generate` |
+
+Choose a new or empty directory for `--save_pretrained_path`. Keep both output directories
+outside the source checkpoint and separate from each other.
+
+> [!WARNING]
+> Both intermediate saves and HF deployment exports copy non-model files from the source
+> checkpoint, including files in subdirectories. Keep calibration data, logs and other
+> private files outside the source directory and check the output before sharing it.
+
+Keep the source checkpoint unchanged until the command finishes. The original tokenizer
+files must be readable within the checkpoint or its Hugging Face cache. For a local folder,
+replace links to external tokenizer files with local copies.
+
+For example, this command saves only the calibrated checkpoint.
+
+```bash
+python hf_ptq.py --pyt_ckpt_path Qwen/Qwen3-0.6B \
+    --recipe general/ptq/nvfp4_default-kv_fp8_cast \
+    --save_pretrained_path ./calibrated --skip_export
+```
+
+To reuse the checkpoint, replace `DIR` with the absolute path to `./calibrated` in the flags below.
+
+| What you want | Script | Flags to use |
+| --- | --- | --- |
+| Start [QAT](../llm_qat/README.md#qat) from a supported causal LM | `train.py` | `--model_name_or_path DIR` |
+| [Evaluate](../llm_qat/README.md#native-fake-quantized-evaluation) without deployment export | `lm_eval_hf.py` | `--model hf --model_args pretrained=DIR` |
+| Use the checkpoint as the [QAD](../llm_qat/README.md#qad) student | `train.py` | `--model_name_or_path DIR --teacher_model TEACHER` |
+| Export later without the calibration dataset | `hf_ptq.py` | `--pyt_ckpt_path DIR --recipe PTQ_RECIPE --skip_generate --export_path ./deployed` |
+
+For QAT and QAD, start at the training step in the linked example and keep its `--config`.
+Only the QAT training path has been validated end to end with a checkpoint from `hf_ptq.py`.
+
+For later export, use a PTQ recipe even if you used AutoQuantize to produce the checkpoint.
+Repeat the flags that selected the original export format. For example, keep
+`--qformat int8_smoothquant` for TensorRT-LLM SmoothQuant or `--vllm_fakequant_export` for
+vLLM fake quantization. The recipe alone does not select these formats.
+
+```bash
+python hf_ptq.py --pyt_ckpt_path ./calibrated \
+    --recipe general/ptq/nvfp4_default-kv_fp8_cast --skip_generate --export_path ./deployed
+```
+
+The folder holds the calibrated floating-point weights and quantizer buffers in safetensors,
+ModelOpt settings in `modelopt_state.pth`, the model configuration and tokenizer files.
+Allow space for a full copy of the model. Algorithms such as GPTQ can change the weights
+during calibration.
+
+The intermediate checkpoint also preserves the original chat templates, parser plugins
+and other model-specific files so they remain available for offline re-export.
+
+Saving supports single-process text models, including models spread over multiple GPUs.
+It excludes offload, low-memory mode, layerwise export, sparsity, speculative decoding,
+pre-quantized sources and checkpoints with MTP or other weights the model did not load.
+AutoQuantize runs that only save scores or a format shard cannot write this checkpoint.
 
 ### Hugging Face framework [Script](./scripts/huggingface_example.sh)
 
@@ -883,10 +986,13 @@ diffusion models — lives in the documentation so there is a single copy to kee
 
 **[Unified HF Checkpoint → Model Support Matrix](https://nvidia.github.io/Model-Optimizer/deployment/3_unified_hf.html#model-support-matrix)**
 
-Each entry there is drawn from [`tests/examples/hf_ptq/test_deploy.py`](../../tests/examples/hf_ptq/test_deploy.py),
-which loads the exported checkpoint in each framework and generates from short text prompts. That
-file is also the place to look for the exact checkpoint, tensor-parallel size, and minimum SM
-version behind each entry.
+Each entry there is drawn from the per-checkpoint configurations in
+[`tests/examples/hf_ptq/deploy_cases/`](../../tests/examples/hf_ptq/deploy_cases), which list the
+checkpoint, default tensor-parallel size, hardware requirements and backend settings.
+[`test_deploy.py`](../../tests/examples/hf_ptq/test_deploy.py) consumes those configurations to load
+the checkpoint in each framework and generate from short text prompts. See the
+[test configuration guide](../../tests/examples/README.md#hugging-face-checkpoint-deployment) for
+run overrides.
 
 > *Note: those cases are marked `release` and run out-of-band — no workflow currently passes
 > `--run-release` — and each is a load-and-generate smoke check on the text path. Read the legend in
@@ -948,7 +1054,7 @@ seconds rather than after a full calibration.
 | --- | --- |
 | `command.txt` | The full invocation, copy-pasteable, with credentials masked |
 | `version.txt` | The ModelOpt version that ran |
-| `experiment.json` | The experiment name, run id and run URL — the same file written into `--export_path` |
+| `experiment.json` | The experiment name, run id and run URL — the same file written into the output directory |
 | `recipe/resolved_recipe.yaml` | The `--recipe` with its `$import`s expanded, so it stands alone |
 | `logs/hf_ptq.log` | The run's Python stdout/stderr, including the traceback if it crashed |
 | `summary/quant_summary.txt` | The per-quantizer summary (unless `--no-verbose`) |
@@ -960,8 +1066,8 @@ Every command-line argument is also logged as a searchable param, alongside
 `user` / `hostname` / `modelopt_version` / `git_sha` tags. A run that fails is
 still recorded, with status `FAILED` and its log attached.
 
-A tracked run also drops `.experiment.json` into `--export_path`, so a checkpoint found on
-disk names the run that produced it:
+A tracked run writes `.experiment.json` and the summaries to `--export_path`, or to
+`--save_pretrained_path` with `--skip_export`. This lets you identify the run from the checkpoint.
 
 ```bash
 cat <quantized_ckpt_path>/.experiment.json
@@ -969,9 +1075,8 @@ cat <quantized_ckpt_path>/.experiment.json
 #  "run_name": ..., "run_url": ...}
 ```
 
-The local file is written only once the export itself completes, so a run that fails
-earlier leaves whatever checkpoint is already in `--export_path` — and its pointer —
-untouched. The `experiment.json` artifact is uploaded for every run that opened, so a
+The local pointer is written only once the output checkpoint is complete.
+The `experiment.json` artifact is uploaded for every run that opened, so a
 failed run stays traceable from the server. An export that is *not* tracked removes any
 pointer it would otherwise inherit, from a reused `--export_path` or from a tracked source
 checkpoint.

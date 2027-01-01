@@ -21,7 +21,8 @@ It holds each concern as a separate, optional section object:
 
 - **topic sections** hold architecture facts shared across subsystems (``MoESpec``:
   what a model's MoE blocks are);
-- **subsystem sections** hold one subsystem's per-model data (``ExportSpec``).
+- **subsystem sections** hold one subsystem's per-model data (``ExportSpec``,
+  ``SoloSpecSpec``).
 
 A section is ``None`` when the model has nothing to say about it -- a dense model
 carries ``moe_spec=None`` rather than an empty ``MoESpec``, so "not an MoE model" and
@@ -55,6 +56,7 @@ __all__ = [
     "MoESpec",
     "ModelSpec",
     "PTQSpec",
+    "SoloSpecSpec",
     "SpecSection",
     "get_ptq_spec",
     "get_spec",
@@ -358,6 +360,29 @@ class PTQSpec(SpecSection):
 
 
 @dataclass(kw_only=True)
+class SoloSpecSpec(SpecSection):
+    """Subsystem section: what SoloSpec, the self-speculative drafter, needs to know about a model.
+
+    SoloSpec trains only the models that fill this section. Behaviour it needs for one model
+    alone, such as NemotronH's Mamba state advance, lives in that model's
+    ``modeling_solospec.py`` instead.
+    """
+
+    lora_target_modules: str
+    """PEFT regex of the modules that carry the drafter's LoRA. SoloSpec injects it within the
+    decoder's layer list and saves it in ``adapter_config.json``, where it applies to the whole
+    model, so it must select the same modules in both."""
+
+    recurrent_mixer: str | None = None
+    """The decoder-layer attribute holding the mixer of the model's recurrent
+    (``linear_attention``) layers, or ``None`` for a model without them."""
+
+    config_defaults: tuple[tuple[str, object], ...] = ()
+    """``(field, value)`` pairs: the ``SoloSpecConfig`` fields that only this model reads, with
+    the values they take when unset."""
+
+
+@dataclass(kw_only=True)
 class ModelSpec:
     """The one global per-model descriptor, holding each section as an attribute.
 
@@ -403,6 +428,10 @@ class ModelSpec:
     ptq_spec: PTQSpec | None = None
     """Per-model facts of the Hugging Face PTQ flow, or ``None`` when the flow's generic
     behavior fits the model. Read it through :func:`get_ptq_spec`."""
+
+    solospec_spec: SoloSpecSpec | None = None
+    """What SoloSpec needs to know about the model, or ``None`` for a model SoloSpec does not
+    train."""
 
 
 _SPECS: dict[str, ModelSpec] = {}

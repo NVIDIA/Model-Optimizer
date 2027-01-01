@@ -205,6 +205,13 @@ class NVFP4MSECalibrator(MseCalibrator):
         same metric for the reference fallback when the fast path is unavailable.
         """
         super().__init__(amax=amax, axis=axis, quant_func=quant_func, error_func=error_func)
+        # The sweep's candidates are multiples of the global amax, so of the per-block amax only
+        # the shape is used. Keep that and not the tensor: this calibrator stays on its quantizer
+        # after the search, and the tensor would be a second copy of every weight's block amaxes
+        # (one float32 per block) on each rank, since FSDP2 shards parameters and not quantizer
+        # state.
+        self._amax_shape = amax.shape
+        self._initial_amax = None
         self._global_amax = global_amax.to(dtype=torch.float32)
         self._hessian = hessian
         # Set by collect() after either sweep path; consumed by compute_amax.
@@ -212,8 +219,8 @@ class NVFP4MSECalibrator(MseCalibrator):
 
     def _compute_candidate_amax(self, candidates: torch.Tensor) -> torch.Tensor:
         if candidates.ndim != 0:  # Called during final compute amax
-            candidates = candidates.view_as(self._initial_amax)
-        return torch.ones_like(self._initial_amax, dtype=torch.float32) * (
+            candidates = candidates.view(self._amax_shape)
+        return torch.ones(self._amax_shape, dtype=torch.float32, device=candidates.device) * (
             self._global_amax * candidates
         )
 
@@ -236,9 +243,7 @@ class NVFP4MSECalibrator(MseCalibrator):
             return False
         if not env.nvfp4_triton_sweep():
             return False
-        if self._initial_amax is None:
-            return False
-        if x.ndim != 2 or x.shape[0] != int(self._initial_amax.numel()):
+        if x.ndim != 2 or x.shape[0] != self._amax_shape.numel():
             return False
         try:
             from modelopt.torch.kernels.quantization.gemm import nvfp4_fp8_scale_sweep  # noqa: F401
@@ -268,7 +273,7 @@ class NVFP4MSECalibrator(MseCalibrator):
             best_flat = nvfp4_fp8_scale_sweep_hessian(
                 x.detach(), self._global_amax, self._hessian, block_size=x.shape[-1]
             )
-            self._best_amax = best_flat.reshape(self._initial_amax.shape).to(dtype=torch.float32)
+            self._best_amax = best_flat.reshape(self._amax_shape).to(dtype=torch.float32)
             return
         if self._can_use_triton_fast_path(x):
             from modelopt.torch.kernels.quantization.gemm import nvfp4_fp8_scale_sweep
@@ -276,7 +281,7 @@ class NVFP4MSECalibrator(MseCalibrator):
             best_flat = nvfp4_fp8_scale_sweep(x.detach(), self._global_amax, block_size=x.shape[-1])
             # Store the selected amax in fp32; the fake-quant kernel still returns
             # tensors in the requested output dtype.
-            self._best_amax = best_flat.reshape(self._initial_amax.shape).to(dtype=torch.float32)
+            self._best_amax = best_flat.reshape(self._amax_shape).to(dtype=torch.float32)
             return
 
         self._run_reference_collect(x)
@@ -299,12 +304,11 @@ class NVFP4MSECalibrator(MseCalibrator):
         return self._best_amax
 
     def reset(self):
-        """Reset per-cycle state. Keep ``_initial_amax`` so the calibrator stays reusable.
+        """Reset per-cycle state. The calibrator stays reusable.
 
-        ``MseCalibrator.reset()`` intentionally drops ``_initial_amax`` to free memory in
-        the multi-step search, but the NVFP4 per-block amax is shape ``[num_blocks]`` —
-        small enough to keep so a follow-up ``collect()`` can run again on the same
-        calibrator instance.
+        ``MseCalibrator.reset()`` drops ``_initial_amax``, after which it cannot ``collect()``
+        again. This calibrator needs only the amax's shape, which it keeps, so a follow-up
+        ``collect()`` can run again on the same instance.
         """
         self._best_amax = None
         self._losses_sum = None

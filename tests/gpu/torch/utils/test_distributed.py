@@ -23,6 +23,7 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from _test_utils.torch.distributed.utils import spawn_multiprocess_job
 from _test_utils.torch.transformers_models import get_tiny_llama
 from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
 from torch.distributed.tensor import DTensor
@@ -147,10 +148,24 @@ def _test_broadcast_allgather_objects(rank, size):
     assert out[1] == {"latency": 1.5}
     assert out[2].choices == [1, 2, 4]
     assert allgather({"rank": rank}) == [{"rank": r} for r in range(size)]
+    # A CUDA-only group names its backend per device; it must still get CUDA tensors.
+    cuda_only = torch.distributed.new_group(backend="cuda:nccl")
+    assert allgather({"rank": rank}, group=cuda_only) == [{"rank": r} for r in range(size)]
+    torch.distributed.destroy_process_group(cuda_only)
 
 
 def test_broadcast_allgather_objects(dist_workers):
     dist_workers.run(_test_broadcast_allgather_objects)
+
+
+def _allgather_ranks(rank, size):
+    assert allgather(rank) == list(range(size))
+
+
+def test_allgather_on_a_cpu_group_initialized_without_a_backend(monkeypatch):
+    """Without CUDA, a group initialized with no backend is CPU-only, and allgather must see it."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")  # inherited by the spawned ranks
+    spawn_multiprocess_job(2, _allgather_ranks, backend=None)
 
 
 def _test_gather_bytes(rank, size):

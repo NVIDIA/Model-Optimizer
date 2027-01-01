@@ -1,7 +1,7 @@
---extra-index-url https://download.pytorch.org/whl/cu129
+--extra-index-url https://download.pytorch.org/whl/cu132
 accelerate
 datasets
 numpy
 safetensors>=0.4.0
-torch>=2.6.0
-transformers<5.0
+torch>=2.10
+transformers>=5.5,<5.19

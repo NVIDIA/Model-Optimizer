@@ -128,7 +128,7 @@ The W4A16 column is why this tutorial targets W4A4 at all: **weight-only NVFP4 i
 
 ## Steps to Reproduce
 
-**Environment:** Results were produced with container `nvcr.io/nvidia/nemo:26.08`, ModelOpt 0.47.0 and `nemo-evaluator-launcher` 0.2.6 (with `nemo-evaluator` 0.2.8) on GB200 (aarch64). See the [Megatron-Bridge README](../../README.md) for environment setup (including ModelOpt mount path) and container usage. Deployment and evaluation of NVFP4 checkpoints require a Blackwell GPU.
+**Environment:** Results were produced with container `nvcr.io/nvidia/nemo:26.08`, ModelOpt 0.47.0 and `nemo-evaluator-launcher` 0.2.6 (with `nemo-evaluator` 0.2.8) on GB200 (aarch64). Current ModelOpt requires `nvcr.io/nvidia/nemo:26.12` or newer. See the [Megatron-Bridge README](../../README.md) for environment setup (including ModelOpt mount path) and container usage. Deployment and evaluation of NVFP4 checkpoints require a Blackwell GPU.
 
 ### 1. Data Preparation
 
@@ -249,7 +249,7 @@ Non-default arguments:
 
 ### 4. Export
 
-Convert the quantized Megatron checkpoint to a deployable unified HuggingFace checkpoint (**~7 min on 1 node, 0.5 GB200 GPU-hours**). The QAD checkpoint below holds only the language model (QAD distills the VLM's language model alone), so ModelOpt's exporter writes the export, copying the vision tower from the source model: it loads at TP=1, so use pipeline parallelism to shard across GPUs. Megatron-Bridge's export at any parallelism applies to full PTQ checkpoints only, and with this recipe's FP8 KV cache it needs Megatron-Bridge #7057 or newer (newer than the one in `nemo:26.10`).
+Convert the quantized Megatron checkpoint to a deployable unified HuggingFace checkpoint (**~7 min on 1 node, 0.5 GB200 GPU-hours**). The QAD checkpoint below holds only the language model (QAD distills the VLM's language model alone), so ModelOpt's exporter writes the export, copying the vision tower from the source model: it loads at TP=1, so use pipeline parallelism to shard across GPUs. Megatron-Bridge's export at any parallelism applies to full PTQ checkpoints only, and with this recipe's FP8 KV cache it needs Megatron-Bridge #7057 or newer (`nemo:26.12` or newer).
 
 <details>
 <summary>Export command (click to expand)</summary>
@@ -264,7 +264,7 @@ torchrun --nproc_per_node 4 /opt/Model-Optimizer/examples/megatron_bridge/export
 
 </details>
 
-The exported checkpoint is directly deployable with [vLLM](https://github.com/vllm-project/vllm), [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) and [SGLang](https://github.com/sgl-project/sglang). Sanity-check it with `generate_vllm.py --model <path>`.
+The exported checkpoint is directly deployable with [vLLM](https://github.com/vllm-project/vllm), [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) and [SGLang](https://github.com/sgl-project/sglang). Sanity-check it with `generate_vllm.py --model <path>` in a vLLM environment (`nemo:26.12` has no vLLM; see the [Megatron-Bridge README](../../README.md#pre-requisites)).
 
 ---
 
@@ -283,6 +283,8 @@ Throughput was measured with [AIPerf](https://github.com/ai-dynamo/aiperf) again
 
 The same `vllm serve` command works for BF16 and NVFP4; the quantized checkpoint carries its own format and FP8 KV-cache settings in `quantization_config`.
 
+Run both commands in the vLLM container from the [Megatron-Bridge README](../../README.md#pre-requisites), with the checkpoint under its shared `/output` mount so one `<checkpoint_path>` works for `vllm serve` and `--tokenizer`; AIPerf writes its results there too. Start `vllm serve` in one shell, then run the AIPerf loop in a second shell in the same container (`docker exec -it modelopt-vllm bash`, then `python3 -m pip install aiperf`). The image runs as its `vllm` user, so first make the results directory writable on the host: `mkdir -p outputs/bench && chmod a+rwx outputs/bench`.
+
 ```bash
 vllm serve <checkpoint_path> --served-model-name bench \
     --host 127.0.0.1 --port 8000 \
@@ -300,7 +302,7 @@ for shape in "128 2048 decode" "8000 1000 chat" "32000 400 prefill"; do
             --concurrency $C --request-count $(( C * 5 )) \
             --tokenizer <checkpoint_path> \
             --extra-inputs ignore_eos:true --random-seed 42 \
-            --artifact-dir bench/${NAME}_isl${ISL}_osl${OSL}/c${C}
+            --artifact-dir /output/bench/${NAME}_isl${ISL}_osl${OSL}/c${C}
     done
 done
 ```

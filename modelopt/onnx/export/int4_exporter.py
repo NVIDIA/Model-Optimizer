@@ -23,7 +23,22 @@ from modelopt.onnx.quantization.graph_indexing import get_tensor_producer_nodes
 from modelopt.onnx.quantization.qdq_utils import cast_initializer_to_dtype
 from modelopt.onnx.quantization.quant_utils import pack_weights_to_int4
 
+from ._dynamo_adapter import _DYNAMO_INT4_NODE_PREFIX
 from .base_exporter import ONNXQuantExporter
+
+
+def _get_weight_dq_nodes(graph: onnx.GraphProto) -> list[onnx.NodeProto]:
+    nodes = [node for node in graph.node if node.op_type == "DequantizeLinear"]
+    dynamo_nodes = [node for node in nodes if node.name.startswith(_DYNAMO_INT4_NODE_PREFIX)]
+    return dynamo_nodes or nodes
+
+
+def _set_dq_axis(node: onnx.NodeProto, axis: int) -> None:
+    axis_attr = next((attr for attr in node.attribute if attr.name == "axis"), None)
+    if axis_attr is None:
+        node.attribute.append(onnx.helper.make_attribute("axis", axis))
+    else:
+        axis_attr.i = axis
 
 
 class INT4QuantExporter(ONNXQuantExporter):
@@ -34,11 +49,16 @@ class INT4QuantExporter(ONNXQuantExporter):
         """Pre-processes the ONNX model for INT4 quantization."""
         graph = onnx_model.graph
         value_info_map = {value_info.name: value_info for value_info in graph.value_info}
-        weight_dq_nodes = [node for node in graph.node if node.op_type == "DequantizeLinear"]
+        weight_dq_nodes = _get_weight_dq_nodes(graph)
         tensor_producer_map = get_tensor_producer_nodes(graph, get_initializer_producers=True)
 
         nodes_to_remove = []
         for node in weight_dq_nodes:
+            # The Dynamo adapter already restructured this weight and recorded its shape.
+            if node.name.startswith(_DYNAMO_INT4_NODE_PREFIX) and any(
+                attr.name == "_target_shape" for attr in node.attribute
+            ):
+                continue
             weight_name = node.input[0]
             logger.debug(f"Restructuring graph for weight {weight_name}")
 
@@ -125,7 +145,7 @@ class INT4QuantExporter(ONNXQuantExporter):
         """Computes the scales for the weights in the ONNX model for INT4 quantization."""
         graph = onnx_model.graph
         initializer_map = {initializer.name: initializer for initializer in graph.initializer}
-        weight_dq_nodes = [node for node in graph.node if node.op_type == "DequantizeLinear"]
+        weight_dq_nodes = _get_weight_dq_nodes(graph)
         tensor_producer_map = get_tensor_producer_nodes(graph, get_initializer_producers=True)
 
         for node in weight_dq_nodes:
@@ -168,9 +188,13 @@ class INT4QuantExporter(ONNXQuantExporter):
             scale = scale.reshape(scale_shape)
 
             # Transpose weights and scales if permutation was stored
+            blocked_axis = len(target_shape) - 1
             if transpose_perm is not None:
                 weight = weight.transpose(transpose_perm)
                 scale = scale.transpose(transpose_perm)
+                blocked_axis = transpose_perm.index(blocked_axis)
+            # A Gemm(transB=1) weight has no Transpose, so its blocks stay on the last axis.
+            _set_dq_axis(node, blocked_axis)
 
             # Handle scale tensor creation/update
             if scale_name not in initializer_map:
@@ -207,16 +231,18 @@ class INT4QuantExporter(ONNXQuantExporter):
         """Compresses the weights in the ONNX model for INT4 quantization."""
         graph = onnx_model.graph
         initializer_map = {initializer.name: initializer for initializer in graph.initializer}
-        weight_dq_nodes = [node for node in graph.node if node.op_type == "DequantizeLinear"]
+        weight_dq_nodes = _get_weight_dq_nodes(graph)
 
         for node in weight_dq_nodes:
             weight_name = node.input[0]
             weight = numpy_helper.to_array(initializer_map[weight_name])
             weight_shape = weight.shape
-            weights_int4_np = pack_weights_to_int4(weight)
+            # INT4 packs elements in flat order, so odd rows only need an even element count.
+            weights_int4_np = pack_weights_to_int4(weight.reshape(-1))
             weights_int4_onnx = onnx.numpy_helper.from_array(weights_int4_np, weight_name)
             weights_int4_onnx.data_type = onnx.TensorProto.INT4
-            weights_int4_onnx.dims[0] = weight_shape[0]
+            del weights_int4_onnx.dims[:]
+            weights_int4_onnx.dims.extend(weight_shape)
             initializer_map[weight_name].CopyFrom(weights_int4_onnx)
             logger.debug(f"Converted {weight_name} to INT4 precision")
 
@@ -225,12 +251,19 @@ class INT4QuantExporter(ONNXQuantExporter):
     @staticmethod
     def post_process(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
         """Post-processes the ONNX model for INT4 quantization."""
+        graph = onnx_model.graph
+        dynamo_nodes = [n for n in graph.node if n.name.startswith(_DYNAMO_INT4_NODE_PREFIX)]
+        if dynamo_nodes:
+            # Dynamo emits only the casts the model computes, so the TorchScript cleanups below
+            # would change its types.
+            for node in dynamo_nodes:
+                node.name = node.name.removeprefix(_DYNAMO_INT4_NODE_PREFIX)
+            return onnx_model
 
         def is_pre_quant_scale_node(node: onnx.NodeProto) -> bool:
             has_pqs_input = any(input for input in node.input if "_pre_quant_scale" in input)
             return node.op_type == "Mul" and has_pqs_input
 
-        graph = onnx_model.graph
         initializer_map = {initializer.name: initializer for initializer in graph.initializer}
         nodes_to_remove = []
 

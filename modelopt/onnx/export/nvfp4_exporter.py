@@ -131,7 +131,7 @@ def _replace_fp4qdq_with_2dq(
     w_f4_proto = onnx.helper.make_tensor(
         name=w_f4_name,
         data_type=onnx_dtype_map["Float4"],
-        dims=[w_f4.shape[0] * 2, *w_f4.shape[1:]],
+        dims=graph.initializer[initializer_indices[weight_name]].dims,
         vals=w_f4.tobytes(),
         raw=True,
     )
@@ -302,7 +302,8 @@ class NVFP4QuantExporter(ONNXQuantExporter):
 
             sw_f32_per_block, sw_f8_per_block = _encode_nvfp4_block_scale(sw_f32_per_block)
             w_f32 = quantize(w32, block_size, sw_f32_per_block, sw_f32_per_tensor)
-            w_f4 = _cast_fp4(w_f32)
+            # FP4 packs elements in flat order, so odd rows only need an even element count.
+            w_f4 = _cast_fp4(w_f32.reshape(-1))
 
             # Store compressed data as node attributes for post_process
             w_f4_attr = node.attribute.add()
