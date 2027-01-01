@@ -26,7 +26,7 @@ copies, experts of a fused weight, or the weight of a copied quantizer.
 import torch
 
 from ..ggml.common import _row_keys
-from ..utils.calib_utils import MaxEncoder, register_max_encoder
+from ..utils.calib_utils import WeightCachePolicy, register_weight_cache_policy
 from .backend import is_prq_quantizer
 from .packing import check_packable, encode_weight
 
@@ -191,7 +191,7 @@ def cached_encoding(quantizer, weight: torch.Tensor) -> dict[str, torch.Tensor] 
         return None
 
 
-class _PRQMaxEncoder(MaxEncoder):
+class _PRQCachePolicy(WeightCachePolicy):
     """Lets each resident PRQ weight keep the encoding its forwards search."""
 
     def accepts(self, quantizer) -> bool:
@@ -201,4 +201,4 @@ class _PRQMaxEncoder(MaxEncoder):
         quantizer._quantizer_cache = _PRQCache(enabled)
 
 
-register_max_encoder("prq", _PRQMaxEncoder())
+register_weight_cache_policy("prq", _PRQCachePolicy())

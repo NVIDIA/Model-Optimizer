@@ -167,6 +167,10 @@ def test_inference_forwards_pin_codes_that_later_forwards_and_export_reuse(fmt, 
     assert torch.equal(model(x), searched(x))
     assert searches
     assert prq.pinned_encoding(quantizer, linear.weight) is None  # its new values seen once
+    model(x)
+    assert prq.pinned_encoding(quantizer, linear.weight) is not None
+    mtq.fold_weight(model)
+    assert quantizer._quantizer_cache is None  # folding frees the pin
 
 
 @torch.no_grad()

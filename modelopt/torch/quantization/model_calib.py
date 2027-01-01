@@ -94,7 +94,7 @@ from .utils.calib_utils import (
     _GPTQ_HELPER_REGISTRY,
     _IMATRIX_ENCODER_REGISTRY,
     _LOCAL_HESSIAN_ENCODER_REGISTRY,
-    _MAX_ENCODER_REGISTRY,
+    _WEIGHT_CACHE_POLICY_REGISTRY,
     GPTQHelper,
     bfloat16_hessian_gemm,
     forward_and_gemm_input,
@@ -117,7 +117,7 @@ __all__ = [
     "local_hessian_calibrate",
     "lsq",
     "max_calibrate",
-    "max_calibrate_with_encoders",
+    "max_calibrate_with_cache_policies",
     "mse_calibrate",
     "nvfp4_act_headroom_calibrate",
     "smoothquant",
@@ -808,15 +808,15 @@ def _offloaded_by_ancestor(module: nn.Module, names) -> bool:
 
 
 @torch.no_grad()
-def max_calibrate_with_encoders(
+def max_calibrate_with_cache_policies(
     model: nn.Module, forward_loop: ForwardLoop | None = None, **kwargs
 ):
-    """The ``max`` algorithm: :func:`max_calibrate`, then enable encoders' caches.
+    """The ``max`` algorithm: :func:`max_calibrate`, then cache policies.
 
-    Each registered :class:`~.utils.calib_utils.MaxEncoder` learns which quantizers may cache.
+    Each registered :class:`~.utils.calib_utils.WeightCachePolicy` decides which quantizers may cache.
     """
     names = module_name_maps(model)
-    target_modules, encoders = _encoder_target_modules(names, _MAX_ENCODER_REGISTRY)
+    target_modules, policies = _encoder_target_modules(names, _WEIGHT_CACHE_POLICY_REGISTRY)
     max_calibrate(model, forward_loop, **kwargs)
     # A multi-rank job may shard or offload the model after quantizing it (FSDP2, ZeRO), so there
     # only Megatron parallel linears, whose weights stay resident, keep pins.
@@ -832,8 +832,8 @@ def max_calibrate_with_encoders(
             or (multi_rank and not is_quantized_parallel_linear(module))
         )
         for quantizer in module.iter_weight_quantizers_for_calibration():
-            if id(quantizer) in encoders:
-                encoders[id(quantizer)].enable_cache(quantizer, resident)
+            if id(quantizer) in policies:
+                policies[id(quantizer)].enable_cache(quantizer, resident)
 
 
 def _is_nvfp4_dynamic_activation_quantizer(module: nn.Module) -> bool:

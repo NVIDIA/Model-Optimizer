@@ -726,8 +726,8 @@ class _WeightEncoder:
         """Raise if ``encode`` would refuse ``weight``; checked before calibration runs."""
 
 
-class MaxEncoder(_WeightEncoder):
-    """Encodes weights lazily; after max calibration it says which quantizers may keep encodings."""
+class WeightCachePolicy(_WeightEncoder):
+    """Decides, after max calibration, which quantizers may cache the encodings forwards compute."""
 
     def enable_cache(self, quantizer, enabled: bool) -> None:
         """Let ``quantizer`` keep the encodings its forwards compute, if ``enabled``; drop old ones.
@@ -738,12 +738,12 @@ class MaxEncoder(_WeightEncoder):
         raise NotImplementedError
 
 
-_MAX_ENCODER_REGISTRY: dict[str, MaxEncoder] = {}
+_WEIGHT_CACHE_POLICY_REGISTRY: dict[str, WeightCachePolicy] = {}
 
 
-def register_max_encoder(backend: str, encoder: MaxEncoder) -> None:
-    """Register the :class:`MaxEncoder` for a quantizer backend."""
-    _MAX_ENCODER_REGISTRY[backend] = encoder
+def register_weight_cache_policy(backend: str, policy: WeightCachePolicy) -> None:
+    """Register the :class:`WeightCachePolicy` for a quantizer backend."""
+    _WEIGHT_CACHE_POLICY_REGISTRY[backend] = policy
 
 
 class ImatrixEncoder(_WeightEncoder):
