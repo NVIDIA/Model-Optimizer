@@ -250,11 +250,14 @@ def test_remove_redundant_cast_nodes_preserves_shared_initializers():
         helper.make_tensor_value_info("y_multi_i64", TensorProto.INT64, [2]),
         helper.make_tensor_value_info("y_chain_f32", TensorProto.FLOAT, [2]),
         helper.make_tensor_value_info("y_chain_f16", TensorProto.FLOAT16, [2]),
+        helper.make_tensor_value_info("y_shared_chain_direct", TensorProto.FLOAT, [2]),
+        helper.make_tensor_value_info("y_shared_chain_cast", TensorProto.FLOAT, [2]),
     ]
     inits = [
         numpy_helper.from_array(np.array([1.5, -2.5], dtype=np.float32), name="shared_w"),
         numpy_helper.from_array(np.array([3.0, -4.0], dtype=np.float32), name="multi_cast_w"),
         numpy_helper.from_array(np.array([0.25, 0.75], dtype=np.float32), name="chain_w"),
+        numpy_helper.from_array(np.array([1.0001, -2.5], dtype=np.float32), name="shared_chain_w"),
     ]
     nodes = [
         # Shared between a direct FP32 consumer and a Cast-to-FP16 consumer.
@@ -281,6 +284,19 @@ def test_remove_redundant_cast_nodes_preserves_shared_initializers():
             "Cast", ["chain_w_id"], ["chain_w_f16"], name="cast_chain_f16", to=TensorProto.FLOAT16
         ),
         helper.make_node("Add", ["x_f16", "chain_w_f16"], ["y_chain_f16"], name="add_chain_f16"),
+        # Shared initializer cloned into a chained FP32 -> FP16 -> FP32 Cast sequence.
+        helper.make_node(
+            "Add", ["x_f32", "shared_chain_w"], ["y_shared_chain_direct"], name="add_sc_direct"
+        ),
+        helper.make_node(
+            "Cast", ["shared_chain_w"], ["sc_f16"], name="cast_sc_f16", to=TensorProto.FLOAT16
+        ),
+        helper.make_node(
+            "Cast", ["sc_f16"], ["sc_back_f32"], name="cast_sc_f32", to=TensorProto.FLOAT
+        ),
+        helper.make_node(
+            "Add", ["x_f32", "sc_back_f32"], ["y_shared_chain_cast"], name="add_sc_cast"
+        ),
     ]
     model = helper.make_model(
         helper.make_graph(nodes, "shared_inits", [x_f32, x_f16, x_i64], outputs, initializer=inits),

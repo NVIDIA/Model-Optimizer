@@ -388,7 +388,7 @@ def remove_redundant_cast_nodes(graph: onnx.GraphProto) -> None:
                     cast_input.astype(dtype), output_name
                 )
                 graph.initializer.append(converted_tensor)
-                initializers[output_name] = converted_tensor
+                initializers[output_name] = graph.initializer[-1]
                 cast_indices.append(node_idx)
                 _remove_consumer(input_name, node)
                 cloned_initializers.add(input_name)
