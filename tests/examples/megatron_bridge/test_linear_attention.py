@@ -106,6 +106,7 @@ def test_state_qad_refuses_a_student_it_cannot_export(state_hf_model, tmp_path):
         run_example_command(command, example_path="megatron_bridge")
 
 
+@pytest.mark.timeout(720)  # Cold kernel compilation on both stages can exceed the 300s default.
 def test_state_qad_pipeline_parallel(state_hf_model, tmp_path, need_2_gpus):
     """The first stage starts a microbatch before the backward of the previous one."""
     recipe = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").model_dump(
@@ -119,9 +120,12 @@ def test_state_qad_pipeline_parallel(state_hf_model, tmp_path, need_2_gpus):
     command.remove("--recompute_gdn")
     command[command.index("--gbs") + 1] = "2"
     run_example_command([*command, "--pp_size", "2"], example_path="megatron_bridge")
-    assert has_modelopt_state(str(tmp_path / "qad/checkpoints"))
+    checkpoint = tmp_path / "qad/checkpoints"
+    assert (checkpoint / "latest_checkpointed_iteration.txt").read_text().strip() == "1"
+    assert has_modelopt_state(str(checkpoint / "iter_0000001"))
 
 
+@pytest.mark.timeout(720)  # Single-GPU CI skips the pipeline test, so this can start cold.
 @pytest.mark.parametrize("prompt_data", [False, True], ids=["sn-fixed", "zbsr-sft"])
 def test_standard_distill_linear_attention_resume(state_hf_model, tmp_path, prompt_data):
     """Train and restore the per-token FP4 state policy with the public QAD CLI."""
