@@ -62,7 +62,13 @@ from modelopt.torch.utils.distributed import is_initialized as dist_is_initializ
 from modelopt.torch.utils.distributed import size as dist_size
 from modelopt.torch.utils.network import bind_forward_method, unpatch_forward_method
 
-from .calib import MseCalibrator, NVFP4ActHeadroomCalibrator, NVFP4MSECalibrator, _Calibrator
+from .calib import (
+    MaxCalibrator,
+    MseCalibrator,
+    NVFP4ActHeadroomCalibrator,
+    NVFP4MSECalibrator,
+    _Calibrator,
+)
 from .conversion import create_and_replace_svdquant_linear_on_the_fly, set_quantizer_by_cfg_context
 from .nn import (
     AnyQuantizer,
@@ -1050,6 +1056,7 @@ def mse_calibrate(
     # max_calibrate initializes activations and weights; MSE only refines weights below.
     max_calibrate(model, forward_loop, distributed_sync, shared_states=shared_states)
     names = module_name_maps(model)
+    _free_weight_max_stats(names)
     _mse_calibrate_weights(
         model,
         names,
@@ -1596,6 +1603,25 @@ def _all_reduce_through(tensors: list[torch.Tensor], group, buffer: torch.Tensor
         flush()
 
 
+def _free_weight_max_stats(names: ModuleNames) -> None:
+    """Reset the max calibrators of weight quantizers once their amax is loaded.
+
+    A MaxCalibrator keeps the amax it collected after ``load_calib_amax`` copies it to the
+    quantizer: for a static block-scale weight that is a second per-block copy, as large as the
+    loaded amax (one float32 per 16 weights). The weight searches that follow replace these
+    calibrators, so free the stats before their forward and search.
+    """
+    for name, module in names.name_to_module.items():
+        if (
+            isinstance(module, TensorQuantizer)
+            and isinstance(module._calibrator, MaxCalibrator)
+            and any(
+                part.endswith(("weight_quantizer", "weight_quantizers")) for part in name.split(".")
+            )
+        ):
+            module._calibrator.reset()
+
+
 def _free_bytes(device: torch.device) -> int | None:
     """Bytes a new tensor can take on ``device``, or ``None`` where that is not known (the CPU)."""
     if device.type != "cuda":
@@ -1863,6 +1889,7 @@ def local_hessian_calibrate(
     )
 
     names = module_name_maps(model)
+    _free_weight_max_stats(names)
 
     # Hessians keyed by id(weight_quantizer); modules pair weights<->activations via the hook.
     accumulators: dict[int, _LocalHessianAccumulator] = {}
