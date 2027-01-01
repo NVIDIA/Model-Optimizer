@@ -18,27 +18,28 @@ All models are served and evaluated with the same [setup](#6-evaluation). Values
 | Model | MMLU-Pro | GPQA Diamond | SciCode (Subtask, test) | AA-LCR |
 | --- | --- | --- | --- | --- |
 | Nemotron-3.5-Lightning-30B-A3B (model card) | 81.94 | 75.44 | 32.60 | 52.00 |
-| Nemotron-3.5-Lightning-30B-A3B (ours, 31.6B/A3.6B) | 81.64 ± 0.07 | 74.27 ± 0.52 | 34.81 ± 1.07 | 56.75 ± 1.93 |
-| Pruned 22.3B/A3.0B, no distillation<sup>1</sup> | 45.85 | 21.59 | – | – |
-| Distilled, end of phase 1 (80B tokens @ 8K)<sup>2</sup> | 78.70 | 71.91 | 31.16 ± 0.59 | 43.88 |
-| **Distilled, end of phase 2 (+20B tokens @ 32K)** | **79.81** | **72.13 ± 0.51** | **33.94 ± 0.74** | **54.00 ± 1.68** |
+| Nemotron-3.5-Lightning-30B-A3B (ours, 31.6B/A3.6B) | 81.64 ± 0.07 | 74.27 ± 0.52 | 33.77 ± 0.73 | 58.19 ± 1.16 |
+| Pruned 22.3B/A3.0B, no distillation<sup>1</sup> | 45.85 | 21.59 | 4.65 ± 0.54 | – |
+| Distilled, end of phase 1 (80B tokens @ 8K)<sup>2</sup> | 79.33 | 70.74 ± 0.36 | 32.86 ± 0.83 | 46.62 ± 1.26 |
+| **Distilled, end of phase 2 (+20B tokens @ 32K)** | **79.43** | **72.29 ± 0.44** | **34.33 ± 0.62** | **54.75 ± 1.34** |
 
 | Model | IFBench (prompt-loose) | AA-Omniscience (accuracy) | tau3-bench Banking |
 | --- | --- | --- | --- |
 | Nemotron-3.5-Lightning-30B-A3B (model card) | 71.88 | 17.50 | 9.28 |
-| Nemotron-3.5-Lightning-30B-A3B (ours) | 70.42 ± 0.75 | 17.88 ± 0.32 | 9.99 ± 0.50 |
-| **Distilled, end of phase 2** | **68.71 ± 0.72** | **14.68 ± 0.27** | **7.22 ± 0.35** |
+| Nemotron-3.5-Lightning-30B-A3B (ours) | 70.42 ± 0.75 | 17.88 ± 0.32 | 9.99 ± 0.40 |
+| Distilled, end of phase 1 (80B tokens @ 8K) | 66.75 ± 0.70 | 13.78 ± 0.25 | 7.35 ± 0.36 |
+| **Distilled, end of phase 2 (+20B tokens @ 32K)** | **67.38 ± 0.83** | **14.25 ± 0.26** | **7.73 ± 0.58** |
 
-The final student uses the repeat counts in [Section 6](#6-evaluation). The teacher differs only in MMLU-Pro ×2 and AA-LCR ×4.
+Both distilled rows use the full datasets and repeat counts in [Section 6](#6-evaluation). The teacher differs only in MMLU-Pro ×2.
 
-<sup>1</sup> The exact checkpoint from Section 1 that phase 1 starts from. A lighter profile than Section 6, for speed: MMLU-Pro on a fixed random 2,000-question subset, GPQA ×8. 24% (MMLU-Pro) and 46% (GPQA) of its generations loop until the 98,304-token cap, and GPQA is below chance. SciCode and AA-LCR were not run.
+<sup>1</sup> The exact checkpoint from Section 1 that phase 1 starts from. A lighter profile than Section 6, for speed: MMLU-Pro on a fixed random 2,000-question subset, GPQA ×8; SciCode as in Section 6. 24% (MMLU-Pro) and 46% (GPQA) of its generations loop until the 98,304-token cap, and GPQA is below chance. AA-LCR has no score: the model never ends its reasoning, so no answer reaches the judge.
 
-<sup>2</sup> The same lighter profile: MMLU-Pro on the 2,000-question subset, GPQA ×8; SciCode and AA-LCR as in Section 6. See [ABLATIONS.md](ABLATIONS.md#final-recipe) for the learning curve.
+<sup>2</sup> See [ABLATIONS.md](ABLATIONS.md#final-recipe) for the learning curve, with checkpoints every 5–30B tokens and the choice of data blend.
 
 > [!NOTE]
-> Our teacher numbers are within 1.5 points of the model card except SciCode (+2.2) and AA-LCR (+4.8). The card uses the NeMo Gym harness; we use NeMo Skills tasks through NeMo Evaluator, so compare models only within one setup.
+> Our teacher numbers are within 1.5 points of the model card except AA-LCR (+6.2). The card uses the NeMo Gym harness; we use NeMo Skills tasks through NeMo Evaluator, so compare models only within one setup.
 
-**Compute.** Pruning takes about 20 minutes on one 4× GB300 node. Distillation ran on 96 GB300 nodes (384 GPUs). Measured on 8 nodes, phase 1 trains at about 16.2K tokens/s/GPU and phase 2 at about 12.5K, so 100B tokens take roughly 1,800 GB300 GPU-hours plus startup and validation. On 96 nodes we measured about 14.2K tokens/s/GPU in phase 1 and 10.5K in phase 2. The final run took 5.0 h (phase 1) + 1.75 h (phase 2) of wall-clock including startup, validation and HF export, about 2,600 GB300 GPU-hours.
+**Compute.** Pruning takes about 20 minutes on one 4× GB300 node. Distillation ran on 96 GB300 nodes (384 GPUs). Measured on 8 nodes, phase 1 trains at about 16.2K tokens/s/GPU and phase 2 at about 12.5K, so 100B tokens take roughly 1,800 GB300 GPU-hours plus startup and validation. On 96 nodes we measured about 13.1K tokens/s/GPU in phase 1 and 9.3K in phase 2. The final run took 5.1 h (phase 1) + 1.9 h (phase 2) of wall-clock including startup, validation and HF export, about 2,700 GB300 GPU-hours.
 
 **Throughput.** vLLM 0.28.0 on one GB300 GPU, BF16, output tokens/s ([command](#5-export)). Each model runs its fastest MoE kernel: FlashInfer TRT-LLM (vLLM's default) for the teacher and FlashInfer CUTLASS for the distilled model, since the default kernel crashes on the pruned shapes. The distilled model needs 41.6 GiB for weights, against 60.8 GiB for the teacher.
 
@@ -51,6 +52,8 @@ The final student uses the repeat counts in [Section 6](#6-evaluation). The teac
 | Full GB300 (~250 GiB) | 32,768 / 1,024 | 1,000 (1,024) | 3,537 | 3,615 | 1.02× |
 
 The gain comes from memory. With 80 GB, as on an H100, the teacher's weights leave 10 GiB for the KV cache and Mamba state, against 27 GiB for the distilled model, so the distilled model keeps more requests in flight and is 1.5–2.0× faster. These rows cap vLLM on a GB300 with `--gpu-memory-utilization 0.27` (74.7 GiB) and `--max-num-seqs 768`, the most the teacher's Mamba state allows at that size; the compute is still a GB300's. With a full GB300 the teacher has enough room for the KV cache, so only the 17% fewer active parameters remain: up to 1.17× at moderate concurrency and about even at 32K input. At 8 concurrent requests the two are about even, since width pruning keeps all 52 layers.
+
+**Output length.** The rows above fix the output length, but the distilled model writes somewhat longer answers on reasoning tasks. On the evaluation questions in [Results](#results), it generates 1.13× the teacher's tokens on MMLU-Pro, 1.11× on GPQA, 1.46× on SciCode, 1.14× on IFBench, 1.15× on tau3-bench, 1.01× on AA-Omniscience and 0.90× on AA-LCR. It hits the 98,304-token cap about as rarely as the teacher (at most 3% of answers, on IFBench). Per task, divide the speedups above by about 1.1–1.5 on reasoning-heavy work: 1.96× becomes about 1.8× on GPQA-like prompts.
 
 ---
 
@@ -162,9 +165,9 @@ Every calibration setting we tried picked this same architecture. The pruning-lo
 
 ### 2. Evaluating the teacher and the pruned model
 
-Evaluate the teacher (`CKPT` = a local copy of `${TEACHER}`) and the pruned checkpoint (`CKPT=${WORKDIR}/Lightning-Pruned-22B-A3B`) with [nemo_evaluator.yaml](nemo_evaluator.yaml), as described in [Section 6](#6-evaluation). Two settings in that file exist for the pruned model:
+Evaluate the teacher (`CKPT` = a local copy of `${TEACHER}`) and the pruned checkpoint (`CKPT=${WORKDIR}/Lightning-Pruned-22B-A3B`) with [nemo_evaluator.yaml](nemo_evaluator.yaml), as described in [Section 6](#6-evaluation). Two settings exist for the pruned model:
 
-- `--moe-backend triton`: vLLM's default MoE kernel, FlashInfer TRT-LLM, crashes with an illegal memory access on the pruned expert shapes. FlashInfer CUTLASS (`--moe-backend flashinfer_cutlass`) also works and is faster ([Throughput](#results)); our evaluations used Triton.
+- `--moe-backend triton`, passed as a launch override (`-o "deployment.extra_args='--moe-backend triton'"`): vLLM's default MoE kernel, FlashInfer TRT-LLM, crashes with an illegal memory access on the pruned expert shapes. FlashInfer CUTLASS (`--moe-backend flashinfer_cutlass`) also works and is faster ([Throughput](#results)); our evaluations used Triton for every model, including the teacher. The yaml keeps vLLM's default so it can be reused for pruned variants the default kernel supports.
 - `max_new_tokens: 98304`: without distillation about a third of the generations loop until they hit the cap, so evals are slow (tens of thousands of tokens per sample) and near chance. Uncapped, they run to the 262K context.
 
 Neither setting moves the teacher's scores. For a quick pre-distillation check, run GPQA with 4 repeats (`-o evaluation.tasks.1.nemo_evaluator_config.config.params.extra.num_repeats=4`) and skip SciCode and AA-LCR.
@@ -173,25 +176,27 @@ Neither setting moves the teacher's scores. For a quick pre-distillation check, 
 
 ### 3. Data Preparation
 
-The blend in [data_blend.yaml](data_blend.yaml) mixes about 36% pretraining-style text with math, code, science, instruction-following and tool-calling post-training data. It uses the newer Math-v4, Science-v2, Instruction-Following-Chat-v4 and Agentic-v4 datasets, which beat their older Nemotron 3 counterparts on all four benchmarks in a 5B-token study ([ABLATIONS.md](ABLATIONS.md#data-blend)). Several of those sources have fewer unique tokens than a 100B run would draw at the study weights, so each weight below is the billions of tokens the source contributes to 100B, chosen so no source repeats more than about 3 epochs.
+The blend in [data_blend.yaml](data_blend.yaml) is 30% pretraining-style text and 70% post-training data: math, code, science, instruction following, tool calling and agents. It uses the newer Math-v4, Science-v2, Instruction-Following-Chat-v4 and Agentic-v4 datasets, which beat their older Nemotron 3 counterparts on all four benchmarks in a 5B-token study, plus two agentic sources from full 100B-token runs ([ABLATIONS.md](ABLATIONS.md#data-blend)). Several sources have fewer unique tokens than a 100B run draws, so the weights sum to 100 and each is the billions of tokens the source contributes, chosen so no source repeats more than about 3 epochs (the small syn_mcq about 4).
 
 | Dataset | Weight | Unique tokens (our run) | Epochs in 100B |
 | --- | --- | --- | --- |
-| Nemotron-Pretraining-SFT-v1 / General (10M docs) | 20 | 16B | 1.2 |
-| Nemotron-Pretraining-SFT-v1 / Code (10M docs) | 6.67 | 7B | 0.9 |
+| Nemotron-Pretraining-SFT-v1 / General (10M docs) | 15 | 16B | 0.9 |
+| Nemotron-Pretraining-SFT-v1 / Code (10M docs) | 5 | 7B | 0.7 |
 | Nemotron-Pretraining-SFT-v1 / MATH (10M docs) | 10 | 13B | 0.8 |
-| Nemotron-SFT-Math-v4 | 20 | 6.7B | 2.9 |
-| Nemotron-SFT-Competitive-Programming-v2 / python_00 | 13.4 | 7B | 1.9 |
-| Nemotron-SFT-Competitive-Programming-v2 / cpp_00 | 6.66 | 7B | 0.9 |
+| Nemotron-SFT-Math-v4 | 18 | 6.7B | 2.7 |
+| Nemotron-SFT-Competitive-Programming-v2 / python_00 | 12 | 7B | 1.7 |
+| Nemotron-SFT-Competitive-Programming-v2 / cpp_00 | 6 | 7B | 0.9 |
 | Nemotron-SFT-Science-v2 / rqa | 3 | 3.0B | 1.0 |
-| Nemotron-SFT-Science-v2 / so | 7 | 3.8B | 1.8 |
-| Nemotron-SFT-Science-v2 / syn_mcq | 0.4 | 0.13B | 3.0 |
+| Nemotron-SFT-Science-v2 / so | 6.5 | 3.8B | 1.7 |
+| Nemotron-SFT-Science-v2 / syn_mcq | 0.5 | 0.13B | 3.8 |
 | Nemotron-SFT-Science-v2 / vendor | 1 | 1.0B | 1.0 |
-| Nemotron-SFT-Instruction-Following-Chat-v4 / chat | 4 | 3.0B | 1.3 |
+| Nemotron-SFT-Instruction-Following-Chat-v4 / chat | 5 | 3.0B | 1.7 |
 | Nemotron-SFT-Instruction-Following-Chat-v4 / multi_turn | 3 | 2.0B | 1.5 |
 | Nemotron-SFT-Agentic-v4 / tool_calling | 6 | 3.1B | 1.9 |
+| Nemotron-SFT-Agentic-v4 / knowledge_agent | 5 | 1.6B | 3.1 |
+| Nemotron-SFT-Agentic-v2 / interactive_agent | 4 | 1.5B | 2.7 |
 
-Categories: math 30, code 26.7, general 20, science 11.4, instruction following 7, tool calling 6; about 70B unique tokens in all.
+Categories: pretraining-style 30 (general 15, math 10, code 5); post-training 70 (math 18, code 18, science 11, instruction following 8, tool calling and agents 15). About 76B unique tokens in all.
 
 Our run capped four sources while tokenizing (Science-v2 rqa and vendor, both Instruction-Following-Chat-v4 files) at the unique-token counts above. [data_blend.yaml](data_blend.yaml) tokenizes them in full, so at the same weights it repeats them less: a close public approximation of our blend, not an exact copy.
 
@@ -211,7 +216,7 @@ The output directory has the `.bin`/`.idx` files and a `data_blend.txt` with the
 
 ### 4. Distillation
 
-Distillation runs in two phases, launched as separate runs: 80B tokens at 8K sequence length from the pruned model, then 20B tokens at 32K from the Hugging Face export of phase 1. Phase 2 changes `seq_length`, `gbs` and `cp_size`, which Megatron's checkpoint resume does not handle mid-run. In the final run, AA-LCR climbed slowly during phase 1, to 43.9 at 80B tokens. The 32K phase added about 10 points in its first 10B tokens, to 54.0. The other benchmarks plateau well before the end of phase 1. See the learning curve in [ABLATIONS.md](ABLATIONS.md#final-recipe).
+Distillation runs in two phases, launched as separate runs: 80B tokens at 8K sequence length from the pruned model, then 20B tokens at 32K from the Hugging Face export of phase 1. Phase 2 changes `seq_length`, `gbs` and `cp_size`, which Megatron's checkpoint resume does not handle mid-run. In the final run, AA-LCR climbed slowly during phase 1, to 46.6 at 80B tokens, and the 32K phase added about 8 points, to 54.8. The other benchmarks change little after about 50B tokens. See the learning curve in [ABLATIONS.md](ABLATIONS.md#final-recipe).
 
 Both phases use full-vocabulary logit KL (the default; no `--logit_kl_top_k`), which beat top-k on GPQA ([ABLATIONS.md](ABLATIONS.md#kd-loss-full-vocab-vs-top-k--top-p)).
 
@@ -325,7 +330,7 @@ Start the phase 2 chain after the phase 1 chain (`--dependency=afterok:<last pha
 </details>
 
 > [!NOTE]
-> We did not add a 64K phase: 1B extra tokens at 64K did not improve AA-LCR over the same tokens at 32K, cost about 19% more time per token, and its end-of-training validation crashed ([ABLATIONS.md](ABLATIONS.md#sequence-length-direct-32k-vs-8k32k-64k-phase)).
+> We did not add a 64K phase. 5B extra tokens at 64K on top of the 100B-token model did not improve AA-LCR or any other benchmark, neither did 5B more at 32K, and 64K costs about 30% more time per token ([ABLATIONS.md](ABLATIONS.md#sequence-length-direct-32k-vs-8k32k-64k-phase)).
 
 ---
 
@@ -381,16 +386,16 @@ vllm bench throughput \
 | --- | --- | --- | --- |
 | MMLU-Pro | `ns_mmlu_pro` | 1 | `mmlu-pro_pass_at_1_symbolic_correct` |
 | GPQA Diamond (no tools) | `ns_gpqa` | 16 | `gpqa_pass_at_1_avg-of-16_symbolic_correct` |
-| SciCode (Subtask), test split | `ns_scicode` | 4 | `scicode_pass_at_1_avg-of-4_subtask_accuracy` |
-| AA-LCR | `ns_aa_lcr` | 8 | `aalcr_pass_at_1_avg-of-8_judge_correct` |
+| SciCode (Subtask), test split | `ns_scicode` | 8 | `scicode_pass_at_1_avg-of-8_subtask_accuracy` |
+| AA-LCR | `ns_aa_lcr` | 16 | `aalcr_pass_at_1_avg-of-16_judge_correct` |
 | IFBench | `ns_ifbench` | 8 | `ifbench_pass_at_1_avg-of-8_prompt_loose_accuracy` |
 | AA-Omniscience | `ns_omniscience` | 10 | `omniscience_pass_at_1_avg-of-10_judge_correct` |
 | tau3-bench Banking | `nemo_gym` | 16 | `.../banking_knowledge/reward` (× 100) |
 
-Settings that matter (all set in the yaml):
+Settings that matter (set in the yaml unless noted):
 
 - Reasoning on, `temperature 1.0`, `top_p 0.95` as on the model card; AA-LCR uses `top_p 1.0` as in the Gym recipe.
-- Output cap of 98,304 tokens and `--moe-backend triton` for every model ([Section 2](#2-evaluating-the-teacher-and-the-pruned-model)).
+- Output cap of 98,304 tokens for every model, and `--moe-backend triton` passed as a launch override ([Section 2](#2-evaluating-the-teacher-and-the-pruned-model)).
 - SciCode on the 65-problem test split (`--split=test`), as on the model card. The default split adds 15 easier validation problems and scores about 3.5 points higher.
 - Response caching off, so repeats are independent samples. Repeat counts come from the standard error versus the number of repeats on the teacher; with 4 repeats, AA-LCR swings of 3 to 5 points between models were noise ([ABLATIONS.md](ABLATIONS.md#pruning-calibration-dataset-samples-seq-length)).
 - Judges: AA-LCR uses a Qwen3-235B-A22B-Instruct-2507 class model, AA-Omniscience uses Gemini 3 Flash (T=0), and the tau3-bench user simulator is GPT-5.4-mini.
@@ -424,7 +429,8 @@ cd /path/to/Model-Optimizer/examples/megatron_bridge/tutorials/NVIDIA-Nemotron-3
 # To check the pipeline first, add `-o ++evaluation.nemo_evaluator_config.config.params.limit_samples=8`.
 for task in ns_mmlu_pro ns_gpqa ns_scicode ns_aa_lcr ns_ifbench ns_omniscience; do
     nemo-evaluator-launcher run --config nemo_evaluator.yaml -t ${task} \
-        -o deployment.checkpoint_path=${CKPT}
+        -o deployment.checkpoint_path=${CKPT} \
+        -o "deployment.extra_args='--moe-backend triton'"  # pruned shapes crash vLLM's default MoE kernel
 done
 ```
 
@@ -432,7 +438,7 @@ done
 
 1. Run [setup_gym_tau3.sh](setup_gym_tau3.sh) once in the `nvcr.io/nvidia/eval-factory/nemo-gym:26.05` container (the image the yaml runs this task in), with a shared directory `<gym_pin>` mounted at `/gym-pin`. It clones Gym at commit `e590c4f` into `/gym-pin/Gym`, installs it into `/gym-pin/Gym/.venv`, pins tau2 as the recipe does and prepares the benchmark data.
 2. Uncomment the `/gym-pin` mount in the yaml and point it at `<gym_pin>`, the directory that contains `Gym/`, not at the checkout itself.
-3. `nemo_gym` is not a listed launcher task, so opt in for this launch: `NEMO_EVALUATOR_TRUST_UNLISTED_TASKS=1 nemo-evaluator-launcher run --config nemo_evaluator.yaml -t nemo_gym -o deployment.checkpoint_path=${CKPT}`
+3. `nemo_gym` is not a listed launcher task, so opt in for this launch: `NEMO_EVALUATOR_TRUST_UNLISTED_TASKS=1 nemo-evaluator-launcher run --config nemo_evaluator.yaml -t nemo_gym -o deployment.checkpoint_path=${CKPT} -o "deployment.extra_args='--moe-backend triton'"`
 
 </details>
 

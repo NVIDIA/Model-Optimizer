@@ -5,7 +5,9 @@
 # On 8-GPU nodes set `--data-parallel-size 8` and `gpus_per_node: 8`.
 #
 # Settings that matter (all models, including the teacher, use the same ones):
-# - `--moe-backend triton`: vLLM's default FlashInfer MoE kernel crashes on the pruned expert shapes.
+# - MoE kernel: vLLM's default (FlashInfer TRT-LLM) crashes on this tutorial's pruned expert shapes, so we
+#   ran every model with `-o "deployment.extra_args='--moe-backend triton'"`. It is an override, not part of
+#   the config, because other pruned shapes may work with the faster default kernel.
 # - Output cap 98,304 tokens: pruned students without KD loop to the 262K context otherwise. The cap and
 #   the triton backend do not change the teacher's scores.
 # - Reasoning on, T=1.0, top_p=0.95 (model card); AA-LCR uses top_p=1.0 as in the Gym recipe.
@@ -26,7 +28,8 @@
 #   export HF_TOKEN=<token> SLURM_JOB_DIR=<dir>
 #   export INFERENCE_API_KEY=<key> NS_JUDGE_URL=<judge_url> LCR_JUDGE_MODEL_ID=<id> OMNI_JUDGE_MODEL_ID=<id>
 #   export TAU3_USER_URL=<user_sim_url> TAU3_USER_MODEL_ID=<id>
-#   nemo-evaluator-launcher run --config nemo_evaluator.yaml -t ns_gpqa -o deployment.checkpoint_path=<hf_ckpt>
+#   nemo-evaluator-launcher run --config nemo_evaluator.yaml -t ns_gpqa -o deployment.checkpoint_path=<hf_ckpt> \
+#       -o "deployment.extra_args='--moe-backend triton'"
 
 defaults:
   - execution: slurm/default
@@ -80,8 +83,8 @@ deployment:
     --reasoning-parser nemotron_v3
     --tool-call-parser qwen3_coder
     --enable-auto-tool-choice
-    --moe-backend triton
     --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 96}'
+    ${deployment.extra_args}
   endpoints:
     chat: /v1/chat/completions
     completions: /v1/completions
@@ -142,7 +145,7 @@ evaluation:
           params:
             parallelism: 32
             extra:
-              num_repeats: 4
+              num_repeats: 8
               args: "++prompt_config=eval/scicode/default ++with_background=true --split=test"
 
     # AA-LCR (judge: Qwen3-235B-A22B-Instruct-2507 class model, as in the Gym recipe)
@@ -155,7 +158,7 @@ evaluation:
             parallelism: 32
             top_p: 1.0
             extra:
-              num_repeats: 8
+              num_repeats: 16
               judge_support: true
               judge:
                 url: ${oc.env:NS_JUDGE_URL}

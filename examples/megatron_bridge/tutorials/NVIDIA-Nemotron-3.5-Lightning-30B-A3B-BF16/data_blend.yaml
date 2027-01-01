@@ -3,9 +3,10 @@
 # (see examples/dataset/MEGATRON_DATA_PREP.md). Set `output_dir` first.
 #
 # No `target_tokens`: every source is tokenized in full (pretraining sources capped at 10M documents) and
-# `data_blend.txt` keeps the weights below. Weights are ~the billions of tokens each source contributes to a
-# 100B-token run, chosen so no source repeats more than ~3 epochs. Categories: math 30, code 26.7,
-# general 20, science 11.4, instruction following 7, tool calling 6.
+# `data_blend.txt` keeps the weights below. Weights sum to 100: each is ~the billions of tokens the source
+# contributes to a 100B-token run, chosen so no source repeats more than ~3 epochs (syn_mcq ~4).
+# 30 pretraining-style / 70 post-training. Categories: math 28, code 23, general 15, science 11,
+# instruction following 8, tool calling and agents 15.
 # Our run capped four sources while tokenizing (Science-v2 rqa 3B / vendor 1B, IF-Chat-v4 chat 3B /
 # multi-turn 2B tokens); in full they give more unique tokens at the same weights.
 
@@ -18,13 +19,13 @@ sources:
     split: train
     max_samples: 10_000_000
     content_field: text
-    weight: 20
+    weight: 15
   - hf_dataset: nvidia/Nemotron-Pretraining-SFT-v1
     config: Nemotron-SFT-Code
     split: train
     max_samples: 10_000_000
     content_field: text
-    weight: 6.67
+    weight: 5
   - hf_dataset: nvidia/Nemotron-Pretraining-SFT-v1
     config: Nemotron-SFT-MATH
     split: train
@@ -36,18 +37,18 @@ sources:
     config: default
     split: train
     content_field: messages
-    weight: 20
+    weight: 18
   # Competitive programming
   - hf_dataset: nvidia/Nemotron-SFT-Competitive-Programming-v2
     files:
       - data/competitive_programming_python_00.jsonl
     content_field: messages
-    weight: 13.4
+    weight: 12
   - hf_dataset: nvidia/Nemotron-SFT-Competitive-Programming-v2
     files:
       - data/competitive_programming_cpp_00.jsonl
     content_field: messages
-    weight: 6.66
+    weight: 6
   # Science
   - hf_dataset: nvidia/Nemotron-SFT-Science-v2
     config: rqa
@@ -58,12 +59,12 @@ sources:
     config: so
     split: train
     content_field: messages
-    weight: 7
+    weight: 6.5
   - hf_dataset: nvidia/Nemotron-SFT-Science-v2
     config: syn_mcq
     split: train
     content_field: messages
-    weight: 0.4
+    weight: 0.5
   - hf_dataset: nvidia/Nemotron-SFT-Science-v2
     config: vendor
     split: train
@@ -74,15 +75,25 @@ sources:
     files:
       - data/chat.jsonl
     content_field: messages
-    weight: 4
+    weight: 5
   - hf_dataset: nvidia/Nemotron-SFT-Instruction-Following-Chat-v4
     files:
       - data/multi_turn_instruction_following.jsonl
     content_field: messages
     weight: 3
-  # Tool calling
+  # Tool calling and agents
   - hf_dataset: nvidia/Nemotron-SFT-Agentic-v4
     files:
       - data/tool_calling.jsonl
     content_field: messages
     weight: 6
+  - hf_dataset: nvidia/Nemotron-SFT-Agentic-v4
+    files:
+      - data/knowledge_agent.jsonl
+    content_field: messages
+    weight: 5
+  - hf_dataset: nvidia/Nemotron-SFT-Agentic-v2
+    files:
+      - data/interactive_agent.jsonl
+    content_field: messages
+    weight: 4
