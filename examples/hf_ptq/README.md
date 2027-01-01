@@ -940,8 +940,8 @@ python hf_ptq.py --pyt_ckpt_path Qwen/Qwen3.6-35B-A3B \
     --save_pretrained_path ./calibrated-vlm --skip_export --skip_generate
 ```
 
-For image inputs, start from a complete snapshot that includes the processor files.
-Text-only calibration copies the available files without loading or validating the image processor.
+Include the image processor files in the source snapshot even when calibrating on text
+alone. Before calibration, HF PTQ checks that it can load the image processor locally.
 
 In a fresh Python process, enable ModelOpt checkpointing before loading the full model
 so that Transformers restores the quantizers and their calibrated ranges.

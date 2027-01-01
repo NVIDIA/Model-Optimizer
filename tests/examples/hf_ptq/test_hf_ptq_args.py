@@ -34,7 +34,15 @@ from _test_utils.torch.transformers_models import (
     get_tiny_tokenizer,
 )
 from safetensors.torch import load_file, save_file
-from transformers import AutoModelForCausalLM, Qwen3_5MoeConfig, Qwen3MoeConfig
+from transformers import (
+    AutoModelForCausalLM,
+    AutoProcessor,
+    Qwen2VLImageProcessor,
+    Qwen3_5MoeConfig,
+    Qwen3MoeConfig,
+    Qwen3VLProcessor,
+    Qwen3VLVideoProcessor,
+)
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
@@ -935,17 +943,12 @@ def test_save_pretrained_refuses_before_calibrating(monkeypatch, tmp_path, unsup
 
 
 @pytest.mark.usefixtures("clean_env")
-@pytest.mark.parametrize("case", ["text", "vlm", "missing_weight", "missing_file", "collision"])
+@pytest.mark.parametrize(
+    "case", ["text", "vlm", "missing_processor", "missing_weight", "missing_file", "collision"]
+)
 def test_save_pretrained_preserves_unloaded_weights(monkeypatch, tmp_path, case):
     """An MTP tensor in a model shard and a separate weight file must both survive calibration."""
-    if case == "vlm":
-        from transformers import (
-            AutoProcessor,
-            Qwen2VLImageProcessor,
-            Qwen3VLProcessor,
-            Qwen3VLVideoProcessor,
-        )
-
+    if case in ("vlm", "missing_processor"):
         source = create_tiny_qwen3_5_moe_vl_dir(
             tmp_path,
             tokenizer=_TinyQwen35Tokenizer(),
@@ -953,11 +956,15 @@ def test_save_pretrained_preserves_unloaded_weights(monkeypatch, tmp_path, case)
             layer_types=["full_attention"],
             use_cache=False,
         )
-        Qwen3VLProcessor(
-            image_processor=Qwen2VLImageProcessor(patch_size=16),
-            video_processor=Qwen3VLVideoProcessor(),
-            tokenizer=get_tiny_tokenizer(),
-        ).save_pretrained(source)
+        tokenizer = get_tiny_tokenizer()
+        if case == "missing_processor":
+            tokenizer.save_pretrained(source)
+        else:
+            Qwen3VLProcessor(
+                image_processor=Qwen2VLImageProcessor(patch_size=16),
+                video_processor=Qwen3VLVideoProcessor(),
+                tokenizer=tokenizer,
+            ).save_pretrained(source)
     else:
         source = create_tiny_qwen3_dir(tmp_path, with_tokenizer=True)
     shard = source / "model.safetensors"
@@ -981,6 +988,8 @@ def test_save_pretrained_preserves_unloaded_weights(monkeypatch, tmp_path, case)
     batch = {"input_ids": torch.tensor([[5, 6, 7, 8]])}
 
     def calibration_data(*args, **kwargs):
+        if case == "missing_processor":
+            pytest.fail("Requested calibration data for an incomplete VLM checkpoint")
         if case == "missing_weight":
             # The source became unavailable after preflight but before the weights were copied.
             shard.unlink()
@@ -990,6 +999,11 @@ def test_save_pretrained_preserves_unloaded_weights(monkeypatch, tmp_path, case)
 
     monkeypatch.setattr(hf_ptq, "make_calib_dataloader", calibration_data)
     loaded = hf_ptq.load_model(args)
+    if case == "missing_processor":
+        with pytest.raises(ValueError):
+            hf_ptq.quantize_main(args, *loaded)
+        assert not saved.exists()
+        return
     if case in ("missing_weight", "missing_file", "collision"):
         with pytest.raises(ValueError if case == "collision" else OSError):
             hf_ptq.quantize_main(args, *loaded)

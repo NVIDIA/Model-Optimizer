@@ -708,11 +708,16 @@ def _run_auto_quantize_recipe(
 
 
 def _checkpoint_assets(
-    source: Path, model: torch.nn.Module, tokenizer: PreTrainedTokenizerBase | None
+    args: argparse.Namespace,
+    model: torch.nn.Module,
+    tokenizer: PreTrainedTokenizerBase | None,
+    processor: ProcessorMixin | None,
 ) -> tuple[set[str], set[str]]:
     """Validate the source before calibration and return required files and unplaced tensor names."""
     if tokenizer is None:
         raise ValueError("--save_pretrained_path requires a text tokenizer.")
+    source = Path(args.local_checkpoint_path)
+
     # Transformers discovers tokenizer and processor assets beyond the vocabulary files.
     names = {
         *tokenizer.vocab_files_names.values(),
@@ -758,6 +763,19 @@ def _checkpoint_assets(
         raise ValueError(f"Cannot locate source weights: {sorted(missing)}")
     for name in files.union(locations.values()):
         resolve_checkpoint_file(source, name, max_bytes=None)
+
+    if getattr(model.config, "vision_config", None) is not None:
+        # Text calibration skips the processor, and AutoProcessor can fall back to a tokenizer.
+        error = "--save_pretrained_path requires a VLM snapshot with a working image processor."
+        if processor is None:
+            try:
+                processor = AutoProcessor.from_pretrained(
+                    source, local_files_only=True, trust_remote_code=args.trust_remote_code
+                )
+            except (OSError, ValueError) as exc:
+                raise ValueError(error) from exc
+        if getattr(processor, "image_processor", None) is None:
+            raise ValueError(error)
     return files, set(locations)
 
 
@@ -1196,9 +1214,7 @@ def quantize_main(
         for what, refused in refusals.items():
             if refused:
                 raise ValueError(f"--save_pretrained_path does not support {what}.")
-        required_files, unplaced = _checkpoint_assets(
-            Path(args.local_checkpoint_path), full_model, tokenizer
-        )
+        required_files, unplaced = _checkpoint_assets(args, full_model, tokenizer, processor)
 
     if args.kld_eval:
         # Refuse before calibrating, so a run that cannot be scored costs nothing.
