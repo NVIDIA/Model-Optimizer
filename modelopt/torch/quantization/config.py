@@ -155,11 +155,20 @@ import warnings
 from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar, Literal, TypeAlias
 
-from pydantic import Field, ValidationInfo, field_serializer, field_validator, model_validator
+from pydantic import (
+    Field,
+    ValidationInfo,
+    field_serializer,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from modelopt.torch.opt.config import ModeloptBaseConfig, ModeloptField
 from modelopt.torch.opt.config_loader import load_config
 from modelopt.torch.utils.network import ConstructorLike
+
+from .linear_attention.config import LinearAttentionPolicyEntry
 
 
 class QuantizerCfgEntry(ModeloptBaseConfig):
@@ -1674,6 +1683,11 @@ def normalize_quant_cfg_list(
 class QuantizeConfig(ModeloptBaseConfig):
     """Default configuration for ``quantize`` mode."""
 
+    linear_attention: list[LinearAttentionPolicyEntry] = ModeloptField(
+        default=[],
+        title="Execution policies for supported linear-attention training modules",
+    )
+
     quant_cfg: QuantizeQuantCfgType = ModeloptField(
         default=[{"quantizer_name": "*", "cfg": {"num_bits": 8, "axis": None}}],
         title="Quantization configuration",
@@ -1695,6 +1709,15 @@ class QuantizeConfig(ModeloptBaseConfig):
             "``num_bits`` heuristic for the whole config. Must be in (0, 16]."
         ),
     )
+
+    @model_serializer(mode="wrap")
+    def _serialize_quantize_config(self, handler):
+        # Earlier checkpoint readers reject unknown config fields. Omit the new
+        # field entirely when the model has no linear-attention policy.
+        data = handler(self)
+        if not data.get("linear_attention"):
+            data.pop("linear_attention", None)
+        return data
 
     @field_validator("effective_bits")
     @classmethod

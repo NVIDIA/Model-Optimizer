@@ -894,13 +894,21 @@ class _ToyMegaMoEExperts(torch.nn.Module):
         return x
 
 
-@pytest.mark.parametrize("quantizer_name", ["dispatch_quantizer", "combine_quantizer"])
-def test_moe_comm_patterns_on_unconverted_experts_raise(quantizer_name):
+@pytest.mark.parametrize(
+    ("pattern", "quantizer_name"),
+    [
+        ("*dispatch_quantizer", "dispatch_quantizer"),
+        ("*combine_quantizer", "combine_quantizer"),
+        # ``*`` matches dots too, so this selects ``1.dispatch_quantizer``.
+        ("*1*dispatch_quantizer", "dispatch_quantizer"),
+    ],
+)
+def test_moe_comm_patterns_on_unconverted_experts_raise(pattern, quantizer_name):
     model = torch.nn.Sequential(torch.nn.Linear(16, 16), _ToyMegaMoEExperts())
     config = {
         "quant_cfg": [
             {"quantizer_name": "*", "enable": False},
-            {"quantizer_name": f"*{quantizer_name}", "cfg": {"num_bits": 8, "axis": None}},
+            {"quantizer_name": pattern, "cfg": {"num_bits": 8, "axis": None}},
         ],
         "algorithm": "max",
     }
