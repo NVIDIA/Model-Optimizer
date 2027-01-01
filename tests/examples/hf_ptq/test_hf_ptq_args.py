@@ -26,9 +26,23 @@ import pytest
 import torch
 import yaml
 from _test_utils.mlflow import clean_env  # noqa: F401
-from _test_utils.torch.transformers_models import create_tiny_qwen3_dir, get_tiny_qwen3
+from _test_utils.torch.transformers_models import (
+    _TinyQwen35Tokenizer,
+    create_tiny_qwen3_5_moe_vl_dir,
+    create_tiny_qwen3_dir,
+    get_tiny_qwen3,
+    get_tiny_tokenizer,
+)
 from safetensors.torch import load_file, save_file
-from transformers import AutoModelForCausalLM, Qwen3_5MoeConfig, Qwen3MoeConfig
+from transformers import (
+    AutoModelForCausalLM,
+    AutoProcessor,
+    Qwen2VLImageProcessor,
+    Qwen3_5MoeConfig,
+    Qwen3MoeConfig,
+    Qwen3VLProcessor,
+    Qwen3VLVideoProcessor,
+)
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
@@ -49,6 +63,7 @@ from modelopt.torch.utils.distributed import (
     set_distribution_plan,
 )
 from modelopt.torch.utils.mlflow import describe_run, run_tags
+from modelopt.torch.utils.plugins.hf_checkpoint_utils import indexed_weight_map
 
 _EXAMPLES_DIR = Path(__file__).resolve().parents[3] / "examples" / "hf_ptq"
 
@@ -854,11 +869,12 @@ def test_save_pretrained_rejects_unusable_flags(monkeypatch, tmp_path, destinati
 @pytest.mark.parametrize(
     "unsupported",
     [
-        "off_index",
+        "module_mtp",
+        "custom_weights",
         "external_tokenizer",
         "no_tokenizer",
-        "unplaced",
-        "multimodal",
+        "vlm_qformat",
+        "vlm_wrapper",
         "quantized",
         "auto_quantize",
         "layerwise_export",
@@ -871,14 +887,33 @@ def test_save_pretrained_refuses_before_calibrating(monkeypatch, tmp_path, unsup
         "auto_quantize": "general/auto_quantize/nvfp4_fp8_at_5p4bits",
         "layerwise_export": "general/ptq/nvfp4_experts_only-kv_fp8_layerwise_export",
     }.get(unsupported, "general/ptq/fp8_default-kv_fp8_cast")
+    quantization = ("--qformat", "fp8") if unsupported == "vlm_qformat" else ("--recipe", recipe)
     hf_ptq, args = _parse_hf_ptq_args(
         monkeypatch,
-        *("--pyt_ckpt_path", str(source), "--recipe", recipe, "--batch_size", "1"),
+        *("--pyt_ckpt_path", str(source), *quantization, "--batch_size", "1"),
         *("--save_pretrained_path", str(saved)),
     )
     args.local_checkpoint_path = str(source)
-    if unsupported == "off_index":
-        save_file({"mtp.weight": torch.ones(1)}, source / "mtp.safetensors")
+    if unsupported == "custom_weights":
+        config = source / "config.json"
+        config.write_text(
+            json.dumps(
+                {**json.loads(config.read_text()), "transformers_weights": "custom.safetensors"}
+            )
+        )
+        (source / "model.safetensors").rename(source / "custom.safetensors")
+        with pytest.raises(ValueError):
+            hf_ptq.load_model(args)
+    elif unsupported == "module_mtp":
+        native = pytest.importorskip("transformers.models.nemotron_h.configuration_nemotron_h")
+        native.NemotronHConfig(architectures=["NemotronHForCausalLM"]).save_pretrained(source)
+        save_file(
+            {
+                "mtp.layers.0.eh_proj.weight": torch.ones(1),
+                "mtp.layers.1.final_layernorm.weight": torch.ones(1),
+            },
+            source / "model.safetensors",
+        )
         monkeypatch.setattr(hf_ptq, "get_model", lambda *a, **kw: pytest.fail("loaded the model"))
         with pytest.raises(ValueError):
             hf_ptq.load_model(args)
@@ -887,20 +922,130 @@ def test_save_pretrained_refuses_before_calibrating(monkeypatch, tmp_path, unsup
             asset = source / "tokenizer.json"
             asset.symlink_to(asset.rename(tmp_path / "tokenizer.json"))
         tokenizer = None if unsupported == "no_tokenizer" else hf_ptq.get_tokenizer(str(source))
-        if unsupported == "unplaced":
-            shard = source / "model.safetensors"
-            save_file({**load_file(shard), "mtp.weight": torch.ones(1)}, shard)
         model = hf_ptq.load_pretrained(str(source))
-        if unsupported == "multimodal":
+        language_model = model
+        model_type = "qwen3"
+        if unsupported == "vlm_qformat":
             model.config.vision_config = {}
+            language_model = model.model
+        elif unsupported == "vlm_wrapper":
+            model_type = "nemotron_parse"
         elif unsupported in ("quantized", "auto_quantize"):
             mtq.quantize(model, {**mtq.INT8_DEFAULT_CFG, "algorithm": None})
         monkeypatch.setattr(
             hf_ptq, "make_calib_dataloader", lambda *a, **kw: pytest.fail("requested data")
         )
         with pytest.raises(ValueError):
-            hf_ptq.quantize_main(args, model, model, "qwen3", False, None, tokenizer, model.device)
+            hf_ptq.quantize_main(
+                args, model, language_model, model_type, False, None, tokenizer, model.device
+            )
     assert not saved.exists()
+
+
+@pytest.mark.usefixtures("clean_env")
+@pytest.mark.parametrize(
+    "case", ["text", "vlm", "missing_processor", "missing_weight", "missing_file", "collision"]
+)
+def test_save_pretrained_preserves_unloaded_weights(monkeypatch, tmp_path, case):
+    """An MTP tensor in a model shard and a separate weight file must both survive calibration."""
+    if case in ("vlm", "missing_processor"):
+        source = create_tiny_qwen3_5_moe_vl_dir(
+            tmp_path,
+            tokenizer=_TinyQwen35Tokenizer(),
+            num_hidden_layers=1,
+            layer_types=["full_attention"],
+            use_cache=False,
+        )
+        tokenizer = get_tiny_tokenizer()
+        if case == "missing_processor":
+            tokenizer.save_pretrained(source)
+        else:
+            Qwen3VLProcessor(
+                image_processor=Qwen2VLImageProcessor(patch_size=16),
+                video_processor=Qwen3VLVideoProcessor(),
+                tokenizer=tokenizer,
+            ).save_pretrained(source)
+    else:
+        source = create_tiny_qwen3_dir(tmp_path, with_tokenizer=True)
+    shard = source / "model.safetensors"
+    key = (
+        "model.layers.0.self_attn.q_proj.input_quantizer._amax"
+        if case == "collision"
+        else "mtp.eh_proj.weight"
+    )
+    mtp = torch.arange(4, dtype=torch.bfloat16).reshape(2, 2)
+    save_file({**load_file(shard), key: mtp}, shard)
+    save_file({"mtp.fc.weight": torch.ones(2, 2)}, source / "mtp.safetensors")
+
+    saved = tmp_path / "saved"
+    hf_ptq, args = _parse_hf_ptq_args(
+        monkeypatch,
+        *("--pyt_ckpt_path", str(source), "--recipe", "general/ptq/fp8_default-kv_fp8_cast"),
+        *("--save_pretrained_path", str(saved), "--batch_size", "1", "--skip_generate"),
+        "--skip_export",
+    )
+    args.local_checkpoint_path = str(source)
+    batch = {"input_ids": torch.tensor([[5, 6, 7, 8]])}
+
+    def calibration_data(*args, **kwargs):
+        if case == "missing_processor":
+            pytest.fail("Requested calibration data for an incomplete VLM checkpoint")
+        if case == "missing_weight":
+            # The source became unavailable after preflight but before the weights were copied.
+            shard.unlink()
+        elif case == "missing_file":
+            (source / "mtp.safetensors").unlink()
+        return [batch], None
+
+    monkeypatch.setattr(hf_ptq, "make_calib_dataloader", calibration_data)
+    loaded = hf_ptq.load_model(args)
+    if case == "missing_processor":
+        with pytest.raises(ValueError):
+            hf_ptq.quantize_main(args, *loaded)
+        assert not saved.exists()
+        return
+    if case in ("missing_weight", "missing_file", "collision"):
+        with pytest.raises(ValueError if case == "collision" else OSError):
+            hf_ptq.quantize_main(args, *loaded)
+        assert (saved / "config.json").exists()
+        assert not (saved / "modelopt_state.pth").exists()
+        return
+
+    hf_ptq.quantize_main(args, *loaded)
+    weights = indexed_weight_map(saved)
+    assert torch.equal(load_file(saved / weights[key])[key], mtp)
+    assert (saved / "mtp.safetensors").read_bytes() == (source / "mtp.safetensors").read_bytes()
+    source.rename(tmp_path / "original_source")
+    if case == "vlm":
+        # Older Transformers saves the vision tower under model.language_model.visual.
+        assert any(".visual." in name for name in weights)
+        assert "lm_head.weight" in weights
+        processor = AutoProcessor.from_pretrained(saved, local_files_only=True)
+        assert processor.image_processor.patch_size == 16
+    else:
+        # Transformers must see the indexed MTP key even though Qwen3 has no MTP head.
+        _, info = AutoModelForCausalLM.from_pretrained(
+            saved, output_loading_info=True, local_files_only=True
+        )
+        assert key in info["unexpected_keys"]
+        assert "mtp.fc.weight" not in info["unexpected_keys"]
+    export = tmp_path / "export"
+    _, retry = _parse_hf_ptq_args(
+        monkeypatch,
+        *("--pyt_ckpt_path", str(saved), "--recipe", args.recipe),
+        *("--skip_generate", "--export_path", str(export)),
+    )
+    retry.local_checkpoint_path = str(saved)
+    reloaded = hf_ptq.load_model(retry)
+    model, restored = loaded[0], reloaded[0]
+    assert mto.load_modelopt_state(saved / "modelopt_state.pth") == mto.modelopt_state(model)
+    assert restored._modelopt_unplaced_source_keys == [key]
+    torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
+    torch.testing.assert_close(model(**batch).logits, restored(**batch).logits, rtol=0, atol=0)
+
+    hf_ptq.quantize_main(retry, *reloaded)
+    assert torch.equal(load_file(export / indexed_weight_map(export)[key])[key], mtp)
+    assert (export / "mtp.safetensors").read_bytes() == (saved / "mtp.safetensors").read_bytes()
 
 
 @pytest.mark.parametrize(
@@ -1046,6 +1191,7 @@ def _stubbed_kld_quantize_main(monkeypatch, capsys, qformat="int8"):
     [
         ("iq2_s", None),  # a --qformat preset that calibrates layerwise
         ("int8", "encoder_decoder"),
+        ("int8", "multimodal"),
         ("int8", "cannot_generate"),
     ],
 )
@@ -1054,6 +1200,8 @@ def test_kld_eval_refuses_before_calibrating(monkeypatch, capsys, qformat, unsup
     model = get_tiny_qwen3().eval()
     if unsupported == "encoder_decoder":
         model.config.is_encoder_decoder = True
+    elif unsupported == "multimodal":
+        model.config.vision_config = {}
     elif unsupported == "cannot_generate":
         monkeypatch.setattr(model, "can_generate", lambda: False)
 

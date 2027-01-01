@@ -2376,6 +2376,40 @@ def read_unplaced_weights(model: nn.Module, *, keys_only: bool = False) -> dict[
     return out
 
 
+def carry_over_unplaced_weights(export_dir: str | Path, model: nn.Module) -> set[str]:
+    """Append weights the model never loaded and return their names from the new shard.
+
+    Run after ``save_pretrained`` and before copying off-index files. Rebuilding the index
+    from the shard headers handles both single-file and already sharded checkpoints.
+    """
+    extra = read_unplaced_weights(model)
+    if not extra:
+        return set()
+
+    export_dir = Path(export_dir)
+    shard_name = "model-carried-over.safetensors"
+    save_file(
+        {k: v.detach().contiguous().cpu() for k, v in extra.items()}, str(export_dir / shard_name)
+    )
+    print(
+        f"Carrying {len(extra)} checkpoint weight(s) the model has no parameter for into {shard_name}"
+    )
+
+    weight_map: dict[str, str] = {}
+    total_size = 0
+    for shard in sorted(export_dir.glob("*.safetensors")):
+        with safe_open(str(shard), framework="pt") as f:
+            for key in f.keys():  # noqa: SIM118 -- safe_open has no __iter__
+                weight_map[key] = shard.name
+        with open(shard, "rb") as fh:
+            header_len = int.from_bytes(fh.read(8), "little")
+        total_size += shard.stat().st_size - 8 - header_len
+
+    index = {"metadata": {"total_size": total_size}, "weight_map": weight_map}
+    (export_dir / "model.safetensors.index.json").write_text(json.dumps(index, indent=2))
+    return {key for key, shard in weight_map.items() if shard == shard_name}
+
+
 # Config attributes a distributed load sets to describe THIS RUN rather than the checkpoint: the
 # DistributedConfig transformers stamps on the config when it shards the model (the EP degree and tp
 # plan the export happened to use; not JSON-serializable either), and the base_model_ep_plan the EP

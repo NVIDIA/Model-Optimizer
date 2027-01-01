@@ -30,6 +30,7 @@ from _test_utils.torch.quantization.tied_modules import (
     wrap_in_parent_with_tied_keys,
 )
 from packaging.version import Version
+from safetensors import safe_open
 from safetensors.torch import save_file
 
 import modelopt.torch.quantization as mtq
@@ -52,6 +53,7 @@ from modelopt.torch.export.unified_export_hf import (
     _source_checkpoint,
     _write_base_config,
     _write_hf_export_config,
+    carry_over_unplaced_weights,
     collect_shared_input_modules,
     export_hf_checkpoint,
     read_unplaced_weights,
@@ -747,6 +749,74 @@ def test_fuse_prequant_layernorm_fuses_and_removes_pre_quant_scale():
 
 
 # --- carrying over weights the loader could not place --------------------------------------------
+
+
+def test_carry_over_unplaced_weights_writes_extra_shard_and_reindexes(tmp_path, monkeypatch):
+    """A single-file base checkpoint gains a shard and an index."""
+    save_file({"model.embed.weight": torch.zeros(4, 4)}, str(tmp_path / "model.safetensors"))
+    assert not (tmp_path / "model.safetensors.index.json").exists()
+
+    extra = {
+        "mtp.eh_proj.weight": torch.full((2, 2), 3.0),
+        "mtp.norm.weight": torch.full((2,), 5.0),
+    }
+    monkeypatch.setattr(unified_export_hf, "read_unplaced_weights", lambda model: extra)
+
+    assert carry_over_unplaced_weights(tmp_path, model=torch.nn.Module()) == set(extra)
+
+    shard_path = tmp_path / "model-carried-over.safetensors"
+    assert shard_path.exists()
+
+    index = json.loads((tmp_path / "model.safetensors.index.json").read_text())
+    weight_map = index["weight_map"]
+    assert weight_map == {
+        "model.embed.weight": "model.safetensors",
+        "mtp.eh_proj.weight": "model-carried-over.safetensors",
+        "mtp.norm.weight": "model-carried-over.safetensors",
+    }
+    assert index["metadata"]["total_size"] > 0
+
+    with safe_open(str(shard_path), framework="pt") as f:
+        assert set(f.keys()) == set(extra)
+        assert torch.equal(f.get_tensor("mtp.eh_proj.weight"), extra["mtp.eh_proj.weight"])
+
+
+def test_carry_over_unplaced_weights_extends_an_existing_sharded_index(tmp_path, monkeypatch):
+    """A sharded checkpoint keeps its original entries alongside the new shard."""
+    save_file({"a.weight": torch.zeros(2)}, str(tmp_path / "model-00001-of-00002.safetensors"))
+    save_file({"b.weight": torch.zeros(2)}, str(tmp_path / "model-00002-of-00002.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": 16},
+                "weight_map": {
+                    "a.weight": "model-00001-of-00002.safetensors",
+                    "b.weight": "model-00002-of-00002.safetensors",
+                },
+            }
+        )
+    )
+
+    extra = {"mtp.eh_proj.weight": torch.full((2, 2), 3.0)}
+    monkeypatch.setattr(unified_export_hf, "read_unplaced_weights", lambda model: extra)
+
+    assert carry_over_unplaced_weights(tmp_path, model=torch.nn.Module()) == set(extra)
+
+    weight_map = json.loads((tmp_path / "model.safetensors.index.json").read_text())["weight_map"]
+    assert weight_map["a.weight"] == "model-00001-of-00002.safetensors"
+    assert weight_map["b.weight"] == "model-00002-of-00002.safetensors"
+    assert weight_map["mtp.eh_proj.weight"] == "model-carried-over.safetensors"
+
+
+def test_carry_over_unplaced_weights_is_a_true_noop_when_nothing_to_carry(tmp_path, monkeypatch):
+    """Keep a single-file checkpoint unindexed when there are no extra weights."""
+    save_file({"model.embed.weight": torch.zeros(4, 4)}, str(tmp_path / "model.safetensors"))
+    monkeypatch.setattr(unified_export_hf, "read_unplaced_weights", lambda model: {})
+
+    assert carry_over_unplaced_weights(tmp_path, model=torch.nn.Module()) == set()
+
+    assert not (tmp_path / "model-carried-over.safetensors").exists()
+    assert not (tmp_path / "model.safetensors.index.json").exists()
 
 
 # ``read_unplaced_weights`` imports model_load_utils inside its try block, before it

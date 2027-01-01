@@ -914,13 +914,59 @@ ModelOpt settings in `modelopt_state.pth`, the model configuration and tokenizer
 Allow space for a full copy of the model. Algorithms such as GPTQ can change the weights
 during calibration.
 
-The intermediate checkpoint also preserves the original chat templates, parser plugins
-and other model-specific files so they remain available for offline re-export.
+The checkpoint preserves the original chat templates, parser plugins and processor files.
+It also keeps weights that Transformers did not load, including multi-token prediction
+(MTP) tensors in the main shards and separate files such as `mtp.safetensors`.
+These weights remain uncalibrated. Re-exporting the checkpoint with `hf_ptq.py` preserves
+them. The `llm_qat/train.py` and `llm_qat/export.py` scripts do not carry unloaded MTP
+weights or standalone MTP files forward.
 
-Saving supports single-process text models, including models spread over multiple GPUs.
+Saving runs in a single process, which can spread the model across several GPUs.
+Use standard Hugging Face weight filenames. A custom `transformers_weights` filename
+can make the original weights look like a separate file that needs to be copied.
 It excludes offload, low-memory mode, layerwise export, sparsity, speculative decoding,
-pre-quantized sources and checkpoints with MTP or other weights the model did not load.
+pre-quantized sources and models that build a separate MTP head during loading.
 AutoQuantize runs that only save scores or a format shard cannot write this checkpoint.
+
+#### Saving vision-language models
+
+Use `--recipe` to quantize the full model so the vision tower and language model share one
+ModelOpt state. The recipe determines which components are quantized. For example, to
+preserve the vision tower in its original precision while quantizing the language experts, run
+
+```bash
+python hf_ptq.py --pyt_ckpt_path Qwen/Qwen3.6-35B-A3B \
+    --recipe general/ptq/nvfp4_experts_only-kv_fp8 \
+    --save_pretrained_path ./calibrated-vlm --skip_export --skip_generate
+```
+
+Include the image processor files in the source snapshot even when calibrating on text
+alone. Before calibration, HF PTQ checks that it can load the image processor locally.
+
+In a fresh Python process, enable ModelOpt checkpointing before loading the full model
+so that Transformers restores the quantizers and their calibrated ranges.
+
+```python
+from transformers import AutoModelForImageTextToText, AutoProcessor
+
+import modelopt.torch.opt as mto
+
+mto.enable_huggingface_checkpointing()
+model = AutoModelForImageTextToText.from_pretrained(
+    "./calibrated-vlm", dtype="auto", device_map="auto"
+)
+processor = AutoProcessor.from_pretrained("./calibrated-vlm")
+```
+
+You can also use the full model class named in `config.json`. The causal-LM training and
+evaluation commands above apply only to text models. Use Transformers 5.21 or later to
+reload Qwen3-VL-MoE checkpoints. Models with custom code may need `trust_remote_code=True`.
+The language-only `--qformat` path and models that use a separate VLM wrapper do not
+support vision-language checkpoint saving.
+
+The saved checkpoint keeps the calibrated ranges for individual projections. Deployment
+export can merge ranges for fused projections such as Q, K and V, so evaluation results
+can differ slightly after export.
 
 ### Hugging Face framework [Script](./scripts/huggingface_example.sh)
 
