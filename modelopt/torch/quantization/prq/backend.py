@@ -22,9 +22,37 @@ from ..nn.modules.tensor_quantizer import TensorQuantizer, register_quant_backen
 from .codebook import PRQ_FORMATS
 from .quantize import prq_fake_quant
 
-__all__ = ["is_prq_quantizer", "prq_backend"]
+__all__ = ["fused_amax", "is_prq_quantizer", "prq_backend", "scale_anchor"]
 
 _EXTRA_ARGS = {"sign_scale"}
+
+
+def fused_amax(quantizer, device=None) -> torch.Tensor | None:
+    """The calibrated per-tensor amax, raised to its fused group's ``_fused_amax``; ``None`` if unset.
+
+    A configured ``constant_amax`` is returned as set, whatever calibration or a sync wrote since.
+    """
+    if quantizer._use_constant_amax:
+        return torch.full((), torch.finfo(torch.float8_e4m3fn).max, device=device)
+    amax = getattr(quantizer, "amax", None)
+    if getattr(quantizer, "_constant_amax", None) is not None:
+        if device is None and amax is not None:
+            device = amax.device
+        return torch.full((), float(quantizer._constant_amax), device=device)
+    if amax is None or amax.numel() != 1:
+        return None
+    amax = amax.detach().float().reshape(())
+    shared = getattr(quantizer, "_fused_amax", None)
+    return amax if shared is None else torch.maximum(amax, shared.detach().to(amax).reshape(()))
+
+
+def scale_anchor(quantizer, weight: torch.Tensor) -> torch.Tensor | None:
+    """:func:`fused_amax`, never below ``weight``'s own amax: the anchor of its scale grid."""
+    amax = fused_amax(quantizer, weight.device)
+    if amax is None:
+        return None
+    own = torch.linalg.vector_norm(weight.detach(), float("inf")).float()  # no full-size abs()
+    return torch.maximum(amax.to(own.device), own)
 
 
 class _StraightThrough(torch.autograd.Function):
@@ -41,9 +69,9 @@ def prq_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
     """Fake-quantize ``inputs`` to the PRQ format named by ``quantizer.num_bits``.
 
     The quantizer's ``block_sizes[-1]`` sets the E4M3 scale block; ``backend_extra_args`` may set
-    ``sign_scale``. Scales are anchored at the tensor's own amax, so a weight sharded by tensor or
-    FSDP2 parallelism is anchored per shard, as the internal kernels do. A weight whose encoding is
-    pinned to ``quantizer`` (see :mod:`.pinning`) is decoded from the pin instead.
+    ``sign_scale``. Scales are anchored at :func:`scale_anchor`: the calibrated per-tensor amax,
+    shared across fused weights, or before calibration the tensor's own amax. A weight whose
+    encoding is pinned to ``quantizer`` (see :mod:`.pinning`) is decoded from the pin instead.
 
     Rows are zero-padded at their end to whole blocks, as the packed export pads them. With
     ``"type": "dynamic"`` block sizes, as NVFP4 uses, max calibration records the per-tensor amax
@@ -71,6 +99,7 @@ def prq_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
     if pinned is not None:
         # Served only to forwards that cannot train the weight, so no gradient path is needed.
         return decode_weight(**pinned, fmt=num_bits, in_features=k, dtype=inputs.dtype)
+    kwargs["global_amax"] = scale_anchor(quantizer, inputs)
     pad = -k % block_size
     padded = torch.nn.functional.pad(inputs, (0, pad)) if pad else inputs
     return _StraightThrough.apply(padded, kwargs)[..., :k]

@@ -729,6 +729,8 @@ class _WeightEncoder:
 class WeightCachePolicy(_WeightEncoder):
     """Decides, after max calibration, which quantizers may cache the encodings forwards compute."""
 
+    share_fused_amax = False  # True: fused weights (q/k/v, gate/up) first share their largest amax
+
     def enable_cache(self, quantizer, enabled: bool) -> None:
         """Let ``quantizer`` keep the encodings its forwards compute, if ``enabled``; drop old ones.
 

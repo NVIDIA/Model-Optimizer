@@ -203,16 +203,20 @@ def check_weight_packable(
 def pack_weight(
     weight: torch.Tensor, quantizer: TensorQuantizer, input_quantizer=None
 ) -> dict[str, torch.Tensor]:
-    """Encode ``weight`` as ``quantizer`` quantizes it, anchored at the quantizer's scalar amax.
+    """Encode ``weight`` anchored at its quantizer's scalar amax, as export resolved it.
 
-    Returns the tensors of :func:`encode_weight`, from a pin valid at that amax. The amax is the one
-    max calibration records, which export shares across the weights a serving engine fuses.
+    Export gives the weights it fuses (q/k/v, gate/up) their largest amax, the grid max calibration
+    pinned them at. Returns the tensors of :func:`encode_weight`, from a pin valid at that amax.
     """
     # Local: the pinning module imports this one.
+    from .backend import fused_amax
     from .pinning import pinned_encoding
 
     check_weight_packable(weight.shape[-1], quantizer, input_quantizer)
+    # Export may already have unified configured ranges across projections.
     amax = quantizer.amax
+    if quantizer._use_constant_amax or amax is None:
+        amax = fused_amax(quantizer, weight.device)
     if amax is None or amax.numel() != 1:
         raise RuntimeError(
             "The PRQ weight quantizer has no per-tensor amax; calibrate it with max."

@@ -193,20 +193,16 @@ def test_pin_misses_a_weight_of_another_width():
     assert pinned_encoding(quantizer, wide) is None
 
 
-def test_pin_serves_each_expert_at_its_anchor_unseen_by_state_and_dropped_by_transforms():
+def test_pin_serves_each_expert_as_vllm_folds_them_unseen_by_state_and_dropped_by_transforms():
     weight = torch.randn(3, 4, 64, generator=torch.Generator().manual_seed(0))
     quantizer = _quantizer("prq3", 16, {}, "dynamic")
     quantizer.amax = weight.abs().amax()
     state = dict(quantizer.state_dict())
     whole = _pin_weight(weight, quantizer)
 
-    amax = float(quantizer.amax)  # as export anchors each expert of the fused weight
-
     for i in range(3):
-        assert torch.equal(
-            pinned_encoding(quantizer, weight[i], amax)["weight"], whole["weight"][i]
-        )
-    assert pinned_encoding(quantizer, weight.reshape(12, 64)[2:6], amax) is None  # straddles two
+        assert torch.equal(pinned_encoding(quantizer, weight[i])["weight"], whole["weight"][i])
+    assert pinned_encoding(quantizer, weight.reshape(12, 64)[2:6]) is None  # straddles two experts
     assert state.keys() == quantizer.state_dict().keys()
     assert "row_keys" not in str(quantizer.get_modelopt_state())  # nor in Megatron extra state
     quantizer.float()
@@ -227,3 +223,18 @@ def test_decode_and_row_keys_are_chunk_size_independent(monkeypatch):
         decode_weight(**packed, fmt="prq3", in_features=64, dtype=torch.bfloat16), whole
     )
     assert torch.equal(pinning._weight_keys(weight), keys)
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"), [({"use_constant_amax": True}, 448.0), ({"constant_amax": 2.0}, 2.0)]
+)
+def test_configured_prq_range_without_calibration(config, expected):
+    from modelopt.torch.quantization.prq.backend import scale_anchor
+
+    q = _quantizer("prq3", 16, {}, "dynamic")
+    q.set_from_attribute_config(config)
+    weight = torch.ones(2, 16)
+    assert scale_anchor(q, weight).item() == expected
+    assert torch.equal(
+        q(weight), decode_weight(**pack_weight(weight, q), fmt="prq3", in_features=16)
+    )
