@@ -17,9 +17,11 @@ result as two AutoQuantize recipes that run with one ``hf_ptq.py`` command.
 
 On `NVIDIA Nemotron 3.5 Bolt 74B-A9B
 <https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16>`__, post-training quantization
-(PTQ) with the recipe matches the `24GB release
-<https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB>`__ at the same size. That
-release was trained with Quantization-Aware Distillation (QAD); the recipe needs no training. We
+(PTQ) with the recipe's settings matched the `24GB release
+<https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB>`__ at the same size in our
+experiments. That release was trained with Quantization-Aware Distillation (QAD); the recipe needs
+no training. The Bolt experiments ran the recipe's settings through a script on an earlier ModelOpt,
+not through the ``hf_ptq.py`` command; `Results on Nemotron 3.5 Bolt`_ says what differs. We
 compare models by *held-out KL*, the KL divergence of a model's next-token distribution from BF16's
 on documents not used for calibration (lower is better), and by AA-LCR, GPQA Diamond and SciCode.
 
@@ -84,8 +86,8 @@ works: each layer's error is small, so the errors add up about independently, an
 alone predicts its cost in the full model. At 2 bits it does not. On Bolt,
 each routed-expert group's IQ1_M error looks small on its own, so the default KL search put every
 routed expert at IQ1_M and spent the saved bytes on the shared experts. The routed experts' errors
-compounded, and the model came out worse than uniform IQ2_XXS at the same size: held-out KL 0.146
-against 0.103.
+compounded, and the model came out worse than uniform IQ2_XXS under the same 2.0625-bit budget
+(22.2 GB used against 22.4 GB): held-out KL 0.146 against 0.103.
 
 What the Recipes Change
 ***********************
@@ -340,12 +342,15 @@ Try It
 ******
 
 The recipes, ``context_quant_level`` and the mixed-format serving conversion are on ``main`` but not
-yet in a release (ModelOpt 0.49.0 does not have them), so install ModelOpt from a clone:
+yet in a release (ModelOpt 0.49.0 does not have them), so install ModelOpt from a clone. Start from
+a CUDA environment with PyTorch installed: the example requirements include ``flash-attn``, which
+builds against that PyTorch. Bolt needs transformers 5.9 or later:
 
 .. code-block:: bash
 
    git clone https://github.com/NVIDIA/Model-Optimizer.git && cd Model-Optimizer
-   python -m pip install -e '.[hf]'
+   python -m pip install -e '.[hf]' 'transformers>=5.9'
+   python -m pip install flash-attn --no-build-isolation
    python -m pip install -r examples/hf_ptq/requirements.txt
 
 Run the command once to search, then run it again to finalize and export. Both runs share the
@@ -382,8 +387,10 @@ without ``kv_cache`` it is still how to keep the KV cache in BF16. For Qwen3.6-3
   format shard per GPU and merge them, as described in `Scoring and finalizing AutoQuantize in
   separate runs
   <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/hf_ptq#scoring-and-finalizing-autoquantize-in-separate-runs>`__:
-  six shards took under two hours, and the merge run, which finalizes and exports, about half an
-  hour more. The 512-sample command above takes longer. The `Bolt recipe's README
+  six shards took under two hours. In the merge run, which finalizes and exports, everything but
+  replaying the shards' format choices took about half an hour; that replay then took hours, and
+  `#3583 <https://github.com/NVIDIA/Model-Optimizer/pull/3583>`__ has since cut it to seconds. We
+  have not timed a whole merge run on ``main``. The 512-sample command above takes longer. The `Bolt recipe's README
   <https://github.com/NVIDIA/Model-Optimizer/tree/main/modelopt_recipes/models/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/auto_quantize>`__
   has the sharded commands.
 * **Bolt loads through its own code**, hence ``--trust_remote_code``, and needs transformers 5.9 or
