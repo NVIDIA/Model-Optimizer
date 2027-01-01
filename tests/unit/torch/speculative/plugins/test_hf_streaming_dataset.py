@@ -104,26 +104,33 @@ def test_getitem_resamples_past_unfit_entries():
     assert ds[3] == {"sentinel": 3}
 
 
-def test_circuit_breaker_trips_on_consecutive_failures():
-    """When _fetch keeps hitting transient errors (server down), __getitem__ raises
-    after the threshold instead of silently resampling the whole corpus."""
-    threshold = 3
+@pytest.mark.parametrize(
+    ("delay", "error", "attempts"),
+    [(0, RuntimeError, 4), (0.5, TimeoutError, 3), (1, TimeoutError, 2)],
+)
+def test_fetch_retries_stop_at_failure_limit_or_deadline(monkeypatch, delay, error, attempts):
+    fetched = []
+    clock = types.SimpleNamespace(monotonic=lambda: len(fetched) * delay)
+    monkeypatch.setattr(hf_streaming_dataset, "time", clock)
 
     class _AlwaysFails(StreamingDataset):
         def _tokenize_entry(self, entry):
             return {"cid": str(entry["id"]), "token_ids": [1], "loss_mask": None}
 
         def _fetch(self, sample):
-            # A down server surfaces as a transport error, which the breaker counts.
+            fetched.append(sample["cid"])
             raise httpx.ConnectError("simulated server down")
 
     ds = _AlwaysFails(
         _entries(20),
         tokenizer=MagicMock(),
-        config=StreamingConfig(fail_after_consecutive_skips=threshold),
+        config=StreamingConfig(request_timeout=1, fail_after_consecutive_skips=4),
     )
-    with pytest.raises(RuntimeError, match="consecutive _fetch failures"):
+    with pytest.raises(error) as exc:
         ds[0]
+    assert fetched == ["0"] * attempts
+    if error is TimeoutError:
+        assert isinstance(exc.value.__cause__, httpx.ConnectError)
 
 
 def test_contract_violation_propagates_not_swallowed():

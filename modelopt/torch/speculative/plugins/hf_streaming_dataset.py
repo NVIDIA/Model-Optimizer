@@ -274,9 +274,9 @@ class StreamingDataset(Dataset):
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         """Tokenize -> fetch -> format the sample at ``idx``, resampling on miss.
 
-        An unfit entry advances to the next index. Transient errors retry the same
-        tokenized sample. Fetch failures count toward
-        the circuit breaker, which raises once ``fail_after_consecutive_skips`` is hit.
+        An unfit entry advances to the next index. After a transient failure, retry
+        the same sample for up to one ``request_timeout``. The consecutive failure
+        limit still applies. An in-flight fetch can finish after the deadline.
         """
         n = len(self.entries)
         for offset in range(n):
@@ -284,6 +284,7 @@ class StreamingDataset(Dataset):
             sample = self._tokenize_entry(entry)
             if sample is None:
                 continue  # entry unfit pre-fetch; server not at fault, try the next one
+            retry_deadline = None
             while True:
                 try:
                     fetched = self._fetch(sample)
@@ -291,6 +292,12 @@ class StreamingDataset(Dataset):
                 except _TRANSIENT_FETCH_ERRORS as e:
                     warn_rank_0(f"[streaming] fetch error for {sample['cid']}: {e!r}")
                     self._record_fetch_failure(sample["cid"])
+                    if retry_deadline is None:
+                        retry_deadline = time.monotonic() + self.config.request_timeout
+                    elif time.monotonic() >= retry_deadline:
+                        raise TimeoutError(
+                            f"Retry deadline exceeded for sample {sample['cid']}"
+                        ) from e
             if fetched is None:
                 self._record_fetch_failure(sample["cid"])
                 continue
