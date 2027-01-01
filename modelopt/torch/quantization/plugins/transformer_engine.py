@@ -19,17 +19,21 @@ import inspect
 import warnings
 
 import torch
+import torch.nn.modules.module as torch_module
 import transformer_engine as te
 import transformer_engine.pytorch.module.grouped_linear as te_grouped_linear
 import transformer_engine.pytorch.module.layernorm_linear as te_layernorm_linear
 import transformer_engine.pytorch.module.linear as te_linear
 
 from modelopt import env
-from modelopt.torch.quantization.utils import replace_function
+from modelopt.torch.quantization import tensor_quant
+from modelopt.torch.quantization.utils import is_torch_export_mode, replace_function
 from modelopt.torch.quantization.utils.core_utils import apply_without_qdq
+from modelopt.torch.quantization.utils.weight_cache import _has_active_weight_cache
 
 from ..ggml.common import pin_names
 from ..nn import GroupedQuantizer, QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
+from ..nn.modules.tensor_quantizer import _stacked_fake_quant_params
 from .custom import _ParallelLinear
 
 
@@ -49,10 +53,70 @@ def _assert_te_fp8_enabled():
 
 
 def _is_calibrating(quantizer):
-    """Return whether a tensor or sequential quantizer is collecting calibration stats."""
-    if isinstance(quantizer, SequentialQuantizer):
-        return any(getattr(q, "_if_calib", False) for q in quantizer)
-    return getattr(quantizer, "_if_calib", False)
+    """Return whether a tensor or sequential quantizer collects stats or has quantization off.
+
+    Max calibration stops the weight quantizers collecting after its direct weight pass, but keeps
+    their quantization off until it finishes.
+    """
+    quantizers = quantizer if isinstance(quantizer, SequentialQuantizer) else (quantizer,)
+    return any(
+        getattr(q, "_if_calib", False) or not getattr(q, "_if_quant", True) for q in quantizers
+    )
+
+
+def _try_grouped_weight_quant(quantizers: GroupedQuantizer, weights: tuple[torch.Tensor, ...]):
+    """Batch the expert weights while preserving Megatron's parameter-gather pre-hooks."""
+    if (
+        len(weights) < 2
+        or len(weights) != len(quantizers)
+        or torch.compiler.is_compiling()
+        or is_torch_export_mode()
+        or torch.jit.is_tracing()
+        or torch.onnx.is_in_onnx_export()
+        or torch_module._global_forward_pre_hooks
+        or torch_module._global_forward_hooks
+        or torch_module._global_backward_pre_hooks
+        or torch_module._global_backward_hooks
+        or not getattr(quantizers[0], "is_nvfp4_dynamic", False)
+        # The direct kernel passes gradients through to the individual weights.
+        or not getattr(quantizers[0], "_pass_through_bwd", False)
+        or _has_active_weight_cache(quantizers)
+    ):
+        return None
+    first = weights[0]
+    if not all(
+        type(w) in (torch.Tensor, torch.nn.Parameter)
+        and w.is_cuda
+        and w.numel()
+        and w.device == first.device
+        and w.shape == first.shape
+        and w.dtype == first.dtype
+        and w.requires_grad == first.requires_grad
+        for w in weights
+    ):
+        return None
+    # Megatron DDP installs parameter-gather hooks on every submodule. Only those hooks
+    # can run ahead of the batch. User hooks may depend on the per-expert call order.
+    hooks = [
+        (hook, q, weight)
+        for q, weight in zip(quantizers, weights)
+        for hook in q._forward_pre_hooks.values()
+    ]
+    if any(
+        getattr(hook, "__module__", None) != "megatron.core.distributed.distributed_data_parallel"
+        for hook, _, _ in hooks
+    ):
+        return None
+    params = _stacked_fake_quant_params(quantizers, first, allow_forward_pre_hooks=True)
+    if params is None:
+        return None
+    for hook, q, weight in hooks:
+        if hook(q, (weight,)) is not None:
+            raise RuntimeError(
+                "Megatron DDP parameter-gather hook unexpectedly replaced its input."
+            )
+    amax, _ = params
+    return tensor_quant.grouped_nvfp4_fake_quant(amax, *weights)
 
 
 @QuantModuleRegistry.register({te.pytorch.Linear: "te_Linear"})
@@ -393,10 +457,14 @@ class _QuantTEGroupedLinear(_ParallelLinear):
         if use_compiled_loop:
             quantized_weights = self._compiled_weight_quantizer_loop(*weights)
         else:
-            quantized_weights = tuple(
-                (self.weight_quantizer[gemm_idx] if grouped else self.weight_quantizer)(weight)
-                for gemm_idx, weight in enumerate(weights)
+            quantized_weights = (
+                _try_grouped_weight_quant(self.weight_quantizer, weights) if grouped else None
             )
+            if quantized_weights is None:
+                quantized_weights = tuple(
+                    (self.weight_quantizer[gemm_idx] if grouped else self.weight_quantizer)(weight)
+                    for gemm_idx, weight in enumerate(weights)
+                )
         for gemm_idx, quantized_weight in enumerate(quantized_weights):
             new_args[weights_start + gemm_idx] = quantized_weight
         output = getattr(package, func_name)(*new_args)

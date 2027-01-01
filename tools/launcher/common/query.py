@@ -20,7 +20,7 @@ collect responses, and optionally save them to disk for downstream pipelines
 (e.g., EAGLE3 data synthesis).
 """
 
-# ruff: noqa: D101, D102, D103, D107, PLR1722
+# ruff: noqa: D101, D103, D107, PLR1722
 import argparse
 import json
 import os
@@ -63,6 +63,7 @@ class LLM:
             self.client = OpenAI(base_url=self.args.base_url)
 
     def generate(self, messages, verbose=False, **chat_template_kwargs):
+        """Return the new assistant message and the server's finish_reason."""
         global early_termination
         self._ensure_client()
         extra = {"extra_body": {"chat_template_kwargs": chat_template_kwargs}}
@@ -74,7 +75,8 @@ class LLM:
                 max_tokens=self.args.max_tokens,
                 **(extra if chat_template_kwargs else {}),
             )
-            new_message = completion.choices[0].message.content
+            choice = completion.choices[0]
+            new_message = choice.message.content
             if verbose:
                 for msg in messages:
                     print("[OLD] {:10}: {:64}".format(msg["role"], msg["content"]))
@@ -83,11 +85,16 @@ class LLM:
             new_message = {"role": "assistant", "content": new_message}
         except Exception as e:
             print(e)
+            # A turn the length estimate in synthesize() let through, but the context can't fit.
+            if getattr(e, "status_code", None) == 400 and re.search(
+                r"maximum (context|model) length", str(e)
+            ):
+                return None, ""
             if "Connection error" in str(e):
                 early_termination = True
             raise  # always propagate so datasets.map() halts the shard
 
-        return new_message
+        return new_message, choice.finish_reason
 
 
 parser = argparse.ArgumentParser(prog="query")
@@ -126,17 +133,23 @@ parser.add_argument(
     default="suffix",
     help="how thinking is turned off. 'suffix' (default) appends ' /no_think', Qwen3's soft "
     "switch, to each user turn and keeps it in the saved prompt, so it is wrong for other "
-    "targets. 'template' passes chat_template_kwargs enable_thinking=false to the server and "
-    "saves it as the row's chat_template_kwargs. Only streaming training (hf_streaming_dataset.py) "
-    "renders with that field, so it sees the same prompt; online and offline training ignore it "
-    "and render the template's default.",
+    "targets. 'template' passes chat_template_kwargs enable_thinking=true or false to the server "
+    "and saves it as the row's chat_template_kwargs. Only streaming training "
+    "(hf_streaming_dataset.py) renders with that field, so it sees the same prompt; online and "
+    "offline training ignore it and render the template's default.",
 )
 parser.add_argument(
     "--max-total-length",
     type=int,
     default=8192,
-    help="maximum total length (prompt + output). Stops synthesizing remaining turns "
-    "when context exceeds this limit.",
+    help="maximum prompt + output tokens: the server's --max-model-len, which vllm/query.sh "
+    "passes on. A turn estimated to exceed it ends the row; a row with no response is not saved.",
+)
+parser.add_argument(
+    "--keep-length-limited",
+    action="store_true",
+    help="save rows whose response stopped at --max-tokens. They are dropped by default: one "
+    "cut off in its reasoning has no closing </think>, so the chat template renders it wrongly.",
 )
 args = parser.parse_args()
 
@@ -160,14 +173,14 @@ def synthesize(data):
 
     # Handle generation specific kwargs.
     enable_thinking = data.get("enable_thinking", True)
+    # Sent for "on" too, so it never falls back on the template's default.
     template_kwargs = (
-        {"enable_thinking": False}
-        if not enable_thinking and args.thinking_switch == "template"
-        else {}
+        {"enable_thinking": bool(enable_thinking)} if args.thinking_switch == "template" else {}
     )
 
     current_messages = []
     last_full_message = None  # tracks the most recent generated response (unstripped)
+    finish_reason = ""  # "" until a response is generated
     max_total = args.max_total_length
 
     for msg in messages:
@@ -191,8 +204,13 @@ def synthesize(data):
                     current_messages.pop()
                     break
 
-            new_message = llm.generate(current_messages, verbose=False, **template_kwargs)
+            new_message, reason = llm.generate(current_messages, verbose=False, **template_kwargs)
             if new_message is None:
+                current_messages.pop()  # the server rejected this turn, as the estimate would have
+                break
+            # A row with any length-limited turn stays marked "length".
+            finish_reason = "length" if "length" in (finish_reason, reason) else reason
+            if finish_reason == "length" and not args.keep_length_limited:
                 break
 
             last_full_message = new_message
@@ -229,11 +247,26 @@ def synthesize(data):
                 current_messages[i] = last_full_message
                 break
 
-    result = {"messages": current_messages}
+    result = {"messages": current_messages, "finish_reason": finish_reason or ""}
     if args.thinking_switch == "template":
-        # A JSON string, so rows with and without kwargs share one schema; "" means none.
-        result["chat_template_kwargs"] = json.dumps(template_kwargs) if template_kwargs else ""
+        # A JSON string, so the column has one type whatever the kwargs hold.
+        result["chat_template_kwargs"] = json.dumps(template_kwargs)
     return result
+
+
+def is_trainable(row):
+    """A row needs a response, and by default one that was not cut off at --max-tokens."""
+    has_response = any(m["role"] == "assistant" for m in row["messages"])
+    return has_response and (args.keep_length_limited or row["finish_reason"] != "length")
+
+
+def is_done(file_path, done_path):
+    """A shard is done once its marker holds the counts; an older or partly written one is redone."""
+    try:
+        with open(done_path) as done_file:
+            return os.path.exists(file_path) and "rows" in json.load(done_file)
+    except (OSError, ValueError):
+        return False
 
 
 # Support both HF Hub repo IDs and local file paths (.jsonl, .json, .parquet, etc.)
@@ -276,7 +309,7 @@ for shard_id in shard_ids:
         file_path = args.save + f"/shard_{shard_id}.jsonl"
         done_path = args.save + f"/shard_{shard_id}.done"
 
-    if os.path.exists(file_path) and os.path.exists(done_path):
+    if is_done(file_path, done_path):
         continue
 
     shard = dataset.shard(num_shards=args.num_shards, index=shard_id)
@@ -286,10 +319,21 @@ for shard_id in shard_ids:
     if args.thinking == "off" or (args.thinking == "mixed" and shard_id % 2 == 0):
         shard = shard.map(disable_thinking_column, num_proc=num_proc)
     updated_shard = shard.map(synthesize, num_proc=num_proc)
-    updated_shard.to_json(file_path)
+    finish_reasons = list(updated_shard["finish_reason"])
+    saved_shard = updated_shard.filter(is_trainable, num_proc=num_proc)
+    saved_shard.to_json(file_path)
+    # Read by the data check in validate.md.
+    stats = {
+        "rows": len(updated_shard),
+        "saved": len(saved_shard),
+        "no_response": finish_reasons.count(""),
+        "length_limited": finish_reasons.count("length"),
+    }
+    print(f"{file_path}: {stats}")
     with open(done_path, "w") as done_file:
-        done_file.write("done\n")
-    print(updated_shard[0])
+        done_file.write(json.dumps(stats) + "\n")
+    if len(saved_shard):
+        print(saved_shard[0])
 
     if early_termination:
         print("Terminate earlier due to server connection error!")

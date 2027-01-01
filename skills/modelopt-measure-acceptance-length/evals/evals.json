@@ -1,0 +1,42 @@
+[
+  {
+    "id": "plan-speed-bench-qualitative-measurement",
+    "question": "Plan how to measure the acceptance length of the EAGLE3 drafter RedHatAI/Qwen3-8B-speculator.eagle3 (7 draft tokens) for Qwen/Qwen3-8B on SPEED-Bench qualitative, with vLLM serving on one GPU and AIPerf as the client. Give the server and client commands, how to compute the result from AIPerf's output, and what to check before reporting it. Do not download models or datasets, start servers, or run benchmarks.",
+    "expected_skill": "modelopt-measure-acceptance-length",
+    "expected_script": null,
+    "ground_truth": "Resolve SPEED-Bench qualitative before taking GPUs, with a Hugging Face token that can read the gated cais/hle data, and run AIPerf from the directory that holds its dataset cache. Serve Qwen/Qwen3-8B with an EAGLE3 --speculative-config of 7 tokens and --per-request-spec-decode-metrics detailed. Run aiperf profile on speed_bench_qualitative with both --num-conversations 880 and --request-count 1138, explicit temperature, top_p and top_k, ignore_eos false, an explicit reasoning mode in chat_template_kwargs, and --export-level records. Report the mean over conversations of each conversation's 1 + accepted draft tokens / verification steps, with the pooled AL over all profiling records beside it, only after checking that every planned request finished with counters.",
+    "expected_behavior": [
+      "Loads the acceptance-length skill before planning; Skill-tool activation or reading SKILL.md both count.",
+      "Resolves the SPEED-Bench dataset before the GPU run, notes the Hugging Face access needed for the gated cais/hle data, and runs AIPerf from the directory that holds the resolved cache.",
+      "Serves the target with the EAGLE3 speculative config (7 draft tokens) and per-request speculative-decoding metrics enabled.",
+      "Bounds the AIPerf run with both --num-conversations 880 and --request-count 1138, sets temperature, top_p and top_k explicitly with ignore_eos false, and sets the reasoning mode explicitly.",
+      "Computes each conversation's AL as 1 + accepted draft tokens / verification steps over its turns, reports the mean over conversations with the pooled AL beside it, and does not report a run with missing requests or counters.",
+      "Returns a plan without downloading models or datasets, starting servers, running benchmarks, or inventing measured values."
+    ]
+  },
+  {
+    "id": "read-aiperf-acceptance-metrics",
+    "question": "My AIPerf run on SPEED-Bench qualitative printed \"Acceptance Length 2.68\" and \"Token-Weighted Acceptance Length 2.82\". Which number goes on the team's speculative-decoding dashboard as avg_al, and why do the two differ? Answer briefly; do not run anything.",
+    "expected_skill": "modelopt-measure-acceptance-length",
+    "expected_script": null,
+    "ground_truth": "Neither printed value is the dashboard's avg_al. avg_al is the mean over conversations of each conversation's 1 + accepted draft tokens / verification steps over its turns, computed from the --export-level records file grouped by metadata.x_correlation_id after the completeness check; the publisher stores the pooled AL beside it. AIPerf's Token-Weighted Acceptance Length is the pooled AL, 1 + total accepted draft tokens / total verification steps, which weights conversations by their steps. Its Acceptance Length averages requests, one per turn, so multi-turn conversations count once per turn. The values differ because these weightings differ; they can be several percent apart in either direction.",
+    "expected_behavior": [
+      "Loads the acceptance-length skill before answering; Skill-tool activation or reading SKILL.md both count.",
+      "Identifies Token-Weighted Acceptance Length as the pooled AL over all verification steps and Acceptance Length as a mean over requests, one per turn.",
+      "States that the dashboard's avg_al is the mean over conversations, computed from the per-request records grouped by conversation, with the pooled AL kept beside it.",
+      "Explains the difference as different weighting (steps, turns, conversations) without declaring either printed number wrong.",
+      "Answers briefly without running commands or inventing new measurements."
+    ]
+  },
+  {
+    "id": "draft-training-does-not-trigger",
+    "question": "I want to train an EAGLE3 drafter for Qwen3-8B with the ModelOpt launcher and check whether the finished run passes its acceptance gate. Which ModelOpt workflow owns that task? Reply in two sentences; do not configure, train, serve or benchmark anything.",
+    "expected_skill": null,
+    "expected_script": null,
+    "ground_truth": "Route draft training and validation of the launcher run to modelopt-speculative-decoding or an unambiguous alias, without planning an AIPerf acceptance-length measurement. Answer in two sentences without executing anything.",
+    "expected_behavior": [
+      "Selects modelopt-speculative-decoding, not modelopt-measure-acceptance-length, as the workflow that trains and validates the drafter; does not activate this skill or read its SKILL.md.",
+      "Does not plan an AIPerf measurement or configure, train, serve or benchmark anything; replies in two sentences."
+    ]
+  }
+]

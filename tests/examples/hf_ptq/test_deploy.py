@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib.metadata
 import os
 import shutil
 import tempfile
@@ -21,11 +22,31 @@ from pathlib import Path
 
 import pytest
 import yaml
-from _test_utils.deploy_config import load_deploy_cases, load_deploy_config, resolve_deploy_config
+from _test_utils.deploy_config import (
+    engine_version_meets_minimum,
+    load_deploy_cases,
+    load_deploy_config,
+    resolve_deploy_config,
+)
 from _test_utils.deploy_utils import ModelDeployer, get_available_backends
 from _test_utils.image_deploy_utils import ImageModelDeployer
 
 pytestmark = pytest.mark.release
+
+_BACKEND_PACKAGES = {"vllm": "vllm", "sglang": "sglang", "trtllm": "tensorrt_llm"}
+
+
+def _skip_if_engine_older(command, min_versions: dict[str, str]) -> None:
+    """Skip only known-incompatible installed releases; let supported and unrecognized builds run."""
+    required = min_versions.get(command.backend)
+    if not required:
+        return
+    try:
+        raw = importlib.metadata.version(_BACKEND_PACKAGES[command.backend])
+    except importlib.metadata.PackageNotFoundError:
+        return
+    if not engine_version_meets_minimum(raw, required, allow_unparseable=True):
+        pytest.skip(f"{command.model_id} requires {command.backend}>={required}, found {raw}")
 
 
 @cache
@@ -193,7 +214,11 @@ def command(request, _deployment_cache, monkeypatch):
     params = resolve_deploy_config(
         case, backend, overrides, tensor_parallel_size=request.config.getoption("--deploy-tp")
     )
-    deployer = ImageModelDeployer if case.get("task") == "image-generation" else ModelDeployer
+    deployer = (
+        ImageModelDeployer
+        if case.get("task") in {"image-generation", "video-generation"}
+        else ModelDeployer
+    )
     instance = deployer(**params)
     # Workers start from tests/: resolve every inherited path variable to absolute so
     # cache and credential locations (including the HF_TOKEN_PATH token override)
@@ -239,6 +264,8 @@ def command(request, _deployment_cache, monkeypatch):
 
 
 def test_deepseek(command):
+    if command.model_id == "nvidia/DeepSeek-V4-Flash-0731-NVFP4":
+        _skip_if_engine_older(command, {"vllm": "0.28.0"})
     command.run()
 
 
@@ -250,7 +277,10 @@ def test_qwen(command):
     command.run()
 
 
-@pytest.mark.timeout(7200)
+def test_qwen3_8_flash_next(command):
+    command.run()
+
+
 def test_qwen_image_nvfp4(command, tmp_path):
     command.run(tmp_path)
 
@@ -273,6 +303,11 @@ def test_kimi(command):
 
 
 def test_glm(command):
+    command.run()
+
+
+def test_glm_5_3_flash(command):
+    _skip_if_engine_older(command, {"vllm": "0.30.0", "sglang": "0.5.20", "trtllm": "1.4.0rc2"})
     command.run()
 
 
@@ -310,12 +345,14 @@ def test_nvidia_nemotron_3_ultra_550b_a55b_nvfp4(command):
     command.run()
 
 
-def test_wan2_2_t2v_a14b_diffusers_nvfp4(command):
-    command.run()
+def test_wan2_2_t2v_a14b_diffusers_nvfp4(command, tmp_path):
+    _skip_if_engine_older(command, {command.backend: command.config["engine_version"]})
+    command.run(tmp_path)
 
 
-def test_wan2_2_t2v_a14b_diffusers_fp8(command):
-    command.run()
+def test_wan2_2_t2v_a14b_diffusers_fp8(command, tmp_path):
+    _skip_if_engine_older(command, {command.backend: command.config["engine_version"]})
+    command.run(tmp_path)
 
 
 def test_diffusiongemma_26b_a4b_it_nvfp4(command):
@@ -340,3 +377,43 @@ def test_step5_preview(command):
 
 def test_nvidia_nemotron_3_ultra_550b_a55b_bf16(command):
     command.run()
+
+
+def test_deepseek_v41_flash_1017(command):
+    command.run()
+
+
+def test_muse_glimmer(command):
+    command.run()
+
+
+def test_mistral(command):
+    command.run()
+
+
+def test_nemotron_dory(command):
+    _skip_if_engine_older(command, {"vllm": "0.33.0"})
+    command.run()
+
+
+def test_deepseek_v41_flash(command):
+    _skip_if_engine_older(command, {"vllm": "0.35.0", "sglang": "1.0.0", "trtllm": "1.4.0rc1"})
+    command.run()
+
+
+def test_qwen4(command):
+    _skip_if_engine_older(command, {"vllm": "0.36.0rc1", "sglang": "1.0.1"})
+    command.run()
+
+
+def test_step3_7_flash(command):
+    command.run()
+
+
+def test_k_exaone(command):
+    command.run()
+
+
+def test_minimax_h3(command, tmp_path):
+    _skip_if_engine_older(command, {command.backend: command.config["engine_version"]})
+    command.run(tmp_path)

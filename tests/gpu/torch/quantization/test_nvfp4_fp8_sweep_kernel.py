@@ -25,6 +25,7 @@ plus dispatch coverage for the conditions that gate the fast path.
 import os
 import time
 from contextlib import contextmanager
+from functools import partial
 
 import pytest
 import torch
@@ -600,3 +601,37 @@ def test_speedup_report(capsys):
             f"  triton fast path: {tri_t * 1e3:8.2f} ms\n"
             f"  speedup: {speedup:.1f}x"
         )
+
+
+@requires_triton
+@pytest.mark.parametrize("use_hessian", [False, True], ids=["mse", "hessian"])
+def test_sweep_past_int32_element_offsets(use_hessian):
+    """Blocks at element offsets of 2**31 and above get the scales of their own values.
+
+    With int32 offsets they are read from outside the weight: wrong scales, or an illegal access.
+    """
+    n_blocks = 2**27 + 64  # the last 64 blocks start at element offsets >= 2**31
+    tail = 320  # 256 blocks below 2**31 and the 64 above; starts on a tile boundary of both kernels
+    bytes_needed = n_blocks * (BLOCK_SIZE * 2 + 4)  # bf16 weight + fp32 best_amax
+    free, _ = torch.cuda.mem_get_info()
+    if free < bytes_needed + (1 << 30):
+        pytest.skip(f"needs ~{bytes_needed / 2**30:.1f} GiB free GPU memory")
+
+    torch.manual_seed(0)
+    # Zeros outside the checked tail cost the sweep the same work and save a 4 GiB randn.
+    x = torch.zeros(n_blocks, BLOCK_SIZE, device="cuda", dtype=torch.bfloat16)
+    x[-tail:] = torch.randn(tail, BLOCK_SIZE, device="cuda", dtype=torch.bfloat16)
+    global_amax = x[-tail:].float().abs().amax()
+    if use_hessian:
+        a = torch.randn(8, BLOCK_SIZE, BLOCK_SIZE, device="cuda")  # 8 cin-blocks per output row
+        sweep = partial(nvfp4_fp8_scale_sweep_hessian, global_amax=global_amax, hessian=a @ a.mT)
+    else:
+        sweep = partial(nvfp4_fp8_scale_sweep, global_amax=global_amax)
+
+    full = sweep(x)[-tail:]
+    # Same kernel on the tail alone: small offsets, every block at the same place in its tile.
+    differs = full != sweep(x[-tail:])
+    assert not differs.any(), (
+        f"{int(differs[:-64].sum())} of {tail - 64} blocks below element offset 2**31 and "
+        f"{int(differs[-64:].sum())} of 64 at or above it differ from the sweep of the tail alone"
+    )

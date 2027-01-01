@@ -241,6 +241,11 @@ def _suspend_weight_cache(model: nn.Module):
         _ACTIVE.update(sessions)
 
 
+def _has_active_weight_cache(quantizers: nn.ModuleList) -> bool:
+    """Whether any member of a group must go through its per-weight cache."""
+    return bool(_num_open_scopes) and any(q in _ACTIVE for q in quantizers)
+
+
 def cached_fake_quantize(quantizer, inputs: torch.Tensor, source: torch.Tensor) -> torch.Tensor:
     """``quantizer._fake_quantize(inputs)``, reused while ``quantizer`` is in an open scope.
 

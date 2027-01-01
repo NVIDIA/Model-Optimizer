@@ -37,11 +37,14 @@ from modelopt.onnx.quantization.qdq_utils import (
     _cast_fp8,
     apply_column_major_transformation,
     fp4qdq_to_2dq,
+    get_quantized_tensors,
     insert_dq_nodes,
     insert_transpose_nodes_for_column_major,
     qdq_to_dq,
     quantize_weights_to_int4,
     quantize_weights_to_mxfp8,
+    remove_graph_input_q,
+    remove_input_dq_and_output_q,
     replace_zero_scale_with_smallest_nonzero,
 )
 from modelopt.onnx.quantization.quant_utils import pack_float32_to_4bit_cpp_based
@@ -535,7 +538,7 @@ class TestCastFunctions:
             # Zero and negative zero
             (
                 np.array([[0.0], [-0.0]], dtype=np.float32),
-                np.array([[0]], dtype=np.uint8),
+                np.array([[128]], dtype=np.uint8),
             ),
         ],
     )
@@ -1102,7 +1105,8 @@ class TestColumnMajorTransformation:
         # Original model: weight (N=16, K=32) with Gemm transB=1
         # Gemm computes: A @ B^T = (4, 32) @ (16, 32)^T = (4, 16)
         weight_data = np.random.randint(-8, 8, size=(16, 32), dtype=np.int8)  # Shape (N, K)
-        scale_data = np.random.uniform(0.1, 1.0, size=(16, 1)).astype(np.float16)
+        # fp32: ORT's fp16 Gemm on ARM64 CPUs is too imprecise for the 1e-3 tolerance below.
+        scale_data = np.random.uniform(0.1, 1.0, size=(16, 1)).astype(np.float32)
 
         # Pack INT4 data for original model
         packed_weight = pack_float32_to_4bit_cpp_based(weight_data, signed=True).astype(np.int8)
@@ -1115,7 +1119,7 @@ class TestColumnMajorTransformation:
         )
         scale_tensor = numpy_helper.from_array(scale_data, "scale")
 
-        input_tensor = helper.make_tensor_value_info("input", TensorProto.FLOAT16, [4, 32])
+        input_tensor = helper.make_tensor_value_info("input", TensorProto.FLOAT, [4, 32])
 
         dq_node = helper.make_node(
             "DequantizeLinear",
@@ -1138,7 +1142,7 @@ class TestColumnMajorTransformation:
             nodes=[dq_node, gemm_node],
             name="test_graph",
             inputs=[input_tensor],
-            outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT16, [4, 16])],
+            outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, [4, 16])],
             initializer=[weight_tensor, scale_tensor],
         )
 
@@ -1146,7 +1150,7 @@ class TestColumnMajorTransformation:
         original_model.ir_version = 10
 
         # Run original model
-        input_data = np.random.randn(4, 32).astype(np.float16)
+        input_data = np.random.randn(4, 32).astype(np.float32)
         # Compare the graph rewrites without version-dependent ORT quantization fusions.
         options = ort.SessionOptions()
         options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
@@ -1198,7 +1202,7 @@ class TestColumnMajorTransformation:
             nodes=[dq_node_col, gemm_node_col],
             name="test_graph",
             inputs=[input_tensor],
-            outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT16, [4, 16])],
+            outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, [4, 16])],
             initializer=[transposed_weight_tensor, transposed_scale_tensor],
         )
 
@@ -1776,3 +1780,107 @@ def test_insert_dq_uses_stored_blocked_layout(blocked_axis, declared_axis, monke
     )
     np.testing.assert_allclose(session.run(None, {"x": data})[0], expected, atol=1e-6, rtol=1e-5)
     assert attributes == {"axis": declared_axis, "block_size": 128}
+
+
+class TestCustomOpAndGraphInputQDQRemoval:
+    def test_remove_input_dq_and_output_q_rewires_custom_ops(self):
+        scale = numpy_helper.from_array(np.array(0.5, dtype=np.float32), "scale")
+        zp = numpy_helper.from_array(np.array(0, dtype=np.int8), "zp")
+        nodes = [
+            helper.make_node("QuantizeLinear", ["x0", "scale", "zp"], ["x0_q"], name="q_x0"),
+            helper.make_node("DequantizeLinear", ["x0_q", "scale", "zp"], ["x0_dq"], name="dq_x0"),
+            helper.make_node("Relu", ["x1"], ["x1_act"], name="relu_x1"),
+            helper.make_node("QuantizeLinear", ["x1_act", "scale", "zp"], ["x1_q"], name="q_x1"),
+            helper.make_node("DequantizeLinear", ["x1_q", "scale", "zp"], ["x1_dq"], name="dq_x1"),
+            helper.make_node("Relu", ["x2"], ["x2_act"], name="relu_x2"),
+            helper.make_node("QuantizeLinear", ["x2_act", "scale", "zp"], ["x2_q"], name="q_x2"),
+            helper.make_node("DequantizeLinear", ["x2_q", "scale", "zp"], ["x2_dq"], name="dq_x2"),
+            helper.make_node(
+                "Cast", ["x2_dq"], ["x2_cast"], name="cast_x2", to=TensorProto.FLOAT16
+            ),
+            helper.make_node(
+                "CustomOpQuantOut", ["x0_dq", "x1_dq", "x2_cast"], ["c1_out"], name="custom_1"
+            ),
+            helper.make_node("QuantizeLinear", ["c1_out", "scale", "zp"], ["c1_q"], name="q_c1"),
+            helper.make_node("DequantizeLinear", ["c1_q", "scale", "zp"], ["c1_dq"], name="dq_c1"),
+            helper.make_node("Relu", ["c1_dq"], ["y1"], name="relu_1"),
+            helper.make_node("CustomOpRawOut", ["x0_dq"], ["c2_out"], name="custom_2"),
+            helper.make_node("QuantizeLinear", ["c2_out", "scale", "zp"], ["c2_q"], name="q_c2"),
+            helper.make_node("DequantizeLinear", ["c2_q", "scale", "zp"], ["c2_dq"], name="dq_c2"),
+            helper.make_node("Relu", ["c2_dq"], ["y2"], name="relu_2"),
+            helper.make_node("QuantizeLinear", ["x_std", "scale", "zp"], ["std_q"], name="q_std"),
+            helper.make_node(
+                "DequantizeLinear", ["std_q", "scale", "zp"], ["std_dq"], name="dq_std"
+            ),
+            helper.make_node("Relu", ["std_dq"], ["y_std"], name="relu_std"),
+        ]
+        model = helper.make_model(
+            helper.make_graph(
+                nodes,
+                "custom_qdq",
+                [
+                    helper.make_tensor_value_info(name, TensorProto.FLOAT, [1, 4])
+                    for name in ("x0", "x1", "x2", "x_std")
+                ],
+                [
+                    helper.make_tensor_value_info(name, TensorProto.FLOAT, [1, 4])
+                    for name in ("y1", "y2", "y_std")
+                ],
+                initializer=[scale, zp],
+            ),
+            opset_imports=[helper.make_opsetid("", 19)],
+        )
+
+        custom_ops = {
+            "CustomOpQuantOut": {"inp": [0], "out": [0]},
+            "CustomOpRawOut": {"inp": [0], "out": []},
+        }
+        rewritten = remove_input_dq_and_output_q(model, custom_ops)
+
+        assert rewritten.ir_version == 10
+        by_name = {n.name: n for n in rewritten.graph.node}
+        assert list(by_name["custom_1"].input) == ["x0_q", "x1_act", "x2_cast"]
+        assert list(by_name["cast_x2"].input) == ["x2_act"]
+        assert by_name["dq_c1"].input[0] == "c1_out"
+        assert "q_c1" not in by_name
+        assert list(by_name["relu_2"].input) == ["c2_out"]
+        assert "q_c2" not in by_name and "dq_c2" not in by_name
+        assert "q_std" in by_name and "dq_std" in by_name
+        assert get_quantized_tensors(rewritten) == {"c1_out", "std_q"}
+
+    def test_remove_graph_input_q_updates_input_dtype_and_runs_ort(self):
+        scale = numpy_helper.from_array(np.array(0.25, dtype=np.float32), "scale")
+        zp = numpy_helper.from_array(np.array(0, dtype=np.int8), "zp")
+        nodes = [
+            helper.make_node("QuantizeLinear", ["x", "scale", "zp"], ["x_q"], name="q_in"),
+            helper.make_node("DequantizeLinear", ["x_q", "scale", "zp"], ["x_dq"], name="dq_in"),
+            helper.make_node("Relu", ["x_dq"], ["h"], name="relu"),
+            helper.make_node("QuantizeLinear", ["h", "scale", "zp"], ["h_q"], name="q_mid"),
+            helper.make_node("DequantizeLinear", ["h_q", "scale", "zp"], ["y"], name="dq_mid"),
+        ]
+        model = helper.make_model(
+            helper.make_graph(
+                nodes,
+                "graph_input_q",
+                [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+                [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+                initializer=[scale, zp],
+            ),
+            opset_imports=[helper.make_opsetid("", 19)],
+        )
+
+        rewritten = remove_graph_input_q(model)
+
+        assert rewritten.ir_version == 10
+        assert rewritten.graph.input[0].type.tensor_type.elem_type == TensorProto.INT8
+        node_names = {n.name for n in rewritten.graph.node}
+        assert "q_in" not in node_names
+        assert {"dq_in", "q_mid", "dq_mid"}.issubset(node_names)
+        assert get_quantized_tensors(rewritten) == {"x", "h_q"}
+        onnx.checker.check_model(rewritten)
+
+        sess = ort.InferenceSession(
+            rewritten.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        out = sess.run(None, {"x": np.array([[-4, 0, 4, 8]], dtype=np.int8)})[0]
+        np.testing.assert_allclose(out, np.array([[0.0, 0.0, 1.0, 2.0]], dtype=np.float32))

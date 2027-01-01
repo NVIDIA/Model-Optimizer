@@ -364,7 +364,7 @@ def _prepare_ep_list(
                         "onnxruntime-ep-nv-tensorrt-rtx-cu13 is not installed."
                     ) from e
 
-                ep_name = trt_rtx_ep.get_ep_name()  # "nv_tensorrt_rtx"
+                ep_name = trt_rtx_ep.get_ep_name()  # "NvTensorRTRTXExecutionProvider"
                 ep_devices = [
                     device for device in ort.get_ep_devices() if device.ep_name == ep_name
                 ]

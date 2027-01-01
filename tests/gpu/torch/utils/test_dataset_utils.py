@@ -119,8 +119,8 @@ class TestHfTinyDataset:
     def test_download_to_jsonl_then_load(self, tmp_path):
         """Dump the HF dataset to JSONL, then reload it via the local-jsonl path."""
         jsonl_path = _hf_dump_to_jsonl(_HF_TINY, "train", tmp_path / "train.jsonl")
-        from_jsonl = get_dataset_samples(jsonl_path, num_samples=10)
-        from_hf = get_dataset_samples(_HF_TINY, num_samples=10, split="train")
+        from_jsonl = get_dataset_samples(jsonl_path, num_samples=10, shuffle_seed=None)
+        from_hf = get_dataset_samples(_HF_TINY, num_samples=10, split="train", shuffle_seed=None)
         assert from_jsonl == from_hf
 
     def test_dataloader_blending_two_hf_datasets(self, tiny_tokenizer):

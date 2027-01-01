@@ -64,6 +64,11 @@ def default_eagle_aux_layer_ids(num_layers: int) -> list[int]:
     return sorted({1, max(0, num_layers // 2 - 1), max(0, num_layers - 4)})
 
 
+def _shift_right_and_pad(tensor: torch.Tensor) -> torch.Tensor:
+    """Align predictions to the next token, zero-filling instead of wrapping future states."""
+    return torch.cat((torch.zeros_like(tensor[:, :1]), tensor[:, :-1]), dim=1)
+
+
 @EagleDMRegistry.register({PreTrainedModel: "hf.PreTrainedModel"})
 class HFEagleModel(EagleModel):
     """Eagle Model Class for huggingface models."""
@@ -106,6 +111,40 @@ class HFEagleModel(EagleModel):
             or getattr(self.config, "llm_config", None)
             or self.config
         )
+
+    @classmethod
+    def check_config(cls, model, config):
+        """Reject a draft width ``model`` can't take, before conversion modifies it in place."""
+        base = (
+            getattr(model.config, "text_config", None)
+            or getattr(model.config, "llm_config", None)
+            or model.config
+        )
+        arch_config = config.eagle_architecture_config
+        hidden_size = arch_config.get("hidden_size")
+        if hidden_size is None:
+            return
+        if isinstance(hidden_size, bool) or not isinstance(hidden_size, int) or hidden_size <= 0:
+            raise ValueError(
+                "eagle_architecture_config.hidden_size must be a positive integer, "
+                f"got {hidden_size!r}."
+            )
+        if hidden_size == base.hidden_size:
+            return
+        # The base lm_head reads the base width, so the draft must train its own.
+        draft_vocab_size = arch_config.get("draft_vocab_size") or base.vocab_size
+        has_lm_head = arch_config.get("has_lm_head") or draft_vocab_size < base.vocab_size
+        if not (
+            config.eagle_decoder_type == "llama"
+            and arch_config.get("use_aux_hidden_state")
+            and has_lm_head
+        ):
+            raise ValueError(
+                f"eagle_architecture_config.hidden_size={hidden_size} differs from the base "
+                f"model's ({base.hidden_size}); that needs the llama decoder, EAGLE-3 "
+                "(use_aux_hidden_state=True) and the draft's own lm_head "
+                "(draft_vocab_size below the base vocab size, or has_lm_head=True)."
+            )
 
     def _nvtx_range(self, name):
         """Optionally create an NVTX range for the given name when config.eagle_enable_nvtx is set."""
@@ -361,7 +400,10 @@ class HFEagleModel(EagleModel):
 
         # Populate base-model-dependent fields before constructing PretrainedConfig,
         # since transformers validates rope_scaling during __init__.
-        arch_config["hidden_size"] = self._base_llm_config.hidden_size
+        # A draft may set its own width (validated by check_config).
+        arch_config["hidden_size"] = (
+            arch_config.get("hidden_size") or self._base_llm_config.hidden_size
+        )
         arch_config["vocab_size"] = self._base_llm_config.vocab_size
         arch_config["max_position_embeddings"] = self._base_llm_config.max_position_embeddings
         rope_scaling = arch_config.get("rope_scaling")
@@ -373,6 +415,7 @@ class HFEagleModel(EagleModel):
         base_config_cls = type(self._base_llm_config)
         self.eagle_config = base_config_cls.from_dict(arch_config)
         self.eagle_config.eagle_decoder_type = self.eagle_decoder_type
+        self.eagle_config.target_hidden_size = self._base_llm_config.hidden_size
         self.eagle_config.draft_vocab_size = getattr(
             self.eagle_config, "draft_vocab_size", self.eagle_config.vocab_size
         )
@@ -432,8 +475,24 @@ class HFEagleModel(EagleModel):
         self._cached_attn_blk_masks = {}
         self._cached_attn_blk_mask_context = None
 
+    def _draft_block_mask_builder(self, device):
+        builder = getattr(self.eagle_module, "build_block_mask", None)
+        if (
+            builder
+            and device.type == "cuda"
+            and self.eagle_module.config._attn_implementation == "flex_attention"
+        ):
+            return builder
+        return None
+
     def _get_ttt_attention_mask(self, batch_size, seq_length, ttt_step, *, device, dtype):
-        context = (seq_length, device, dtype, self.eagle_config._attn_implementation)
+        context = (
+            seq_length,
+            device,
+            dtype,
+            self.eagle_config._attn_implementation,
+            bool(self._draft_block_mask_builder(device)),
+        )
         if context != self._cached_attn_blk_mask_context:
             self._cached_attn_blk_masks.clear()
             self._cached_attn_blk_mask_context = context
@@ -451,7 +510,18 @@ class HFEagleModel(EagleModel):
     def _prepare_decoder_attention_mask(
         self, attention_mask, input_shape, past_key_values_length, device, dtype
     ):
-        """Expand the 2-D attention mask to 4-D and apply causal mask."""
+        """Combine causal and padding constraints in the draft's attention format."""
+        if build_mask := self._draft_block_mask_builder(device):
+            batch, length = input_shape
+            kv_length = length + past_key_values_length
+
+            def allowed(b, h, q, kv):
+                causal = kv <= q + past_key_values_length
+                if attention_mask is None:
+                    return causal
+                return causal & (attention_mask[b, kv.clamp(max=kv_length - 1)] == 1)
+
+            return build_mask(allowed, batch, length, kv_length, device)
         # create causal mask
         # [bsz, seq_len] -> [bsz, 1, tgt_seq_len, src_seq_len]
         combined_attention_mask = None
@@ -567,6 +637,9 @@ class HFEagleModel(EagleModel):
         dtypemin = torch.finfo(dtype).min
         q_len = seq_length
         kv_len = seq_length * (1 + ttt_step)
+        if build_mask := self._draft_block_mask_builder(device):
+            # All examples share the same cached-round visibility.
+            return build_mask(msk_func, 1, q_len, kv_len, device)
         if self.eagle_config._attn_implementation == "flex_attention":
             # Return block mask for flex attention
             block_mask = create_block_mask(
@@ -814,7 +887,7 @@ class HFEagleModel(EagleModel):
                     None if self.eagle_mix_hidden_states else eagle_cache,
                     input_ids=eagle_input_ids,
                 )
-            eagle_output_hiddens = eagle_output_hiddens.roll(1, 1)
+            eagle_output_hiddens = _shift_right_and_pad(eagle_output_hiddens)
 
             if self.eagle_mix_hidden_states:
                 if self.eagle_mix_hidden_states_mode == "uniform_layer_sample":

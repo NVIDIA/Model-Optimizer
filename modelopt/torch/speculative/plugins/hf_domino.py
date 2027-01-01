@@ -146,7 +146,7 @@ class HFDominoModel(HFDFlashModel):
 
     def _online_base_outputs(self, input_ids, attention_mask, **kwargs):
         """The target hidden states; Domino does not use target-logit KD."""
-        with torch.no_grad():
+        with self._base_grad_context():
             base_out = self._base_model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,

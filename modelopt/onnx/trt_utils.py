@@ -218,7 +218,8 @@ def get_custom_layers(
                 save_as_external_data=True,
                 all_tensors_to_one_file=True,
                 location="model.data",
-                size_threshold=0,
+                # Not 0: TensorRT fails to import zero-size initializers from external data.
+                size_threshold=1024,
             )
             parse_ok = parser.parse_from_file(model_path)
     else:

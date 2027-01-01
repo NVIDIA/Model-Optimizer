@@ -21,6 +21,31 @@ flash-attention kernel's softmax-P qdq (``common/attention/triton_fa.py``).
 
 import triton
 import triton.language as tl
+from packaging.version import Version
+from triton.language.target_info import cuda_capability_geq
+
+# Before Triton 3.9 (triton-lang/triton#11924), an FP32 -> E4M3 cast on sm_89 truncates to fp16
+# precision first, so values just above a rounding midpoint round down (e.g. 100.04 -> 96, not 104).
+_NATIVE_E4M3_RN = tl.constexpr(Version(triton.__version__).release >= (3, 9))
+
+
+@triton.jit
+def fp8_e4m3_round(x):
+    """Round ``x`` to the nearest E4M3 value, saturating to +-448, and return it as float32."""
+    x = x.to(tl.float32)
+    if _NATIVE_E4M3_RN or cuda_capability_geq(9, 0):
+        e4m3 = x.to(tl.float8e4nv)
+    else:
+        bits = tl.inline_asm_elementwise(
+            "{ .reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, 0f00000000, $1; cvt.u32.u16 $0, t; }",
+            "=r,r",
+            [x],
+            dtype=tl.uint32,
+            is_pure=True,
+            pack=1,
+        )
+        e4m3 = bits.to(tl.uint8).to(tl.float8e4nv, bitcast=True)
+    return e4m3.to(tl.float32)
 
 
 @triton.jit
@@ -40,4 +65,4 @@ def fp8_scalar_qdq(x, scale):
     """
     FP8_E4M3_MAX: tl.constexpr = 448.0
     x_scaled = tl.clamp(x / scale, -FP8_E4M3_MAX, FP8_E4M3_MAX)
-    return x_scaled.to(tl.float8e4nv).to(tl.float32) * scale
+    return fp8_e4m3_round(x_scaled) * scale

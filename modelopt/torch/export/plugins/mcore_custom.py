@@ -35,14 +35,9 @@ with import_plugin("megatron"):
         get_expert_model_parallel_world_size,
         get_expert_tensor_parallel_rank,
         get_expert_tensor_parallel_world_size,
-        get_pipeline_model_parallel_rank,
-        get_pipeline_model_parallel_world_size,
         get_tensor_model_parallel_rank,
         get_tensor_model_parallel_world_size,
     )
-
-MAX_SAFETENSOR_SIZE = 4000000000
-PER_RANK_PARTITIONS = 10
 
 
 @dataclass
@@ -56,16 +51,6 @@ class ParallelConfig:
 
     sharding_dim: int | None = None
     parallel_group: str | None = None
-
-
-COL_TP = {"parallel_config": ParallelConfig(sharding_dim=0, parallel_group="TP")}
-ROW_TP = {"parallel_config": ParallelConfig(sharding_dim=1, parallel_group="TP")}
-COL_ETP = {"parallel_config": ParallelConfig(sharding_dim=0, parallel_group="ETP")}
-ROW_ETP = {"parallel_config": ParallelConfig(sharding_dim=1, parallel_group="ETP")}
-PACK_COL_ETP = {"parallel_config": ParallelConfig(sharding_dim=2, parallel_group="ETP")}
-PACK_ROW_ETP = {"parallel_config": ParallelConfig(sharding_dim=1, parallel_group="ETP")}
-PACK_EP = {"parallel_config": ParallelConfig(sharding_dim=0, parallel_group="EP")}
-REPLICATE = {}
 
 
 class CustomModuleMapping:
@@ -90,30 +75,6 @@ class NameRemapping(CustomModuleMapping):
         """Create a custom module mapping that renames of the modules."""
         super().__init__(
             func_name="name_remapping",
-            target_name_or_prefix=target_name_or_prefix,
-            func_kwargs=func_kwargs,
-        )
-
-
-class QKVMerging(CustomModuleMapping):
-    """A custom module mapping that merges Q, K, V."""
-
-    def __init__(self, target_name_or_prefix: str = "", func_kwargs: dict[str, Any] | None = None):
-        """Create a custom module mapping that merges Q, K, V."""
-        super().__init__(
-            func_name="qkv_merging",
-            target_name_or_prefix=target_name_or_prefix,
-            func_kwargs=func_kwargs,
-        )
-
-
-class GroupedMLPMerging(CustomModuleMapping):
-    """A custom module mapping that merges up_proj and down_proj for Grouped MLP."""
-
-    def __init__(self, target_name_or_prefix: str = "", func_kwargs: dict[str, Any] | None = None):
-        """Create a custom module mapping that merges up_proj and down_proj for Grouped MLP."""
-        super().__init__(
-            func_name="grouped_mlp_merging",
             target_name_or_prefix=target_name_or_prefix,
             func_kwargs=func_kwargs,
         )
@@ -144,18 +105,6 @@ class GroupedGatedMLPSlicing(CustomModuleMapping):
                 "up_proj_name": "up_proj",
                 **(func_kwargs or {}),
             },
-        )
-
-
-class GatedMLPMerging(CustomModuleMapping):
-    """A custom module mapping that merges gate_proj and up_proj."""
-
-    def __init__(self, target_name_or_prefix: str = "", func_kwargs: dict[str, Any] | None = None):
-        """Create a custom module mapping that merges gate_proj and up_proj."""
-        super().__init__(
-            func_name="gated_mlp_merging",
-            target_name_or_prefix=target_name_or_prefix,
-            func_kwargs=func_kwargs,
         )
 
 
@@ -231,18 +180,6 @@ class PackNameRemapping(CustomModuleMapping):
         )
 
 
-class UnpackNameRemapping(CustomModuleMapping):
-    """A custom module mapping that unpacks module after name remapping."""
-
-    def __init__(self, target_name_or_prefix: str = "", func_kwargs: dict[str, Any] | None = None):
-        """Create a custom module mapping that unpacks module after name remapping."""
-        super().__init__(
-            func_name="unpack_name_remapping",
-            target_name_or_prefix=target_name_or_prefix,
-            func_kwargs=func_kwargs,
-        )
-
-
 class PackNameRemappingGPT(CustomModuleMapping):
     """A custom module mapping that packs module after name remapping."""
 
@@ -250,18 +187,6 @@ class PackNameRemappingGPT(CustomModuleMapping):
         """Create a custom module mapping that packs and renames module."""
         super().__init__(
             func_name="pack_name_remapping_gpt_oss",
-            target_name_or_prefix=target_name_or_prefix,
-            func_kwargs=func_kwargs,
-        )
-
-
-class UnpackNameRemappingGPT(CustomModuleMapping):
-    """A custom module mapping that unpacks module after name remapping."""
-
-    def __init__(self, target_name_or_prefix: str = "", func_kwargs: dict[str, Any] | None = None):
-        """Create a custom module mapping that unpacks module after name remapping."""
-        super().__init__(
-            func_name="unpack_name_remapping_gpt_oss",
             target_name_or_prefix=target_name_or_prefix,
             func_kwargs=func_kwargs,
         )
@@ -294,72 +219,6 @@ def with_language_model_prefix(
             target_name_or_prefix=prefix, func_kwargs=copy.deepcopy(m.func_kwargs)
         )
     return result
-
-
-def save_safetensors(state_dict, save_directory: str | os.PathLike):
-    """Save safetensors with pipeline model parallel support."""
-    pp_rank = get_pipeline_model_parallel_rank()
-    pp_size = get_pipeline_model_parallel_world_size()
-
-    all_safetensors = [{} for i in range(PER_RANK_PARTITIONS)]
-
-    local_idx = 0
-    local_total_size = 0
-
-    for key, val in state_dict.items():
-        tensor_size = val.numel() * val.element_size()
-        if (
-            local_total_size + tensor_size > MAX_SAFETENSOR_SIZE
-            and local_idx < PER_RANK_PARTITIONS - 1
-        ):
-            local_idx += 1
-            local_total_size = 0
-        all_safetensors[local_idx][key] = val
-        local_total_size += tensor_size
-
-    for local_idx, tensors in enumerate(all_safetensors):
-        global_idx = PER_RANK_PARTITIONS * pp_rank + local_idx
-        global_count = PER_RANK_PARTITIONS * pp_size
-        filename = f"model-{global_idx + 1:05d}-of-{global_count:05d}"
-        meta_filename = filename + ".json"
-        ckpt_filename = filename + ".safetensors"
-
-        # Freeze a per-shard snapshot so safetensors and JSON are emitted from the same view.
-        frozen_tensors = dict(tensors)
-        save_file(frozen_tensors, save_directory + "/" + ckpt_filename, metadata={"format": "pt"})
-
-        weight_map = {}
-        local_total_size = 0
-
-        for key, val in frozen_tensors.items():
-            local_total_size += val.numel() * val.element_size()
-            weight_map[key] = ckpt_filename
-
-        with open(save_directory + "/" + meta_filename, "w") as f:
-            json.dump(
-                {"metadata": {"total_size": local_total_size}, "weight_map": weight_map},
-                f,
-                indent=4,
-            )
-
-    # Barrier to ensure all ranks have written the metadata
-    torch.distributed.barrier()
-
-    if torch.distributed.get_rank() == 0:
-        global_count = PER_RANK_PARTITIONS * pp_size
-        safetensor_index = {
-            "metadata": {"total_size": 0},
-            "weight_map": {},
-        }
-        for global_idx in range(global_count):
-            meta_filename = f"model-{global_idx + 1:05d}-of-{global_count:05d}.json"
-            with open(save_directory + "/" + meta_filename) as f:
-                shard = json.load(f)
-            safetensor_index["metadata"]["total_size"] += shard["metadata"]["total_size"]
-            safetensor_index["weight_map"].update(shard["weight_map"])
-
-        with open(save_directory + "/model.safetensors.index.json", "w") as f:
-            json.dump(safetensor_index, f, indent=4)
 
 
 def save_safetensors_by_layer_index(
@@ -406,25 +265,40 @@ def save_safetensors_by_layer_index(
     # [TODO]: this global barrier needs to be replaced with something safer
     torch.distributed.barrier()
 
+    failure = ""
     if torch.distributed.get_rank() == 0:
         safetensor_index = {
             "metadata": {"total_size": 0},
             "weight_map": {},
         }
-        for layer_index in range(total_layers):
-            meta_filename = name_template.format(layer_index + 1, total_layers) + ".json"
-            # Plus the expert shards that EP ranks other than 0 write beside the layer's own.
-            ep_shards = sorted(
-                Path(save_directory).glob(meta_filename[: -len(".json")] + "-ep*.json")
-            )
-            for shard_file in [Path(save_directory) / meta_filename, *ep_shards]:
-                with open(shard_file) as f:
-                    shard = json.load(f)
-                safetensor_index["metadata"]["total_size"] += shard["metadata"]["total_size"]
-                safetensor_index["weight_map"].update(shard["weight_map"])
+        try:
+            for layer_index in range(total_layers):
+                meta_filename = name_template.format(layer_index + 1, total_layers) + ".json"
+                ep_shards = sorted(
+                    Path(save_directory).glob(meta_filename[: -len(".json")] + "-ep*.json")
+                )
+                for shard_file in [Path(save_directory) / meta_filename, *ep_shards]:
+                    with open(shard_file) as f:
+                        shard = json.load(f)
+                    duplicate = safetensor_index["weight_map"].keys() & shard["weight_map"].keys()
+                    if duplicate:
+                        raise ValueError(f"Duplicate exported tensor keys: {sorted(duplicate)[:8]}")
+                    safetensor_index["metadata"]["total_size"] += shard["metadata"]["total_size"]
+                    safetensor_index["weight_map"].update(shard["weight_map"])
 
-        with open(save_directory + "/model.safetensors.index.json", "w") as f:
-            json.dump(safetensor_index, f, indent=4)
+            index_file = Path(save_directory) / "model.safetensors.index.json"
+            temporary = index_file.with_suffix(".json.tmp")
+            with temporary.open("w", encoding="utf-8") as f:
+                json.dump(safetensor_index, f, indent=4)
+            temporary.replace(index_file)
+        except Exception as error:
+            failure = f"{type(error).__name__}: {error}"
+    if torch.distributed.is_initialized():
+        failures = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(failures, failure)
+        failure = next((message for message in failures if message), "")
+    if failure:
+        raise RuntimeError(f"Cannot build exported checkpoint index: {failure}")
 
 
 def _get_safetensors_file(pretrained_model_path: str | Path, key: str) -> Path | None:

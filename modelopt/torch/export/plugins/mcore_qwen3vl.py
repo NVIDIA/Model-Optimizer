@@ -22,10 +22,9 @@ supported: its 3-D fused expert weights cannot reuse the dense Qwen3 rules.
 """
 
 from .mcore_custom import with_language_model_prefix
-from .mcore_qwen import qwen3_causal_lm_export, qwen3_causal_lm_import
+from .mcore_qwen import qwen3_causal_lm_export
 
 # Vision-tower weights copied straight from the HF checkpoint (never quantized).
 QWEN3VL_VISION_PREFIXES = ("model.visual.",)
 
-qwen3vl_causal_lm_import = with_language_model_prefix(qwen3_causal_lm_import)
 qwen3vl_causal_lm_export = with_language_model_prefix(qwen3_causal_lm_export)

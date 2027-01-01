@@ -478,12 +478,14 @@ def test_w4a8_awq_recipe_large_head(autoquant_utils, tmp_path, decoder_only):
     model = get_tiny_qwen3_5_vl_offline(
         vocab_size=4096,
         hidden_size=128,
-        intermediate_size=512,
-        num_hidden_layers=1,
+        intermediate_size=256,
+        num_hidden_layers=2,
         head_dim=32,
         num_key_value_heads=4,
-        layer_types=["full_attention"],
-        use_cache=False,  # Transformers 5.5 expects a linear-attention layer in a Qwen3.5 cache.
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        layer_types=["linear_attention", "full_attention"],
+        use_cache=False,
     ).eval()
     head = model.lm_head.weight.detach().clone()
     decoder_weights = {
@@ -516,6 +518,11 @@ def test_w4a8_awq_recipe_large_head(autoquant_utils, tmp_path, decoder_only):
         quant = json.loads((tmp_path / "hf_quant_config.json").read_text())["quantization"]
         assert "lm_head" not in quant.get("quantized_layers", {})
         assert "lm_head" in quant["exclude_modules"]
+        prefix = "model.language_model.layers.0.linear_attn"
+        qkv = weights[f"{prefix}.in_proj_qkv.weight"]
+        z = weights[f"{prefix}.in_proj_z.weight"]
+        assert qkv.dtype == z.dtype
+        assert qkv.dtype in (torch.float8_e4m3fn, torch.bfloat16)
     else:
         decoder_weights["lm_head.weight"] = head.numel()
     packed_bits = sum(weights[key].nbytes * 8 for key in decoder_weights)

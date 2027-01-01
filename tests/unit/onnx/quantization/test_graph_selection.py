@@ -16,15 +16,21 @@
 from unittest import mock
 
 import numpy as np
+import onnx
 import onnx_graphsurgeon as gs
 import pytest
 from onnx import TensorProto, helper
+from onnxruntime.quantization.calibrate import CalibrationDataReader
 
 from modelopt.onnx.quantization.graph_selection import (
     _exclude_matmuls_by_inference,
     _exclude_matmuls_by_shape_inference,
     _get_inp_b_k_dim,
     find_nodes_from_convs_to_exclude,
+    find_nodes_from_matmul_to_exclude,
+    find_nodes_from_mha_to_exclude,
+    find_nodes_to_exclude,
+    get_input_shapes,
 )
 
 
@@ -408,3 +414,169 @@ def test_exclude_matmuls_by_inference_dedupes_added_outputs():
     # Both MatMuls should be excluded (small K).
     assert "MatMul_0" in excluded
     assert "MatMul_1" in excluded
+
+
+class _SingleSampleReader(CalibrationDataReader):
+    def __init__(self, sample):
+        self._sample = sample
+
+    def get_first(self):
+        return self._sample
+
+    def get_next(self):
+        return None
+
+
+def _make_mha_model(
+    seq_len: int, head_size: int, *, non_fp8_order: bool = False
+) -> onnx.ModelProto:
+    q = helper.make_tensor_value_info("q", TensorProto.FLOAT, [1, 2, seq_len, head_size])
+    k = helper.make_tensor_value_info("k", TensorProto.FLOAT, [1, 2, head_size, seq_len])
+    v = helper.make_tensor_value_info("v", TensorProto.FLOAT, [1, 2, seq_len, head_size])
+    out = helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 2, seq_len, head_size])
+    initializers = []
+    nodes = [helper.make_node("MatMul", ["q", "k"], ["scores"], name="bmm1")]
+    sm_input = "scores"
+    if non_fp8_order:
+        # MatMul -> Add -> Mul -> Softmax matches find_mha_partitions (wildcard order-free),
+        # but fails match_fp8_mha_pattern (which requires Mul/Div before Add).
+        initializers = [
+            helper.make_tensor("bias", TensorProto.FLOAT, [1], [0.0]),
+            helper.make_tensor("scale", TensorProto.FLOAT, [1], [1.0]),
+        ]
+        nodes.extend(
+            [
+                helper.make_node("Add", ["scores", "bias"], ["added"], name="mha_add"),
+                helper.make_node("Mul", ["added", "scale"], ["scaled"], name="mha_mul"),
+            ]
+        )
+        sm_input = "scaled"
+    nodes.extend(
+        [
+            helper.make_node("Softmax", [sm_input], ["probs"], name="softmax", axis=-1),
+            helper.make_node("MatMul", ["probs", "v"], ["out"], name="bmm2"),
+        ]
+    )
+    model = helper.make_model(
+        helper.make_graph(nodes, "mha", [q, k, v], [out], initializer=initializers),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    model.ir_version = 10
+    return model
+
+
+def test_get_input_shapes_and_find_nodes_to_exclude(tmp_path):
+    model = _make_matmul_model(m=4, k=16, n=16)
+    model_path = tmp_path / "mm.onnx"
+    onnx.save(model, model_path)
+    assert get_input_shapes(str(model_path)) == {"A": [4, 16]}
+
+    x = gs.Variable("x", dtype=np.float32, shape=[1, 4])
+    h = gs.Variable("h", dtype=np.float32, shape=[1, 4])
+    y = gs.Variable("y", dtype=np.float32, shape=[1, 4])
+    graph = gs.Graph(
+        nodes=[
+            gs.Node(op="Relu", name="Relu_0", inputs=[x], outputs=[h]),
+            gs.Node(op="Sigmoid", name="Sig_0", inputs=[h], outputs=[y]),
+        ],
+        inputs=[x],
+        outputs=[y],
+    )
+    assert set(find_nodes_to_exclude(graph, ["Relu_.*", "Sig_0"], ["Relu"])) == {"Relu_0", "Sig_0"}
+
+
+def test_find_nodes_from_convs_to_exclude_edge_cases():
+    # Non-constant Conv weight (shape=None) must be excluded.
+    inp = gs.Variable("x", dtype=np.float32, shape=[1, 16, 8, 8])
+    dyn_w = gs.Variable("w", dtype=np.float32)
+    out = gs.Variable("y", dtype=np.float32)
+    dyn_graph = gs.Graph(
+        nodes=[gs.Node(op="Conv", name="DynConv", inputs=[inp, dyn_w], outputs=[out])],
+        inputs=[inp, dyn_w],
+        outputs=[out],
+    )
+    assert find_nodes_from_convs_to_exclude(dyn_graph, quantize_mode="int8") == ["DynConv"]
+
+    # Grouped INT8 Conv: OC % 8 == 0 with 3x3 kernel is supported, 1x1 kernel is excluded.
+    g_ok = _make_conv_graph(output_channels=8, input_channels=4, kernel_shape=(3, 3), name="G_ok")
+    g_ok.nodes[0].attrs["group"] = 2
+    assert find_nodes_from_convs_to_exclude(g_ok, quantize_mode="int8") == []
+
+    g_bad = _make_conv_graph(output_channels=8, input_channels=4, kernel_shape=(1, 1), name="G_bad")
+    g_bad.nodes[0].attrs["group"] = 2
+    assert find_nodes_from_convs_to_exclude(g_bad, quantize_mode="int8") == ["G_bad"]
+
+    # FP8 Conv with filter size > 32 (7x7 = 49) must be excluded even with large channels.
+    big_filter = _make_conv_graph(
+        output_channels=32, input_channels=32, kernel_shape=(7, 7), name="BigFilter"
+    )
+    assert find_nodes_from_convs_to_exclude(big_filter, quantize_mode="fp8") == ["BigFilter"]
+
+
+@pytest.mark.parametrize(
+    ("quantize_mode", "seq_len", "head_size", "disable_mha_qdq", "non_fp8_order", "expect_excl"),
+    [
+        ("int8", 16, 16, True, False, True),
+        ("int8", 16, 16, False, False, False),
+        ("int8", 513, 16, False, False, True),
+        ("fp8", 16, 8, False, False, True),
+        ("fp8", 16, 264, False, False, True),
+        ("fp8", 16, 16, False, False, False),
+        ("fp8", 16, 16, False, True, True),
+    ],
+)
+def test_find_nodes_from_mha_to_exclude(
+    tmp_path, quantize_mode, seq_len, head_size, disable_mha_qdq, non_fp8_order, expect_excl
+):
+    model = _make_mha_model(seq_len, head_size, non_fp8_order=non_fp8_order)
+    model_path = tmp_path / "mha.onnx"
+    onnx.save(model, model_path)
+    reader = _SingleSampleReader(
+        {
+            "q": np.zeros((1, 2, seq_len, head_size), dtype=np.float32),
+            "k": np.zeros((1, 2, head_size, seq_len), dtype=np.float32),
+            "v": np.zeros((1, 2, seq_len, head_size), dtype=np.float32),
+        }
+    )
+
+    excluded = find_nodes_from_mha_to_exclude(
+        str(model_path),
+        nodes_to_exclude=["preexisting"],
+        disable_mha_qdq=disable_mha_qdq,
+        quantize_mode=quantize_mode,
+        intermediate_generated_files=[],
+        calibration_data_reader=reader,
+        calibration_eps=["cpu"],
+    )
+
+    assert "preexisting" in excluded
+    if expect_excl:
+        assert {"bmm1", "bmm2"}.issubset(excluded)
+    else:
+        assert "bmm1" not in excluded and "bmm2" not in excluded
+
+
+def test_find_nodes_from_matmul_to_exclude_symbolic(tmp_path):
+    inp_a = helper.make_tensor_value_info("A", TensorProto.FLOAT, ["batch", 8])
+    out = helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["batch", 32])
+    b_init = helper.make_tensor("B", TensorProto.FLOAT, [8, 32], np.ones(8 * 32).tolist())
+    model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("MatMul", ["A", "B"], ["Y"], name="MatMul_0")],
+            "sym_mm",
+            [inp_a],
+            [out],
+            initializer=[b_init],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    model_path = tmp_path / "sym_mm.onnx"
+    onnx.save(model, model_path)
+
+    assert find_nodes_from_matmul_to_exclude(str(model_path), calibration_shapes={"A": [4, 8]}) == [
+        "MatMul_0"
+    ]
+    with pytest.raises(ValueError):
+        find_nodes_from_matmul_to_exclude(str(model_path))
+
+    assert find_nodes_from_mha_to_exclude(str(model_path), nodes_to_exclude=["keep"]) == ["keep"]

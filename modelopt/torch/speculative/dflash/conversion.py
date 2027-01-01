@@ -115,14 +115,26 @@ def convert_to_dflash_model(model: nn.Module, config: DFlashConfig) -> ConvertRe
         )
 
     registry.register_subclass(type(model), "base_model_class")
+    dm_cls = registry[type(model)]
     config.dflash_architecture_config = _drop_deprecated_keys(
-        config.dflash_architecture_config, registry[type(model)]
+        config.dflash_architecture_config, dm_cls
     )
+    # Check before converting, which modifies the model in place, so a rejected config
+    # leaves the caller's model unchanged.
+    dm_cls.check_config(model, config)
 
     dflash_model = registry.convert(model)
     dflash_model.modify(config)
 
-    metadata = {}
+    # Record a width other than the base model's, so restore_dflash_model can tell such a
+    # draft from one saved before a draft could set its own width. Equal-width drafts keep
+    # the empty metadata older ModelOpt versions expect.
+    draft_hidden_size = dflash_model.dflash_config.hidden_size
+    metadata = (
+        {"draft_hidden_size": draft_hidden_size}
+        if draft_hidden_size != dflash_model.dflash_config.target_hidden_size
+        else {}
+    )
     return dflash_model, metadata
 
 
@@ -130,7 +142,6 @@ def restore_dflash_model(
     model: nn.Module, config: DFlashConfig, metadata: MetadataDict
 ) -> nn.Module:
     """Function for restoring a previously converted model to a DFlash model."""
-    assert not metadata, "No metadata expected!"
     # Warm start is a one-time training-time init; the restored weights would overwrite it
     # anyway, and replaying it on the meta device would raise.
     config = config.model_copy(update={"dflash_init_checkpoint": None})
@@ -140,4 +151,10 @@ def restore_dflash_model(
         for k, v in config.dflash_architecture_config.items()
         if k not in _DEPRECATED_ARCHITECTURE_KEYS
     }
+    if "draft_hidden_size" not in metadata:
+        # Built at the base model's width: saved before a draft could set its own width (its
+        # hidden_size, if any, was ignored then) or at equal widths. Rebuild it at that width.
+        config.dflash_architecture_config = {
+            k: v for k, v in config.dflash_architecture_config.items() if k != "hidden_size"
+        }
     return convert_to_dflash_model(model, config)[0]

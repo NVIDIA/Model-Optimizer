@@ -36,7 +36,7 @@ The exported W4A4 checkpoint is **70 GB**.
 
 ## Steps to Reproduce
 
-**Environment:** a NeMo 26.08 container (`nvcr.io/nvidia/nemo:26.08`) on GB300 (4 GPUs per node, aarch64), with this repository mounted at `/opt/Model-Optimizer` and Megatron-Bridge `main` (and its pinned Megatron-LM) mounted at `/opt/Megatron-Bridge`. See the [Megatron-Bridge README](../../README.md) for the container setup. Serving NVFP4 checkpoints requires a Blackwell GPU.
+**Environment:** Results were produced with a NeMo 26.08 container (`nvcr.io/nvidia/nemo:26.08`) on GB300 (4 GPUs per node, aarch64), with Megatron-Bridge `main` (and its pinned Megatron-LM) mounted at `/opt/Megatron-Bridge`. Current ModelOpt requires `nvcr.io/nvidia/nemo:26.12` or newer, which needs no Megatron-Bridge source mount; mount this repository at `/opt/Model-Optimizer` as in the [Megatron-Bridge README](../../README.md#pre-requisites). `nemo:26.12` has no vLLM, so serve in a vLLM environment (see the same README). Serving NVFP4 checkpoints requires a Blackwell GPU.
 
 PTQ and export launch with `torchrun`; QAD runs on 8 nodes with the `sbatch` script in [Section 3](#3-quantization-aware-distillation-qad).
 
@@ -168,7 +168,7 @@ torchrun --nproc_per_node 4 /opt/Model-Optimizer/examples/megatron_bridge/export
 ```
 
 - The exporter writes the quantized language model, including the MTP head, under `language_model.`, and copies `vision_model.`, `vision_projector.` and `mlp1.` from the source checkpoint.
-- The MTP head exports through the standard language-model mapping; `--export_extra_modules` is for EAGLE and Medusa heads and is not needed here.
+- The MTP head exports through the standard language-model mapping; `--export_extra_modules` is for EAGLE drafts and is not needed here.
 - The MTP head can be replaced after export by a separately trained MTP head in the same format.
 - It exports the latest `iter_*` under `--megatron_path`. To export another iteration, point `--megatron_path` at a directory holding a link to that `iter_*` and a matching `latest_checkpointed_iteration.txt`.
 - The backbone KV cache is cast at the fixed FP8 range, so the export has no backbone `k_scale` / `v_scale`; vLLM then uses a scale of 1.0, which is that range. Only the MTP attention carries a calibrated pair.

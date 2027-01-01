@@ -1,12 +1,58 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
+# Source: https://huggingface.co/nvidia/Wan2.2-T2V-A14B-Diffusers-FP8
+# Wan2.2-T2V-A14B MoE (dual FP8 denoiser transformers + BF16 VAE/UMT5); TRT-LLM VisualGen >= 1.4.0rc0.
 test_wan2_2_t2v_a14b_diffusers_fp8:
   - model_id: nvidia/Wan2.2-T2V-A14B-Diffusers-FP8
+    task: video-generation
+    revision: cc82ea0037efe15025ccc5f066b333e1478b818a
+    pipeline_class: WanPipeline
+    quant_algo: FP8
     tensor_parallel_size: 1
-    mini_sm: 89
+    mini_sm: 100
+    input_config:
+      prompt: >-
+        A cat and a dog baking a cake together in a cozy kitchen. The cat carefully
+        measures flour while the dog stirs batter in a glass bowl, sunlight through
+        the window, smooth cinematic camera motion.
     backends:
       trtllm:
-        template: pytorch
-      sglang:
-        template: modelopt
+        engine_version: 1.4.0rc0
+        sm_versions: [100, 103]
+        engine_kwargs:
+          attention_config:
+            backend: VANILLA
+          parallel_config:
+            cfg_size: 1
+            ulysses_size: 1
+          cuda_graph_config:
+            enable: false
+          # Disable torch.compile until TRT-LLM guards _static_quantize_e4m3_per_tensor with
+          # torch.compiler.is_compiling() (Inductor fails compiling _fp8_static_quant_kernel
+          # with NameError: tldevice is not defined on static-FP8 activations >= 2^23 elements).
+          torch_compile_config:
+            enable: false
+          compilation_config:
+            skip_warmup: true
+        sampling_kwargs:
+          height: 480
+          width: 832
+          num_frames: 81
+          frame_rate: 16.0
+          num_inference_steps: 40
+          guidance_scale: 4.0
+          seed: 42
+          num_images_per_prompt: 1

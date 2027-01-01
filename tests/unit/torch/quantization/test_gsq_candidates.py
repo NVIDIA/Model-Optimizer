@@ -21,6 +21,7 @@ import pytest
 import torch
 from _test_utils.torch.quantization.iq_llama_cpp_vectors import expected_values, packed_blocks
 
+from modelopt.torch.quantization.ggml.gptq import raise_row_scales
 from modelopt.torch.quantization.ggml.gsq_candidates import build_candidates
 from modelopt.torch.quantization.ggml.registry import IQ_FORMAT_REGISTRY
 
@@ -43,13 +44,22 @@ def test_incumbent_preserves_external_payload_and_decoding(name, bundle_size):
 
 
 @pytest.mark.parametrize("name", ["iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s"])
-@pytest.mark.parametrize("weighted", [False, True])
-def test_alternatives_can_change_native_fields_and_improve_reconstruction(name, weighted):
+@pytest.mark.parametrize(
+    ("weighted", "every_choice"), [(False, False), (True, False), (False, True)]
+)
+def test_alternatives_can_change_native_fields_and_improve_reconstruction(
+    name, weighted, every_choice
+):
     packed = torch.from_numpy(packed_blocks(name)[:1]).unsqueeze(0)
     target = -torch.from_numpy(expected_values(name)[:1]).reshape(1, 256)
     importance = torch.linspace(0.1, 2.0, 256) if weighted else None
-    candidates = build_candidates(name, target, packed, importance=importance)
-    assert candidates.coefficients.shape[-2] == 5
+    # The incumbent and every other local-scale choice the format has.
+    count = IQ_FORMAT_REGISTRY[name].num_choices + 1 if every_choice else 5
+    if every_choice:
+        with pytest.raises(ValueError):
+            build_candidates(name, target, packed, max_candidates=count + 1)
+    candidates = build_candidates(name, target, packed, importance=importance, max_candidates=count)
+    assert candidates.coefficients.shape[-2] == count
     assert candidates.valid_mask[..., 0].all()
     assert candidates.valid_mask[..., 1:].any()
 
@@ -72,6 +82,23 @@ def test_alternatives_can_change_native_fields_and_improve_reconstruction(name, 
 
 
 @pytest.mark.parametrize("name", ["iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s"])
+def test_alternatives_use_given_scales_not_raised_payload_scales(name):
+    packed = torch.from_numpy(packed_blocks(name)[:1]).unsqueeze(0)
+    target = -torch.from_numpy(expected_values(name)[:1]).reshape(1, 256)
+    fmt = IQ_FORMAT_REGISTRY[name]
+    raised, searched = raise_row_scales(fmt, packed, torch.tensor([2.0]))
+
+    expected = build_candidates(name, target, packed)
+    actual = build_candidates(name, target, raised, scales=searched)
+
+    assert torch.equal(actual.coefficients, expected.coefficients)
+    assert torch.equal(actual.valid_mask, expected.valid_mask)
+    assert torch.equal(actual.base_scale, 2 * expected.base_scale)
+    with pytest.raises(ValueError):
+        build_candidates(name, target, raised, scales=searched[:0])
+
+
+@pytest.mark.parametrize("name", ["iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s"])
 def test_common_scale_uses_native_rounding_and_preserves_selected_fields(name):
     packed = torch.from_numpy(packed_blocks(name)[:1]).unsqueeze(0)
     expected = torch.from_numpy(expected_values(name)[:1]).reshape(1, 256)
@@ -87,15 +114,19 @@ def test_common_scale_uses_native_rounding_and_preserves_selected_fields(name):
 
 
 @pytest.mark.parametrize("name", ["iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s"])
-def test_zero_scale_keeps_one_candidate_and_canonical_zero_payload(name):
+@pytest.mark.parametrize("nonzero_codes", [False, True])
+def test_zero_scale_keeps_one_candidate_and_canonical_zero_payload(name, nonzero_codes):
     packed = torch.zeros((1, 1, IQ_FORMAT_REGISTRY[name].block_bytes), dtype=torch.uint8)
+    if nonzero_codes:
+        packed[..., 2:32] = 1  # Grid indices do not overlap any format's scale bits.
     candidates = build_candidates(name, torch.zeros(1, 256), packed)
     selected = torch.zeros(candidates.coefficients.shape[:3], dtype=torch.int64)
 
     assert candidates.valid_mask[..., 0].all()
     assert not candidates.valid_mask[..., 1:].any()
     assert torch.isfinite(candidates.coefficients).all()
-    assert torch.equal(candidates.pack(selected, torch.full((1, 1), 1e-12)), packed)
+    assert not candidates.pack(selected, candidates.base_scale).any()
+    assert not candidates.pack(selected, torch.full((1, 1), 1e-12)).any()
 
 
 @pytest.mark.parametrize("missing_helper", ["pack_fields", "unpack_fields"])

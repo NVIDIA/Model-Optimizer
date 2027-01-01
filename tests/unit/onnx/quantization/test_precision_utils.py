@@ -19,9 +19,12 @@ import re
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import onnx
+import onnxruntime as ort
 import pytest
 from _test_utils.onnx.quantization.autotune.models import _create_simple_conv_onnx_model
+from onnx import TensorProto, helper, numpy_helper
 
 import modelopt.onnx.quantization.autotune.export_utils as export_utils
 import modelopt.onnx.quantization.precision_utils as precision_utils
@@ -211,6 +214,49 @@ def test_workflow_transforms_every_benchmark_export(monkeypatch, tmp_path):
     autotuner.pattern_cache.add_pattern_schemes.assert_called_once_with(stale_pattern)
     assert autotuner.profiled_patterns == []
     assert autotuner.config.default_quant_type == "fp8"
+
+
+def test_upgrade_opset_21_rewrites_qdq_domains_and_reducemean_axes():
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 1])
+    scale = numpy_helper.from_array(np.array(0.5, dtype=np.float32), name="scale")
+    zp = numpy_helper.from_array(np.array(0, dtype=np.int8), name="zp")
+
+    nodes = [
+        helper.make_node("QuantizeLinear", ["x", "scale", "zp"], ["x_q"], name="q", domain="trt"),
+        helper.make_node(
+            "DequantizeLinear", ["x_q", "scale", "zp"], ["x_dq"], name="dq", domain="trt"
+        ),
+        helper.make_node("ReduceMean", ["x_dq"], ["y"], name="rm", axes=[1], keepdims=1),
+    ]
+    model = helper.make_model(
+        helper.make_graph(nodes, "opset13_graph", [x], [y], initializer=[scale, zp]),
+        opset_imports=[helper.make_opsetid("", 13), helper.make_opsetid("trt", 1)],
+    )
+    model.ir_version = 10
+
+    upgraded = precision_utils._upgrade_opset_21(model)
+
+    opsets = {opset.domain: opset.version for opset in upgraded.opset_import}
+    assert opsets[""] == 21
+    assert opsets["trt"] == 1
+    for op_type in ("QuantizeLinear", "DequantizeLinear"):
+        node = next(n for n in upgraded.graph.node if n.op_type == op_type)
+        assert node.domain == ""
+
+    rm = next(n for n in upgraded.graph.node if n.op_type == "ReduceMean")
+    assert all(attr.name != "axes" for attr in rm.attribute)
+    assert len(rm.input) == 2
+    axes_init = next(i for i in upgraded.graph.initializer if i.name == rm.input[1])
+    np.testing.assert_array_equal(numpy_helper.to_array(axes_init), np.array([1], dtype=np.int64))
+
+    onnx.checker.check_model(upgraded)
+    upgraded.ir_version = 10
+    inp = np.array([[1.0, 2.0, 3.0, 4.0], [-2.0, 0.0, 2.0, 4.0]], dtype=np.float32)
+    out = ort.InferenceSession(
+        upgraded.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, {"x": inp})[0]
+    np.testing.assert_allclose(out, np.array([[2.5], [1.0]], dtype=np.float32))
 
 
 @pytest.mark.parametrize(

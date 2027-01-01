@@ -17,6 +17,7 @@
 
 import faulthandler
 import json
+from functools import partial
 from pathlib import Path
 from unittest import mock
 
@@ -36,6 +37,7 @@ import modelopt.torch.quantization as mtq
 from modelopt.torch.export import export_hf_checkpoint
 from modelopt.torch.export.layerwise_export import assert_layerwise_export_supported
 from modelopt.torch.export.unified_export_hf import (
+    _agree_on_fused_expert_quantization,
     _convert_custom_backends,
     _export_transformers_checkpoint,
 )
@@ -688,20 +690,22 @@ def test_a_converter_failing_on_one_expert_parallel_rank_fails_every_rank(cpu_di
     cpu_dist_workers.run(_one_rank_fails_to_convert_job)
 
 
-def _disagree_after_converting_job(rank, size):
+def _disagree_after_converting_job(change, rank, size):
     faulthandler.dump_traceback_later(45, exit=True)
 
     def convert(model):
         # Each quantizer of the backend becomes a built-in INT8 one, but rank 1 disables its first
-        # expert's gate_up_proj quantizer instead.
+        # expert's gate_up_proj quantizer instead, or makes its down_proj ones FP8.
         for module in model.modules():
             for name in _PROJECTIONS:
                 for i, quantizer in enumerate(getattr(module, f"{name}_weight_quantizers", ())):
                     if quantizer.is_enabled and quantizer.backend == BACKEND:
-                        if rank == 1 and name == "gate_up_proj" and i == 0:
+                        if rank == 1 and change == "disable" and name == "gate_up_proj" and i == 0:
                             quantizer.disable()
                         else:
                             quantizer.backend = None
+                            if rank == 1 and change == "fp8" and name == "down_proj":
+                                quantizer.num_bits = (4, 3)
 
     register_quant_backend(BACKEND, _toy_fake_quant, export_converter=convert)
     try:
@@ -718,19 +722,58 @@ def _disagree_after_converting_job(rank, size):
                 raised = e
 
         assert isinstance(raised, NotImplementedError), raised
-        assert "gate_up_proj (rank 0: quantized, rank 1: mixed)" in str(raised), raised
+        if change == "disable":
+            assert "gate_up_proj (rank 0: quantized as int8" in str(raised), raised
+            assert "rank 1: mixed)" in str(raised), raised
+            # The disabled quantizer keeps its backend; down_proj is INT8 on both ranks.
+            assert "down_proj" not in str(raised), raised
+        else:
+            assert "down_proj (rank 0: quantized as int8" in str(raised), raised
+            assert "rank 1: quantized as fp8" in str(raised), raised
     finally:
         unregister_quant_backend(BACKEND)
         faulthandler.cancel_dump_traceback_later()
 
 
+@pytest.mark.parametrize("change", ["disable", "fp8"])
 def test_experts_a_converter_leaves_mixed_on_one_rank_are_refused_on_every_rank(
-    cpu_dist_workers,
+    cpu_dist_workers, change
 ):
-    """A converter may disable quantizers, and does so on its own rank: if it leaves a fused-experts
-    projection quantized for some experts and not others, every rank refuses the export, which
-    writes the projection as one tensor."""
-    cpu_dist_workers.run(_disagree_after_converting_job)
+    """A converter may disable or change quantizers, and does so on its own rank: if it leaves a
+    fused-experts projection quantized for some experts and not others, or in another format than
+    on other ranks, every rank refuses the export, which writes the projection as one tensor and
+    describes it with one format."""
+    cpu_dist_workers.run(partial(_disagree_after_converting_job, change))
+
+
+def _converted_on_one_rank_only_job(rank, size):
+    faulthandler.dump_traceback_later(45, exit=True)
+
+    def convert(model):
+        # Each quantizer of the backend becomes a built-in INT8 one.
+        for quantizer in model.modules():
+            if isinstance(quantizer, TensorQuantizer) and quantizer.backend == BACKEND:
+                quantizer.backend = None
+
+    register_quant_backend(BACKEND, _toy_fake_quant, export_converter=convert)
+    try:
+        model, _ = _ep_model(size)
+        _quantize_ep_model(model, "*experts*weight_quantizer", DistributionPlan(size, ep_size=size))
+        if rank == 1:
+            convert(model)
+        with bounded_collectives():
+            # As export_hf_checkpoint does: the ranks agree before converting, then after.
+            _agree_on_fused_expert_quantization(model)
+            _convert_custom_backends(model)
+    finally:
+        unregister_quant_backend(BACKEND)
+        faulthandler.cancel_dump_traceback_later()
+
+
+def test_experts_still_to_convert_agree_with_ones_already_in_that_format(cpu_dist_workers):
+    """Before the converters run, experts a converter will make INT8 on one rank agree with experts
+    already INT8 on another; the ranks compare formats once converted."""
+    cpu_dist_workers.run(_converted_on_one_rank_only_job)
 
 
 def test_an_offloaded_model_is_refused_before_any_converter_runs(converter, monkeypatch, tmp_path):

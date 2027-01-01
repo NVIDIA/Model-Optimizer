@@ -25,6 +25,10 @@ class DFlashModel(DynamicModule):
         """Register temporary attributes for the DFlash module."""
         self._register_temp_attribute("dflash_module", None)
 
+    @classmethod
+    def check_config(cls, model, config):
+        """Raise if ``config`` can't convert ``model``; runs before conversion modifies it."""
+
     def modify(self, config):
         """Base DFlash Model modify function. Child class should implement the details."""
         self.dflash_offline = config.dflash_offline
