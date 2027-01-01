@@ -89,3 +89,29 @@ def test_gdn_forward_and_backward(compiled_gdn_case):
     )
     compare(actual[0], expected[0], 0.03)
     compare(actual[1], expected[1], 0.05)
+
+
+def test_gdn_fused_gate_and_l2norm():
+    args, state = make_inputs()
+    a_log = state.new_full((1,), -3.0)
+    bias = state.new_full((1,), 0.25)
+
+    def reference(q, k, v, g, beta, **kwargs):
+        gate = -a_log.exp() * F.softplus(g + bias)
+        return chunk_gdn_reference(
+            F.normalize(q, dim=-1), F.normalize(k, dim=-1), v, gate, beta, **kwargs
+        )
+
+    expected = values_and_grads(reference, [x.float() for x in args], state)
+    actual = values_and_grads(
+        chunk_gated_delta_rule,
+        args,
+        state,
+        output_final_state=True,
+        use_gate_in_kernel=True,
+        A_log=a_log,
+        dt_bias=bias,
+        use_qk_l2norm_in_kernel=True,
+    )
+    compare(actual[0], expected[0], 0.03)
+    compare(actual[1], expected[1], 0.05)

@@ -24,7 +24,7 @@ Model Optimizer enables highly performant quantization formats including NVFP4, 
 
 Please use the TensorRT docker image (e.g., `nvcr.io/nvidia/tensorrt:26.02-py3`) or visit our [installation docs](https://nvidia.github.io/Model-Optimizer/getting_started/2_installation.html) for more information.
 
-> **Note:** On Linux x86-64 with Python 3.11 and later, the default `nvidia-modelopt[onnx]` install uses ONNX Runtime 1.30.x with CUDA 13. Use a CUDA 13 container such as `nvcr.io/nvidia/tensorrt:26.02-py3` for GPU calibration.
+> **Note:** On Linux with Python 3.11 and later, the default `nvidia-modelopt[onnx]` install uses ONNX Runtime GPU 1.32.x with CUDA 13. Use a CUDA 13 container such as `nvcr.io/nvidia/tensorrt:26.02-py3` for GPU calibration.
 
 #### PETR and FAR3D containers
 
@@ -67,6 +67,8 @@ Also follow the installation steps below to upgrade to the latest version of Mod
 ### Local Installation
 
 Install Model Optimizer with `onnx` dependencies using `pip` from [PyPI](https://pypi.org/project/nvidia-modelopt/) and install the requirements for the example:
+
+> **Linux aarch64:** [Upgrade ONNX Runtime or install the CPU-only version](https://nvidia.github.io/Model-Optimizer/getting_started/_installation_for_Linux.html#upgrade-ort-linux-aarch64).
 
 ```bash
 pip install -U nvidia-modelopt[onnx]
