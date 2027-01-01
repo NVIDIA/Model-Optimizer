@@ -74,6 +74,7 @@ with import_plugin("vllm"):
     from .vllm import *
     from .vllm_indexer import *
     from .vllm_layer_scope import *
+    from .vllm_linear_attention import *
     from .vllm_mega_moe import *
 
     # The model-specific vLLM wrappers, after the generic ones above that they build on.

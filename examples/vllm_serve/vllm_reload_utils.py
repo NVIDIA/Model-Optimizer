@@ -37,6 +37,7 @@ from modelopt.torch.quantization.conversion import (
     restore_quantizer_state,
 )
 from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
+from modelopt.torch.quantization.plugins.linear_attention import validate_state_recipe
 from modelopt.torch.quantization.plugins.vllm import _has_routed_experts_cls
 from modelopt.torch.quantization.utils import is_quantized
 from modelopt.torch.utils import get_unwrapped_name
@@ -387,6 +388,8 @@ def validate_quantizer_recipe_for_model(
     """Require active, explicit recipe names to identify enabled quantizers on some rank."""
     # Standard PTQ recipes retain ModelOpt's ordered wildcard rules; exported recipes are flat.
     if isinstance(quant_cfg, QuantizeConfig):
+        if quant_cfg.linear_attention:
+            validate_state_recipe(model, quant_cfg)
         return
     expected = {entry["quantizer_name"] for entry in quant_cfg["quant_cfg"] if entry["enable"]}
     local_names = {

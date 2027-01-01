@@ -454,6 +454,42 @@ def test_native_mapping_rejects_invalid_request_before_model_load(tmp_path, inva
     load.assert_not_called()
 
 
+def test_state_export_removes_packed_weight_metadata(tmp_path):
+    export = _export_script()
+    bridge = _Bridge()
+    config = {"hidden_size": 16, "text_config": {"num_hidden_layers": 2}}
+    packed = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+
+    def save_artifacts(path):
+        stale = {
+            "quantization_config": packed,
+            **config,
+            "text_config": {**config["text_config"], "quantization_config": packed},
+        }
+        (path / "config.json").write_text(json.dumps(stale))
+        (path / "hf_quant_config.json").write_text(json.dumps(packed))
+
+    bridge.hf_pretrained.save_artifacts = save_artifacts
+    model = torch.nn.ModuleDict({name: torch.nn.Linear(16, 16) for name in ("mlp", "out_norm")})
+    model.to(torch.bfloat16)
+    dtypes = {}
+    bridge.save_hf_weights = lambda chunks, path: dtypes.update(
+        {name: layer.weight.dtype for name, layer in chunks[0].items()}
+    )
+    layer = SimpleNamespace(out_norm=model["out_norm"])
+    with patch.object(export, "get_linear_attention_layers", return_value=[layer]):
+        export.export_linear_attention_state(
+            bridge, model, tmp_path, "state-only", kimi_linear=False
+        )
+    # Only the zero-centered norm needs FP32: converting the whole model doubles its size.
+    assert dtypes == {"mlp": torch.bfloat16, "out_norm": torch.float32}
+    assert json.loads((tmp_path / "config.json").read_text()) == config
+    assert not (tmp_path / "hf_quant_config.json").exists()
+    assert (tmp_path / "linear_attention_recipe.yaml").read_text() == "state-only"
+    with pytest.raises(ValueError, match="fresh export directory"):
+        export.export_linear_attention_state(bridge, model, tmp_path, "other", kimi_linear=False)
+
+
 def test_fake_export_requires_quantizer_sidecar_support_before_folding(tmp_path):
     export = _export_script()
     model, linear, _ = _iq2_routed_model()
@@ -617,6 +653,8 @@ def test_main_routes_fake_export_through_dtype_preserving_bridge(tmp_path, case,
         output.mkdir()
         (output / "config.json").write_text(json.dumps({"quantization_config": {"old": True}}))
         (output / "hf_quant_config.json").write_text("{}")
+        # Left by an earlier state export into the same directory.
+        (output / "linear_attention_recipe.yaml").write_text("stale")
 
     bridge = _Bridge()
     bridge.save_hf_pretrained = save
@@ -652,10 +690,11 @@ def test_main_routes_fake_export_through_dtype_preserving_bridge(tmp_path, case,
     assert linear.input_quantizer.is_enabled == (case == "activation")
     assert "quantization_config" not in json.loads((Path(saved[0]) / "config.json").read_text())
     assert not (Path(saved[0]) / "hf_quant_config.json").exists()
+    assert not (Path(saved[0]) / "linear_attention_recipe.yaml").exists()
 
 
 @pytest.mark.parametrize(
-    "route", ["bridge", "draft-only", "native-fallback", "invalid-native-fallback"]
+    "route", ["bridge", "state", "draft-only", "native-fallback", "invalid-native-fallback"]
 )
 def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_policy, route):
     export = _export_script()
@@ -671,8 +710,9 @@ def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_polic
         source_config=source_config,
         tp_size=1 if route == "native-fallback" else 2,
         pp_size=1 if route == "native-fallback" else 2,
-        no_moe_grouped_gemm=route != "bridge",
+        no_moe_grouped_gemm=route not in ("bridge", "state"),
         export_extra_modules=route == "draft-only",
+        vllm_fakequant_export=route == "state",
     )
     bridge = _Bridge()
     bridge.hf_pretrained.config = SimpleNamespace(**source_config)
@@ -691,6 +731,15 @@ def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_polic
         assert bridge.hf_pretrained.config.num_nextn_predict_layers == 0
         assert bridge.hf_pretrained.config.num_hidden_layers == 43
 
+    def scan_state(base, *, kimi_linear):
+        # Quantizers of the draft must not count as the base model's.
+        assert route == "draft-only" or not hasattr(base, "eagle_module")
+        return "state-only" if route == "state" else None
+
+    def state_save(_bridge, base, *_args, **_kwargs):
+        assert not hasattr(base, "eagle_module")
+        exported.append("state")
+
     with (
         patch.object(
             export, "ensure_local_checkpoint", return_value=(None, args.local_checkpoint_path)
@@ -706,6 +755,8 @@ def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_polic
         ) as build,
         patch.object(export, "unwrap_model", side_effect=lambda chunk: chunk),
         patch.object(export, "load_quantized_checkpoint"),
+        patch.object(export, "get_state_export_recipe", side_effect=scan_state) as state_recipe,
+        patch.object(export, "export_linear_attention_state", side_effect=state_save),
         patch.object(export, "use_bridge_export", return_value=bridge_route) as choose,
         patch.object(bridge, "save_hf_pretrained_modelopt", side_effect=packed_save) as packed,
         patch.object(export, "export_unified_hf") as native,
@@ -728,8 +779,10 @@ def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_polic
     assert args.checkpoint_exported == (route != "invalid-native-fallback")
     assert model.eagle_module is draft
     # The draft alone, at any parallelism.
-    assert choose.call_count == int(route != "draft-only")
+    assert choose.call_count == int(route not in ("draft-only", "state"))
+    assert ("state" in exported) == (route == "state")
     if route == "draft-only":
+        state_recipe.assert_not_called()
         assert exported == [((model, args.export_unified_hf_path), {})]
     assert json.loads((tmp_path / "source" / "config.json").read_text()) == source_config
 
