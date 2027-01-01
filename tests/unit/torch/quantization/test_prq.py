@@ -28,7 +28,7 @@ from modelopt.torch.quantization.prq import (
     pinning,
     prq_fake_quant,
 )
-from modelopt.torch.quantization.prq.pinning import pin_weight
+from modelopt.torch.quantization.prq.pinning import _pin_weight
 
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _LCG = {
@@ -167,7 +167,7 @@ def test_reconfigured_quantizer_searches_instead_of_reusing_its_pin(update):
     weight = torch.randn(2, 128, generator=torch.Generator().manual_seed(0))
     quantizer = _quantizer("prq1", 256, {}, "dynamic")
     quantizer.amax = weight.abs().amax()
-    pin_weight(weight, quantizer)
+    _pin_weight(weight, quantizer)
     assert pinned_encoding(quantizer, weight) is not None
 
     quantizer.set_from_attribute_config(update)
@@ -187,7 +187,7 @@ def test_pin_misses_a_weight_of_another_width():
     narrow, wide = torch.zeros(2, 16), torch.zeros(2, 32)
     quantizer = _quantizer("prq3", 16, {}, "dynamic")
     quantizer.amax = torch.tensor(1.0)
-    pin_weight(narrow, quantizer)
+    _pin_weight(narrow, quantizer)
 
     assert pinned_encoding(quantizer, narrow) is not None
     assert pinned_encoding(quantizer, wide) is None
@@ -198,7 +198,7 @@ def test_pin_serves_each_expert_at_its_anchor_unseen_by_state_and_dropped_by_tra
     quantizer = _quantizer("prq3", 16, {}, "dynamic")
     quantizer.amax = weight.abs().amax()
     state = dict(quantizer.state_dict())
-    whole = pin_weight(weight, quantizer)
+    whole = _pin_weight(weight, quantizer)
 
     amax = float(quantizer.amax)  # as export anchors each expert of the fused weight
 

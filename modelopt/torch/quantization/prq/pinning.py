@@ -30,7 +30,7 @@ from ..utils.calib_utils import WeightCachePolicy, register_weight_cache_policy
 from .backend import is_prq_quantizer
 from .packing import check_packable, encode_weight
 
-__all__ = ["pin_weight", "pinned_encoding"]
+__all__ = ["pinned_encoding"]
 
 PIN_HEADROOM = 0.1  # fraction of a device's memory that pinning leaves free
 # Peak device memory of encode_weight per weight, measured at 5.6-6.7 bytes for PRQ1-3 on bf16.
@@ -100,7 +100,7 @@ def _anchor(quantizer, weight: torch.Tensor) -> float:
     return float(torch.linalg.vector_norm(weight.detach(), float("inf")))
 
 
-def pin_weight(weight: torch.Tensor, quantizer, keys: torch.Tensor | None = None) -> dict:
+def _pin_weight(weight: torch.Tensor, quantizer, keys: torch.Tensor | None = None) -> dict:
     """Pin ``weight`` encoded as ``quantizer`` fake-quantizes it; returns the encoding."""
     amax = _anchor(quantizer, weight)
     fmt, block = quantizer.num_bits, quantizer.block_sizes[-1]
@@ -186,7 +186,7 @@ def cached_encoding(quantizer, weight: torch.Tensor) -> dict[str, torch.Tensor] 
         return None
     try:
         check_packable(quantizer.num_bits, weight.shape[-1], quantizer.block_sizes[-1])
-        return pin_weight(weight, quantizer, keys)
+        return _pin_weight(weight, quantizer, keys)
     except ValueError:  # e.g. a non-finite weight, which its fake quantizer still searches
         return None
 
