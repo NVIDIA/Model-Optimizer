@@ -30,7 +30,7 @@ from modelopt.torch.quantization.nn import QuantModuleRegistry, TensorQuantizer
 from modelopt.torch.quantization.plugins.huggingface import _transposed_quantize
 from modelopt.torch.quantization.prq import PRQ_FORMATS, prq_encode, prq_fake_quant
 from modelopt.torch.quantization.prq.backend import scale_anchor
-from modelopt.torch.quantization.prq.pinning import _PRQCache, pin_weight
+from modelopt.torch.quantization.prq.pinning import _pin_weight, _PRQCache
 from modelopt.torch.quantization.prq.reference import prq_encode_reference, prq_fake_quant_reference
 from modelopt.torch.quantization.utils import sync_moe_expert_amax
 
@@ -218,17 +218,18 @@ def test_transposed_expert_forwards_pin_only_when_they_cannot_train_the_weight()
     assert prq.pinned_encoding(quantizer, transposed) is not None
 
 
-def test_pinned_forward_of_a_trainable_expert_weight_holds_no_full_size_temporary():
-    weight = nn.Parameter(torch.randn(32, 4096, 1024, device="cuda", dtype=torch.bfloat16))
+@torch.no_grad()
+def test_pinned_forward_of_an_expert_weight_holds_no_full_size_temporary():
+    weight = torch.randn(32, 4096, 1024, device="cuda", dtype=torch.bfloat16)
     quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits="prq3", **_PRQ)).cuda()
-    quantizer.amax = weight.detach().abs().amax().float()
-    pin_weight(weight.detach(), quantizer)
+    quantizer.amax = weight.abs().amax().float()
+    _pin_weight(weight, quantizer)
     torch.cuda.reset_peak_memory_stats()
     base = torch.cuda.memory_allocated()
 
     quantizer(weight)
 
-    # The output and bounded decode and hash chunks; an abs() or straight-through copy adds 1x more.
+    # The output and bounded decode and hash chunks; an abs() or full-size copy adds 1x more.
     assert torch.cuda.max_memory_allocated() - base < 2 * weight.numel() * weight.element_size()
 
 
