@@ -646,14 +646,20 @@ _PLUGIN_QUANTIZERS = {
 }
 
 
+def _matches_state_selector(
+    name: str, parent: nn.Module, pattern: str, parent_class: str | None
+) -> bool:
+    return fnmatch.fnmatchcase(name, pattern) and (
+        not parent_class or isinstance(parent, QuantModuleRegistry[parent_class])
+    )
+
+
 def _targets_linear_attention_quantizer(
     name: str, parent: nn.Module, config: QuantizeConfig
 ) -> bool:
     """Apply the last name and parent rule, even if the adapter did not create the quantizer."""
     for entry in reversed(config.quant_cfg):
-        if fnmatch.fnmatchcase(name, entry.quantizer_name) and (
-            not entry.parent_class or isinstance(parent, QuantModuleRegistry[entry.parent_class])
-        ):
+        if _matches_state_selector(name, parent, entry.quantizer_name, entry.parent_class):
             return entry.enable
     return False
 
@@ -689,36 +695,43 @@ def _check_plugin_quantization_took_effect(model: nn.Module, config: QuantizeCon
     # A shared state selector can target either family. Keep parent scopes separate
     # and check coverage across all ranks before reporting a missing selection.
     state_rules = {(e.quantizer_name, e.parent_class): e for e in config.quant_cfg}
-    state_families: dict[str, set[str]] = {}
-    active_states: set[str] = set()
+    state_families: dict[tuple[str, str | None], set[str]] = {}
+    active_selectors: set[tuple[str, str | None]] = set()
     for quantizer_name, (owner_patterns, owner_kind, supported) in _PLUGIN_QUANTIZERS.items():
         linear_attention = quantizer_name in _STATE_QUANTIZERS
         entries = state_rules.values() if linear_attention else last_entry_per_pattern.values()
-        patterns = {
-            entry.quantizer_name
+        selectors = [
+            (entry.quantizer_name, entry.parent_class)
             for entry in entries
             if entry.enable and _names_plugin_quantizer(entry.quantizer_name, quantizer_name)
-        }
-        if not patterns:
+        ]
+        if not selectors:
             continue
         if linear_attention:
-            for pattern in patterns:
-                state_families.setdefault(pattern, set()).add(quantizer_name)
-        quantizers = [
-            module
-            for name, module in model.named_modules()
+            for selector in selectors:
+                state_families.setdefault(selector, set()).add(quantizer_name)
+        matched = set()
+        present = enabled = False
+        for name, module in model.named_modules():
             # A list-valued ``cfg`` turns the quantizer into a SequentialQuantizer container.
-            if isinstance(module, (TensorQuantizer, SequentialQuantizer))
-            and name.endswith(quantizer_name)
-            and (
-                not linear_attention
-                or _targets_linear_attention_quantizer(
-                    name, model.get_submodule(name.rpartition(".")[0]), config
-                )
-            )
-        ]
+            if not name.endswith(quantizer_name) or not isinstance(
+                module, (TensorQuantizer, SequentialQuantizer)
+            ):
+                continue
+            if linear_attention:
+                parent = model.get_submodule(name.rpartition(".")[0])
+                if not _targets_linear_attention_quantizer(name, parent, config):
+                    continue
+                if module.is_enabled:
+                    matched.update(
+                        selector
+                        for selector in selectors
+                        if _matches_state_selector(name, parent, *selector)
+                    )
+            present = True
+            enabled = enabled or module.is_enabled
         missing = set()
-        if linear_attention or not quantizers:
+        if linear_attention or not present:
             for path, module in model.named_modules():
                 classes = type(module).__mro__
                 if not any(
@@ -740,16 +753,12 @@ def _check_plugin_quantization_took_effect(model: nn.Module, config: QuantizeCon
                     if not _targets_linear_attention_quantizer(name, module, config):
                         continue
                 missing.add(type(module).__name__)
-        local = (
-            sorted(missing),
-            bool(quantizers),
-            any(quantizer.is_enabled for quantizer in quantizers),
-        )
+        local = (sorted(missing), present, enabled, matched)
         per_rank: list[Any] = [local]
         if dist.size() > 1:  # every rank calls quantize() with the same patterns
             per_rank = [None] * dist.size()
             torch.distributed.all_gather_object(per_rank, local)
-        unsupported = sorted({name for names, _, _ in per_rank for name in names})
+        unsupported = sorted({name for names, *_ in per_rank for name in names})
         if unsupported:
             raise RuntimeError(
                 f"The quantization config enables {quantizer_name}, but no compatible quantizer "
@@ -757,9 +766,9 @@ def _check_plugin_quantization_took_effect(model: nn.Module, config: QuantizeCon
                 "this model, its runtime backend or the installed vLLM / Megatron-Core version "
                 f"(supported models: see {supported})."
             )
-        if linear_attention and any(on for _, _, on in per_rank):
-            active_states.add(quantizer_name)
-        if any(has for _, has, _ in per_rank) and not any(on for _, _, on in per_rank):
+        for _, _, _, matches in per_rank:
+            active_selectors.update(matches)
+        if any(has for _, has, _, _ in per_rank) and not any(on for _, _, on, _ in per_rank):
             raise RuntimeError(
                 f"The quantization config enables {quantizer_name}, but no {owner_kind} has an "
                 "enabled one: the patterns naming it match none of them, or a later config entry "
@@ -767,10 +776,11 @@ def _check_plugin_quantization_took_effect(model: nn.Module, config: QuantizeCon
             )
 
     if getattr(config, "linear_attention", None):
-        for pattern, names in state_families.items():
-            if names.isdisjoint(active_states):
+        for (pattern, parent_class), names in state_families.items():
+            if (pattern, parent_class) not in active_selectors:
+                scope = f" on {parent_class}" if parent_class else ""
                 raise RuntimeError(
-                    f"The FP4 state recipe requires a supported layer matching {pattern} "
+                    f"The FP4 state recipe requires a supported layer matching {pattern}{scope} "
                     f"with {' or '.join(sorted(names))}"
                 )
 

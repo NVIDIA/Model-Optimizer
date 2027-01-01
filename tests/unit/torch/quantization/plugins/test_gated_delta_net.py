@@ -376,6 +376,35 @@ def test_fp4_state_rejects_selector_without_matching_layer():
         mtq.quantize(nn.Sequential(TinyKimiDeltaAttention()), config)
 
 
+def test_fp4_state_requires_each_parent_class():
+    config = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").quantize
+    rule = config.quant_cfg[-1]
+    rule.quantizer_name = "*state_quantizer"
+    rule.parent_class = "TinyGatedDeltaNet"
+    config.quant_cfg.append(rule.model_copy(update={"parent_class": "TinyKimiDeltaAttention"}))
+    with pytest.raises(RuntimeError, match="TinyKimiDeltaAttention"):
+        mtq.quantize(TinyGatedDeltaNet(), config)
+
+
+def _check_fp4_selectors_across_ranks(rank, size):
+    config = load_recipe("general/ptq/gdn_state_e2m1_k128_rne_norm").quantize
+    rule = config.quant_cfg[-1]
+    rule.quantizer_name = "0.gdn_state_quantizer"
+    config.quant_cfg.append(rule.model_copy(update={"quantizer_name": "1.*state_quantizer"}))
+
+    # Each stage satisfies a different selector. Both ranks must reject a typo on either stage.
+    stage = nn.ModuleDict({str(rank): TinyGatedDeltaNet()})
+    model = mtq.quantize(stage, config)
+    assert model[str(rank)].gdn_state_quantizer.is_enabled
+    config.quant_cfg[-1].quantizer_name = "9.*state_quantizer"
+    with pytest.raises(RuntimeError, match=r"9\.\*state_quantizer"):
+        mtq.quantize(nn.ModuleDict({str(rank): TinyGatedDeltaNet()}), config)
+
+
+def test_fp4_state_selectors_across_ranks(cpu_dist_workers):
+    cpu_dist_workers.run(_check_fp4_selectors_across_ranks)
+
+
 def test_explicit_default_policy_round_trip():
     config = {
         "quant_cfg": [{"quantizer_name": "*", "enable": False}],
