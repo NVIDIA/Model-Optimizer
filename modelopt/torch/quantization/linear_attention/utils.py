@@ -15,6 +15,8 @@
 
 """Shared helpers for linear-attention quantization."""
 
+import torch
+
 from ..nn import TensorQuantizer
 
 __all__ = []
@@ -41,3 +43,18 @@ def validate_gdn_quantizer(quantizer: TensorQuantizer, *, name: str) -> None:
             "pass_through_bwd=True, no block_sizes, rotation, pre-scaling, bias, constant "
             "amax, or custom backend. Other gradient rules and formats are not implemented."
         )
+
+
+class _ForwardValue(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, value, rounded):
+        return rounded.to(value.dtype)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad, None
+
+
+def forward_value(value, rounded):
+    # Unlike value + (rounded - value).detach(), this cannot lose low bits by cancellation.
+    return _ForwardValue.apply(value, rounded)
