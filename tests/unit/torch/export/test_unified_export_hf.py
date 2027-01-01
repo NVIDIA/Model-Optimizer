@@ -1035,10 +1035,16 @@ def test_export_hf_checkpoint_copies_the_source_non_model_files(tmp_path):
     (source / "assets").mkdir()
     (source / "assets" / "notes.txt").write_text("asset\n")
     model = AutoModelForCausalLM.from_pretrained(source)
+    generation = model.generation_config
+    generation.update(do_sample=False, top_p=0.8)
     export = tmp_path / "export"
 
     export_hf_checkpoint(model, export_dir=export)
 
+    assert model.generation_config is generation
+    assert generation.do_sample is False and generation.top_p == 0.8
+    restored = type(generation).from_pretrained(export)
+    assert restored.do_sample is False and restored.top_p == 0.8
     assert (export / "README.md").read_text() == "# source\n"
     assert (export / "assets" / "notes.txt").read_text() == "asset\n"
     # The export's own config, not the source's.

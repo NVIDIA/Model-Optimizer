@@ -107,6 +107,27 @@ def test_concurrent_requests_each_capture_their_own_hidden_states(layout, monkey
         want = tokens[slots].flatten().cpu()
         assert torch.equal(conn._pool[pool_slot, : want.numel()], want)
 
+    # C reuses A's slot. Finish A's read after C's copy but before C's descriptor is published.
+    result = {}
+    sidecar = rdma_hidden_states_connector._Sidecar
+    monkeypatch.setattr(sidecar, "connector", conn)
+    request = object.__new__(sidecar)
+    request.path = "/done?req_id=A"
+    request._send = lambda code, body: result.update(body)
+
+    def serialize(_):
+        torch.cuda.synchronize()
+        assert torch.equal(conn._pool[0, : N_PLANES * HIDDEN], tokens[0].flatten().cpu())
+        request.do_GET()
+        return b""
+
+    conn._nixl.get_serialized_descs = serialize
+    meta = rdma_hidden_states_connector.RdmaConnMeta()
+    meta.add("C", [0], slot=0, block_ids=[0])
+    conn.bind_connector_metadata(meta)
+    conn.save_kv_layer("capture", kv, CacheOnlyAttentionMetadata(slot_mapping))
+    assert result["valid"] is False
+
 
 @pytest.mark.parametrize("dims", [(N_PLANES, N_PLANES), (BLOCK_SIZE, BLOCK_SIZE)])
 def test_a_view_that_does_not_show_where_the_planes_are_is_refused(dims):

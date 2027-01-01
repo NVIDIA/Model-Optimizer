@@ -16,6 +16,7 @@
 import ctypes.util
 import logging
 
+import numpy as np
 import onnx
 import pytest
 
@@ -47,3 +48,29 @@ def test_get_custom_layers_with_plugin_library(caplog, log_level):
     assert tensor_info == {
         name: {"shape": [1], "dtype": trt_utils.trt.float32} for name in ["x", "y"]
     }
+
+
+def test_get_custom_layers_file_backed_keeps_zero_size_initializers(monkeypatch):
+    """TensorRT cannot import a zero-size initializer from external data, so it must stay inline."""
+    weight = onnx.numpy_helper.from_array(np.ones((1, 256), dtype=np.float32), "weight")
+    empty = onnx.numpy_helper.from_array(np.zeros((1, 0), dtype=np.float32), "empty")
+    model = onnx.helper.make_model(
+        onnx.helper.make_graph(
+            [
+                onnx.helper.make_node("Add", ["x", "weight"], ["sum"]),
+                onnx.helper.make_node("Concat", ["empty", "sum"], ["y"], axis=1),
+            ],
+            "concat_with_empty",
+            [onnx.helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [1, 256])],
+            [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, [1, 256])],
+            initializer=[weight, empty],
+        ),
+        opset_imports=[onnx.helper.make_opsetid("", 13)],
+        ir_version=10,
+    )
+    in_memory = trt_utils.get_custom_layers(model, None)
+
+    monkeypatch.setattr(trt_utils, "_requires_file_backed_parse", lambda _model: True)
+    file_backed = trt_utils.get_custom_layers(model, None)
+
+    assert file_backed == in_memory
