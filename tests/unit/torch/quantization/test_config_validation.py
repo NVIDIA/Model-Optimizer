@@ -51,6 +51,9 @@ def test_need_calibration():
     assert need_calibration(INT4_AWQ_CFG)
     assert need_calibration(W4A8_AWQ_BETA_CFG)
     assert need_calibration(NVFP4_DEFAULT_CFG)
+    skip_max = {"method": "max", "skip_forward_without_activation_calib": True}
+    assert need_calibration({**FP8_DEFAULT_CFG, "algorithm": skip_max})
+    assert not need_calibration({**FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG, "algorithm": skip_max})
 
 
 def test_need_calibration_with_list_cfg():

@@ -471,6 +471,15 @@ def main(args: argparse.Namespace):
             batch_size=args.calib_batch_size,
         )
 
+    # A preset may skip the forward on a stage none of whose quantizers need data, but a later
+    # pipeline stage would then wait on it: once a loop is needed, run it on every stage.
+    algorithm = mtq_config.get("algorithm")
+    if forward_loop is not None and isinstance(algorithm, dict):
+        algorithm = {
+            k: v for k, v in algorithm.items() if k != "skip_forward_without_activation_calib"
+        }
+        mtq_config = {**mtq_config, "algorithm": algorithm}
+
     if hasattr(unwrapped_model, "calibration_mode"):
         # Some model wrappers (e.g. distillation/speculative) gate calibration behind a flag.
         unwrapped_model.calibration_mode = True

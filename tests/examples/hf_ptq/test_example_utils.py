@@ -23,6 +23,7 @@ import torch
 from _test_utils.examples.hf_ptq_example_utils import example_utils
 
 import modelopt.torch.quantization as mtq
+from modelopt.recipe import load_recipe
 from modelopt.torch.quantization.nn import register_quant_backend, unregister_quant_backend
 
 
@@ -155,6 +156,16 @@ def test_fsdp2_refuses_awq_on_several_ranks_before_loading(
 def test_build_quant_cfg_sets_moe_calib_experts_ratio_on_every_algorithm(algorithm, expected):
     quant_cfg = example_utils.build_quant_cfg({"quant_cfg": [], "algorithm": algorithm}, None, 0.5)
     assert quant_cfg["algorithm"] == expected
+
+
+@pytest.mark.parametrize("ratio", [None, 0.5])
+def test_build_quant_cfg_runs_the_prq_routing_forward_only_for_an_experts_ratio(ratio):
+    preset = load_recipe("general/ptq/prq3_experts_only").quantize.model_dump(exclude_unset=True)
+
+    quant_cfg = example_utils.build_quant_cfg(preset, None, ratio)
+
+    skips = quant_cfg["algorithm"].get("skip_forward_without_activation_calib", False)
+    assert skips == (ratio is None)
 
 
 _TOY_BACKEND = {"num_bits": 8, "axis": None, "backend": "toy_backend"}
