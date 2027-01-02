@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 import torch
+import torch.nn.functional as F
 
 from ..extensions import get_cuda_ext_ggml
 from ..utils.calib_utils import GPTQHelper, register_gptq_helper
@@ -28,6 +29,8 @@ from .common import (
     checked_encode_inputs,
     derive_scales,
     floored_second_moments,
+    pad_importance,
+    pad_to_blocks,
     pin_packed_weight,
     quantize_energy_matched,
 )
@@ -188,6 +191,10 @@ class GGMLGPTQHelper(GPTQHelper):
     compensation the later groups made for it. The pin keeps the derived scales as the ones its
     codes were searched at. A weight no calibration input reached gets the plain encode its
     forwards would give.
+
+    A weight whose width is not a whole number of blocks is padded with zeros to encode its last
+    block, as its quantizer pads it. The Hessian is solved over the weight's own columns, which the
+    padding does not couple to, and only the payload keeps the padding.
     """
 
     def updates_on_any_device(self):
@@ -272,18 +279,41 @@ class GGMLGPTQHelper(GPTQHelper):
             torch.cuda.current_stream(target).synchronize()
 
     def _blockwise_update(self, block_size):
+        """Update the weight padded to whole blocks, and crop all but the payload to its columns."""
+        assert self.weight is not None and self.h_inv is not None, (
+            "_blockwise_update called before _prepare_hessian_inverse()"
+        )
+        columns = self.weight.shape[1]
+        block_columns = GGML_FORMAT_REGISTRY[self.weight_quantizer.num_bits].block_size
+        self.weight = pad_to_blocks(self.weight, block_columns)
+        padding = self.weight.shape[1] - columns
+        if padding:
+            # Uncoupled to the weight's own columns, whose updates are those without padding.
+            cheapest = self.h_inv.diagonal().max()
+            self.h_inv = F.pad(self.h_inv, (0, padding, 0, padding))
+            self.h_inv.diagonal()[columns:] = cheapest
+        self._update_blocks(block_size)
+        if padding:
+            self.weight, self.h_inv = self.weight[:, :columns], self.h_inv[:columns, :columns]
+            if self._unrounded is not None:
+                self._unrounded = self._unrounded[:, :columns]
+
+    def _update_blocks(self, block_size):
         quantizer = self.weight_quantizer
         ggml_format = GGML_FORMAT_REGISTRY[quantizer.num_bits]
         extra_args = quantizer.backend_extra_args or {}
         block_chunk_size = extra_args.get("block_chunk_size", ggml_format.block_chunk_size)
         decode_chunk_size = extra_args.get("decode_chunk_size", ggml_format.decode_chunk_size)
         payloads = []
-        assert self.weight is not None, "_blockwise_update called before update_weights()"
+        assert self.weight is not None, "_blockwise_update() pads the weight"
         diagonal = importance = None
         if self.importance_weighted and ggml_format.weighted:
             diagonal = floored_second_moments(self.hessian.diagonal().to(self.weight.device))
             importance = None if diagonal is None else diagonal.sqrt()
         self._importance = importance
+        if diagonal is not None:
+            diagonal = pad_importance(diagonal, ggml_format.block_size)
+            importance = diagonal.sqrt()
         # A format that keeps its scales re-encodes the weight it is left with, so encode each
         # group as that weight will hold it, rounded to its dtype.
         self._unrounded = (

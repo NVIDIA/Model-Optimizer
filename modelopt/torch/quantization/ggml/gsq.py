@@ -280,6 +280,9 @@ def quantize_iq_gsq(
         format_name = helper.weight_quantizer.num_bits
         if format_name not in IQ_FORMAT_REGISTRY:
             raise ValueError(f"IQ GSQ cannot refine {format_name!r} at {name!r}.")
+        block_size = IQ_FORMAT_REGISTRY[format_name].block_size
+        if teacher.shape[-1] % block_size:
+            raise ValueError(f"IQ GSQ requires complete {block_size}-weight blocks at {name!r}.")
         source, source_scales = compensated, search_scales
         if candidate_weights == "original":
             source, source_scales = teacher, None
