@@ -137,6 +137,56 @@ def test_convert_contrib_op_without_tensorrt(tmp_path, monkeypatch):
     )
 
 
+def test_convert_casts_untyped_custom_op_output_for_low_precision_consumer(tmp_path, monkeypatch):
+    # ONNX shape inference leaves the output of a contrib op untyped. When that op stays in FP32,
+    # its output must still be cast down before the low precision consumer.
+    x = onnx.helper.make_tensor_value_info("X", onnx.TensorProto.FLOAT, [1, 4, 16])
+    y = onnx.helper.make_tensor_value_info("Y", onnx.TensorProto.FLOAT, [1, 4, 16])
+    two = onnx.numpy_helper.from_array(np.array(2.0, dtype=np.float32), name="two")
+    nodes = [
+        onnx.helper.make_node("Relu", ["X"], ["relu_out"], name="relu"),
+        onnx.helper.make_node(
+            "FastGelu", ["relu_out"], ["gelu_out"], name="fast_gelu", domain="com.microsoft"
+        ),
+        onnx.helper.make_node("Mul", ["gelu_out", "two"], ["Y"], name="mul"),
+    ]
+    graph = onnx.helper.make_graph(nodes, "custom_op_graph", [x], [y], [two])
+    model = onnx.helper.make_model(
+        graph,
+        opset_imports=[
+            onnx.helper.make_opsetid("", 21),
+            onnx.helper.make_opsetid("com.microsoft", 1),
+        ],
+        ir_version=10,
+    )
+    model_path = tmp_path / "custom_op.onnx"
+    onnx.save(model, model_path)
+    monkeypatch.setattr(graphsanitizer, "TRT_PYTHON_AVAILABLE", False)
+
+    converted = convert_to_mixed_precision(
+        str(model_path), keep_io_types=True, nodes_to_exclude=["fast_gelu"]
+    )
+
+    mul = next(n for n in converted.graph.node if n.name == "mul")
+    mul_producer = next(n for n in converted.graph.node if mul.input[0] in n.output)
+    assert mul_producer.op_type == "Cast"
+    assert mul_producer.attribute[0].i == onnx.TensorProto.FLOAT16
+
+    inputs = {"X": np.linspace(-2.0, 2.0, 64, dtype=np.float32).reshape(1, 4, 16)}
+    original_session = ort.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    converted_session = ort.InferenceSession(
+        converted.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    np.testing.assert_allclose(
+        converted_session.run(None, inputs)[0],
+        original_session.run(None, inputs)[0],
+        rtol=2e-3,
+        atol=2e-3,
+    )
+
+
 @pytest.mark.parametrize("entry_point", ["convert_to_mixed_precision", "convert_to_f16"])
 def test_convert_simplified_layer_norm(tmp_path, monkeypatch, entry_point):
     """AutoCast accepts ONNX Runtime's default-domain SimplifiedLayerNormalization."""
