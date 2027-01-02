@@ -324,7 +324,7 @@ done
 
 1. Run [setup_gym_tau3.sh](setup_gym_tau3.sh) once in the `nvcr.io/nvidia/eval-factory/nemo-gym:26.05` container (the image the yaml runs this task in), with a shared directory `<gym_pin>` mounted at `/gym-pin`. It clones Gym at commit `e590c4f` into `/gym-pin/Gym`, installs it into `/gym-pin/Gym/.venv`, pins tau2 as the recipe does and prepares the benchmark data.
 2. Uncomment the `/gym-pin` mount in the yaml and point it at `<gym_pin>`, the directory that contains `Gym/`, not at the checkout itself.
-3. Launch it. `nemo_gym` is not a listed launcher task, so the launcher prints a warning and runs it: `nemo-evaluator-launcher run --config nemo_evaluator.yaml -t nemo_gym -o deployment.checkpoint_path=${CKPT} -o "deployment.extra_args='--moe-backend triton'"`
+3. Launch it. The launcher reads the `nemo_gym` task from the Gym container's own task list, so it needs no `NEMO_EVALUATOR_TRUST_UNLISTED_TASKS` opt-in: `nemo-evaluator-launcher run --config nemo_evaluator.yaml -t nemo_gym -o deployment.checkpoint_path=${CKPT} -o "deployment.extra_args='--moe-backend triton'"`
 
 </details>
 
