@@ -35,6 +35,9 @@ from modelopt.onnx.trt_utils import (
     set_trt_plugin_domain,
 )
 
+# ONNX Runtime contrib ops whose same-named ONNX op takes different inputs or outputs.
+_CONTRIB_OPS_DIFFERENT_FROM_ONNX = {"Attention", "RotaryEmbedding", "Unique"}
+
 
 class GraphSanitizer:
     """A class for sanitizing ONNX model graphs, a part of the AutoCast tool."""
@@ -664,11 +667,34 @@ class GraphSanitizer:
                 self.model.graph.initializer.append(init)
 
     def replace_custom_domain_nodes(self):
-        """Replace custom domain nodes with standard ONNX nodes."""
+        """Replace custom domain nodes with standard ONNX nodes.
+
+        A node moves only if the ONNX op exists at the model's opset, matches the contrib op's
+        inputs and outputs, and accepts all of the node's attributes. A node that stays in its
+        contrib domain is handled as a custom op, like contrib ops that have no ONNX namesake.
+        """
+        opset = next(
+            (imp.version for imp in self.model.opset_import if imp.domain in ("", "ai.onnx")), None
+        )
         for node in self.model.graph.node:
-            if node.domain.startswith("com.microsoft") and node.op_type in self.standard_ops:
+            if not node.domain.startswith("com.microsoft") or node.op_type not in self.standard_ops:
+                continue
+            if self._matches_onnx_op(node, opset):
                 logger.warning(
-                    f"Replacing custom domain node {node.name}, domain {node.domain} with standard ONNX "
-                    f"node {node.op_type}"
+                    f"Replacing custom domain node {node.name}, domain {node.domain} with standard "
+                    f"ONNX node {node.op_type}"
                 )
                 node.domain = ""
+            else:
+                self.custom_ops = (self.custom_ops or set()) | {node.op_type}
+
+    @staticmethod
+    def _matches_onnx_op(node: onnx.NodeProto, opset: int | None) -> bool:
+        """Whether the same-named ONNX op at ``opset`` can run this contrib node."""
+        if opset is None or node.op_type in _CONTRIB_OPS_DIFFERENT_FROM_ONNX:
+            return False
+        try:
+            schema = onnx.defs.get_schema(node.op_type, opset, "")
+        except onnx.defs.SchemaError:
+            return False  # the ONNX op was added after the model's opset
+        return all(attr.name in schema.attributes for attr in node.attribute)
