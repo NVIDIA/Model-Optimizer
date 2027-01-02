@@ -32,7 +32,6 @@ from modelopt.torch.quantization.utils.numeric_utils import (
     E4M3_KMIN,
     E4M3_MAX,
     E8M0_BIAS,
-    mxfp4_to_nvfp4_global_amax,
     mxfp4_to_nvfp4_per_block_amax,
 )
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
@@ -199,7 +198,8 @@ def build_w13_amax_overrides(
 def mxfp4_kmax(mxfp4_scale: torch.Tensor, device: str = "cpu") -> int:
     """Return the largest non-zero unbiased exponent in an E8M0 scale tensor."""
     e8m0 = mxfp4_scale.to(device).contiguous().view(torch.uint8)
-    return mxfp4_to_nvfp4_global_amax(e8m0)[1]["k_max"]
+    max_code = int(e8m0.amax().item()) if e8m0.numel() else 0
+    return max_code - E8M0_BIAS if max_code else 0
 
 
 def quantize_mxfp4_to_nvfp4(
