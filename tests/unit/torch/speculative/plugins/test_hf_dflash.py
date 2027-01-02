@@ -1240,13 +1240,7 @@ class TestDFlashFp32MasterWeights:
             assert seen == {torch.float32}, f"{key}: {seen}"
 
     def test_resume_does_not_restore_the_fused_kernel(self):
-        """``load_state_dict`` takes every hyperparameter from the checkpoint, not this run.
-
-        ``TrainingArguments.optim`` defaults to ``adamw_torch_fused``, so a checkpoint written
-        before the flag was on carries ``fused``; restoring it undoes the switch to foreach
-        that building this optimizer performs, and ``step()`` refuses fused before it reaches
-        the master. The resume would fail on the most ordinary checkpoint there is.
-        """
+        """The current run selects the update kernel even when resuming a fused checkpoint."""
         model = _converted(fp32_master_weights=True)
         model.train()
         trainable = [p for p in model.dflash_module.parameters() if p.requires_grad]
@@ -1263,6 +1257,29 @@ class TestDFlashFp32MasterWeights:
         assert not any(group["fused"] for group in resumed.param_groups)
         model(**_dflash_batch(model.dflash_config.vocab_size)).loss.backward()
         resumed.step()
+
+    def test_fused_resume_accumulates_small_updates_and_skips_overflow(self):
+        """A foreach checkpoint can switch kernels without losing sub-bf16 updates."""
+        p = torch.nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+        initial = MasterWeightAdamW([p], lr=0.001, weight_decay=0, foreach=True)
+        p.grad = torch.ones_like(p)
+        initial.step()
+        resumed = MasterWeightAdamW([p], fused=True)
+        resumed.load_state_dict(initial.state_dict())
+        assert resumed.param_groups[0]["fused"]
+
+        scaler = torch.amp.GradScaler("cpu", init_scale=8)
+        for grad in (1.0, float("inf"), 1.0):
+            resumed.zero_grad()
+            scaler.scale(p.float().sum() * grad).backward()
+            scaler.step(resumed)
+            scaler.update()
+
+        state = resumed.state[p]
+        assert state["step"].item() == 3
+        torch.testing.assert_close(state["master"], torch.full((4,), 0.997))
+        torch.testing.assert_close(state["exp_avg"], torch.full((4,), 0.271))
+        assert torch.equal(p, state["master"].bfloat16())
 
     def test_resume_drops_a_master_the_parameter_no_longer_needs(self):
         """A master left on an fp32 parameter goes stale and later rolls the weights back.

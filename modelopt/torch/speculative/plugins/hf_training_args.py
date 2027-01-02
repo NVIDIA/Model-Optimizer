@@ -29,7 +29,7 @@ The module is pure Pydantic schema with no runtime dependencies on ``transformer
 
 from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 __all__ = ["DataArguments", "ModelArguments", "TrainingArguments"]
 
@@ -155,6 +155,8 @@ class TrainingArguments(BaseModel):
     answer_only_loss: bool = False
     cp_size: int = 1
     dp_shard_size: int | None = None
+    # Number of DDP ranks sharing one copy of the AdamW masters and moments.
+    master_weight_shard_size: int = Field(default=1, ge=1)
     # Off: take batches as workers finish them so one slow fetch does not stall every DDP rank;
     # CP and full_determinism force it on. Mirrors HF's field (transformers>=5.15) so older
     # versions accept it.
