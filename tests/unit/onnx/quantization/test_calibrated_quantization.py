@@ -23,6 +23,7 @@ import pytest
 from onnx import TensorProto, helper, numpy_helper
 
 import modelopt.onnx.quantization as moq
+from modelopt.onnx.quantization.calib_utils import CalibrationDataProvider, RandomDataProvider
 
 _CALIBRATION_DATA = np.array(
     [
@@ -55,6 +56,31 @@ def _make_matmul_model() -> onnx.ModelProto:
         opset_imports=[helper.make_opsetid("", 19)],
         ir_version=10,
     )
+
+
+@pytest.mark.parametrize("use_random_data", [False, True], ids=["provided", "random"])
+def test_calibration_reader_only_needs_external_model_metadata(tmp_path, use_random_data):
+    model_path = tmp_path / "model.onnx"
+    onnx.save_model(
+        _make_matmul_model(),
+        model_path,
+        save_as_external_data=True,
+        location="weights",
+        size_threshold=0,
+    )
+    # Stage the graph alone, without its external weight file.
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    metadata_path = model_path.rename(metadata_dir / model_path.name)
+
+    if use_random_data:
+        reader = RandomDataProvider(str(metadata_path))
+    else:
+        reader = CalibrationDataProvider(str(metadata_path), _CALIBRATION_DATA)
+    batch = reader.get_first()
+    assert set(batch) == {"input"}
+    assert batch["input"].shape == (1, 4)
+    assert batch["input"].dtype == np.float32
 
 
 def _producer_by_tensor(model: onnx.ModelProto) -> dict[str, onnx.NodeProto]:
