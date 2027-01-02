@@ -35,7 +35,7 @@ from modelopt.torch._deploy.utils import (
     generate_onnx_input,
     get_onnx_bytes_and_metadata,
 )
-from modelopt.torch._deploy.utils.torch_onnx import _to_expected_onnx_type
+from modelopt.torch._deploy.utils.torch_onnx import _to_expected_onnx_type, is_int4_quantized
 from modelopt.torch.utils import standardize_model_args, unflatten_tree
 
 deploy_benchmark_all = get_deploy_models()
@@ -161,6 +161,26 @@ def test_onnx_dynamo_export(skip_on_windows, model: BaseDeployModel):
         assert next(item.version for item in exported.opset_import if item.domain == "") == 23
 
 
+@pytest.mark.parametrize("dynamo_export", [False, True])
+def test_export_runs_in_eval_mode_and_restores_modes(dynamo_export):
+    # Dynamo captures the current mode, and the reference forward would update BatchNorm statistics.
+    model = nn.Sequential(nn.Linear(4, 4), nn.BatchNorm1d(4), nn.Dropout(0.5)).train()
+    model[0].eval()
+    x = torch.randn(8, 4)
+    with torch.no_grad():
+        expected = copy.deepcopy(model).eval()(x)
+
+    payload, _ = get_onnx_bytes_and_metadata(
+        model, (x,), dynamo_export=dynamo_export, onnx_opset=23 if dynamo_export else None
+    )
+    exported = onnx.load_model_from_string(
+        OnnxBytes.from_bytes(payload).get_onnx_model_file_bytes()
+    )
+    (actual,) = ReferenceEvaluator(exported).run(None, {exported.graph.input[0].name: x.numpy()})
+    torch.testing.assert_close(torch.from_numpy(actual), expected)
+    assert [module.training for module in model.modules()] == [True, False, True, True]
+
+
 @pytest.mark.parametrize(
     ("model", "args", "input_names"),
     [
@@ -258,6 +278,23 @@ def test_legacy_export_default_opset_remains_20():
     )
 
     assert next(item.version for item in exported.opset_import if item.domain == "") == 20
+
+
+@pytest.mark.parametrize("enabled_int4_layer", [None, 0, 1])
+def test_is_int4_quantized_ignores_disabled_and_fp8_weights(enabled_int4_layer):
+    # Only enabled INT4 weights count; the CLI's TensorRT guard relies on this for mixed recipes.
+    model = nn.Sequential(*(nn.Linear(128, 128) for _ in range(3))).eval()
+    inputs = torch.randn(1, 128)
+    config = copy.deepcopy(mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG)
+    config["quant_cfg"].append(
+        {"quantizer_name": "2.weight_quantizer", "cfg": {"num_bits": (4, 3), "block_sizes": None}}
+    )
+    model = mtq.quantize(model, config, forward_loop=lambda candidate: candidate(inputs))
+    for index in range(2):
+        if index != enabled_int4_layer:
+            model[index].weight_quantizer.disable()
+
+    assert is_int4_quantized(model) == (enabled_int4_layer is not None)
 
 
 def test_load_only_ignores_export_options(tmp_path):
