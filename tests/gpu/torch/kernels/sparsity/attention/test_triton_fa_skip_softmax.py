@@ -161,6 +161,41 @@ class TestSkipSoftmax:
         )
         torch.testing.assert_close(out_skip, out_dense, rtol=5e-2, atol=5e-2)
 
+    def test_causal_q_longer_than_kv_fully_masked_rows(self):
+        """Causal rows before the KV window are fully masked: zero out, finite grads."""
+        q_len, kv_len, num_heads, num_kv_heads, head_dim = 64, 32, 4, 2, 64
+        torch.manual_seed(123)
+        q = torch.randn(q_len, num_heads, head_dim, device="cuda", dtype=torch.float16)
+        k = torch.randn(kv_len, num_kv_heads, head_dim, device="cuda", dtype=torch.float16)
+        v = torch.randn(kv_len, num_kv_heads, head_dim, device="cuda", dtype=torch.float16)
+        q.requires_grad_(True)
+        k.requires_grad_(True)
+        v.requires_grad_(True)
+        starts = torch.zeros(1, device="cuda", dtype=torch.int32)
+        q_lens = torch.tensor([q_len], device="cuda", dtype=torch.int32)
+        kv_lens = torch.tensor([kv_len], device="cuda", dtype=torch.int32)
+
+        out = attention(
+            q,
+            k,
+            v,
+            starts,
+            q_lens,
+            q_len,
+            is_causal=True,
+            b_start_loc_k=starts,
+            b_seq_len_k=kv_lens,
+            max_input_len_k=kv_len,
+        )
+        masked = q_len - kv_len
+        assert torch.isfinite(out).all()
+        assert torch.equal(out[:masked], torch.zeros_like(out[:masked]))
+
+        out.float().sum().backward()
+        for grad in (q.grad, k.grad, v.grad):
+            assert torch.isfinite(grad).all()
+        assert torch.equal(q.grad[:masked], torch.zeros_like(q.grad[:masked]))
+
     def test_new_threshold_reuses_compiled_kernels(self):
         """Calibrated thresholds (scale_factor / seq_k) change every call; none may recompile."""
         import modelopt.torch.kernels.common.attention.triton_fa as tfa
