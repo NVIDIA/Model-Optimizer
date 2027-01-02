@@ -1349,6 +1349,67 @@ class PassthroughAsBoundaryModel(BaseExampleModel):
         return 0
 
 
+class ChannelPReLUModel(BaseExampleModel):
+    """A model with a PReLU that has one weight per channel and acts as a boundary."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv2d(3, 8, 3, padding="same")
+        self.act1 = nn.PReLU()
+        self.conv2 = nn.Conv2d(8, 8, 3, padding="same")
+        self.act2 = nn.PReLU(8)
+        self.conv3 = nn.Conv2d(8, 8, 3, padding="same")
+        self.weight3 = nn.Parameter(torch.rand(8))
+        self.conv4 = nn.Conv2d(8, 4, 3, padding="same")
+        with torch.no_grad():
+            self.act2.weight.copy_(torch.linspace(-1, 1, 8))
+
+    def forward(self, x):
+        x = self.act1(self.conv1(x))
+        x = self.act2(self.conv2(x))
+        x = F.prelu(self.conv3(x), self.weight3)
+        return self.conv4(x)
+
+    def get_num_searchable_symbols(self):
+        return 5  # 4x ks + conv1.out_channels
+
+    def get_expected_dependencies(self) -> DependencyDict:
+        return {
+            "conv1.out_channels": {"conv2.in_channels"},
+        }
+
+    def get_args(self):
+        return (torch.randn(1, 3, 8, 8),)
+
+    def get_num_sortable_hparams(self) -> int:
+        return 1
+
+
+class GLUModel(BaseExampleModel):
+    """A model with GLUs, which halve the number of channels and act as a boundary."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv2d(3, 8, 3, padding="same")
+        self.glu = nn.GLU(dim=1)
+        self.conv2 = nn.Conv2d(4, 8, 3, padding="same")
+        self.conv3 = nn.Conv2d(4, 4, 3, padding="same")
+
+    def forward(self, x):
+        x = self.glu(self.conv1(x))
+        x = F.glu(self.conv2(x), dim=1)
+        return self.conv3(x)
+
+    def get_num_searchable_symbols(self):
+        return 3  # 3x ks
+
+    def get_args(self):
+        return (torch.randn(1, 3, 8, 8),)
+
+    def get_num_sortable_hparams(self) -> int:
+        return 0
+
+
 class GetattrShapeModel(BaseExampleModel):
     """A model that has tensor shape related getattr and getitem nodes in forward pass."""
 
@@ -2121,6 +2182,8 @@ def get_example_models():
             LinearModel11(),
             PassthroughNoBoundaryModel(),
             PassthroughAsBoundaryModel(),
+            ChannelPReLUModel(),
+            GLUModel(),
             GetattrShapeModel(),
             GroupConvModel1(),
             GroupConvModel2(),
