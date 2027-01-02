@@ -79,14 +79,19 @@ _ort_make_scale_zp_initializers = QDQQuantizer._make_scale_zp_initializers
 
 def _make_scale_zp_initializers(quantizer, param_name, quant_params, init_name_suffix=""):
     """Keep generated quantization parameters separate from existing graph tensors."""
-    graph = quantizer.model.model.graph
-    tensor_names = {tensor.name for tensor in (*graph.initializer, *graph.input, *graph.output)}
-    tensor_names.update(name for node in graph.node for name in node.output)
+    # Collected once per quantizer: the nodes added while quantizing never end in these suffixes.
+    tensor_names = getattr(quantizer, "_modelopt_tensor_names", None)
+    if tensor_names is None:
+        graph = quantizer.model.model.graph
+        tensor_names = {tensor.name for tensor in (*graph.initializer, *graph.input, *graph.output)}
+        tensor_names.update(name for node in graph.node for name in node.output)
+        quantizer._modelopt_tensor_names = tensor_names
     suffix = init_name_suffix
     index = 0
     while any(f"{param_name}_{kind}{suffix}" in tensor_names for kind in ("scale", "zero_point")):
         index += 1
         suffix = f"{init_name_suffix}_{index}"
+    tensor_names.update(f"{param_name}_{kind}{suffix}" for kind in ("scale", "zero_point"))
     return _ort_make_scale_zp_initializers(quantizer, param_name, quant_params, suffix)
 
 
