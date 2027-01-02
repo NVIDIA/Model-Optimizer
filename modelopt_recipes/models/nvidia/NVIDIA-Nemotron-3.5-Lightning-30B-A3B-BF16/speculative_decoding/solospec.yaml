@@ -1,0 +1,72 @@
+# SoloSpec training: the base model plus a LoRA adapter is its own drafter. Every process holds
+# the whole BF16 base and trains the FP32 adapter with DDP.
+#
+# As the second stage of the SoloSpec authors' Nemotron-3.5 training, a run of their offline
+# trainer that started from a first-stage adapter. It cut each completion at a cap drawn per prompt
+# from 1024 to 2048 tokens in steps of 256 and started a window every 32 tokens. This recipe trains
+# its first 50K-step cosine from scratch, with one cap of 2048 tokens and windows drawn at random.
+
+# modelopt-schema: modelopt.recipe.config.ModelOptSoloSpecRecipe
+metadata:
+  description: SoloSpec training of Nemotron-3.5-Lightning-30B-A3B as its own drafter.
+
+model:
+  # nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@cc84af2f dequantized to BF16: the weights
+  # the authors trained on; they served NVFP4. The BF16 release is not validated with this recipe.
+  model_name_or_path: <path to the dequantized base>
+  # Draft mode patches transformers' own NemotronH.
+  trust_remote_code: false
+
+data:
+  # Pre-tokenized records whose completions, of 128 to 4096 tokens, the base model generated
+  # greedily with thinking off (the prompt ends in <think></think>), stop token removed, for
+  # prompts of 8 to 4096 tokens drawn with the authors' weights: 5% each from
+  # Nemotron-Post-Training-Dataset-v2's math, code, chat and STEM prompts and 40% each from
+  # Nemotron-Cascade-2's non-coding and coding prompts.
+  data_path: <JSONL file, glob or directory>
+  # A record trains on at most this many completion tokens.
+  max_completion_tokens: 2048
+
+training:
+  output_dir: <output dir>
+  # The learning-rate schedule's length; stop_step ends a job earlier.
+  max_steps: 50000
+  stop_step: 0
+  per_device_train_batch_size: 1
+  # 64 sequences per update: 64 / (world size x per_device_train_batch_size).
+  gradient_accumulation_steps: 1
+  learning_rate: 1.0e-4
+  warmup_steps: 20
+  # Plain cosine starts at learning rate 0.
+  lr_scheduler_type: cosine_warmup_with_min_lr
+  lr_scheduler_kwargs: {min_lr_rate: 0.0}
+  optim: adamw_torch
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  # Seeds the LoRA initialization, the draws and their anchors.
+  seed: 20260827
+  # Autocast would run the FP32 LoRA, logits and Mamba math in BF16.
+  bf16: false
+  tf32: true
+  cp_size: 1
+  dp_shard_size: 1
+  ddp_find_unused_parameters: false
+  ddp_broadcast_buffers: false
+  ddp_timeout: 1800
+  remove_unused_columns: false
+  logging_steps: 1
+  save_strategy: steps
+  # Every checkpoint is kept, for acceptance-length curves; save_total_limit: N keeps the newest N.
+  save_steps: 500
+  disable_tqdm: true
+  report_to: none
+  do_eval: false
+
+solospec:
+  solospec_lora_rank: 512
+  solospec_lora_alpha: 1024.0
+  solospec_mask_token_id: 18  # <SPECIAL_18>, unused
+  # TV and CE on the union of the drafter's and verifier's top-8 tokens, as in the authors' run.
+  solospec_out_k: 8
+  # Keep transformers' Mamba dt >= time_step_min clamp: this recipe was validated with it.
+  solospec_serving_dt_limit: false

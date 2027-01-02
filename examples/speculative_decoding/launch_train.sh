@@ -21,7 +21,7 @@
 #
 # Extra key=value args are forwarded as OmegaConf dotlist overrides to main.py; all
 # training config lives in the YAML. accelerate's mixed precision is $MIXED_PRECISION, bf16 by
-# default.
+# default; SoloSpec recipes need MIXED_PRECISION=no.
 
 set -eo pipefail
 
