@@ -129,3 +129,34 @@ def _agree_on_an_unquantized_writer(rank, size):
 def test_preflight_agrees_over_gloo_without_cuda(cpu_dist_workers):
     """The export preflight's metadata exchange runs on a CPU / Gloo process group."""
     cpu_dist_workers.run(_agree_on_an_unquantized_writer)
+
+
+def _collect_mtp_on_two_ranks(rank, size, copy_succeeds):
+    writer = rank == size - 1
+    exporter = object.__new__(GPTModelExporter)
+    exporter._export_mtp = True
+    exporter.model = SimpleNamespace(mtp=None)
+
+    def copy_from_checkpoint():
+        if not writer:
+            pytest.fail("Only the writer may copy checkpoint tensors.")
+        if not copy_succeeds:
+            raise ValueError("MTP checkpoint read failed")
+        return {"mtp.weight": torch.ones(1)}
+
+    exporter._copy_mtp_state_dict_from_pretrained = copy_from_checkpoint
+    if copy_succeeds:
+        tensors = exporter._collect_export_mtp_state_dict(writer, writer)
+        if writer:
+            torch.testing.assert_close(tensors["mtp.weight"], torch.ones(1))
+        else:
+            assert not tensors
+    else:
+        error = ValueError if writer else RuntimeError
+        with pytest.raises(error, match="MTP checkpoint read failed"):
+            exporter._collect_export_mtp_state_dict(writer, writer)
+
+
+@pytest.mark.parametrize("copy_succeeds", [True, False])
+def test_export_coordinates_mtp_checkpoint_copy(cpu_dist_workers, copy_succeeds):
+    cpu_dist_workers.run(_collect_mtp_on_two_ranks, copy_succeeds=copy_succeeds)
