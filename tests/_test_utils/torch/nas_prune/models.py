@@ -1875,6 +1875,115 @@ class ConcatModel12(ConcatModel1):
         return 3
 
 
+class ConcatModel13(BaseConcatModel):
+    """A model with a concat that feeds a depthwise conv."""
+
+    hps_cat = ["conv3.out_channels"]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv2d(3, 4, 3)
+        self.conv2 = nn.Conv2d(3, 4, 3)
+        self.conv3 = nn.Conv2d(8, 8, 3, groups=8)
+        self.bn3 = nn.BatchNorm2d(8)
+        self.conv4 = nn.Conv2d(8, 4, 3)
+
+    def forward(self, x):
+        out = torch.cat([self.conv1(x), self.conv2(x)], dim=1)
+        out = self.bn3(self.conv3(out))
+        return self.conv4(out)
+
+    def get_num_searchable_symbols(self):
+        return 5
+
+    def get_expected_dependencies(self) -> DependencyDict:
+        return {
+            "conv3.in_channels": {
+                "conv1.out_channels",
+                "conv2.out_channels",
+                "conv3.out_channels",
+                "bn3.num_features",
+                "conv4.in_channels",
+            },
+        }
+
+    def get_args(self):
+        return (torch.randn(1, 3, 8, 8),)
+
+    def get_num_configurable_hparams(self):
+        return 1
+
+    def get_num_sortable_hparams(self):
+        return 1
+
+
+class ConcatModel14(BaseConcatModel):
+    """A model with a concat that feeds a batch norm and a grouped conv, which cannot follow it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv2d(3, 4, 3)
+        self.conv2 = nn.Conv2d(3, 4, 3)
+        # the batch norm must be registered first to be processed before the grouped conv
+        self.bn = nn.BatchNorm2d(8)
+        self.conv3 = nn.Conv2d(8, 8, 3, groups=4)
+        self.conv4 = nn.Conv2d(8, 4, 3)
+
+    def forward(self, x):
+        out = torch.cat([self.conv1(x), self.conv2(x)], dim=1)
+        out = self.conv3(self.bn(out))
+        return self.conv4(out)
+
+    def get_num_searchable_symbols(self):
+        return 4  # 4x kernel_size
+
+    def get_expected_dependencies(self) -> DependencyDict:
+        return {}
+
+    def get_args(self):
+        return (torch.randn(1, 3, 8, 8),)
+
+    def get_num_configurable_hparams(self):
+        return 0
+
+    def get_num_sortable_hparams(self):
+        return 0
+
+
+class ConcatModel15(BaseConcatModel):
+    """A model that also returns the inputs to the concat, so they all have to be constant."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv2d(3, 4, 3)
+        self.conv2 = nn.Conv2d(3, 4, 3)
+        self.conv3 = nn.Conv2d(8, 8, 3)
+        self.conv4 = nn.Conv2d(8, 4, 3)
+
+    def forward(self, x):
+        o1 = self.conv1(x)
+        o2 = self.conv2(x)
+        out = self.conv4(self.conv3(torch.cat([o1, o2], dim=1)))
+        return o1, o2, out
+
+    def get_num_searchable_symbols(self):
+        return 5  # 4x kernel_size + conv3.out_channels
+
+    def get_expected_dependencies(self) -> DependencyDict:
+        return {
+            "conv3.out_channels": {"conv4.in_channels"},
+        }
+
+    def get_args(self):
+        return (torch.randn(1, 3, 8, 8),)
+
+    def get_num_configurable_hparams(self):
+        return 1
+
+    def get_num_sortable_hparams(self):
+        return 1
+
+
 class MeanConcatModel(BaseConcatModel):
     """Taking a mean over a non-elastic dimension."""
 
@@ -2137,6 +2246,9 @@ def get_example_models():
             ConcatModel10(),
             ConcatModel11(),
             ConcatModel12(),
+            ConcatModel13(),
+            ConcatModel14(),
+            ConcatModel15(),
             MeanConcatModel(),
             MeanModel2(),
             DepthModel1(),
