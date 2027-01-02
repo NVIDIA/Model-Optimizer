@@ -44,6 +44,26 @@ def _peak_gpu_mem_increase(fn, *args):
 
 
 class TestQTensor:
+    @pytest.mark.skipif(not fp4_compatible(), reason="FP4 is not supported on this GPU")
+    @pytest.mark.parametrize("num_packed", [24, 136])
+    def test_nvfp4_dequantize_preserves_tail_guard(self, num_packed):
+        # Load Triton only when this GPU-specific test runs.
+        from modelopt.torch.kernels.quantization.gemm.fp4_kernel import fp4_dequantize_kernel
+
+        # Keep inputs allocated for a whole tile so an invalid final-tile store is observable
+        # in the output guard without touching memory owned by another allocation.
+        tiles = (num_packed + 127) // 128
+        packed = torch.full((tiles * 128,), 0x11, device="cuda", dtype=torch.uint8)
+        scales = torch.ones(tiles * 128, device="cuda")
+        global_scale = torch.ones(1, device="cuda")
+        output = torch.full((tiles * 256,), 12345.0, device="cuda")
+        fp4_dequantize_kernel[(tiles,)](
+            packed, scales, global_scale, output, 16, num_packed, BLOCK_SIZE=16, TILE_SIZE=128
+        )
+        valid, guard = output[: num_packed * 2], output[num_packed * 2 :]
+        torch.testing.assert_close(valid, torch.full_like(valid, 0.5), rtol=0, atol=0)
+        torch.testing.assert_close(guard, torch.full_like(guard, 12345.0), rtol=0, atol=0)
+
     @pytest.mark.parametrize(
         ("num_bits", "block_sizes"),
         [(4, {-1: 64, "scale_bits": 8, "scale_block_sizes": {-1: 256}}), (4, {-1: 64})],
@@ -539,7 +559,7 @@ class TestQTensor:
         )
 
     @pytest.mark.skipif(not fp4_compatible(), reason="FP4 is not supported on this GPU")
-    @pytest.mark.parametrize("shape", [(128, 64), (64, 128, 32)])
+    @pytest.mark.parametrize("shape", [(3, 16), (17, 16), (128, 64), (64, 128, 32)])
     @pytest.mark.parametrize("input_dtype", [torch.float32, torch.float16, torch.bfloat16])
     def test_nvfp4_dequantize_fast(self, shape, input_dtype):
         """Test NVFP4 quantization and dequantization with fast option."""

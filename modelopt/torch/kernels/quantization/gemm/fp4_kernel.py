@@ -58,6 +58,7 @@ def fp4_dequantize_kernel(
     global_scale_ptr,
     output_ptr,
     N,
+    NUM_PACKED,
     BLOCK_SIZE: tl.constexpr,
     TILE_SIZE: tl.constexpr,
 ):
@@ -69,6 +70,7 @@ def fp4_dequantize_kernel(
         output_ptr (tl.pointer): Pointer to output tensor (M x N)
         global_scale_ptr (tl.pointer): Pointer to global scale tensor
         N (int): Number of columns in unpacked tensor
+        NUM_PACKED (int): Total number of valid packed elements
         BLOCK_SIZE (tl.constexpr): Size of each FP4 quantization block
         TILE_SIZE (tl.constexpr): Size of the processing tile (in packed elements)
     """
@@ -84,7 +86,7 @@ def fp4_dequantize_kernel(
     packed_col_idx = packed_offs % (N // 2)
 
     # Create mask for packed data bounds checking
-    packed_mask = packed_col_idx < (N // 2)
+    packed_mask = packed_offs < NUM_PACKED
 
     # Load global scale
     global_scale = tl.load(global_scale_ptr)
@@ -183,6 +185,7 @@ def fp4_dequantize(
         global_scale,
         output,
         N,
+        packed_tensor.numel(),
         BLOCK_SIZE=block_size,
         TILE_SIZE=tile_size,
     )
