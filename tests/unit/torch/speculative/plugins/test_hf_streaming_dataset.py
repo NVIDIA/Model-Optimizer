@@ -88,6 +88,8 @@ def test_getitem_resamples_past_unfit_entries():
 
         def _fetch(self, sample):
             fetched_cids.append(int(sample["cid"]))
+            if len(fetched_cids) == 1:
+                raise httpx.ReadTimeout("simulated timeout")
             return {"ok": True}
 
         def _format(self, fetched):
@@ -97,31 +99,38 @@ def test_getitem_resamples_past_unfit_entries():
     # idx 0 is unfit -> resamples forward to idx 1.
     out = ds[0]
     assert out == {"sentinel": 1}
-    assert fetched_cids == [1]
+    assert fetched_cids == [1, 1]
     # An already-fit index is returned directly.
     assert ds[3] == {"sentinel": 3}
 
 
-def test_circuit_breaker_trips_on_consecutive_failures():
-    """When _fetch keeps hitting transient errors (server down), __getitem__ raises
-    after the threshold instead of silently resampling the whole corpus."""
-    threshold = 3
+@pytest.mark.parametrize(
+    ("delay", "error", "attempts"),
+    [(0, RuntimeError, 4), (0.5, TimeoutError, 3), (1, TimeoutError, 2)],
+)
+def test_fetch_retries_stop_at_failure_limit_or_deadline(monkeypatch, delay, error, attempts):
+    fetched = []
+    clock = types.SimpleNamespace(monotonic=lambda: len(fetched) * delay)
+    monkeypatch.setattr(hf_streaming_dataset, "time", clock)
 
     class _AlwaysFails(StreamingDataset):
         def _tokenize_entry(self, entry):
             return {"cid": str(entry["id"]), "token_ids": [1], "loss_mask": None}
 
         def _fetch(self, sample):
-            # A down server surfaces as a transport error, which the breaker counts.
+            fetched.append(sample["cid"])
             raise httpx.ConnectError("simulated server down")
 
     ds = _AlwaysFails(
         _entries(20),
         tokenizer=MagicMock(),
-        config=StreamingConfig(fail_after_consecutive_skips=threshold),
+        config=StreamingConfig(request_timeout=1, fail_after_consecutive_skips=4),
     )
-    with pytest.raises(RuntimeError, match="consecutive _fetch failures"):
+    with pytest.raises(error) as exc:
         ds[0]
+    assert fetched == ["0"] * attempts
+    if error is TimeoutError:
+        assert isinstance(exc.value.__cause__, httpx.ConnectError)
 
 
 def test_contract_violation_propagates_not_swallowed():
@@ -443,11 +452,43 @@ def test_unconfirmed_read_is_discarded(monkeypatch, failure):
             server_urls="http://mock:8000",
             model="mock-model",
             max_seq_len=seq,
-            fail_after_consecutive_skips=100,
+            fail_after_consecutive_skips=2,
         ),
     )
-    with pytest.raises(RuntimeError, match="no fetchable sample"):
+    with pytest.raises(RuntimeError, match="consecutive _fetch failures"):
         ds[0]
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [("overwrite", "A"), (429, "A"), (503, "A"), (400, "B"), (413, "B"), (422, "B")],
+)
+def test_vllm_retries_or_skips_prompt(monkeypatch, tiny_tokenizer, failure, expected):
+    tiny_tokenizer.chat_template = "{{ messages[0]['content'] }}"
+    entries = [
+        {"conversation_id": text, "messages": [{"role": "user", "content": text}]}
+        for text in ("A", "B")
+    ]
+    sidecar = _rdma_sidecar_handler(seq=1, n_layers=3, hidden=16)
+    prompts = []
+
+    def handler(request):
+        if request.url.path == "/v1/completions":
+            prompts.append(json.loads(request.content)["prompt"])
+            if len(prompts) == 1 and failure != "overwrite":
+                return httpx.Response(failure)
+        if request.url.path == "/desc":
+            return httpx.Response(200, json={**sidecar(request).json(), "token_ids": prompts[-1]})
+        if request.url.path == "/done" and len(prompts) == 1:
+            return httpx.Response(200, json={"valid": False})
+        return sidecar(request)
+
+    _mock_rdma(monkeypatch, handler)
+    config = EagleVllmStreamingConfig(server_urls="http://mock:8000", model="mock", max_seq_len=8)
+    ds = EagleVllmStreamingDataset(entries, tiny_tokenizer, config)
+
+    assert tiny_tokenizer.decode(ds[0]["input_ids"]) == expected
+    assert tiny_tokenizer.batch_decode(prompts) == ["A", expected]
 
 
 def test_oversize_server_response_raises(monkeypatch):
