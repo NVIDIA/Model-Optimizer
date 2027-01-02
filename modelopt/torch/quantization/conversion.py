@@ -40,11 +40,13 @@ from .config import (
 from .nn import (
     QuantModule,
     QuantModuleRegistry,
+    ResidueQuantLinear,
     SequentialQuantizer,
     StaticBlockScaleQuantizer,
     SVDQuantLinear,
     TensorQuantizer,
 )
+from .nn.modules.quant_module import QuantLinearConvBase
 from .utils import is_quantized, is_quantized_linear
 from .utils.moe_router import _PostFC2RouterWeightingMixin, _router_weighting, _set_router_weighting
 from .utils.shared_input import DOWN_PROJ_PATTERNS, SharedWeightGlobalAmaxState
@@ -205,6 +207,65 @@ def restore_quantizer_state(model: nn.Module, config: QuantizeConfig, metadata: 
     _restore_shared_quant_state_aliases(model, config, metadata)
 
     return model
+
+
+ResidueQuantModuleRegistry = _DMRegistryCls("ResidueQuant")
+
+
+def _validate_residue_linear(module):
+    if not isinstance(module, nn.Linear):
+        raise NotImplementedError("Residue calibration requires unextended dense Linear modules.")
+    if isinstance(module, ResidueQuantLinear):
+        return
+    original_cls = (
+        module.get_original_cls_by_level(0) if isinstance(module, QuantModule) else type(module)
+    )
+    if original_cls.forward is not nn.Linear.forward or type(module).forward not in (
+        nn.Linear.forward,
+        QuantLinearConvBase.forward,
+    ):
+        raise NotImplementedError(
+            "Residue does not support Linear subclasses with a custom forward."
+        )
+
+
+def create_and_replace_residue_linear_on_the_fly(model, names):
+    """Promote selected linears using the same dynamic-module mechanism as SVDQuant."""
+    modules = [model.get_submodule(name) for name in names]
+    for module in modules:
+        _validate_residue_linear(module)
+    for module in modules:
+        if isinstance(module, ResidueQuantLinear):
+            continue
+        if type(module) not in ResidueQuantModuleRegistry:
+            ResidueQuantModuleRegistry.register({type(module): type(module).__name__})(
+                ResidueQuantLinear
+            )
+        # Convert directly to include a root Linear.
+        ResidueQuantModuleRegistry.convert(module)
+
+
+def update_residue_metadata(model, config, metadata):
+    """Record residue module names; native quantizer state carries the indices."""
+    update_quantize_metadata(model, config, metadata)
+    metadata["residue_modules"] = {
+        name: {"shared_input_group": getattr(module, "_residue_group", ())}
+        for name, module in model.named_modules()
+        if isinstance(module, ResidueQuantLinear)
+    }
+
+
+def restore_residue_model(model, config, metadata):
+    """Restore residue linears with their original weight dimensions."""
+    states = metadata["residue_modules"]
+    if any(state.get("original_in_features") is not None for state in states.values()):
+        raise NotImplementedError(
+            "Materialized residue checkpoints are unsupported; use an unextended QDQ checkpoint."
+        )
+    create_and_replace_residue_linear_on_the_fly(model, states)
+    for name, state in states.items():
+        model.get_submodule(name)._residue_group = tuple(state.get("shared_input_group", ()))
+    return restore_quantizer_state(model, config, metadata)
 
 
 SVDQuantModuleRegistry = _DMRegistryCls("SVDQuant")
