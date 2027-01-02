@@ -1552,7 +1552,13 @@ class PrecisionConverter:
                 logger.debug(
                     f"Removing non-cast node with no consumers: {node.name} (type: {node.op_type})"
                 )
-            self.model.graph.node.remove(node)
+
+        # Delete by position: remove() compares whole messages to find each node. A node is dead
+        # because of its outputs, so they identify exactly the nodes selected above.
+        dead_outputs = {tuple(node.output) for node in nodes_to_remove}
+        for index in reversed(range(len(self.model.graph.node))):
+            if tuple(self.model.graph.node[index].output) in dead_outputs:
+                del self.model.graph.node[index]
 
     def _cleanup_pre_output_same_type_cast(self):
         if not self.keep_io_types:
