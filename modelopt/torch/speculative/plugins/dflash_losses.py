@@ -293,6 +293,8 @@ class LossContext:
         self._ce = {}
         self._tvd = {}
         self._teacher = None
+        self.final_log_probs = None
+        self.teacher_probs = None
         self.weights = _block_position_weights(
             targets.mask,
             **weighting,
@@ -388,6 +390,11 @@ class _SoftCrossEntropy(_Divergence):
         logits = ctx.flat_logits(source)
         target_soft = torch.softmax(ctx.teacher().reshape(logits.shape), dim=-1)
         draft_logsoft = torch.log_softmax(logits, dim=-1)
+        # LiLiCorr can gather from the same distributions. Its lattice always
+        # normalizes in fp32, even when distillation runs without autocast.
+        if source == "final" and draft_logsoft.dtype == target_soft.dtype == torch.float32:
+            ctx.final_log_probs = draft_logsoft.view_as(ctx.logits.final)
+            ctx.teacher_probs = target_soft.detach().view_as(ctx.logits.final)
         return -(target_soft * draft_logsoft).sum(dim=-1)
 
 
