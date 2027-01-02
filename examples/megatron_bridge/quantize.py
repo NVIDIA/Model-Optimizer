@@ -58,7 +58,6 @@ See `README.md` in this directory for more details.
 """
 
 import argparse
-import copy
 import gc
 from pathlib import Path
 
@@ -69,12 +68,12 @@ from transformers import AutoProcessor
 
 import modelopt.torch.quantization as mtq
 import modelopt.torch.utils.distributed as dist
-from modelopt.recipe import ModelOptPTQRecipe, load_recipe
 from modelopt.recipe.presets import (
     KV_CACHE_NONE,
     KV_QUANT_CFG_CHOICES,
     QUANT_CFG_CHOICES,
     RecipeSupersededAction,
+    resolve_ptq_config,
 )
 from modelopt.torch.export import ensure_local_checkpoint
 from modelopt.torch.utils import print_args, print_rank_0, warn_rank_0
@@ -296,46 +295,18 @@ def get_args() -> argparse.Namespace:
 def get_quant_config(args: argparse.Namespace) -> dict:
     """Build the ModelOpt quantization config dict from the parsed arguments."""
     if args.recipe is not None:
-        # A YAML recipe is authoritative: it encodes quant_cfg + algorithm + KV-cache config
-        # directly, so the --quant_cfg / --kv_cache_quant / --weight_only customizations below
-        # are skipped.
         print_rank_0(f"Using recipe {args.recipe} for quantization")
         if args.kv_cache_quant != KV_CACHE_NONE or args.weight_only:
             warn_rank_0(
                 "--kv_cache_quant / --weight_only are ignored when --recipe is set; the recipe "
                 "is authoritative."
             )
-        recipe = load_recipe(args.recipe)
-        if not isinstance(recipe, ModelOptPTQRecipe):
-            raise TypeError(
-                f"Expected a PTQ recipe but got {type(recipe).__name__} from {args.recipe}"
-            )
-        return recipe.quantize.model_dump()
-
-    if args.quant_cfg in QUANT_CFG_CHOICES:
-        mtq_config = QUANT_CFG_CHOICES[args.quant_cfg]
-    elif args.quant_cfg in mtq.config.choices:
-        mtq_config = getattr(mtq, args.quant_cfg)
-    else:
-        raise ValueError(
-            f"Unsupported --quant_cfg '{args.quant_cfg}'. Choose a preset name "
-            f"({', '.join(QUANT_CFG_CHOICES)}) or a full config name from {mtq.config.choices}."
-        )
-
-    # Deepcopy so we don't mutate a shared module-level config (the ``mtq.config.choices``
-    # full-name branch returns one; QUANT_CFG_CHOICES already hands back a fresh copy), and
-    # normalize the inner quant_cfg to the list format so we can safely append customizations below.
-    mtq_config = copy.deepcopy(mtq_config)
-    mtq_config["quant_cfg"] = mtq.normalize_quant_cfg_list(mtq_config["quant_cfg"])
-
-    if args.weight_only:
-        mtq_config["quant_cfg"].append({"quantizer_name": "*input_quantizer", "enable": False})
-
-    if args.kv_cache_quant != KV_CACHE_NONE:
-        kv_cache_quant_cfg = KV_QUANT_CFG_CHOICES[args.kv_cache_quant]["quant_cfg"]
-        mtq_config = mtq.utils.update_quant_cfg_with_kv_cache_quant(mtq_config, kv_cache_quant_cfg)
-
-    return mtq_config
+    return resolve_ptq_config(
+        args.recipe,
+        args.quant_cfg,
+        kv_cache_quant=args.kv_cache_quant,
+        weight_only=args.weight_only,
+    )
 
 
 def main(args: argparse.Namespace):
