@@ -100,6 +100,7 @@ from .utils.calib_utils import (
     _GPTQ_HELPER_REGISTRY,
     _IMATRIX_ENCODER_REGISTRY,
     _LOCAL_HESSIAN_ENCODER_REGISTRY,
+    _WEIGHT_CACHE_POLICY_REGISTRY,
     GPTQHelper,
     bfloat16_hessian_gemm,
     forward_and_gemm_input,
@@ -107,7 +108,12 @@ from .utils.calib_utils import (
     track_calib_forward_memory,
     update_expert_weights,
 )
-from .utils.core_utils import _group_ranks
+from .utils.core_utils import (
+    _get_accelerate_offload_hook,
+    _get_enclosing_fsdp_module,
+    _group_ranks,
+    has_accelerate_offload,
+)
 from .utils.moe_router import _router_weighting
 
 __all__ = [
@@ -117,6 +123,7 @@ __all__ = [
     "local_hessian_calibrate",
     "lsq",
     "max_calibrate",
+    "max_calibrate_with_cache_policies",
     "mse_calibrate",
     "nvfp4_act_headroom_calibrate",
     "smoothquant",
@@ -786,6 +793,53 @@ def max_calibrate(
 
     # _amax is now cross-rank consistent across ranks.
     _finalize_with_shared_state(model, weight_patterns)
+
+
+def _offloaded_by_ancestor(module: nn.Module, names) -> bool:
+    """Whether an ancestor's accelerate hook offloads ``module``'s weights with its own.
+
+    Accelerate's ``preload_module_classes`` hooks the parent with ``place_submodules`` and leaves
+    the child unhooked.
+    """
+    parts = names.module_to_name.get(id(module), "").split(".")
+    ancestors = [names.name_to_module.get(".".join(parts[:i])) for i in range(len(parts))]
+    try:
+        hooks = [
+            _get_accelerate_offload_hook(getattr(a, "_hf_hook", None), include_suspended=True)
+            for a in ancestors
+        ]
+    except ImportError:
+        return False
+    return any(getattr(hook, "place_submodules", False) for hook in hooks)
+
+
+@torch.no_grad()
+def max_calibrate_with_cache_policies(
+    model: nn.Module, forward_loop: ForwardLoop | None = None, **kwargs
+):
+    """The ``max`` algorithm: :func:`max_calibrate`, then cache policies.
+
+    Each registered :class:`~.utils.calib_utils.WeightCachePolicy` decides which quantizers may cache.
+    """
+    names = module_name_maps(model)
+    target_modules, policies = _encoder_target_modules(names, _WEIGHT_CACHE_POLICY_REGISTRY)
+    max_calibrate(model, forward_loop, **kwargs)
+    # A multi-rank job may shard or offload the model after quantizing it (FSDP2, ZeRO), so there
+    # only Megatron parallel linears, whose weights stay resident, keep pins.
+    multi_rank = dist_is_initialized() and dist_size() > 1
+    for _, module in target_modules:
+        # ZeRO-3 leaves an empty partition outside the forward.
+        resident = not (
+            requires_weight_materialization(module, model, names)
+            or _get_enclosing_fsdp_module(module, model, names) is not None
+            or has_accelerate_offload(module, include_suspended=True)
+            or _offloaded_by_ancestor(module, names)
+            or any(p.numel() == 0 for p in module.parameters(recurse=False))
+            or (multi_rank and not is_quantized_parallel_linear(module))
+        )
+        for quantizer in module.iter_weight_quantizers_for_calibration():
+            if id(quantizer) in policies:
+                policies[id(quantizer)].enable_cache(quantizer, resident)
 
 
 def _is_nvfp4_dynamic_activation_quantizer(module: nn.Module) -> bool:

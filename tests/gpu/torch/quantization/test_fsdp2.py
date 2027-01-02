@@ -18,6 +18,7 @@
 import copy
 from contextlib import contextmanager
 from functools import partial
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -33,6 +34,7 @@ import modelopt.torch.quantization as mtq
 import modelopt.torch.quantization.model_calib as model_calib
 from modelopt.torch.opt.dynamic import _pytorch_managed
 from modelopt.torch.quantization.nn import StaticBlockScaleQuantizer, TensorQuantizer
+from modelopt.torch.quantization.prq.pinning import _entry
 from modelopt.torch.quantization.utils import (
     enable_weight_access_and_writeback,
     persistent_materialization,
@@ -286,6 +288,41 @@ def _test_layerwise_calibrate_fsdp2(rank, size):
 
 def test_layerwise_calibrate_fsdp2(dist_workers):
     dist_workers.run(_test_layerwise_calibrate_fsdp2)
+
+
+_PRQ_W = {"num_bits": "prq3", "backend": "prq", "block_sizes": {-1: 16, "type": "dynamic"}}
+_PRQ_ON = {"quantizer_name": "*weight_quantizer", "cfg": _PRQ_W}
+_PRQ_MAX = {"quant_cfg": [{"quantizer_name": "*", "enable": False}, _PRQ_ON], "algorithm": "max"}
+
+
+def _test_layerwise_prq_max_leaves_fsdp2_weights_unpinned(rank, size):
+    """A PRQ pin is not sharded, so forwards pin only the weights FSDP2 does not own."""
+    torch.manual_seed(1)
+    model = _SimpleTransformerModel(n_layers=2, dim=32).cuda()
+    inputs = torch.randn(2, 2, 32).cuda()
+    synchronize_state_dict(model)
+    config = {**_PRQ_MAX, "algorithm": {"method": "max", "layerwise": {"enable": True}}}
+    layers = (lambda m: isinstance(getattr(m, "layers", None), nn.ModuleList), lambda m: m.layers)
+    support = [layers, *LayerActivationCollector._decoder_layer_support]
+
+    with (  # dist_size 1: a multi-rank job pins only Megatron parallel linears
+        patch.object(LayerActivationCollector, "_decoder_layer_support", support),
+        patch.object(model_calib, "dist_size", return_value=1),
+    ):
+        reference = mtq.quantize(copy.deepcopy(model), config, lambda m: m(inputs))
+        for layer in model.layers:
+            fully_shard(layer)
+        model = mtq.quantize(fully_shard(model), config, lambda m: m(inputs))
+    with torch.no_grad():
+        outputs = [(model(inputs), reference(inputs)) for _ in range(2)]
+
+    assert any("weight" in (_entry(m) or {}) for m in reference.modules())
+    assert not any(_entry(m) for m in model.modules())
+    assert all(torch.equal(out, ref) for out, ref in outputs)
+
+
+def test_layerwise_prq_max_leaves_fsdp2_weights_unpinned(dist_workers):
+    dist_workers.run(_test_layerwise_prq_max_leaves_fsdp2_weights_unpinned)
 
 
 def _test_persistent_materialization(rank, size):

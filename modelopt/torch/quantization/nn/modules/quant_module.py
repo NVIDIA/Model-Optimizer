@@ -237,6 +237,7 @@ class QuantModule(DynamicModule):
         quantizer.disable()
         quantizer.disable_rotate()
         for member in members:
+            member._quantizer_cache = None  # e.g. a PRQ pin, which a disabled quantizer never uses
             if keep_attrs and hasattr(member, "_pre_quant_scale"):
                 # The scale is already baked into the folded weight.
                 # Disable pre-quant scaling so it is not applied twice.

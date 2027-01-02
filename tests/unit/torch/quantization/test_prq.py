@@ -22,8 +22,13 @@ from modelopt.torch.quantization.prq import (
     codebook,
     decode_weight,
     encode_weight,
+    pack_weight,
+    packing,
+    pinned_encoding,
+    pinning,
     prq_fake_quant,
 )
+from modelopt.torch.quantization.prq.pinning import _pin_weight
 
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _LCG = {
@@ -147,3 +152,78 @@ def test_packed_weight_decodes_to_fake_quant(fmt, packed_cols, magnitude):
 def test_encode_weight_refuses_weights_it_cannot_store(weight, global_amax, match):
     with pytest.raises(ValueError, match=match):
         encode_weight(weight, "prq3", 16, global_amax=global_amax)
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"num_bits": "prq2", "block_sizes": {-1: 128, "type": "dynamic"}},
+        {"backend_extra_args": {"sign_scale": False}},
+    ],
+    ids=["same-size-layout", "sign-scale"],
+)
+def test_reconfigured_quantizer_searches_instead_of_reusing_its_pin(update):
+    # prq1 in blocks of 256 and prq2 in blocks of 128 both pack [2, 128] into 64 bytes and 2 scales.
+    weight = torch.randn(2, 128, generator=torch.Generator().manual_seed(0))
+    quantizer = _quantizer("prq1", 256, {}, "dynamic")
+    quantizer.amax = weight.abs().amax()
+    _pin_weight(weight, quantizer)
+    assert pinned_encoding(quantizer, weight) is not None
+
+    quantizer.set_from_attribute_config(update)
+    assert pinned_encoding(quantizer, weight) is None
+    sign_scale = quantizer.backend_extra_args.get("sign_scale", True)
+    fresh = encode_weight(
+        weight, quantizer.num_bits, quantizer.block_sizes[-1], sign_scale=sign_scale
+    )
+    assert all(torch.equal(t, fresh[n]) for n, t in pack_weight(weight, quantizer).items())
+    assert torch.equal(
+        quantizer(weight), decode_weight(**fresh, fmt=quantizer.num_bits, in_features=128)
+    )
+
+
+def test_pin_misses_a_weight_of_another_width():
+    # All-zero rows of 16 and 32 values hash alike and pad to whole blocks of 16 alike.
+    narrow, wide = torch.zeros(2, 16), torch.zeros(2, 32)
+    quantizer = _quantizer("prq3", 16, {}, "dynamic")
+    quantizer.amax = torch.tensor(1.0)
+    _pin_weight(narrow, quantizer)
+
+    assert pinned_encoding(quantizer, narrow) is not None
+    assert pinned_encoding(quantizer, wide) is None
+
+
+def test_pin_serves_each_expert_at_its_anchor_unseen_by_state_and_dropped_by_transforms():
+    weight = torch.randn(3, 4, 64, generator=torch.Generator().manual_seed(0))
+    quantizer = _quantizer("prq3", 16, {}, "dynamic")
+    quantizer.amax = weight.abs().amax()
+    state = dict(quantizer.state_dict())
+    whole = _pin_weight(weight, quantizer)
+
+    amax = float(quantizer.amax)  # as export anchors each expert of the fused weight
+
+    for i in range(3):
+        assert torch.equal(
+            pinned_encoding(quantizer, weight[i], amax)["weight"], whole["weight"][i]
+        )
+    assert pinned_encoding(quantizer, weight.reshape(12, 64)[2:6], amax) is None  # straddles two
+    assert state.keys() == quantizer.state_dict().keys()
+    assert "row_keys" not in str(quantizer.get_modelopt_state())  # nor in Megatron extra state
+    quantizer.float()
+    assert pinned_encoding(quantizer, weight) is None
+
+
+def test_decode_and_row_keys_are_chunk_size_independent(monkeypatch):
+    torch.manual_seed(0)
+    weight = torch.randn(2, 9, 64, dtype=torch.bfloat16)
+    packed = encode_weight(weight, "prq3", 16)
+    whole = decode_weight(**packed, fmt="prq3", in_features=64).to(torch.bfloat16)
+    keys = pinning._weight_keys(weight)
+
+    monkeypatch.setattr(packing, "_DECODE_CHUNK", 100)
+    monkeypatch.setattr(pinning, "_KEY_CHUNK", 100)
+
+    assert torch.equal(
+        decode_weight(**packed, fmt="prq3", in_features=64, dtype=torch.bfloat16), whole
+    )
+    assert torch.equal(pinning._weight_keys(weight), keys)

@@ -167,7 +167,13 @@ def test_deepspeed_simple_linear(zero_stage, dist_workers):
     dist_workers.run(partial(_test_deepspeed_simple_linear, zero_stage))
 
 
-@pytest.mark.parametrize("quant_cfg", [mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG])
+# PRQ max calibration: ZeRO-3 releases each partition after the forward, so its weights never pin.
+_PRQ_W = {"num_bits": "prq3", "backend": "prq", "block_sizes": {-1: 16, "type": "dynamic"}}
+_PRQ_ON = {"quantizer_name": "*weight_quantizer", "cfg": _PRQ_W}
+_PRQ_CFG = {"quant_cfg": [{"quantizer_name": "*", "enable": False}, _PRQ_ON], "algorithm": "max"}
+
+
+@pytest.mark.parametrize("quant_cfg", [mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, _PRQ_CFG])
 @pytest.mark.parametrize("zero_stage", [1, 2, 3])
 def test_nested_deepspeed_backward(quant_cfg, zero_stage, dist_workers):
     dist_workers.run(partial(_test_nested_deepspeed_backward, zero_stage, quant_cfg=quant_cfg))
