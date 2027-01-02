@@ -104,7 +104,7 @@ class FP8QTensor(BaseQuantizedTensor):
                 expanded_scales = expanded_scales.repeat_interleave(block_size, dim=dim)
 
         # Perform quantization using FP8 (E4M3) format.
-        quantized_data = (input / expanded_scales).to(torch.float8_e4m3fn)
+        quantized_data = (input / expanded_scales).clamp_(-448.0, 448.0).to(torch.float8_e4m3fn)
 
         # Crop quantized_data back to the original shape (if padding was added).
         slices = tuple(slice(0, dim) for dim in original_input.shape)
