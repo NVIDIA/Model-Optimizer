@@ -18,14 +18,17 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn as nn
 
+from modelopt.torch.prune.importance_hooks import RemoveExpertsIndependentHook
 from modelopt.torch.puzzletron.block_config import (
     AttentionConfig,
     BlockConfig,
     FFNConfig,
     MoEConfig,
 )
-from modelopt.torch.puzzletron.pruning.pruning_utils import MlpInitMode
+from modelopt.torch.puzzletron.pruning import pruning_utils
+from modelopt.torch.puzzletron.pruning.pruning_utils import MlpInitMode, _select_expert_indices
 from modelopt.torch.puzzletron.tools.bypassed_training.child_init import (
     _concatenate_experts_into_dense_ffn,
     _generate_moe_keys,
@@ -113,3 +116,50 @@ def test_concatenate_experts_uses_scores_without_extra_layer_index(tmp_path):
             [torch.zeros(2, 2), torch.full((2, 2), 4.0)], dim=1 if name == "down_proj" else 0
         )
         assert torch.equal(result[f"model.layers.0.mlp.{name}.weight"], expected)
+
+
+def test_select_expert_indices_agrees_with_remove_experts_hook_mse_diffs(tmp_path, monkeypatch):
+    class _DummyRemoveExpertsHook(RemoveExpertsIndependentHook):
+        def get_router_logits_and_routed_experts(self, hidden_states, router_logits=None):
+            raise NotImplementedError
+
+    block_cfg = BlockConfig(
+        attention=AttentionConfig(no_op=True),
+        ffn=FFNConfig(
+            moe=MoEConfig(
+                num_local_experts=6,
+                num_experts_per_tok=2,
+                expert_intermediate_dim=2,
+                shared_expert_intermediate_dim=2,
+            )
+        ),
+    )
+    hook = _DummyRemoveExpertsHook(nn.Linear(4, 4, bias=False), {"block_config": block_cfg})
+    hook.diffs["mse"] = torch.tensor([0.3, 0.9, 0.7, 0.5, 0.2, 0.1], dtype=torch.float32)
+    hook.diffs["cosine"] = torch.tensor([-0.4, -0.5, -0.2, -0.6, -0.3, -0.1], dtype=torch.float32)
+    hook.call_count = 1
+
+    torch.save({"backbone.layers.0.mixer": hook.to_dict()}, tmp_path / "rank_0.pth")
+    monkeypatch.setattr(pruning_utils, "ACTIVATIONS_LOG", {})
+
+    expected_order = [1, 2, 3, 0, 4, 5]
+    for new_num_experts in range(1, 6):
+        selected_by_rank = _select_expert_indices(
+            mlp_init_config={
+                "activations_log_dir": str(tmp_path),
+                "expert_scores_key": "expert_ranks_mse",
+            },
+            layer_idx=0,
+            orig_num_experts=6,
+            new_num_experts=new_num_experts,
+        )
+        selected_by_mse = _select_expert_indices(
+            mlp_init_config={
+                "activations_log_dir": str(tmp_path),
+                "expert_scores_key": "mse_diffs",
+            },
+            layer_idx=0,
+            orig_num_experts=6,
+            new_num_experts=new_num_experts,
+        )
+        assert selected_by_rank == selected_by_mse == expected_order[:new_num_experts]
