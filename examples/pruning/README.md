@@ -201,7 +201,7 @@ Some of the official models pruned using Minitron method followed by distillatio
 - [Minitron Collection on Hugging Face](https://huggingface.co/collections/nvidia/minitron)
 - [NVIDIA-Nemotron-Nano-9B-v2](https://huggingface.co/nvidia/NVIDIA-Nemotron-Nano-9B-v2)
 
-See [minitron/](minitron/README.md) for end-to-end tutorials and results.
+See the [Nemotron-3.5-Lightning-30B-A3B tutorial](../megatron_bridge/tutorials/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/README.md) for an end-to-end example with results.
 
 ### Puzzletron Pruning for LLMs (e.g. Llama, Qwen, Nemotron)
 
@@ -304,8 +304,7 @@ After pruning, distillation is required to recover model accuracy. Below are rec
 
 End-to-end distillation results with Megatron-Bridge after Minitron and Puzzletron pruning:
 
-- **[Minitron — Nemotron-3-Nano-30B-A3B-BF16](../megatron_bridge/tutorials/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16/README.md)** ⭐ *recommended — newer and most comprehensive*: End-to-end tutorial of structured pruning for Nemotron-3-Nano-30B-A3B-BF16 (31.6B/A3.6B) to 22B/A3.0B active parameters followed by two-phase knowledge distillation (80B tokens @ 8K seq length + 20B tokens @ 32K seq length = 100B tokens total), quantization, and vLLM deployment. Covers MoE + Mamba-Transformer hybrid, tool-calling data, and a long-context fine-tuning phase. Achieves near-parity with the official 30B model across popular pretraining and reasoning benchmarks while delivering up to 2.6× throughput speedup and 2.6× memory reduction when combined with FP8 quantization.
-- **[Minitron — Nemotron-Nano-9B-v2](minitron/NVIDIA-Nemotron-Nano-9B-v2/README.md)**: Earlier end-to-end tutorial covering structured pruning of the dense Mamba-Transformer Nemotron-Nano-9B-v2 to 7B followed by knowledge distillation up to 80B tokens, quantization, and vLLM deployment. Simpler architecture, single-phase 8K seq length distillation, no tool-calling or long-context phase.
+- **[Minitron — Nemotron-3.5-Lightning-30B-A3B-BF16](../megatron_bridge/tutorials/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/README.md)**: Structured pruning of Nemotron-3.5-Lightning-30B-A3B (31.6B/A3.6B) to 22.3B/A3.0B followed by two-phase knowledge distillation (80B tokens @ 8K seq length + 20B tokens @ 32K = 100B tokens). Covers a MoE + Mamba-Transformer hybrid, calibration-data, data-blend, KD-loss, sequence-length and learning-rate ablations, and recovers to within about 2 points of the teacher on MMLU-Pro and GPQA, level on SciCode, and about 3 points behind on AA-LCR and IFBench.
 - **[Puzzletron — Qwen3-8B and Llama-3.1-8B-Instruct](puzzletron/Llama-3.1-8B-Instruct.md)**: MIP-based compression followed by short distillation runs on WikiText-103. Shows MMLU recovery and illustrates the importance of using larger datasets to avoid overfitting.
 
 ## Resources

@@ -7,7 +7,7 @@
 | Token-budgeted data blends | Prepare weighted subsets for fast experiments | \[[Link](#prepare-token-budgeted-data-blends)\] |
 | Chat JSONL blends | Weighted chat data for assistant-only loss | \[[Link](#chat-jsonl-blends-for-assistant-only-loss)\] |
 | `reasoning_content` for Post-Training v3 | Control how chain-of-thought traces are handled | \[[Link](#reasoning_content-for-post-training-v3-datasets)\] |
-| Nemotron Pre/Post-Training Datasets | Ready-to-run commands for all Nemotron datasets | \[[Link](#ready-to-run-tokenization-commands)\] |
+| Nemotron Pre/Post-Training Datasets | Ready-to-run commands for the Nemotron 3 Nano tutorial datasets | \[[Link](#ready-to-run-tokenization-commands)\] |
 
 The distillation and pre-training scripts in Megatron-Bridge or Megatron-LM expect data pre-tokenized in Megatron's binary indexed format (`.bin` / `.idx`).
 Use the `megatron_preprocess_data` utility to tokenize any JSONL or Hugging Face dataset.
@@ -76,9 +76,31 @@ prepare a weighted blend with a shared token budget. The utility supports Huggin
 as well as specific JSONL files stored in a Hugging Face dataset repository.
 
 Define the tokenizer, output directory, and source weights in YAML. Set the optional `target_tokens` field to
-prepare a weighted subset, or omit it to prepare every source in full. This example scales the
-[Nemotron 3 Nano distillation blend](../megatron_bridge/tutorials/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16/README.md#1-data-preparation)
-down to one billion tokens while preserving its source weights:
+prepare a weighted subset, or omit it to prepare every source in full. A source is either a Hugging Face
+`config`/`split` or a list of JSONL `files` in the dataset repository:
+
+```yaml
+tokenizer: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+output_dir: /path/to/blend_1b
+# Optional; omit this field to prepare every source in full.
+target_tokens: 1_000_000_000
+sources:
+  - hf_dataset: nvidia/Nemotron-Pretraining-SFT-v1
+    config: Nemotron-SFT-General
+    split: train
+    max_samples: 10_000_000  # Optional cap on documents read from the split.
+    content_field: text
+    weight: 15
+  - hf_dataset: nvidia/Nemotron-SFT-Agentic-v4
+    files:
+      - data/tool_calling.jsonl
+    content_field: messages
+    weight: 6
+```
+
+For a complete example, copy the
+[Nemotron 3.5 Lightning distillation blend](../megatron_bridge/tutorials/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/data_blend.yaml)
+and set `output_dir`, plus `target_tokens` to scale it down while keeping its source weights.
 
 > [!IMPORTANT]
 > When `target_tokens` is set, JSONL records specified with `files` are consumed from the beginning
@@ -86,87 +108,10 @@ down to one billion tokens while preserving its source weights:
 > Hugging Face dataset splits are shuffled deterministically; streaming datasets use an
 > approximate buffer shuffle.
 
-```yaml
-# Nemotron 3 models share this tokenizer, so the tokenized blend can be reused across the family.
-tokenizer: nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
-output_dir: /path/to/nemotron_3_distillation_blend_1b
-# Optional; omit this field to prepare every source in full.
-target_tokens: 1_000_000_000
-sources:
-  - hf_dataset: nvidia/Nemotron-Pretraining-SFT-v1
-    config: Nemotron-SFT-Code
-    split: train
-    max_samples: 10_000_000
-    content_field: text
-    weight: 5
-  - hf_dataset: nvidia/Nemotron-Pretraining-SFT-v1
-    config: Nemotron-SFT-General
-    split: train
-    max_samples: 10_000_000
-    content_field: text
-    weight: 20
-  - hf_dataset: nvidia/Nemotron-Pretraining-SFT-v1
-    config: Nemotron-SFT-MATH
-    split: train
-    max_samples: 10_000_000
-    content_field: text
-    weight: 5
-  - hf_dataset: nvidia/Nemotron-Math-v2
-    split: high_part00
-    content_field: messages
-    weight: 10
-  - hf_dataset: nvidia/Nemotron-SFT-Math-v3
-    files:
-      - data/train.jsonl
-    content_field: messages
-    weight: 17
-  - hf_dataset: nvidia/Nemotron-SFT-Competitive-Programming-v2
-    files:
-      - data/competitive_programming_python_00.jsonl
-    content_field: messages
-    weight: 15
-  - hf_dataset: nvidia/Nemotron-SFT-Competitive-Programming-v2
-    files:
-      - data/competitive_programming_cpp_00.jsonl
-    content_field: messages
-    weight: 5
-  - hf_dataset: nvidia/Nemotron-Post-Training-Dataset-v1
-    config: default
-    split: stem
-    max_samples: 5_000_000
-    content_field: messages
-    weight: 8
-  - hf_dataset: nvidia/Nemotron-Science-v1
-    files:
-      - data/MCQ.jsonl
-    content_field: messages
-    weight: 3
-  - hf_dataset: nvidia/Nemotron-Science-v1
-    files:
-      - data/RQA.jsonl
-    content_field: messages
-    weight: 2
-  - hf_dataset: nvidia/Nemotron-SFT-Instruction-Following-Chat-v2
-    files:
-      - data/reasoning_on.jsonl
-    content_field: messages
-    weight: 3
-  - hf_dataset: nvidia/Nemotron-SFT-Instruction-Following-Chat-v2
-    files:
-      - data/reasoning_off.jsonl
-    content_field: messages
-    weight: 2
-  - hf_dataset: nvidia/Nemotron-Agentic-v1
-    files:
-      - data/tool_calling.jsonl
-    content_field: messages
-    weight: 5
-```
-
 With ModelOpt installed, run:
 
 ```bash
-python -m modelopt.torch.utils.plugins.prepare_megatron_data_blend --config blend.yaml
+python -m modelopt.torch.utils.plugins.prepare_megatron_data_blend --config data_blend.yaml
 ```
 
 The output contains tokenized Megatron `.bin`/`.idx` files, `data_blend.txt` with the weighted paths for training,
@@ -265,7 +210,7 @@ python -m modelopt.torch.utils.plugins.megatron_preprocess_data \
 
 ## Ready-to-run tokenization commands
 
-Tokenization commands for all Nemotron Pre-Training and Post-Training datasets used in Megatron-Bridge distillation experiments.
+Tokenization commands for the Nemotron Pre-Training and Post-Training datasets of the deprecated Nemotron 3 Nano distillation tutorials. For the current [Nemotron 3.5 Lightning blend](../megatron_bridge/tutorials/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/data_blend.yaml), use [token-budgeted data blends](#prepare-token-budgeted-data-blends) instead.
 
 Two parameters vary by model — set them before running the commands below:
 

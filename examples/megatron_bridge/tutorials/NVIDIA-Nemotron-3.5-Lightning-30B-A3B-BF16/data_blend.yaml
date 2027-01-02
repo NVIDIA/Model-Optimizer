@@ -1,0 +1,99 @@
+# Distillation blend for the pruned Nemotron-3.5-Lightning student (both phases, 100B tokens).
+# Prepare with `python -m modelopt.torch.utils.plugins.prepare_megatron_data_blend --config data_blend.yaml`
+# (see examples/dataset/MEGATRON_DATA_PREP.md). Set `output_dir` first.
+#
+# No `target_tokens`: every source is tokenized in full (pretraining sources capped at 10M documents) and
+# `data_blend.txt` keeps the weights below. Weights sum to 100: each is ~the billions of tokens the source
+# contributes to a 100B-token run, chosen so no source repeats more than ~3 epochs (syn_mcq ~4).
+# 30 pretraining-style / 70 post-training. Categories: math 28, code 23, general 15, science 11,
+# instruction following 8, tool calling and agents 15.
+# Our run capped four sources while tokenizing (Science-v2 rqa 3B / vendor 1B, IF-Chat-v4 chat 3B /
+# multi-turn 2B tokens); in full they give more unique tokens at the same weights.
+
+tokenizer: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+output_dir: /path/to/tokenized_lightning_blend
+sources:
+  # General / pretraining-style SFT text
+  - hf_dataset: nvidia/Nemotron-Pretraining-SFT-v1
+    config: Nemotron-SFT-General
+    split: train
+    max_samples: 10_000_000
+    content_field: text
+    weight: 15
+  - hf_dataset: nvidia/Nemotron-Pretraining-SFT-v1
+    config: Nemotron-SFT-Code
+    split: train
+    max_samples: 10_000_000
+    content_field: text
+    weight: 5
+  - hf_dataset: nvidia/Nemotron-Pretraining-SFT-v1
+    config: Nemotron-SFT-MATH
+    split: train
+    max_samples: 10_000_000
+    content_field: text
+    weight: 10
+  # Math
+  - hf_dataset: nvidia/Nemotron-SFT-Math-v4
+    config: default
+    split: train
+    content_field: messages
+    weight: 18
+  # Competitive programming
+  - hf_dataset: nvidia/Nemotron-SFT-Competitive-Programming-v2
+    files:
+      - data/competitive_programming_python_00.jsonl
+    content_field: messages
+    weight: 12
+  - hf_dataset: nvidia/Nemotron-SFT-Competitive-Programming-v2
+    files:
+      - data/competitive_programming_cpp_00.jsonl
+    content_field: messages
+    weight: 6
+  # Science
+  - hf_dataset: nvidia/Nemotron-SFT-Science-v2
+    config: rqa
+    split: train
+    content_field: messages
+    weight: 3
+  - hf_dataset: nvidia/Nemotron-SFT-Science-v2
+    config: so
+    split: train
+    content_field: messages
+    weight: 6.5
+  - hf_dataset: nvidia/Nemotron-SFT-Science-v2
+    config: syn_mcq
+    split: train
+    content_field: messages
+    weight: 0.5
+  - hf_dataset: nvidia/Nemotron-SFT-Science-v2
+    config: vendor
+    split: train
+    content_field: messages
+    weight: 1
+  # Instruction following
+  - hf_dataset: nvidia/Nemotron-SFT-Instruction-Following-Chat-v4
+    files:
+      - data/chat.jsonl
+    content_field: messages
+    weight: 5
+  - hf_dataset: nvidia/Nemotron-SFT-Instruction-Following-Chat-v4
+    files:
+      - data/multi_turn_instruction_following.jsonl
+    content_field: messages
+    weight: 3
+  # Tool calling and agents
+  - hf_dataset: nvidia/Nemotron-SFT-Agentic-v4
+    files:
+      - data/tool_calling.jsonl
+    content_field: messages
+    weight: 6
+  - hf_dataset: nvidia/Nemotron-SFT-Agentic-v4
+    files:
+      - data/knowledge_agent.jsonl
+    content_field: messages
+    weight: 5
+  - hf_dataset: nvidia/Nemotron-SFT-Agentic-v2
+    files:
+      - data/interactive_agent.jsonl
+    content_field: messages
+    weight: 4

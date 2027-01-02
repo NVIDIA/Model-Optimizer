@@ -1,0 +1,262 @@
+# NeMo Evaluator Launcher config for Nemotron-3.5-Lightning-30B-A3B and its pruned / distilled students
+# ------------------------------------------------------------------------------------------------------
+# Set `execution.hostname`, `execution.account` and `deployment.checkpoint_path`, or pass them with
+# `-o <key>=<value>`. Serving: vLLM v0.28.0 on one 4-GPU node (GB300), DP=4 x TP=1.
+# On 8-GPU nodes set `--data-parallel-size 8` and `gpus_per_node: 8`.
+#
+# Settings that matter (use the same ones for every compared model):
+# - MoE kernel: vLLM's default (FlashInfer TRT-LLM) crashes on this tutorial's pruned expert shapes, so we
+#   ran every model with `-o "deployment.extra_args='--moe-backend triton'"`. It is an override, not part of
+#   the config, because other pruned shapes may work with the faster default kernel.
+# - Output cap 98,304 tokens: pruned students without KD loop to the 262K context otherwise. The cap and
+#   the triton backend do not change the teacher's scores.
+# - Reasoning on, T=1.0, top_p=0.95 (model card); AA-LCR uses top_p=1.0 as in the Gym recipe.
+# - SciCode on the 65-problem test split (`--split=test`), as on the model card; the default split adds
+#   15 easier validation problems and scores ~3.5 points higher.
+# - `use_caching: false` so repeats are independent samples.
+# - Repeats run in one job and are reported as `pass@1[avg-of-N]`.
+#
+# Judge / user-simulator endpoints (AA-LCR, AA-Omniscience, tau3-bench) read INFERENCE_API_KEY from the
+# environment. Use https:// URLs. Keep the judges fixed across compared models.
+#
+# tau3-bench Banking has no built-in launcher task; it runs the NeMo Gym recipe as a `nemo_gym` task (see
+# the tutorial README). Uncomment the `/gym-pin` mount below for that launch.
+#
+# Usage:
+#   pip install "nemo-evaluator-launcher[all]==0.2.6"
+#   export HF_TOKEN=<token> SLURM_JOB_DIR=<dir>
+#   export INFERENCE_API_KEY=<key> NS_JUDGE_URL=<judge_url> LCR_JUDGE_MODEL_ID=<id> OMNI_JUDGE_MODEL_ID=<id>
+#   export TAU3_USER_URL=<user_sim_url> TAU3_USER_MODEL_ID=<id>
+#   nemo-evaluator-launcher run --config nemo_evaluator.yaml -t ns_gpqa -o deployment.checkpoint_path=<hf_ckpt> \
+#       -o "deployment.extra_args='--moe-backend triton'"
+
+defaults:
+  - execution: slurm/default
+  - deployment: vllm
+  - _self_
+
+execution:
+  type: slurm
+  hostname: ???
+  username: ${oc.env:USER}
+  account: ???
+  partition: batch
+  num_nodes: 1
+  ntasks_per_node: 1
+  gpus_per_node: 4
+  gres:        # GPUs come from gpus_per_node; the slurm default sets gpu:8
+  walltime: 04:00:00
+  output_dir: ${oc.env:SLURM_JOB_DIR}
+  mode: sequential
+  mounts:
+    mount_home: false
+    # evaluation:
+    #   /path/to/gym_pin: /gym-pin   # tau3-bench only: pinned NeMo Gym checkout, venvs and prepared data
+
+deployment:
+  checkpoint_path: ???
+  served_model_name: nemotron-3.5-lightning
+  port: 8000
+  image: vllm/vllm-openai:v0.28.0
+  env_vars:
+    HF_TOKEN: host:HF_TOKEN
+    VLLM_ENGINE_READY_TIMEOUT_S: lit:3600
+  # 128 seqs/rank x DP4 = 512 slots >= the largest task parallelism.
+  command: >-
+    vllm serve /checkpoint
+    --served-model-name ${deployment.served_model_name}
+    --host 0.0.0.0
+    --port ${deployment.port}
+    --tensor-parallel-size 1
+    --data-parallel-size 4
+    --max-model-len 262144
+    --max-num-seqs 128
+    --max-num-batched-tokens 16384
+    --enable-chunked-prefill
+    --enable-prefix-caching
+    --async-scheduling
+    --mamba-backend flashinfer
+    --mamba-ssm-cache-dtype float16
+    --enable-mamba-cache-stochastic-rounding
+    --mamba-cache-philox-rounds 5
+    --reasoning-parser nemotron_v3
+    --tool-call-parser qwen3_coder
+    --enable-auto-tool-choice
+    --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 96}'
+    ${deployment.extra_args}
+  endpoints:
+    chat: /v1/chat/completions
+    completions: /v1/completions
+    health: /health
+
+evaluation:
+  env_vars:
+    HF_TOKEN: host:HF_TOKEN
+    DUMMY_API_KEY: lit:dummy
+  nemo_evaluator_config:
+    config:
+      params:
+        parallelism: 512
+        request_timeout: 14400
+        max_retries: 10
+        max_new_tokens: 98304
+        temperature: 1.0
+        top_p: 0.95
+    target:
+      api_endpoint:
+        api_key_name: DUMMY_API_KEY
+        adapter_config:
+          use_caching: false
+          use_reasoning: true
+          log_failed_requests: true
+          use_request_logging: true
+          max_logged_requests: 2
+          use_response_logging: true
+          max_logged_responses: 2
+          params_to_add:
+            skip_special_tokens: false
+            chat_template_kwargs:
+              enable_thinking: true
+
+  tasks:
+    # MMLU-Pro (12,032 questions)
+    - name: ns_mmlu_pro
+      nemo_evaluator_config:
+        config:
+          params:
+            extra:
+              num_repeats: 1
+              args: "++prompt_config=eval/aai/mcq-10choices-boxed"
+
+    # GPQA Diamond (no tools)
+    - name: ns_gpqa
+      nemo_evaluator_config:
+        config:
+          params:
+            extra:
+              num_repeats: 16
+              args: "++prompt_config=eval/aai/mcq-4choices"
+
+    # SciCode, 65-problem test split, with background
+    - name: ns_scicode
+      nemo_evaluator_config:
+        config:
+          params:
+            parallelism: 32
+            extra:
+              num_repeats: 8
+              args: "++prompt_config=eval/scicode/default ++with_background=true --split=test"
+
+    # AA-LCR (judge: Qwen3-235B-A22B-Instruct-2507 class model, as in the Gym recipe)
+    - name: ns_aa_lcr
+      env_vars:
+        INFERENCE_API_KEY: host:INFERENCE_API_KEY
+      nemo_evaluator_config:
+        config:
+          params:
+            parallelism: 32
+            top_p: 1.0
+            extra:
+              num_repeats: 16
+              judge_support: true
+              judge:
+                url: ${oc.env:NS_JUDGE_URL}
+                model_id: ${oc.env:LCR_JUDGE_MODEL_ID}
+                api_key: INFERENCE_API_KEY
+
+    # IFBench (prompt-loose accuracy is the model-card number)
+    - name: ns_ifbench
+      nemo_evaluator_config:
+        config:
+          params:
+            extra:
+              num_repeats: 8
+
+    # AA-Omniscience (judge: Gemini 3 Flash, T=0, as in the Gym recipe)
+    - name: ns_omniscience
+      env_vars:
+        INFERENCE_API_KEY: host:INFERENCE_API_KEY
+      nemo_evaluator_config:
+        config:
+          params:
+            extra:
+              num_repeats: 10
+              # vLLM already strips the thinking; NeMo Skills' own parse would grade the answer as empty.
+              args: "++parse_reasoning=False"
+              judge:
+                url: ${oc.env:NS_JUDGE_URL}
+                model_id: ${oc.env:OMNI_JUDGE_MODEL_ID}
+                api_key: INFERENCE_API_KEY
+                temperature: 0.0
+                max_new_tokens: 32768
+                parallelism: 32
+
+    # tau3-bench Banking: NeMo Gym recipe (Gym commit e590c4f, banking_bm25_grep_artificial_analysis,
+    # 97 tasks, user simulator GPT-5.4-mini). Needs the /gym-pin mount above.
+    # The `gym eval run` command follows the NeMo Gym recipe (NVIDIA, Apache-2.0):
+    # https://github.com/NVIDIA-NeMo/Gym/blob/09f9a11994980b21a8d64125f72b827246cc4d97/nemotron_recipes/lightning-3.5/instruct/gym/tau3.sh
+    - name: nemo_gym
+      container: nvcr.io/nvidia/eval-factory/nemo-gym:26.05
+      env_vars:
+        INFERENCE_API_KEY: host:INFERENCE_API_KEY   # user simulator; resolved inside Gym, never on argv
+      nemo_evaluator_config:
+        config:
+          params:
+            max_new_tokens: 98304   # per agent turn
+            parallelism: 64         # concurrent rollouts
+            max_retries: 3
+            limit_samples:          # null = all 97 tasks
+            extra:
+              tau3_num_repeats: 16
+              nemo_gym:
+                command: |
+                  set -e
+                  export UV_CACHE_DIR=/gym-pin/uv-cache UV_PYTHON_INSTALL_DIR=/gym-pin/uv-python
+                  export PATH=/root/.local/bin:$PATH
+                  cd /gym-pin/Gym
+                  [ "$(git rev-parse HEAD)" = "e590c4fadd36a89ab4b826497a7414b4a9de281c" ] || { echo "ERROR: Gym HEAD != pin" >&2; exit 1; }
+                  source .venv/bin/activate
+                  # Gym checks data paths relative to the repo root. Run in its own process group so
+                  # leftover Gym/Ray processes can be killed before the job ends.
+                  __gym_tmp=$(mktemp -d)
+                  export GYM_PGID_FILE="$__gym_tmp/pgid"
+                  cat > "$__gym_tmp/run.sh" <<'GYM_RUN_EOF'
+                  echo $$ > "$GYM_PGID_FILE"
+                  SIM=gpt-5_4-mini-2026-03-17.responses_api_models.openai_model
+                  POLICY=policy_model.responses_api_models.vllm_model
+                  AGENT=tau2_banking_knowledge_bm25_grep_artificial_analysis_agent.responses_api_agents.tau2
+                  exec gym eval run \
+                    --benchmark tau2/configs/banking_bm25_grep_artificial_analysis \
+                    --model-type vllm_model \
+                    --split benchmark \
+                    --resume \
+                    --output {{config.output_dir}}/evaluator_rollouts.jsonl \
+                    --model-url http://127.0.0.1:${deployment.port}/v1 \
+                    --model-api-key dummy \
+                    --model {{target.api_endpoint.model_id}} \
+                    --temperature {{config.params.temperature}} \
+                    --top-p {{config.params.top_p}} \
+                    --max-output-tokens {{config.params.max_new_tokens}} \
+                    --concurrency {{config.params.parallelism}} \
+                    {% if config.params.limit_samples is not none %}--limit {{config.params.limit_samples}}{% endif %} \
+                    "++$AGENT.datasets=[{name: tau2_banking_knowledge_bm25_grep_artificial_analysis, type: benchmark, jsonl_fpath: benchmarks/tau2/data/tau2_banking_knowledge_bm25_grep.jsonl, prompt_config: null, prepare_script: benchmarks/tau2/prepare_utils/banking_bm25_grep.py, num_repeats: {{config.params.extra.tau3_num_repeats}}}]" \
+                    "++$SIM.openai_base_url=${oc.env:TAU3_USER_URL}" \
+                    "++$SIM.openai_model=${oc.env:TAU3_USER_MODEL_ID}" \
+                    '++gpt-5_4-mini-2026-03-17.responses_api_models.openai_model.openai_api_key=\${oc.env:INFERENCE_API_KEY}' \
+                    "++$SIM.extra_body._delete_key=max_output_tokens" \
+                    "++$POLICY.sequential_reasoning_allowed=false" \
+                    "++$POLICY.chat_template_kwargs={enable_thinking: true}" \
+                    "++$POLICY.extra_body={skip_special_tokens: false}" \
+                    "++skip_venv_if_present=true" \
+                    "++overwrite_metrics_conflicts=true"
+                  GYM_RUN_EOF
+                  setsid --wait bash "$__gym_tmp/run.sh" &
+                  __ev=$!
+                  __rc=0; wait "$__ev" || __rc=$?
+                  __pg=$(cat "$GYM_PGID_FILE" 2>/dev/null || echo)
+                  [ -n "$__pg" ] && kill -9 -"$__pg" 2>/dev/null || true
+                  rm -rf "$__gym_tmp"
+                  timeout 60 ray stop --force >/dev/null 2>&1 || true
+                  pkill -9 -u "$(id -u)" -f raylet >/dev/null 2>&1 || true
+                  pkill -9 -u "$(id -u)" -f gcs_server >/dev/null 2>&1 || true
+                  exit $__rc

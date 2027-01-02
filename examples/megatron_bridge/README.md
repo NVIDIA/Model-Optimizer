@@ -18,7 +18,7 @@ This directory contains examples of using Model Optimizer with the [NeMo Megatro
 This README is the getting-started guide, with each workflow shown on small models (mostly Qwen3-8B).
 
 > [!TIP]
-> For complete end-to-end workflows on larger models, see the [tutorials](tutorials/README.md): [Nemotron-3-Nano-30B-A3B](tutorials/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16/README.md) pruning + distillation + quantization, [Qwen3.6-35B-A3B](tutorials/Qwen3.6-35B-A3B/README.md) W4A4 NVFP4 + QAD, and [NVIDIA Nemotron 3.5 Super VL](tutorials/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16/README.md) W4A4 + QAD.
+> For complete end-to-end workflows on larger models, see the [tutorials](tutorials/README.md): [Nemotron-3.5-Lightning-30B-A3B](tutorials/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/README.md) pruning + distillation, [Qwen3.6-35B-A3B](tutorials/Qwen3.6-35B-A3B/README.md) W4A4 NVFP4 + QAD, and [NVIDIA Nemotron 3.5 Super VL](tutorials/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16/README.md) W4A4 + QAD.
 
 ## Pre-Requisites
 
@@ -639,6 +639,8 @@ torchrun --nproc_per_node 2 prune_minitron.py \
     --prune_target_active_params 3e9 \
     --output_hf_path "${OUTPUT_ROOT:-/tmp}/Nemotron-3-Nano-30B-A3B-BF16-Pruned-3B-Active"
 ```
+
+For a full active-parameter prune followed by distillation, see the [Nemotron-3.5-Lightning-30B-A3B tutorial](tutorials/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/README.md).
 
 **Prune by memory footprint** — prune to fit a target GPU memory budget (weights + KV-cache at the given sequence length and batch size, assuming BF16):
 

@@ -1,5 +1,8 @@
 # Nemotron-3-Nano-30B-A3B: Prune + Distill + Quantize + vLLM Deployment
 
+> [!WARNING]
+> This tutorial is deprecated and will be removed in ModelOpt 0.51. Its results and findings are kept in [this announcement](https://nvidia.github.io/Model-Optimizer/announcements/20260616-minitron-nemotron-nano.html). The maintained prune + distill recipe is the [Nemotron-3.5-Lightning-30B-A3B tutorial](../NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/README.md).
+
 End-to-end optimization of [NVIDIA-Nemotron-3-Nano-30B-A3B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16) demonstrating how ModelOpt techniques stack: Minitron structured pruning → Megatron-Bridge knowledge distillation to recover accuracy → evaluation benchmarking → FP8 quantization → vLLM deployment and throughput benchmarking. This document covers:
 
 1. **[Data Preparation](#1-data-preparation)** — tokenizing the training blend for distillation
