@@ -209,6 +209,7 @@ Changelog
 
 - Restoring PEFT LoRA layers from a ModelOpt state now refuses a ``lora_a_init`` / ``lora_b_init`` initializer name outside ``torch.nn.init`` before importing it, so a crafted checkpoint can no longer make ModelOpt import arbitrary modules.
 - ``load_multimodal_components`` (used by Megatron export of vision-language models) now refuses a shard name in ``model.safetensors.index.json``, or a link, that resolves outside the checkpoint, and the deprecated ``copy_non_safetensor_files_from_ckpt`` skips such links with a warning, so a crafted checkpoint can no longer read host files into an export.
+- Fix ``examples/windows/accuracy_benchmark/kl_divergence_metrics/compute_kl_divergence.py`` reporting a value that was not the KL divergence and was too high, most of all for models close to the reference, and failing at the end of the run without ``--output``. Rerun it before comparing against earlier numbers.
 
 0.49.0 (2026-12-09)
 ^^^^^^^^^^^^^^^^^^^
