@@ -38,6 +38,7 @@ from modelopt.torch.export.quant_utils import (
     get_weight_scaling_factor,
     get_weight_scaling_factor_2,
     postprocess_state_dict,
+    preprocess_linear_fusion,
     to_quantized_weight,
 )
 from modelopt.torch.export.quantized_weight_export import (
@@ -340,6 +341,73 @@ def test_export_compressed_nvfp4_weight():
     stripped = postprocess_state_dict(compressed.state_dict(), 1.0, None)
     assert not any(key.endswith("weight_quantizer._double_scale") for key in stripped)
     assert not any(key.endswith("weight_quantizer._scale") for key in stripped)
+
+
+@pytest.mark.parametrize(
+    ("in_features", "missing"),
+    [(96, None), (128, None), (128, "_scale"), (128, "_double_scale")],
+)
+def test_export_compressed_w4a8_nvfp4_weight(in_features, missing):
+    # The packed bytes would give a partial block at 96 inputs and half the scales at 128.
+    layer = nn.Linear(in_features, 64, bias=False, device="cuda", dtype=torch.bfloat16)
+    model = nn.Sequential(layer)
+    with torch.no_grad():
+        layer.weight[0].zero_()
+    inputs = torch.randn(1, 4, in_features, device="cuda", dtype=torch.bfloat16)
+    mtq.quantize(model, copy.deepcopy(mtq.W4A8_NVFP4_FP8_CFG), lambda m: m(inputs))
+    mtq.compress(model)
+    packed = layer.weight.data.clone()
+    quantizer = layer.weight_quantizer
+    if missing:
+        delattr(quantizer, missing)
+        keys = set(layer.state_dict())
+        with pytest.raises(ValueError):
+            _export_quantized_weight(layer, torch.bfloat16)
+        assert set(layer.state_dict()) == keys
+        assert torch.equal(layer.weight, packed)
+        return
+
+    scale = quantizer._scale.float() * quantizer._double_scale.float()
+    global_scale = quantizer.amax.float() / 448
+
+    _export_quantized_weight(layer, torch.bfloat16)
+
+    assert layer.weight_scale.shape == (64, in_features // 32)
+    assert torch.equal(layer.weight, packed)
+    torch.testing.assert_close(layer.weight_scale_2, global_scale.squeeze(), atol=0, rtol=0)
+    expected = (scale / global_scale).clamp(2**-9, 448).to(torch.float8_e4m3fn)
+    torch.testing.assert_close(layer.weight_scale.float(), expected.float(), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("fuse", [False, True])
+def test_export_zero_compressed_w4a8_nvfp4_weight(fuse):
+    model = nn.Sequential(
+        nn.Linear(128, 128, bias=False, device="cuda", dtype=torch.bfloat16),
+        nn.Linear(128, 128, bias=False, device="cuda", dtype=torch.bfloat16),
+    )
+    layer = model[1]
+    with torch.no_grad():
+        layer.weight.zero_()
+    inputs = torch.randn(1, 4, 128, device="cuda", dtype=torch.bfloat16)
+    mtq.quantize(model, copy.deepcopy(mtq.W4A8_NVFP4_FP8_CFG), lambda m: m(inputs))
+    mtq.compress(model)
+    if fuse:
+        preprocess_linear_fusion(list(model))
+        assert layer.weight_quantizer.amax > 0
+
+    _export_quantized_weight(layer, torch.bfloat16)
+
+    assert layer.weight_scale.shape == (128, 4)
+    assert torch.isfinite(layer.weight_scale.float()).all()
+    assert (layer.weight_scale.float() > 0).all()
+    assert (layer.weight & 0x77 == 0).all()
+    if fuse:
+        torch.testing.assert_close(
+            layer.weight_scale_2,
+            model[0].weight_quantizer.amax.float().squeeze() / 448,
+            atol=0,
+            rtol=0,
+        )
 
 
 # |w| / scale lands exactly on an E2M1 rounding boundary, where fp32 division and multiplication by

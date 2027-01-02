@@ -154,6 +154,7 @@ from .quant_format import (
     QUANTIZATION_NVFP4,
     QUANTIZATION_NVFP4_AWQ,
     QUANTIZATION_NVFP4_SVDQUANT,
+    QUANTIZATION_W4A8_NVFP4_FP8,
     QUANTIZATION_W4A16_NVFP4,
 )
 from .quant_utils import (
@@ -771,26 +772,24 @@ def _export_quantized_weight(
         sub_module, quantizer_attrs.output_quantizer, None
     )
 
-    # Already real-quantized weights (``mtq.compress`` / ``hf_ptq --low_memory_mode``) hold packed
-    # nibbles -- half the logical last dim -- so per-block scales cannot be recomputed from them.
-    # Use the scale the quantizer captured at compression time instead.
-    uses_compressed_nvfp4_scale = isinstance(weight, QTensorWrapper) and quantization_format in [
+    # Resolve NVFP4 block scales once, after the packing layout and global scale are
+    # known. Uncompressed W4A8 keeps its own amax / 448 normalization in the generic path.
+    resolve_nvfp4_scale = quantization_format in [
         QUANTIZATION_NVFP4,
         QUANTIZATION_NVFP4_AWQ,
         QUANTIZATION_NVFP4_SVDQUANT,
         QUANTIZATION_W4A16_NVFP4,
-    ]
-    compressed_weight_scale = (
-        _compressed_per_block_scale(weight_quantizer, weight)
-        if uses_compressed_nvfp4_scale
-        else None
-    )
-    compressed_weight_scale_2 = (
-        getattr(weight_quantizer, "_double_scale", None) if uses_compressed_nvfp4_scale else None
-    )
-    use_compressed_scale = (
-        compressed_weight_scale is not None and compressed_weight_scale_2 is not None
-    )
+    ] or (quantization_format == QUANTIZATION_W4A8_NVFP4_FP8 and isinstance(weight, QTensorWrapper))
+
+    # A packed byte contains two weights. Reducing those bytes would yield half the
+    # required number of scales, with maxima unrelated to the original values.
+    compressed_scales = None
+    if resolve_nvfp4_scale and isinstance(weight, QTensorWrapper):
+        stored_scale = _compressed_per_block_scale(weight_quantizer, weight)
+        stored_global_scale = getattr(weight_quantizer, "_double_scale", None)
+        if stored_scale is None or stored_global_scale is None or not block_size:
+            raise ValueError(f"Missing scales for compressed NVFP4 weight {weight_name!r}.")
+        compressed_scales = (stored_scale, stored_global_scale)
 
     if quantization_format == QUANTIZATION_FP8:
         # Convert amax to float32
@@ -841,7 +840,7 @@ def _export_quantized_weight(
             sub_module.register_buffer(quantizer_attrs.weight_scale, e8m0_scale)
             if hasattr(weight_quantizer, "_scale") and weight_quantizer._scale is not None:
                 del weight_quantizer._scale
-        elif not use_compressed_scale:
+        elif not resolve_nvfp4_scale:
             sub_module.register_buffer(
                 quantizer_attrs.weight_scale, get_weight_scaling_factor(sub_module, weight_name)
             )
@@ -882,32 +881,35 @@ def _export_quantized_weight(
     # ``_amax`` and recompute per-block max from the BF16 weight, which
     # rebuckets nibbles and loses bit-exactness when ``max_nibble < 6``.
 
-    if quantization_format in [
-        QUANTIZATION_NVFP4,
-        QUANTIZATION_NVFP4_AWQ,
-        QUANTIZATION_NVFP4_SVDQUANT,
-        QUANTIZATION_W4A16_NVFP4,
-    ]:
+    if resolve_nvfp4_scale:
         # Transpose weight from (num_experts, input_dim, output_dim) to (num_experts, output_dim, input_dim)
         # for NVFP4 quantization functions that expect input_dim as the last dimension for block quantization
         weight, _ = maybe_transpose_expert_weight_dimensions(
             weight, is_bmm_expert_weight=is_bmm_expert_weight
         )
 
-        if use_compressed_scale and weight_scale_2 is not None:
+        zero_weight = None
+        if compressed_scales is not None:
+            compressed_weight_scale, compressed_weight_scale_2 = compressed_scales
+            assert weight_scale_2 is not None
             # Dequant is ``nibble * weight_scale * weight_scale_2``; the stored per-block scale is
             # normalized against the compression-time global scale, so rescale to keep that product.
             # The nibbles cannot be re-quantized here (the high-precision weight is gone), so once
             # ``preprocess_linear_fusion`` unifies ``weight_scale_2`` over a fused group the ratio
-            # below is 1 only for the member owning the group max; the others take one extra E4M3
-            # rounding (<= half-ULP, 6.25%). Avoiding that needs a shared scale at compress time.
-            assert compressed_weight_scale is not None and compressed_weight_scale_2 is not None
+            # can differ from 1. W4A8 also uses a sixfold larger global scale at export.
+            # Rescaling introduces one E4M3 rounding.
             device = compressed_weight_scale.device
-            weight_scale = _cast_per_block_scale_to_fp8(
-                compressed_weight_scale.float()
-                * compressed_weight_scale_2.float().to(device)
-                / weight_scale_2.float().to(device)
+            stored_global = compressed_weight_scale_2.float().to(device)
+            normalized = (
+                compressed_weight_scale.float() * stored_global / weight_scale_2.float().to(device)
             )
+            if quantization_format == QUANTIZATION_W4A8_NVFP4_FP8:
+                # A zero tensor can have NaN block scales and nonzero codes after
+                # compression. Fusion may later give it a nonzero global scale.
+                zero_weight = stored_global == 0
+                normalized = torch.where(zero_weight, 1.0, normalized)
+            weight_scale = _cast_per_block_scale_to_fp8(normalized)
+            del normalized
         elif NVFP4QTensor._is_static_quantizer(weight_quantizer):
             weight_scale = NVFP4QTensor.get_weights_scaling_factor_from_quantizer(
                 weight_quantizer,
@@ -928,6 +930,11 @@ def _export_quantized_weight(
             weight_scale_2,
             block_size,
         )
+
+        if zero_weight is not None:
+            quantized_weight = torch.where(
+                zero_weight.to(quantized_weight.device), 0, quantized_weight
+            )
 
         quantized_weight, weight_scale = maybe_transpose_expert_weight_dimensions(
             quantized_weight, weight_scale, is_bmm_expert_weight=is_bmm_expert_weight
