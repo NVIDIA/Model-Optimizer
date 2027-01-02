@@ -24,7 +24,7 @@ import torch
 from onnx import TensorProto, numpy_helper
 
 from ...logging_config import logger
-from .dtype_conversion import fp16_to_bf16_array
+from .dtype_conversion import cast_fp16_constant_of_shape_to_bf16, fp16_to_bf16_array
 
 __all__ = [
     "add_initializer",
@@ -546,7 +546,7 @@ def convert_model_fp16_to_bf16(graph: onnx.GraphProto, verbose: bool = True) -> 
 
     This converts:
     1. FP16 initializers (weights) to BF16
-    2. FP16 Constant nodes to BF16
+    2. FP16 Constant and ConstantOfShape nodes to BF16
     3. Cast nodes targeting FP16 to target BF16
     4. FP16 value_info to BF16
     5. FP16 graph inputs to BF16
@@ -592,6 +592,7 @@ def convert_model_fp16_to_bf16(graph: onnx.GraphProto, verbose: bool = True) -> 
     graph.initializer.extend(new_initializers)
 
     # 2. Convert Constant nodes and Cast nodes
+    stats["constants_converted"] += cast_fp16_constant_of_shape_to_bf16(graph)
     for node in graph.node:
         # Convert Constant nodes with FP16 values
         if node.op_type == "Constant":

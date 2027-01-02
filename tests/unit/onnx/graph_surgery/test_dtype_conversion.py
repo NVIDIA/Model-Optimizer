@@ -25,6 +25,7 @@ from modelopt.onnx.graph_surgery.utils.dtype_conversion import (
     convert_fp16_to_bf16,
     fp16_to_bf16_array,
 )
+from modelopt.onnx.graph_surgery.utils.graph_utils import convert_model_fp16_to_bf16
 
 
 def test_fp16_to_bf16_array_matches_torch_bfloat16_bits():
@@ -138,3 +139,45 @@ def test_convert_fp16_to_bf16_end_to_end(tmp_path, external_data):
     assert {vi.type.tensor_type.elem_type for vi in converted.graph.value_info} == {
         TensorProto.BFLOAT16
     }
+
+
+def _fp16_model_with_constant_of_shape(opset) -> onnx.ModelProto:
+    # TorchScript exports torch.full(..., dtype=torch.float16) with a dynamic shape this way.
+    fill = numpy_helper.from_array(np.array([-65504.0], dtype=np.float16), "fill")
+    nodes = [
+        helper.make_node("Shape", ["x"], ["shape"]),
+        helper.make_node("ConstantOfShape", ["shape"], ["mask"], value=fill),
+        helper.make_node("Add", ["x", "mask"], ["y"]),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "fp16_mask",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, ["s", "s"])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, ["s", "s"])],
+    )
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
+
+
+def _convert_file(model, tmp_path):
+    onnx.save(model, tmp_path / "fp16.onnx")
+    convert_fp16_to_bf16(
+        str(tmp_path / "fp16.onnx"), str(tmp_path / "bf16.onnx"), external_data=False, verbose=False
+    )
+    return onnx.load(tmp_path / "bf16.onnx")
+
+
+def _convert_graph(model, tmp_path):
+    convert_model_fp16_to_bf16(model.graph, verbose=False)
+    return model
+
+
+# ConstantOfShape itself only supports BF16 from opset 20.
+@pytest.mark.parametrize("opset", [17, 21])
+@pytest.mark.parametrize("convert", [_convert_file, _convert_graph])
+def test_constant_of_shape_value_is_converted_to_bf16(convert, opset, tmp_path):
+    model = convert(_fp16_model_with_constant_of_shape(opset), tmp_path)
+
+    onnx.checker.check_model(model, full_check=True)
+    fill, cast = model.graph.node[1:3]
+    assert numpy_helper.to_array(fill.attribute[0].t).tolist() == [-65504.0]
+    assert (cast.op_type, cast.attribute[0].i) == ("Cast", TensorProto.BFLOAT16)
