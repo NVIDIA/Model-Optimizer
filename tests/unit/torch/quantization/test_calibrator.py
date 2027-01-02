@@ -20,7 +20,7 @@ import pytest
 import torch
 from _test_utils.torch.quantization.models import QuantConvLinear
 
-from modelopt.torch.quantization import calib
+from modelopt.torch.quantization import calib, tensor_quant
 from modelopt.torch.quantization import nn as qnn
 from modelopt.torch.quantization import utils as quant_utils
 
@@ -319,6 +319,50 @@ class TestMSECalibrator:
     def test_repr(self):
         calibrator = calib.HistogramCalibrator(8, None, False)
         repr(calibrator)
+
+    @staticmethod
+    def _reference_mse_amax(calibrator, quant_fn, start_bin=128):
+        """Brute-force MSE-optimal amax over the collected histogram bin centers."""
+        hist, edges = calibrator._calib_hist, calibrator._calib_bin_edges
+        if isinstance(hist, torch.Tensor):
+            hist, edges = hist.cpu().numpy(), edges.cpu().numpy()
+        counts = torch.from_numpy(np.asarray(hist)).float()
+        edges = torch.from_numpy(np.asarray(edges)).float()
+        centers = (edges[1:] + edges[:-1]) / 2
+        mses = [
+            ((quant_fn(centers, centers[i]) - centers) ** 2 * counts).mean()
+            for i in range(start_bin, len(centers))
+        ]
+        return centers[start_bin + int(np.argmin(mses))]
+
+    @pytest.mark.parametrize("unsigned", [False, True])
+    def test_mse_int8_matches_reference(self, unsigned):
+        torch.manual_seed(0)
+        calibrator = calib.HistogramCalibrator(8, None, unsigned)
+        calibrator.collect(torch.randn(200_000))
+
+        amax = calibrator.compute_amax("mse")
+
+        expected = self._reference_mse_amax(
+            calibrator,
+            lambda centers, amax: tensor_quant.fake_tensor_quant(centers, amax, None, 8, unsigned),
+        )
+        torch.testing.assert_close(amax, expected, rtol=0, atol=0)
+        # The MSE-optimal amax is close to the data range, not the first searched bin.
+        assert amax > 0.5 * calibrator.compute_amax("percentile", percentile=99.99)
+
+    def test_mse_fp8(self):
+        torch.manual_seed(0)
+        calibrator = calib.HistogramCalibrator((4, 3), None, False)
+        calibrator.collect(torch.randn(200_000))
+
+        amax = calibrator.compute_amax("mse")
+
+        expected = self._reference_mse_amax(
+            calibrator,
+            lambda centers, amax: tensor_quant.scaled_e4m3(centers, amax, None, 4, 3),
+        )
+        torch.testing.assert_close(amax, expected, rtol=0, atol=0)
 
 
 class TestPercentileCalibrator:
