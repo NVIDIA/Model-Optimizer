@@ -106,6 +106,27 @@ def _resolve_aux_layers_standalone(
     return ids
 
 
+def _vllm_extract_layer_ids(
+    aux_layers: str, aux_layer_ids: list[int], num_hidden_layers: int
+) -> list[int]:
+    """Map resolved aux-layer ids to vLLM ``extract_hidden_states`` ids, plus the final output.
+
+    vLLM's id ``k`` is the residual stream *entering* layer ``k`` (the output of layer
+    ``k - 1``); id ``num_hidden_layers`` is the final pre-norm output. DFlash's
+    ``target_layer_ids`` instead name the layer whose *output* the draft reads -- online
+    training indexes ``hidden_states[lid + 1]`` and vLLM's DFlash serving path requests
+    ``[i + 1 for i in target_layer_ids]`` ("Add 1 to convert DFlash's aux layer id
+    semantics", ``eagle3_utils.get_eagle3_aux_layers_from_config``). So the 'dflash' preset
+    is shifted by one here; passing it through unshifted dumps every tap one layer early and
+    the served draft then sees inputs it never trained on. 'eagle' and explicit lists are
+    passed through unchanged: vLLM serves EAGLE-3's ``eagle_aux_hidden_state_layer_ids`` as
+    given, and an explicit list already is in vLLM's convention.
+    """
+    if aux_layers.strip().lower() == "dflash":
+        aux_layer_ids = [i + 1 for i in aux_layer_ids]
+    return [*aux_layer_ids, num_hidden_layers]
+
+
 def _conversation_id(entry) -> str:
     """Return an entry's conversation id, rejecting values that are not a plain filename.
 
@@ -222,7 +243,7 @@ def main(args: argparse.Namespace) -> None:
         args.aux_layers, num_hidden_layers, num_draft=args.num_draft_layers
     )
     # The trailing entry is the final output hidden state; the rest are aux layers.
-    extract_layer_ids = [*aux_layer_ids, num_hidden_layers]
+    extract_layer_ids = _vllm_extract_layer_ids(args.aux_layers, aux_layer_ids, num_hidden_layers)
     print(f"Extracting hidden states from layers {extract_layer_ids} (last = final output)")
 
     # Tokenize conversations
