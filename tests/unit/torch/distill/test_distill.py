@@ -267,6 +267,29 @@ def test_full_state_dict_mode():
     distillation_model.load_state_dict(state_dict)
 
 
+def test_restore_keeps_trainable_losses_on_their_layer_pairs():
+    def convert(biases):
+        """Attach one same-shaped trainable loss per layer pair, each marked by its bias."""
+        student, teacher = tiny_mobilenet(), tiny_mobilenet()
+        layers = [name for name, m in student.named_modules() if isinstance(m, nn.Conv2d)]
+        losses = [mtd.MGDLoss(1, 1) for _ in biases]
+        for loss, bias in zip(losses, biases):
+            nn.init.constant_(loss.generation[-1].bias, bias)
+        config = {
+            "teacher_model": teacher,
+            "criterion": {(name, name): loss for name, loss in zip(layers, losses)},
+            "loss_balancer": mtd.StaticLossBalancer([1 / len(losses)] * len(losses)),
+        }
+        return mtd.convert(student, mode=[("kd_loss", config)]), losses
+
+    expected = [float(i) for i in range(1, 9)]
+    saved_model, _ = convert(expected)
+    restored_model, restored_losses = convert([0.0] * len(expected))
+    restored_model.load_state_dict(saved_model.state_dict(), strict=True)
+
+    assert [loss.generation[-1].bias.item() for loss in restored_losses] == expected
+
+
 def test_load_student_only_state():
     student = tiny_mobilenet().train()
     config = {
