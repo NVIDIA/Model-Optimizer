@@ -503,6 +503,15 @@ def train():
                 trust_remote_code=recipe.model.trust_remote_code,
                 config_overrides=recipe.model.config_overrides,
             )
+        # HF restores the teacher path from the checkpoint, bypassing recipe conversion.
+        if not dry_run and isinstance(recipe, (ModelOptDFlashRecipe, ModelOptEagleRecipe)):
+            flag = "dflash_offline" if isinstance(recipe, ModelOptDFlashRecipe) else "eagle_offline"
+            if getattr(model, flag, None) != use_offline_training:
+                raise ValueError(
+                    f"Checkpoint teacher mode is incompatible with data.mode={recipe.data.mode!r}. "
+                    "Resume online checkpoints with online data and cached checkpoints with "
+                    "offline or streaming data."
+                )
         tokenizer = transformers.AutoTokenizer.from_pretrained(
             checkpoint, trust_remote_code=recipe.model.trust_remote_code
         )

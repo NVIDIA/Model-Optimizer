@@ -368,6 +368,54 @@ def test_legacy_export_cli_accepts_linked_config(tmp_path, monkeypatch, mode, co
     assert (output / "config.json").is_file()
 
 
+@pytest.mark.parametrize(("mode", "recipe"), [("dflash", "dflash"), ("eagle", "eagle3")])
+@pytest.mark.parametrize(
+    ("cached", "resume_mode"), [(False, "offline"), (True, "offline"), (True, "streaming")]
+)
+def test_resume_teacher_mode(main_mod, tmp_path, monkeypatch, mode, recipe, cached, resume_mode):
+    model = _tiny_causal_lm()
+    model.config.num_orig_hidden_layers = model.config.num_hidden_layers
+    config = get_dflash_config() if mode == "dflash" else {"eagle_use_torch_compile": False}
+    config[f"{mode}_offline"] = cached
+    mtsp.convert(model, [(mode, config)])
+    model.save_pretrained(tmp_path)
+    get_tiny_tokenizer().save_pretrained(tmp_path)
+
+    argv = [
+        "main.py",
+        "--config",
+        f"general/speculative_decoding/{recipe}",
+        f"training.resume_from_checkpoint={tmp_path}",
+        f"training.output_dir={tmp_path / 'output'}",
+        "training.use_cpu=true",
+        "training.tf32=false",
+    ]
+    if resume_mode == "streaming":
+        argv += [
+            f"data.data_path={tmp_path}",
+            "data.streaming_server_url=http://localhost:8000",
+            "data.streaming_model_name=tiny",
+        ]
+    else:
+        argv.append(f"data.offline_data_path={tmp_path}")
+
+    class DatasetSetupError(Exception):
+        pass
+
+    def setup_dataset(tokenizer, data_args, **kwargs):
+        assert data_args.mode == resume_mode
+        raise DatasetSetupError
+
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(main_mod, "make_speculative_data_module", setup_dataset)
+    if cached:
+        with pytest.raises(DatasetSetupError):
+            main_mod.train()
+    else:
+        with pytest.raises(ValueError, match="teacher mode"):
+            main_mod.train()
+
+
 def test_resume_of_a_converted_checkpoint_does_not_reconvert(main_mod, stub_tokenizers, tmp_path):
     """A checkpoint this mode writes carries modelopt_state, so it restores already converted.
 
