@@ -52,6 +52,7 @@ from modelopt.onnx.quantization.qdq_graph import (
     filter_quantizable_kgen_heads,
     find_conv_to_layernorm_nodes,
     get_concat_eliminated_tensors,
+    remove_dla_non_compute_qdq,
     remove_partial_input_qdq,
     remove_scalar_input_qdq,
 )
@@ -307,6 +308,8 @@ def quantize(
         graph = gs.import_onnx(onnx_model)
         remove_partial_input_qdq(graph, no_quantize_inputs)
         remove_scalar_input_qdq(graph, target_dla=kwargs.get("target_dla", False))
+        if kwargs.get("target_dla", False):
+            remove_dla_non_compute_qdq(graph)
         onnx_model = export_onnx(graph)
 
         if calibration_cache_path:

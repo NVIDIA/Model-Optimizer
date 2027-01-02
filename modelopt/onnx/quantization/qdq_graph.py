@@ -53,6 +53,7 @@ __all__ = [
     "get_resize_scales",
     "group_scale_sharing_tensors",
     "print_stat",
+    "remove_dla_non_compute_qdq",
     "remove_partial_input_qdq",
     "remove_scalar_input_qdq",
     "should_quantize_to_8bit",
@@ -452,6 +453,160 @@ def remove_scalar_input_qdq(graph: Graph, target_dla: bool = False) -> None:
             ):
                 node.inputs[index] = source
     graph.cleanup().toposort()
+
+
+# Ops that make up an input-normalization chain (cast, mean/scale, zero padding) in front of the
+# first compute layer. Quantizing their operands does not feed INT8 compute.
+_DLA_PREPROCESSING_OPS = frozenset({"Cast", "Add", "Sub", "Mul", "Div", "Pad"})
+# Ops that only move or reshape data, so a Q/DQ around them never feeds INT8 compute.
+_DLA_LAYOUT_OPS = frozenset({"Reshape", "Transpose", "Flatten", "Squeeze", "Unsqueeze"})
+
+
+def _quantized_source(tensor: Tensor) -> Tensor | None:
+    """Return the tensor that ``tensor = DQ(Q(source))`` quantizes, or None if it is not one."""
+    if not tensor.inputs or tensor.inputs[0].op != "DequantizeLinear":
+        return None
+    quantized = tensor.inputs[0].inputs[0]
+    if not quantized.inputs or quantized.inputs[0].op != "QuantizeLinear":
+        return None
+    return quantized.inputs[0].inputs[0]
+
+
+def _skip_qdq(tensor: Tensor) -> Tensor:
+    """Follow ``DQ(Q(x))`` back to ``x``; return ``tensor`` unchanged if it is not Q/DQ output."""
+    source = _quantized_source(tensor)
+    while source is not None:
+        tensor = source
+        source = _quantized_source(tensor)
+    return tensor
+
+
+def _is_input_preprocessing(node: Node, cache: dict[int, bool]) -> bool:
+    """True if ``node`` is an elementwise/Cast/Pad op fed only by graph inputs and constants.
+
+    Q/DQ pairs are transparent. A node with any linear-op or other non-preprocessing ancestor is
+    compute (for example ``Conv -> Add(constant)``) and is not input preprocessing.
+    """
+    key = id(node)
+    if key in cache:
+        return cache[key]
+    cache[key] = False  # Guard against cycles.
+    result = node.op in _DLA_PREPROCESSING_OPS
+    for tensor in node.inputs if result else ():
+        source = _skip_qdq(tensor)
+        if not source.inputs:  # Graph input or initializer.
+            continue
+        producer = source.inputs[0]
+        if producer.op == "Constant" or (
+            # Statically quantized initializer: DQ(int8 initializer).
+            producer.op == "DequantizeLinear" and not producer.inputs[0].inputs
+        ):
+            continue
+        if not _is_input_preprocessing(producer, cache):
+            result = False
+            break
+    cache[key] = result
+    return result
+
+
+def _consumers_skipping_qdq(tensor: Tensor, graph_outputs: set[str]):
+    """Yield ``(node, input_index)`` consumers of ``tensor`` past Q/DQ; ``(None, -1)`` for outputs."""
+    if tensor.name in graph_outputs:
+        yield None, -1
+    for consumer in tensor.outputs:
+        if consumer.op in ("QuantizeLinear", "DequantizeLinear"):
+            for output in consumer.outputs:
+                yield from _consumers_skipping_qdq(output, graph_outputs)
+        else:
+            yield consumer, next(i for i, t in enumerate(consumer.inputs) if t is tensor)
+
+
+def _is_tail_layout_chain(node: Node, graph_outputs: set[str], cache: dict[int, bool]) -> bool:
+    """True if ``node`` is a layout op whose results reach only graph outputs through layout ops."""
+    key = id(node)
+    if key in cache:
+        return cache[key]
+    cache[key] = False  # Guard against cycles.
+    result = node.op in _DLA_LAYOUT_OPS
+    for output in node.outputs if result else ():
+        for consumer, index in _consumers_skipping_qdq(output, graph_outputs):
+            if consumer is not None and not (
+                index == 0 and _is_tail_layout_chain(consumer, graph_outputs, cache)
+            ):
+                result = False
+                break
+    cache[key] = result
+    return result
+
+
+def _is_rooted_in_linear_op(node: Node) -> bool:
+    """True if the layout chain ending at ``node`` starts at the output of a Conv/Gemm/MatMul."""
+    while node.op in _DLA_LAYOUT_OPS:
+        source = _skip_qdq(node.inputs[0])
+        if not source.inputs:
+            return False
+        node = source.inputs[0]
+    return is_linear_op(node.op)
+
+
+def remove_dla_non_compute_qdq(graph: Graph) -> int:
+    """Remove ``--target_dla`` Q/DQ pairs whose output feeds no INT8 compute.
+
+    ``target_dla`` quantizes every op so that DLA can run its INT8 layers back to back. Some of
+    the resulting pairs only cost performance: TensorRT places a Q/DQ-only subgraph on DLA, or the
+    pair splits a pattern TensorRT would otherwise fuse. The consumer edges below are rewired to
+    the unquantized source. Pairs on other edges, such as the ``Conv -> Q/DQ -> Add`` pairs that
+    let the Conv and Add run in INT8, are kept.
+
+    * Input preprocessing: the operands of Cast/Add/Sub/Mul/Div/Pad ops whose data comes only from
+      graph inputs and constants, for example ``(x - mean) * scale`` before the first Conv. This
+      includes the per-channel constants. A ``Conv -> Add(constant)`` is compute and is kept.
+    * Pad data input, when the Pad output is quantized again right after it.
+    * Layout tail: the Reshape/Transpose/Flatten/Squeeze/Unsqueeze chain that starts at a
+      Conv/ConvTranspose/Gemm/MatMul output and ends at the graph outputs, for example the
+      DepthToSpace after a super-resolution Conv. A chain that starts at another op, such as a
+      Softmax, is kept because removing its pair was measured to make TensorRT partition DLA
+      subgraphs worse.
+
+    Only the matching consumer edge is bypassed, so a Q/DQ that also feeds other consumers is kept
+    for them.
+
+    Args:
+        graph: Quantized graph, modified in place.
+
+    Returns:
+        Number of consumer edges that were rewired.
+    """
+    graph_outputs = {tensor.name for tensor in graph.outputs}
+    preprocessing_cache: dict[int, bool] = {}
+    tail_cache: dict[int, bool] = {}
+    removed = 0
+    for node in graph.nodes:
+        if node.op in ("QuantizeLinear", "DequantizeLinear"):
+            continue
+        if node.op in _DLA_PREPROCESSING_OPS and _is_input_preprocessing(node, preprocessing_cache):
+            indices = range(len(node.inputs))
+        elif (
+            node.op in _DLA_LAYOUT_OPS
+            and _is_tail_layout_chain(node, graph_outputs, tail_cache)
+            and _is_rooted_in_linear_op(node)
+        ) or (
+            node.op == "Pad"
+            and node.outputs[0].outputs
+            and all(consumer.op == "QuantizeLinear" for consumer in node.outputs[0].outputs)
+        ):
+            indices = (0,)
+        else:
+            continue
+        for index in indices:
+            source = _quantized_source(node.inputs[index])
+            if source is not None:
+                node.inputs[index] = source
+                removed += 1
+    if removed:
+        graph.cleanup().toposort()
+        logger.info(f"DLA: removed {removed} Q/DQ pairs that do not feed INT8 compute")
+    return removed
 
 
 def remove_partial_input_qdq(
