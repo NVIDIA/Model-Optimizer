@@ -311,6 +311,9 @@ class EagleTrainerWithAccLog(Trainer):
                 ],
                 **{k: v for k, v in kwargs.items() if k != "weight_decay"},
             )
+            # Accelerate detects overflow when GradScaler skips step(). Fused AdamW
+            # otherwise skips inside the kernel and Trainer advances the LR schedule.
+            self.optimizer._step_supports_amp_scaling = False
         # Forwarded only when it was given: the parameter is not in every supported
         # transformers version, and the caller that passes one is that same version.
         if model is self.model:

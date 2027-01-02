@@ -577,6 +577,35 @@ class _Scalar(torch.nn.Module):
         return {"loss": ((self.weight - target) ** 2).sum()}
 
 
+def test_fused_master_overflow_skips_scheduler(main_mod, tmp_path):
+    """An overflowing batch must leave both the FP32 master and the schedule untouched."""
+    model = _Scalar().bfloat16()
+    model.dflash_fp32_master_weights = True
+    args = transformers.TrainingArguments(
+        output_dir=str(tmp_path),
+        use_cpu=True,
+        optim="adamw_torch_fused",
+        max_steps=1,
+        save_strategy="no",
+        report_to=[],
+    )
+    trainer = main_mod.EagleTrainerWithAccLog(
+        model, args, train_dataset=[{"target": torch.tensor([float("inf")])}]
+    )
+    trainer.accelerator.scaler = torch.amp.GradScaler("cpu")
+    optimizer = trainer.create_optimizer()
+    model.weight.grad = torch.ones_like(model.weight)
+    optimizer.step()
+    before = optimizer.state[model.weight]["master"].clone()
+
+    trainer.train()
+
+    assert optimizer.param_groups[0]["fused"]
+    assert trainer.accelerator.optimizer_step_was_skipped
+    assert torch.equal(optimizer.state[model.weight]["master"], before)
+    assert trainer.lr_scheduler.get_last_lr()[0] == args.learning_rate
+
+
 def test_stop_step_saves_and_keeps_the_schedule(main_mod, tmp_path):
     """training.stop_step ends a job with a checkpoint; the schedule still ends at max_steps."""
     # HF's defaults: a linear decay, and no save before step 500.
