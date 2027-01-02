@@ -85,6 +85,10 @@ class _QuantLoRALinear(DynamicModule):
         """Combine the frozen weight and trainable low-rank update."""
         return weight + (module.lora_scale * module.lora_B @ module.lora_A).to(weight.dtype)
 
+    def iter_weight_quantizers_calibrated_in_forward(self):
+        # The forward quantizes the base weight plus the adapter delta.
+        yield self.weight_quantizer
+
     def forward(self, *args, **kwargs):
         """Run the quantized base layer on the combined weight."""
         # Keep the combined weight outside quantizers and TE custom autograd functions.
