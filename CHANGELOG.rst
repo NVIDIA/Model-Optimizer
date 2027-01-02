@@ -64,6 +64,7 @@ Changelog
 - Add ``dflash_lilicorr_w_tv`` (default ``0.0``, off), a LiLiCorr loss term that maximizes the expected number of accepted draft tokens.
 - Add ``modelopt.torch.speculative.hlm`` to train a hierarchical LM head for an existing draft: the draft's LM head stays frozen and a small router picks which vocabulary clusters to score each step. Exports a draft checkpoint that vLLM serves; validated on NemotronH MTP (Nemotron-3.5-Lightning). See `examples/speculative_decoding/hlm <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/speculative_decoding/hlm>`_.
 - An EAGLE-3 draft may now set ``eagle_architecture_config.hidden_size`` to a width other than the base model's (previously ignored), if it trains its own ``lm_head``. See "Draft Width" in ``examples/speculative_decoding/README.md``.
+- Set ``training.master_weight_shard_size`` to shard FP32 master weights and AdamW moments across groups of DDP ranks.
 
 *Megatron Framework (M-LM / M-Bridge)*
 

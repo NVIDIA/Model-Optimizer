@@ -613,6 +613,17 @@ Qwen3 sliding window attention is automatically supported — draft layers inher
 `layer_types` and `sliding_window` from the config, matching the target model's
 attention pattern.
 
+### Shard AdamW state across DDP ranks
+
+With `dflash.dflash_fp32_master_weights: true` and `training.dp_shard_size: 1`, set
+`training.master_weight_shard_size` to the number of consecutive ranks sharing the
+FP32 masters and moments. The default of 1 keeps a copy on each rank. Use 4 for
+four ranks per node to keep weight broadcasts local. The size must divide the
+world size. DDP still reduces all gradients before clipping.
+
+Use a single checkpoint writer. Rank zero needs enough CPU memory for the full
+optimizer state. The checkpoint can resume with a different shard size.
+
 ### Export
 
 ```bash

@@ -35,6 +35,7 @@ from modelopt.torch.speculative.eagle.utils import (
     OfflineSupervisedDataset,
 )
 from modelopt.torch.speculative.plugins.master_weight_adamw import MasterWeightAdamW
+from modelopt.torch.speculative.plugins.sharded_adamw import ShardedMasterWeightAdamW
 from modelopt.torch.speculative.utils import get_ttt_msk_func
 from modelopt.torch.utils import print_rank_0
 from modelopt.torch.utils.distributed import is_master
@@ -277,7 +278,28 @@ class EagleTrainerWithAccLog(Trainer):
         and an override without the parameter is a ``TypeError`` there.
         """
         model = self.model if model is None else model
-        if self.optimizer is None and getattr(model, "dflash_fp32_master_weights", False):
+        existing = getattr(self, "optimizer", None)
+        shard_size = getattr(self.args, "master_weight_shard_size", 1)
+        master = getattr(model, "dflash_fp32_master_weights", False)
+        if shard_size > 1 and (
+            not master
+            or (
+                existing is not None
+                and not isinstance(
+                    getattr(existing, "optimizer", existing), ShardedMasterWeightAdamW
+                )
+            )
+            or self.is_fsdp_enabled
+            or self.is_deepspeed_enabled
+            or self.lora_lr_multiplier != 1.0
+            or self.args.save_on_each_node
+            or getattr(self.args, "cp_size", 1) != 1
+        ):
+            raise ValueError(
+                "master_weight_shard_size requires DDP with dflash_fp32_master_weights, "
+                "the built-in optimizer, one learning rate and a single checkpoint writer."
+            )
+        if existing is None and master:
             # Built here rather than left to HF: the flag asks for an fp32 master copy of the
             # draft, and that lives in the optimizer. `create_optimizer` below wraps its own
             # work in `if self.optimizer is None`, so setting it here skips that entirely --
@@ -301,7 +323,11 @@ class EagleTrainerWithAccLog(Trainer):
                 )
             decay = self.get_decay_parameter_names(model)
             named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
-            self.optimizer = MasterWeightAdamW(
+            optimizer_cls = MasterWeightAdamW
+            if shard_size > 1:
+                optimizer_cls = ShardedMasterWeightAdamW
+                kwargs = {**kwargs, "shard_size": shard_size}
+            self.optimizer = optimizer_cls(
                 [
                     {
                         "params": [p for n, p in named if n in decay],
@@ -337,6 +363,14 @@ class EagleTrainerWithAccLog(Trainer):
                         new_groups.append(group)
                 self.optimizer.param_groups = new_groups
         return self.optimizer
+
+    def _save_optimizer_and_scheduler(self, output_dir):
+        optimizer = getattr(self.optimizer, "optimizer", self.optimizer)
+        if isinstance(optimizer, ShardedMasterWeightAdamW):
+            # Only the first group contains the global checkpoint writer.
+            if torch.distributed.get_global_rank(optimizer.process_group, 0) == 0:
+                optimizer.consolidate_state_dict()
+        super()._save_optimizer_and_scheduler(output_dir)
 
     def training_step(self, *args, **kwargs):
         """Average mean losses once and restore the shared accumulation count."""
