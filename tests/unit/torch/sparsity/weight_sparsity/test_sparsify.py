@@ -16,6 +16,7 @@
 import copy
 
 import pytest
+import torch
 from _test_utils.torch.misc import compare_outputs
 from _test_utils.torch.nas_prune.models import BaseExampleModel, get_example_models
 from torch import nn
@@ -120,3 +121,20 @@ def test_unsupported_pattern():
     model = nn.Sequential(nn.Linear(32, 16))
     with pytest.raises(AssertionError, match="Unsupported pattern 4:8 sparsity for sparsity"):
         mts.sparsify(model, "sparse_magnitude", {"pattern": "4:8 sparsity"})
+
+
+def test_sparsegpt_updates_kept_weights():
+    """SparseGPT must update the kept weights to compensate for the pruned ones."""
+    _set_deterministic_seed(0)
+    x = torch.randn(512, 64) @ torch.randn(64, 64)  # correlated inputs, as in real activations
+    model = nn.Sequential(nn.Linear(64, 32, bias=False))
+    dense_weight = model[0].weight.detach().clone()
+    dense_out = model(x).detach()
+
+    mts.sparsify(model, "sparsegpt", {"device": "cpu", "forward_loop": lambda m: m(x)})
+    mask = model[0].weight != 0
+
+    with torch.no_grad():
+        err_sparsegpt = (model(x) - dense_out).norm()
+        err_mask_only = (x @ (dense_weight * mask).T - dense_out).norm()
+    assert err_sparsegpt < 0.9 * err_mask_only

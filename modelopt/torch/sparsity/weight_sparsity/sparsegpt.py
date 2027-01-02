@@ -75,7 +75,7 @@ def prepare(
 def create_sgpt_mask(
     tensor: torch.Tensor, hessian: torch.Tensor, config: SearchConfig
 ) -> torch.Tensor:
-    """Create a sparse mask for the given tensor."""
+    """Create a sparse mask for the given tensor and update its kept weights in place."""
     shape = tensor.size()
     weight, hessian_inv = prepare(tensor, hessian, config["hessian_damp"])
     rows, cols = weight.size()
@@ -136,6 +136,8 @@ def create_sgpt_mask(
 
         weight[r1:r2] = w_rows
 
+    # Keep the compensated weights: SparseGPT's accuracy comes from this update, not the mask alone.
+    tensor.copy_(weight.view(shape))
     mask = weight != 0
 
     return mask.view(shape)
@@ -172,7 +174,8 @@ class SparseGPTSearcher(BaseSparseSearcher):
 
     def _compute_mask(self, module: SparseModule) -> torch.BoolTensor:
         """Compute the mask (and weight update) for the given module."""
-        return create_sgpt_mask(module.weight, module.hessian, self.config)
+        # ``module.weight`` is a masked copy; pass the parameter so the weight update persists.
+        return create_sgpt_mask(module._parameters["weight"], module.hessian, self.config)
 
     @torch.no_grad()
     def before_search(self):
