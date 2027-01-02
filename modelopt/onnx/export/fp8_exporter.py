@@ -410,7 +410,9 @@ class FP8QuantExporter(ONNXQuantExporter):
         return count
 
     @staticmethod
-    def _insert_qdq_after_softmax(graph: gs.Graph) -> int:
+    def _insert_qdq_after_softmax(
+        graph: gs.Graph, onnx_model: onnx.ModelProto | None = None
+    ) -> int:
         """Insert FP8 Q→DQ on Softmax outputs feeding MatMul (required by TRT MHA fusion).
 
         Softmax output is data-independently bounded to [0, 1], so we use a fixed scale
@@ -419,6 +421,26 @@ class FP8QuantExporter(ONNXQuantExporter):
         when every Softmax consumer is a MatMul so we do not insert quantization error
         on unrelated branches.
         """
+
+        def _resolve_dtype(raw_dtype):
+            # GraphSurgeon can preserve ONNX enums for types such as BF16.
+            if isinstance(raw_dtype, (int, np.integer)) and not isinstance(raw_dtype, bool):
+                if raw_dtype == onnx.TensorProto.UNDEFINED:
+                    return None
+                return onnx.helper.tensor_dtype_to_np_dtype(int(raw_dtype))
+            return raw_dtype
+
+        def _infer_dtypes(model: onnx.ModelProto) -> dict[str, int]:
+            try:
+                inferred = onnx.shape_inference.infer_shapes(model)
+            except Exception as exc:
+                logger.debug(f"Could not infer Softmax dtypes: {exc}")
+                return {}
+            return {
+                info.name: info.type.tensor_type.elem_type for info in inferred.graph.value_info
+            }
+
+        inferred_dtypes: dict[str, int] | None = None
         count = 0
         for softmax_node in list(graph.nodes):
             if softmax_node.op != "Softmax":
@@ -432,7 +454,24 @@ class FP8QuantExporter(ONNXQuantExporter):
 
             # Match scale dtype to the graph's current float dtype so TRT stronglyTyped
             # sees consistent Q/DQ types with the surrounding compute.
-            scale_dtype = softmax_output.dtype if softmax_output.dtype is not None else np.float32
+            dq_dtype = _resolve_dtype(softmax_output.dtype)
+            if dq_dtype is None and softmax_node.inputs:
+                # Softmax preserves its input dtype even when output metadata is missing.
+                dq_dtype = _resolve_dtype(softmax_node.inputs[0].dtype)
+            if dq_dtype is None:
+                # MatMul inputs and output share a type. Check them before copying the model
+                # for shape inference.
+                matmul_dtypes = (
+                    _resolve_dtype(tensor.dtype)
+                    for consumer in consumers
+                    for tensor in (*consumer.inputs, *consumer.outputs)
+                )
+                dq_dtype = next((dtype for dtype in matmul_dtypes if dtype is not None), None)
+            if dq_dtype is None and onnx_model is not None:
+                if inferred_dtypes is None:
+                    inferred_dtypes = _infer_dtypes(onnx_model)
+                dq_dtype = _resolve_dtype(inferred_dtypes.get(softmax_output.name))
+            scale_dtype = dq_dtype if dq_dtype is not None else np.float32
             scale_val = np.array(_FP8_E4M3_SOFTMAX_SCALE, dtype=scale_dtype)
             scale_constant = gs.Constant(softmax_node.name + "/softmax_q_scale", scale_val)
             dq_scale_constant = gs.Constant(
@@ -448,7 +487,7 @@ class FP8QuantExporter(ONNXQuantExporter):
             )
 
             q_output = gs.Variable(softmax_node.name + "/q_output")
-            dq_output = gs.Variable(softmax_node.name + "/dq_output", dtype=softmax_output.dtype)
+            dq_output = gs.Variable(softmax_node.name + "/dq_output", dtype=dq_dtype)
             q_node = gs.Node(
                 op="QuantizeLinear",
                 name=softmax_node.name + "/QuantizeLinear",
@@ -518,6 +557,9 @@ class FP8QuantExporter(ONNXQuantExporter):
 
         Returns:
             The post-processed ONNX model with native ONNX quantization ops.
+
+        Raises:
+            KeyError: If an ONNX element type has no NumPy dtype mapping.
         """
         logger.info("Post-processing FP8 quantized model")
         graph = gs.import_onnx(onnx_model)
@@ -531,7 +573,7 @@ class FP8QuantExporter(ONNXQuantExporter):
         # Attention-aware rewrites so TRT can fuse DQ into the attention MatMuls.
         n_mul = FP8QuantExporter._move_mul_before_qdq(graph)
         n_t = FP8QuantExporter._move_transpose_before_qdq(graph)
-        n_sm = FP8QuantExporter._insert_qdq_after_softmax(graph)
+        n_sm = FP8QuantExporter._insert_qdq_after_softmax(graph, onnx_model)
         if n_mul or n_t or n_sm:
             logger.info(
                 f"Attention QDQ rewrites: moved {n_mul} Mul, {n_t} Transpose; "
