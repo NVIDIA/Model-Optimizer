@@ -234,6 +234,8 @@ class EagleOfflineDataCollator:
 
     def _pad_or_truncate(self, x: torch.Tensor, length: int, dim: int = 0):
         """Pad or truncate a tensor to length along a given dimension."""
+        if x.size(dim) == length:
+            return x
         dim = dim % x.ndim  # support negative dimension
 
         # allocate output tensor
@@ -249,17 +251,32 @@ class EagleOfflineDataCollator:
         out[tuple(slc)] = x[tuple(slc)]
         return out
 
-    def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
-        """Collate a list of feature dicts into a single padded/truncated batch."""
+    def pad_features(self, batch):
+        """Restore fixed feature shapes after device transfer, before context sharding."""
+        outputs = batch[self.feature_output_key]
+        for key in self.feature_keys:
+            outputs[key] = self._pad_or_truncate(outputs[key], self.train_len, dim=1)
+
+    def __call__(
+        self, features: list[dict[str, Any]], *, defer_feature_padding: bool = False
+    ) -> dict[str, Any]:
+        """When deferring feature padding, call pad_features(batch) after device transfer."""
         base_batch = {
             k: torch.stack([self._pad_or_truncate(item[k], self.train_len) for item in features])
             for k in self.batch_keys
         }
 
-        base_model_outputs = {
-            k: torch.stack([self._pad_or_truncate(item[k], self.train_len) for item in features])
-            for k in self.feature_keys
-        }
+        base_model_outputs = {}
+        for key in self.feature_keys:
+            rows = [item[key] for item in features]
+            width = (
+                min(self.train_len, max(map(len, rows)))
+                if defer_feature_padding
+                else self.train_len
+            )
+            base_model_outputs[key] = torch.stack(
+                [self._pad_or_truncate(row, width) for row in rows]
+            )
         # Propagate the producer's pre-norm declaration. DFlash honors it to decide whether to
         # re-apply the base final norm; other heads ignore it. It must be constant across the
         # batch: a batch is normed as a whole, so mixing pre-norm (True) and post-norm (False)
