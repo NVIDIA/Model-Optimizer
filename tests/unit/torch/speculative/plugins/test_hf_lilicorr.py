@@ -36,7 +36,7 @@ from transformers import AutoModelForCausalLM
 import modelopt.torch.opt as mto
 import modelopt.torch.speculative as mtsp
 from modelopt.torch.speculative.config import DFLASH_DEFAULT_CFG
-from modelopt.torch.speculative.plugins.hf_dflash import HFDFlashModel
+from modelopt.torch.speculative.plugins.hf_dflash import DraftBatch, HFDFlashModel
 from modelopt.torch.speculative.plugins.hf_lilicorr import HFLiLiCorrModel
 from modelopt.torch.speculative.plugins.modeling_dflash import DFlashBaseModelOutput, DFlashModule
 from modelopt.torch.speculative.plugins.modeling_lilicorr import LiLiCorrModule
@@ -598,6 +598,35 @@ class TestLiLiCorrForward:
 
         body_grad = model.dflash_module.fc.weight.grad
         assert body_grad is not None and body_grad.abs().sum() > 0
+
+    def test_distillation_preserves_lattice_loss_and_gradient(self):
+        model = _converted(
+            topk=VOCAB_SIZE // 2,
+            dflash_self_logit_distillation=True,
+            dflash_lilicorr_w_pen=0.0,
+            dflash_lilicorr_w_tv=0.5,
+        ).float()
+        model.train()
+        inputs = _make_batch(VOCAB_SIZE, bsz=1)
+        ids, mask = inputs["input_ids"], inputs["attention_mask"]
+        anchors = torch.tensor([[1, 8]])
+        keep = torch.ones_like(anchors, dtype=torch.bool)
+        base = model._online_base_outputs(ids, mask)
+        hidden = torch.randn(1, 2 * BLOCK_SIZE, model.config.hidden_size, requires_grad=True)
+        ctx = model._loss_context(DraftBatch(ids, mask, anchors, keep, base, hidden))
+
+        # Score the same candidates before and after distillation computes the distributions.
+        reference = model._compute_lilicorr_loss(ctx)[0]
+        HFDFlashModel._compute_loss(model, ctx)
+        assert ctx.final_log_probs is not None and ctx.teacher_probs is not None
+        loss = model._compute_lilicorr_loss(ctx)[0]
+        torch.testing.assert_close(loss, reference)
+        torch.testing.assert_close(
+            torch.autograd.grad(loss, ctx.logits.final),
+            torch.autograd.grad(reference, ctx.logits.final),
+            rtol=1e-4,
+            atol=1e-8,
+        )
 
     def test_eval_forward_delegates_to_the_base_model(self):
         """Nothing LiLiCorr-specific runs outside training."""

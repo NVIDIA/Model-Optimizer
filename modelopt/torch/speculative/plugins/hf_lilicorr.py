@@ -219,21 +219,7 @@ class HFLiLiCorrModel(HFDFlashModel):
         accuracy, which is reported as ``origin_accuracy`` in the metrics instead.
         """
         out = super()._compute_loss(ctx)
-        batch, targets = ctx.batch, ctx.targets
-        # The backbone's own supervision, before its position weighting, so both losses
-        # train the same positions.
-        lilicorr_loss, accuracy, metrics = self._compute_lilicorr_loss(
-            logits=ctx.logits.final,
-            target_ids=targets.token_ids,
-            # Block position 0 is the anchor -- the one row whose input embedding is a real
-            # verified token -- so the lattice covers positions 1..bs-1.
-            slot_mask=targets.mask[:, :, 1:] > 0.5,
-            anchor_positions=batch.anchors,
-            draft_hidden=batch.hidden,
-            target_hidden=batch.base_outputs.target_hidden,
-            base_outputs=batch.base_outputs,
-            teacher=ctx.teacher,
-        )
+        lilicorr_loss, accuracy, metrics = self._compute_lilicorr_loss(ctx=ctx)
         # The identity `loss == origin_loss + lilicorr_loss` is the cheap parity check
         # on this objective, so both halves are reported next to the total.
         # The base's metrics first, as DFlash2 merges them, so a key of LiLiCorr's own
@@ -243,24 +229,13 @@ class HFLiLiCorrModel(HFDFlashModel):
         metrics["origin_accuracy"] = out.accuracy
         return LossOutput(out.loss + lilicorr_loss, accuracy, metrics)
 
-    def _compute_lilicorr_loss(
-        self,
-        *,
-        logits,
-        target_ids,
-        slot_mask,
-        anchor_positions,
-        draft_hidden,
-        target_hidden,
-        base_outputs,
-        teacher,
-    ):
-        """Score the candidate lattice and evaluate the LiLiCorr objective.
-
-        Returns ``(loss, accuracy, metrics)``. ``loss`` already carries the absolute
-        term weights, ``accuracy`` is the greedy path-prefix fraction, and ``metrics``
-        holds detached 0-dim tensors.
-        """
+    def _compute_lilicorr_loss(self, ctx: LossContext):
+        """Score the candidate lattice on the supervised positions after each anchor."""
+        logits = ctx.logits.final
+        target_ids = ctx.targets.token_ids
+        slot_mask = ctx.targets.mask[:, :, 1:] > 0.5
+        base_outputs = ctx.batch.base_outputs
+        anchor_positions = ctx.batch.anchors
         module = self.dflash_module
         head = module.lilicorr
         bsz, n_blocks, block_size = target_ids.shape
@@ -291,22 +266,23 @@ class HFLiLiCorrModel(HFDFlashModel):
             gt_in_slot = gt_hits.any(dim=-1)
             gt_indices = gt_hits.long().argmax(dim=-1)
 
-        # Soft-value channel. The candidate *ids* are the hard top-k, so the forward
-        # values are unchanged; recomputing their log-probs from the LIVE logits
-        # re-attaches the autograd graph, which is how the lattice terms reach the
-        # drafter body and not only the head. logsumexp rather than a full log_softmax
-        # so backward needs no second vocab-sized buffer.
-        candidate_logits = torch.gather(logits_slots, 2, candidate_ids).float()
-        log_denominator = torch.logsumexp(logits_slots.float(), dim=-1, keepdim=True)
-        candidate_log_probs = candidate_logits - log_denominator
+        # The ids are discrete. Gather live log probabilities so the lattice
+        # gradient reaches the drafter even when the block objective is disabled.
+        if ctx.final_log_probs is not None:
+            log_probs = ctx.final_log_probs.flatten(0, 1)[:, 1:]
+            candidate_log_probs = log_probs.gather(-1, candidate_ids)
+        else:
+            candidate_logits = logits_slots.gather(-1, candidate_ids).float()
+            log_denominator = torch.logsumexp(logits_slots.float(), dim=-1, keepdim=True)
+            candidate_log_probs = candidate_logits - log_denominator
 
-        draft_slots = draft_hidden.view(bsz, n_blocks, block_size, -1)[:, :, 1:, :]
+        draft_slots = ctx.batch.hidden.view(bsz, n_blocks, block_size, -1)[:, :, 1:, :]
         start_scores, pair_scores = module.score_lattice(
             candidate_token_ids=candidate_ids.view(bsz, n_blocks, num_slots, topk),
             candidate_log_probs=candidate_log_probs.view(bsz, n_blocks, num_slots, topk),
             pass_hidden=draft_slots,
             embed_tokens=self._base_model_embeddings,
-            target_hidden=target_hidden,
+            target_hidden=base_outputs.target_hidden,
             anchor_positions=anchor_positions,
         )
         log_start, log_pair = head.compose_log_factors(
@@ -413,7 +389,10 @@ class HFLiLiCorrModel(HFDFlashModel):
         tv_loss = ce_loss.new_zeros(())
         if self.dflash_lilicorr_w_tv > 0.0:
             # Block positions 1.. are the lattice's slots.
-            target_probs = _candidate_probs(teacher()[:, :, 1:].flatten(0, 1), candidate_ids)
+            if ctx.teacher_probs is not None:
+                target_probs = ctx.teacher_probs.flatten(0, 1)[:, 1:].gather(-1, candidate_ids)
+            else:
+                target_probs = _candidate_probs(ctx.teacher().flatten(0, 1)[:, 1:], candidate_ids)
             tv_loss = self._tv_loss(
                 node_potentials=node_potentials,
                 target_probs=target_probs,
