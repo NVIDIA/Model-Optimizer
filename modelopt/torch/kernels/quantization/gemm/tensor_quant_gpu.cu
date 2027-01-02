@@ -205,17 +205,17 @@ at::Tensor NF4_dequantize_cuda(torch::Tensor quantized_data, torch::Tensor scale
   return output;
 }
 
-__device__ int find_closest_index(float *LUT, float value, int lut_size) {
-  float min_diff = fabs(LUT[0] - value);
-  int min_index = 0;
-  for (int i = 1; i < lut_size; ++i) {
-    float diff = fabs(LUT[i] - value);
-    if (diff < min_diff) {
-      min_diff = diff;
-      min_index = i;
-    }
+__device__ int nearest_nf4_index(float value) {
+  // Compare adjacent distances directly to preserve ties at rounded midpoints.
+  int index = 0;
+#pragma unroll
+  for (int step = 8; step > 0; step >>= 1) {
+    const int right = index + step;
+    const float left_diff = fabsf(NF4_LUT[right - 1] - value);
+    const float right_diff = fabsf(NF4_LUT[right] - value);
+    index = right_diff < left_diff ? right : index;
   }
-  return min_index;
+  return index;
 }
 
 template <typename T>
@@ -233,8 +233,8 @@ __global__ void NF4_quantize_kernel(const T *__restrict__ input, const T *__rest
   const auto scaled_second_input = second_input / scale;
 
   // Find the index
-  const int first_index = find_closest_index(NF4_LUT, scaled_first_input, 16);
-  const int second_index = find_closest_index(NF4_LUT, scaled_second_input, 16);
+  const int first_index = nearest_nf4_index(scaled_first_input);
+  const int second_index = nearest_nf4_index(scaled_second_input);
 
   // Pack the value
   const uint8_t packed_value = ((first_index & 0xF) << 4) | ((second_index & 0xF));
