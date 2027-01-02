@@ -323,6 +323,29 @@ def test_legacy_export_cli_accepts_linked_config(tmp_path, monkeypatch, mode, co
     assert (output / "config.json").is_file()
 
 
+@pytest.mark.parametrize(("mode", "recipe"), [("dflash", "dflash"), ("eagle", "eagle3")])
+def test_online_checkpoint_rejects_cached_features(main_mod, tmp_path, monkeypatch, mode, recipe):
+    model = _tiny_causal_lm()
+    config = get_dflash_config() if mode == "dflash" else {"eagle_use_torch_compile": False}
+    mtsp.convert(model, [(mode, config)])
+    model.save_pretrained(tmp_path)
+    get_tiny_tokenizer().save_pretrained(tmp_path)
+
+    argv = [
+        "main.py",
+        "--config",
+        f"general/speculative_decoding/{recipe}",
+        f"training.resume_from_checkpoint={tmp_path}",
+        f"training.output_dir={tmp_path / 'output'}",
+        f"data.offline_data_path={tmp_path}",
+        "training.use_cpu=true",
+        "training.tf32=false",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(ValueError, match="teacher mode"):
+        main_mod.train()
+
+
 def test_resume_of_a_converted_checkpoint_does_not_reconvert(main_mod, stub_tokenizers, tmp_path):
     """A checkpoint this mode writes carries modelopt_state, so it restores already converted.
 
