@@ -241,6 +241,10 @@ def make_speculative_data_module(
             feature_keys=tuple(train_dataset.feature_key_mapping.values()),
         )
 
+    # DFlash builds targets from input_ids. Shifted labels mask the last real token.
+    if isinstance(data_collator, EagleOfflineDataCollator) and not shift_labels:
+        data_collator.batch_keys = ("input_ids", "attention_mask", "loss_mask")
+
     module = {"train_dataset": train_dataset, "data_collator": data_collator}
     if eval_dataset is not None:
         module["eval_dataset"] = eval_dataset

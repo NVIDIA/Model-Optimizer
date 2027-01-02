@@ -44,6 +44,7 @@ from modelopt.torch.speculative.eagle.utils import (
     EagleOfflineDataCollator,
     OfflineSupervisedDataset,
 )
+from modelopt.torch.speculative.plugins.hf_dflash import HFDFlashModel
 from modelopt.torch.speculative.plugins.hf_training_args import DataArguments
 from modelopt.torch.utils.plugins import transformers_dataset
 
@@ -931,6 +932,23 @@ def test_offline_dataset_handles_a_dump_without_aux_hidden_states(
         collator = EagleOfflineDataCollator(train_len=SEQ_LEN + 1)
         batch = collator([item, item])
         assert batch["base_model_outputs"]["aux_hidden_states"].shape == (2, SEQ_LEN + 1, 0)
+
+
+def test_offline_dflash_supervises_last_answer_token(tmp_path):
+    path = tmp_path / "sample.pt"
+    row = _make_offline_pt(path, seq_len=3)
+    row["loss_mask"] = torch.tensor([0, 1, 1])
+    torch.save(row, path)
+
+    args = DataArguments(offline_data_path=str(tmp_path))
+    module = make_speculative_data_module(
+        None, args, train_len=4, answer_only_loss=True, shift_labels=False
+    )
+    batch = module["data_collator"]([module["train_dataset"][0]])
+    mask = HFDFlashModel._build_loss_mask(
+        batch["input_ids"], batch["attention_mask"], batch.get("labels"), batch["loss_mask"]
+    )
+    assert mask.tolist() == [[0, 1, 1, 0]]
 
 
 def test_offline_dataset_labels_shift(tmp_path):
