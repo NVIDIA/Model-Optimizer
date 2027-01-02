@@ -67,7 +67,7 @@ def _run_qat_command(base_cmd, common_args, output_dir, example_dir="cnn_qat"):
 def test_cnn_qat_single_gpu(tmp_path, imagenet_path):
     """Test CNN QAT on single GPU."""
     common_args = _build_common_command(imagenet_path)
-    base_command = ["python", "torchvision_qat.py", "--gpu", "0"]
+    base_command = ["python", "torchvision_qat.py"]
 
     _run_qat_command(base_command, common_args, tmp_path)
 

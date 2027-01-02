@@ -26,12 +26,14 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from functools import partial
+from operator import attrgetter
 from typing import Any, TypeAlias
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from torch import fx
 from torch.distributed.tensor import DTensor, Shard
 from tqdm import tqdm
 
@@ -329,7 +331,23 @@ def weight_only_quantize(model: nn.Module):
             with enable_weight_access_and_writeback(module, model, names):
                 for weight, weight_quantizer in module.iter_weights_for_calibration():
                     weight_quantizer(weight)
+        elif isinstance(module, fx.GraphModule):
+            _quantize_graph_attributes(module)
         seen_modules.add(module)
+
+
+def _quantize_graph_attributes(module: fx.GraphModule):
+    """Quantize the parameters that quantizers read in ``module``'s graph, e.g. graph placement's.
+
+    No QuantModule owns these quantizers, so the weight pass reaches them through the graph.
+    """
+    for node in module.graph.nodes:
+        if node.op != "call_module" or not node.args or not isinstance(node.args[0], fx.Node):
+            continue
+        source = node.args[0]
+        quantizer = module.get_submodule(node.target)
+        if source.op == "get_attr" and isinstance(quantizer, TensorQuantizer):
+            quantizer(attrgetter(source.target)(module))
 
 
 def _stop_weight_stats_after_weight_pass(model: nn.Module):
@@ -380,6 +398,20 @@ def _iter_leaf_quantizers(quantizer):
             yield from _iter_leaf_quantizers(_q)
         return
     yield quantizer
+
+
+def _unowned_quantizers(module: nn.Module, prefix: str = ""):
+    """Yield ``(name, quantizer)`` for the quantizers below ``module`` that no QuantModule owns.
+
+    A child that declares its own ``parallel_state`` owns the quantizers below it.
+    """
+    for name, child in module.named_children():
+        if isinstance(child, AnyQuantizer):
+            yield prefix + name, child
+        elif not isinstance(child, QuantModule) and not isinstance(
+            getattr(child, "parallel_state", None), ParallelState
+        ):
+            yield from _unowned_quantizers(child, f"{prefix}{name}.")
 
 
 def _quantizer_state_device(module: nn.Module) -> torch.device | None:
@@ -679,6 +711,15 @@ def max_calibrate(
                     sync_quantizer_amax_across_dp_ep(
                         child, module.parallel_state, name, child_name, device
                     )
+        elif isinstance(parallel_state := getattr(module, "parallel_state", None), ParallelState):
+            # A model that holds quantizers outside any QuantModule (e.g. graph placement's) declares
+            # the parallel state of those quantizers.
+            for quantizer_name, quantizer in _unowned_quantizers(module):
+                path = f"{name}.{quantizer_name}" if name else quantizer_name
+                parent_name, _, child_name = path.rpartition(".")
+                sync_quantizer_amax_across_dp_ep(
+                    quantizer, parallel_state, parent_name, child_name, device=None
+                )
     # Step 3: TP sync
     # Objective: the quantization parameters when TP = 8 then changed to TP=4 then back to TP=8 should be the same
 

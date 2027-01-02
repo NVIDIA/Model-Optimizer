@@ -363,12 +363,13 @@ def test_layerwise_batch_probe_fits_the_heaviest_kind_of_layer(monkeypatch, same
     """The batch probe runs every kind of decoder layer, not just the first one, including layers
     of one class that differ in width, like Nemotron-NAS's."""
     _register_test_discoverer(monkeypatch)
-    budget = 256 * 2**20
+    # Large enough that fixed temporaries of the GEMMs stay small next to the per-sample cost.
+    budget = 1024 * 2**20
     monkeypatch.setattr(layerwise_calib, "get_available_gpu_memory", lambda gpu: budget)
     model = _SimpleTransformerModel(n_layers=3, dim=256).cuda()
 
     def probe():
-        return get_max_layerwise_batch_size(model, seq_len=512, max_batch_size=4096, num_samples=1)
+        return get_max_layerwise_batch_size(model, seq_len=2048, max_batch_size=4096, num_samples=1)
 
     light = probe()
     if same_class:
@@ -380,7 +381,7 @@ def test_layerwise_batch_probe_fits_the_heaviest_kind_of_layer(monkeypatch, same
     assert not any(hasattr(layer, "_layerwise_calib") for layer in model.layers)
 
     # The heavy layer's forward at the probed batch takes at most half of the available memory.
-    x = torch.randn(heavy, 512, 256, device="cuda")
+    x = torch.randn(heavy, 2048, 256, device="cuda")
     torch.cuda.reset_peak_memory_stats()
     base = torch.cuda.memory_allocated()
     with torch.no_grad():
