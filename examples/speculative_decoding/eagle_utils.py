@@ -17,6 +17,7 @@ import contextlib
 import inspect
 import random
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
 import numpy as np
 import torch
 import transformers
+from accelerate.data_loader import DataLoaderDispatcher
 from datasets import load_dataset
 from scripts.ar_validate import validate_ar
 from transformers import Trainer, TrainerCallback
@@ -267,7 +269,24 @@ class EagleTrainerWithAccLog(Trainer):
         # accelerate's wrapper forwards attribute reads to the torch loader, not writes.
         loader = getattr(dataloader, "base_dataloader", dataloader)
         loader.in_order = getattr(self.args, "dataloader_in_order", True)
+        if getattr(self.args, "pad_features_on_device", False):
+            if isinstance(dataloader, DataLoaderDispatcher):
+                raise ValueError("Variable feature lengths require dispatch_batches=false.")
+            if not isinstance(loader.collate_fn, EagleOfflineDataCollator):
+                raise ValueError(
+                    "pad_features_on_device requires offline or streamed hidden states "
+                    "and remove_unused_columns=false."
+                )
+            loader.collate_fn = partial(loader.collate_fn, defer_feature_padding=True)
         return dataloader
+
+    def get_batch_samples(self, *args, **kwargs):
+        """Pad after Accelerate transfers the batch and before context parallelism shards it."""
+        batches, count = super().get_batch_samples(*args, **kwargs)
+        if getattr(self.args, "pad_features_on_device", False):
+            for batch in batches:
+                self.data_collator.pad_features(batch)
+        return batches, count
 
     def create_optimizer(self, model=None):
         """Override to give LoRA parameters a higher learning rate.

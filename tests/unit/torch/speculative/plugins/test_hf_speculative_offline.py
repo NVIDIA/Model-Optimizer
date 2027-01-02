@@ -973,6 +973,31 @@ def test_collator_pads(tmp_path):
     assert (batch["input_ids"][0, SEQ_LEN:] == 0).all()
 
 
+def test_device_padding_restores_mixed_length_features(tmp_path):
+    """A shorter row keeps both its in-batch padding and its trailing model padding."""
+    files = [tmp_path / "short.pt", tmp_path / "long.pt"]
+    for path, length in zip(files, (3, 7), strict=True):
+        _make_offline_pt(path, seq_len=length)
+    args = TrainingArguments(
+        output_dir=str(tmp_path),
+        use_cpu=True,
+        report_to=[],
+        remove_unused_columns=False,
+        per_device_train_batch_size=2,
+        train_sampling_strategy="sequential",
+    )
+    args.pad_features_on_device = True
+    collator = EagleOfflineDataCollator(train_len=16)
+    dataset = OfflineSupervisedDataset(files)
+    trainer = _eagle_utils.EagleTrainerWithAccLog(
+        model=torch.nn.Linear(1, 1), args=args, train_dataset=dataset, data_collator=collator
+    )
+    batch = next(iter(trainer.get_train_dataloader()))
+    assert all(batch["base_model_outputs"][key].shape[1] == 7 for key in collator.feature_keys)
+    (restored,), _ = trainer.get_batch_samples(iter([batch]), 1, args.device)
+    torch.testing.assert_close(restored, collator([dataset[0], dataset[1]]), rtol=0, atol=0)
+
+
 def test_collator_batches_multiple(tmp_path):
     """Collator should stack multiple samples into a batch."""
     train_len = SEQ_LEN

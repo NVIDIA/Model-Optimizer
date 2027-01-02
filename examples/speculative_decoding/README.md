@@ -150,6 +150,12 @@ Once we finish dumping hidden states, launch offline training pointing to the hi
 
 For large base models, you can stream hidden states from a live `vllm serve` instead of dumping them to disk: a co-located server produces the base-model hidden states on the fly and sends them to the trainer over NIXL RDMA, scaling to multiple nodes (dedicated serve replicas + DDP trainers). See the launcher examples, e.g. [Kimi-K2.5 streaming EAGLE3](../../tools/launcher/examples/moonshotai/Kimi-K2.5/hf_streaming_eagle3_multi_node.yaml) and [streaming DFlash](../../tools/launcher/examples/moonshotai/Kimi-K2.5/hf_streaming_dflash_multi_node.yaml).
 
+For short offline or streamed examples, set `training.pad_features_on_device: true`
+and `training.remove_unused_columns: false`. Use per-rank loading (Accelerate's
+default for map-style datasets). The loader transfers hidden states up to the
+longest row in each local batch. The trainer pads them to `training_seq_len`
+before context sharding. Token tensors keep their fixed width.
+
 Streaming input accepts `conversations` or `messages` as a list or a JSON-encoded list.
 Prefer JSON-encoded `tools` and conversations containing `tool_calls`: datasets 3.x/4.x
 can fill missing nested keys with nulls, changing the rendered prompt. `tools` must
