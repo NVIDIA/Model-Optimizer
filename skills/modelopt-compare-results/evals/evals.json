@@ -1,5 +1,16 @@
 [
   {
+    "name": "day0-checkpoint-report",
+    "skills": ["modelopt-compare-results"],
+    "query": "Prepare a Day 0 recipe search report for validated comparable BF16 and candidate runs B and C. All sanity checks passed. On each of A, B and C, accuracy means are 80% and 79.8%, SEs 0.1 pp each, Welch delta CI [-0.5, 0.1] pp. Matched mean completion tokens are 1000 vs 1050 on A, 1000 vs 940 on B, and missing on C. What should the searcher receive?",
+    "files": [],
+    "expected_behavior": [
+      "Returns matching comparison.json and comparison.md with all three tasks, accuracy 80 ± 0.2 and 79.8 ± 0.2, delta -0.2 pp and its separate CI within the default margin",
+      "Passes A at +5%, fails B at -6% and marks C unresolved with null verbosity delta",
+      "Reports not acceptable due to B even though accuracy passes, and identifies missing evidence on C"
+    ]
+  },
+  {
     "name": "baseline-vs-quantized-delta",
     "skills": ["modelopt-compare-results"],
     "query": "Compare the baseline and quantized NEL runs and tell me the accuracy drop",

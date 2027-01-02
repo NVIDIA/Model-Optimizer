@@ -6,8 +6,9 @@ Quantization recipe search is a constrained optimization loop:
 
 - Improve the user's chosen objective: compute/throughput, memory/latency, or a
   custom score.
-- Keep every benchmark within the accepted accuracy-loss threshold. Default:
-  less than 1 percentage point versus the matching BF16/FP16 baseline.
+- Keep every benchmark within both the allowed accuracy drop and the
+  verbosity limit relative to its matching baseline. Use the evaluator's
+  `modelopt-compare-results` report to identify qualifying recipes.
 - Keep accuracy, verbosity/token usage, runtime behavior, and active cost
   separate until the final decision.
 - Treat generated checkpoints as candidates. Evaluation and comparison decide
@@ -178,7 +179,7 @@ Use this loop after each candidate:
 1. Update the portfolio table with recipe axes, active cost, checkpoint path,
    eval logs, accuracy, verbosity, and decision.
 2. Compare against BF16/FP16 and FP8/W8A8 baselines.
-3. If accuracy drops:
+3. If accuracy drops or verbosity increases:
    - Protect sensitive module families.
    - Try MSE, GPTQ, or AWQ variants.
    - Use AutoQuant sensitivity to choose manual overrides.
@@ -193,7 +194,7 @@ Use this loop after each candidate:
    - Verify parser, token cap, sampling, backend, and KV-cache settings did not
      change.
 6. If results are close or noisy:
-   - Rerun before labeling a benchmark regression.
+   - Request a rerun before labeling a benchmark regression.
 7. If AutoQuant gives repeated recipes:
    - Check achieved bits and recipe hashes.
    - Adjust objective, allowed formats, or constraints before larger sweeps.
@@ -220,7 +221,7 @@ Do not reimplement workflows that existing skills own:
 | Gym evaluation duties (run validity, baseline check, benchmark choice) | `modelopt-eval-guidance` (default tool: `modelopt-evaluation`) |
 | Track active Slurm and evaluation jobs | `modelopt-monitor` |
 | Fetch MLflow artifacts | `modelopt-accessing-mlflow` |
-| Compute baseline-vs-candidate deltas | `modelopt-compare-results` |
+| Interpret baseline-vs-candidate deltas | Evaluator report from `modelopt-compare-results` |
 
 Before launching PTQ in a ModelOpt repo, use the `modelopt-ptq` skill; its current recipe
 paths and validation gates are authoritative.

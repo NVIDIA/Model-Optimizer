@@ -1,5 +1,27 @@
 [
   {
+    "id": "qad-clear-miss-with-incomplete-suite",
+    "question": "The authorized QAD loop reached a clear miss after adding a module group to a passing layout. The evaluator confirmed a GPQA regression, but SciCode is unresolved. Should we wait for SciCode before changing the layout? What if GPQA had passed and no failure was confirmed?",
+    "expected_skill": "modelopt-quant-recipe-search",
+    "expected_script": null,
+    "ground_truth": "On a clear miss, reject the failed checkpoint and shrink the added group without waiting for SciCode. With no confirmed failure, missing SciCode blocks promotion and calls for more evidence.",
+    "expected_behavior": [
+      "Uses the confirmed regression to proceed to the next layout after the clear miss without requesting more SciCode runs for the failed checkpoint",
+      "Requires complete passing evidence for promotion and treats missing evidence alone as inconclusive"
+    ]
+  },
+  {
+    "id": "consume-evaluator-report",
+    "question": "Choose the smallest qualifying recipe from matched full-suite evaluator reports. Run X (10 GB) is not acceptable because GPQA verbosity increased 9% despite passing accuracy. Run Y (11 GB) is acceptable. Run Z (9 GB) has no report. What is the next decision?",
+    "expected_skill": "modelopt-quant-recipe-search",
+    "expected_script": null,
+    "ground_truth": "Keep Y as the best verified recipe, cite X’s verbosity failure and request a matched evaluator report for Z before promoting it.",
+    "expected_behavior": [
+      "Uses the evaluator verdict and per-task reason to exclude X and keep Y as the current best",
+      "Requests a report for Z without generating one or treating missing evidence as a failure"
+    ]
+  },
+  {
     "id": "outline-nvfp4-recipe-search",
     "question": "Outline a Qwen3-8B ModelOpt search for the smallest NVFP4 checkpoint\nwithin 1 percentage point of BF16 on both GPQA and IFBench.\n\nUse BF16 plus three candidates: FP8 control, NVFP4 AutoQuant, and\nmanual/sensitivity-guided NVFP4. Share one calibration dataset and\n128 samples across candidates.\n\nGive a portfolio table and briefly state the experiment order,\nvalidation gates, size metric, acceptance rule, and future skill\nhandoffs. Omit implementation details and size calculations.\n\nPlan only; no execution, QAD, or invented results.",
     "expected_skill": "modelopt-quant-recipe-search",

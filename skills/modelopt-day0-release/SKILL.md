@@ -12,8 +12,8 @@ checkpoint, in a fixed sequence with a gate after every stage. This skill is a
 it does not re-implement quantization, serving, evaluation, or comparison.
 
 **Goal (the default day-0 criterion):** a quantized checkpoint smaller than the
-source, with accuracy drop within the threshold (default <1%) on the standard
-benchmark set versus the matching baseline, plus a publish recommendation.
+source that passes the shared accuracy and verbosity assessment on the
+standard benchmark set, plus a publish recommendation.
 
 ## When to use
 
@@ -31,7 +31,10 @@ Resolve these before starting (ask the user for anything missing):
   `environment-setup.md`).
 - **Eval set** — defaults to the evaluation skill's AA suite
   (`recipes/tasks/aa/`).
-- **Threshold** — max accuracy drop; default `0.01` (1%).
+- **Thresholds** — resolve the accuracy margin and verbosity limit once using
+  user overrides or the [shared defaults](../modelopt-compare-results/SKILL.md#checkpoint-assessment).
+  Pass both to the evaluator and derive the gate fractions from the same values
+  (divide percentage points and percentages by 100).
 
 ## The chain
 
@@ -53,18 +56,18 @@ Accuracy (Step 5) and verbosity (Step 5b) are **independent gates**; closeout
 requires both.
 
 Run each stage by invoking the domain skill, then run its gate before
-proceeding. **Do not advance past a failed gate.** Copy this checklist and track
-progress:
+proceeding. **Do not advance past a failed gate.** Complete both checks
+in Steps 5–5b for valid comparisons. Copy this checklist and track progress:
 
 ```text
-- [ ] Step 0: Resolve inputs; confirm threshold and eval set
+- [ ] Step 0: Resolve inputs; confirm thresholds and eval set
 - [ ] Step 1: Setup gate — creds present, cluster reachable
 - [ ] Step 2: PTQ (ptq skill) → gate_ptq.py
 - [ ] Step 2b: Serving canary — /health + one generation (deployment skill)
 - [ ] Step 3: Baseline eval (evaluation skill, deploys source) → gate_run.py
 - [ ] Step 4: Quantized eval (evaluation skill, deploys candidate) → gate_run.py
-- [ ] Step 5: Compare (compare-results skill) → external sanity → gate_compare.py → decision
-- [ ] Step 5b: Verbosity gate → gate_verbosity.py
+- [ ] Step 5: Compare (compare-results skill) → external sanity → gate_compare.py → accuracy assessment
+- [ ] Step 5b: Verbosity gate → gate_verbosity.py → shared verdict
 - [ ] Step 6: Closeout — report + publish recommendation
 ```
 
@@ -197,7 +200,7 @@ After recording the external status, produce per-task deltas and run:
 ```bash
 python "$SKILL_DIR/scripts/gate_compare.py" \
     --baseline <baseline_scores.json> --candidate <candidate_scores.json> \
-    --threshold 0.01
+    --threshold "$accuracy_fraction"
 ```
 
 The threshold is a fraction of each task's score scale. Most AA tasks report
@@ -208,64 +211,40 @@ task / ≤0.01 on a 0-1 task" uniformly. Pass `--scales '{"task": max}'` to
 override inference if a task's scores happen to fall in an ambiguous range.
 
 `gate_compare.py` is a preliminary point-estimate check, not the final accuracy
-verdict. It cannot override external sanity or the interval assessment. Combined
-decision (external sanity failures and implausible scores take precedence):
+verdict. It cannot override external sanity or the interval assessment.
+For valid comparisons, complete Step 5b even if accuracy is unresolved or
+fails. Apply the shared verdict after both checks:
 
-- **ACCEPT (accuracy only)** — no external check failed and every task's
-  assessment is **Within margin** → continue to **Step 5b**. Advance to Step 6
-  only once the verbosity gate also passes. A missing comparable external score
-  is not a failure; report it as externally unverified.
-- **REGRESSION** — at least one task's assessment is **Substantial regression**.
-  **v1 stops here and reports** which tasks regressed by how much.
-- **INDETERMINATE** — otherwise, any task's target assessment is unresolved or
-  unavailable (including insufficient valid runs). Stop with `do-not-publish`;
-  report the missing evidence rather than accepting the point-estimate verdict.
-- **ANOMALOUS** — external baseline sanity failed, or scores are otherwise
-  implausible (e.g. baseline lower than candidate by a large margin, or a task
-  score is outside its valid range) → correct the baseline or surface it.
+- **ACCEPT** only for an acceptable report with both checks passing on every
+  required benchmark and all earlier release gates passed.
+- **REGRESSION** for any confirmed failure on valid evidence. Report every
+  failing task and delta, including verbosity-only failures.
+- **INDETERMINATE** for a missing or mismatched report, or unresolved evidence
+  without a confirmed failure. Name the missing evidence.
+- **ANOMALOUS** takes precedence if external baseline sanity fails or scores
+  are implausible. Correct the baseline or surface the anomaly.
 
 #### Step 5b — Verbosity gate (MANDATORY; independent of accuracy)
 
 `gate_compare.py` does not measure verbosity, so stopping after Step 5 leaves a
-hard gate unmeasured. Step 5's ACCEPT is accuracy-only — Step 6 requires both.
+hard gate unmeasured. Step 6 requires both checks.
 
-```bash
-python "$SKILL_DIR/scripts/gate_verbosity.py" \
-    --baseline <baseline_eval_root> --candidate <candidate_eval_root> \
-    --glob 'eval_*' --exclude _high --threshold 0.05
-```
-
-Exit codes follow the other gates: `0` pass, `1` the gate failed, `2` it could not read its input.
-A `2` means fix the invocation, not the checkpoint — check `--baseline`/`--candidate`, `--glob`
-(`no_files_matched` names the pattern that missed), and `--exclude`. If the detail names
-`collapsed_keys`, the artifact tree gave several tasks one name: point the gate at a tree whose
-task dirs are `<harness>.<task>` rather than `<invocation_id>.<job_index>`, or re-sync so each
-`artifacts/` carries its own `config.yml`.
-
-Read `response_stats.avg_completion_tokens` from each task's
-`artifacts/eval_factory_metrics.json`. Do **not** use the `reasoning.*` fields:
-`reasoning.*_tokens` are always `0` (only the reasoning/content split is missing)
-and the `*_words` siblings are a proxy that can disagree with the gate — one task
-read +6.10% FAIL in words and +1.32% PASS in tokens.
-
-The gate is two-sided; a large drop in output length is also a change.
-
-Two filters are mandatory: same reasoning effort (pass `--exclude` explicitly — it is empty by
-default, since which tier is canonical is run-specific) and complete runs only —
-runs within 1% of the largest `successful_count` that **both** sides can match (exact equality
-would make one dropped sample unmeasurable). A task with no such count on both sides is
-`not_comparable`. When the matched count is below a run
-one side has, the task carries `truncated_comparison`.
-
-Tasks sharing no sample count are `not_comparable`, not a delta. Means under
-~1000 tokens carry a `short_output_warning` — read absolute counts there.
+Use the evaluator's [NEL verbosity assessment](../modelopt-compare-results/references/tools/nel.md#day-0-and-recipe-search-verbosity)
+in `comparison.json`. Require a result for every benchmark using the validated
+invocations from Steps 3–4 and the resolved verbosity limit. Missing or
+truncated measurements are inconclusive. Apply the combined verdict in Step 5.
 
 ### Step 6 — Closeout
+
+Use the [shared assessment](../modelopt-compare-results/SKILL.md#checkpoint-assessment)
+in `comparison.json`. Verify the checkpoint, baseline, validated runs, full task
+set and both thresholds match this release. Never publish on a script exit code.
 
 Report the decision with: source vs output size + ratio, per-task baseline /
 candidate / signed-loss CI / margin / assessment, **the verbosity verdict from Step 5b**,
 external source and sanity status, MLflow run IDs, and a publish recommendation
-(publish / do-not-publish). Archive artifacts to the workspace.
+(publish / do-not-publish). Recommend `do-not-publish` unless accepted.
+Archive artifacts, including both comparison files, to the workspace.
 
 **Publish exactly what was evaluated.** Verify mechanically, not by path
 convention: inode-compare a shard in the evaluated directory against the one being
