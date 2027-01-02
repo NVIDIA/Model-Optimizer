@@ -619,7 +619,9 @@ def quantize(
         use_zero_point:
             Use zero-point based quantization, if True.
         passes:
-            List of optimization passes name, if set, appropriate pre/post-processing passes will be invoked.
+            Optimization passes. Defaults to ``["concat_elimination"]``. Add ``"parallel_conv_fusion"``
+            to share activation scales across matching parallel Conv or ConvTranspose branches
+            during INT8 or FP8 calibration. Shared scales can affect accuracy.
         simplify:
             Simplify the given model before quantization.
         calibrate_per_node:

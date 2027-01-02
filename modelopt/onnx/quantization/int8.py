@@ -51,7 +51,7 @@ from modelopt.onnx.quantization.qdq_graph import (
     classify_partition_nodes,
     filter_quantizable_kgen_heads,
     find_conv_to_layernorm_nodes,
-    get_concat_eliminated_tensors,
+    get_qdq_tensor_groups,
     remove_partial_input_qdq,
     remove_scalar_input_qdq,
 )
@@ -265,11 +265,9 @@ def quantize(
     else:
         logger.debug(f"Selected {len(nodes_to_quantize)} nodes to quantize: {nodes_to_quantize}")
 
-        if passes and "concat_elimination" in passes:
-            group_qdq_tensors = get_concat_eliminated_tensors(onnx_model, nodes_to_quantize)
-            if group_qdq_tensors:
-                trt_guided_options["group_qdq_tensors"] = group_qdq_tensors
-                logger.debug(f"Found {len(group_qdq_tensors)} tensor groups for concat elimination")
+        group_qdq_tensors = get_qdq_tensor_groups(onnx_model, nodes_to_quantize, passes)
+        if group_qdq_tensors:
+            trt_guided_options["group_qdq_tensors"] = group_qdq_tensors
 
         # Add disable_int32_weight_adjustment flag to extra options
         trt_guided_options["QDQDisableWeightAdjustForInt32Bias"] = True

@@ -326,12 +326,12 @@ def get_parser() -> argparse.ArgumentParser:
     argparser.add_argument(
         "--passes",
         type=str,
-        choices=["concat_elimination"],
+        choices=["concat_elimination", "parallel_conv_fusion"],
         default=["concat_elimination"],
         nargs="+",
         help=(
-            "A space-separated list of optimization passes name, if set, appropriate pre/post-processing passes will "
-            "be invoked."
+            "Optimization passes (default: concat_elimination). Add parallel_conv_fusion to share "
+            "activation scales across matching parallel INT8 or FP8 convolution branches."
         ),
     )
     argparser.add_argument(

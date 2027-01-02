@@ -18,6 +18,7 @@
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable
+from itertools import pairwise
 from typing import Any, cast
 
 import numpy as np
@@ -50,8 +51,11 @@ __all__ = [
     "get_concat_eliminated_tensors",
     "get_layer_info",
     "get_layer_precision_mapping",
+    "get_parallel_conv_fusion_tensors",
+    "get_qdq_tensor_groups",
     "get_resize_scales",
     "group_scale_sharing_tensors",
+    "merge_qdq_tensor_groups",
     "print_stat",
     "remove_partial_input_qdq",
     "remove_scalar_input_qdq",
@@ -1006,3 +1010,180 @@ def group_scale_sharing_tensors(
                 union(kept[0], tensor_name)
 
     return {tensor_name: find(tensor_name) for tensor_name in parent}
+
+
+def get_qdq_tensor_groups(
+    onnx_model: onnx.ModelProto, nodes_to_quantize: list[str], passes: list[str] | None
+) -> dict[str, set[str]]:
+    """Collect the activation scale groups requested for INT8 or FP8 calibration."""
+    if not passes:
+        return {}
+    groups = {}
+    if "concat_elimination" in passes:
+        groups = get_concat_eliminated_tensors(onnx_model, nodes_to_quantize)
+    if "parallel_conv_fusion" in passes:
+        parallel = get_parallel_conv_fusion_tensors(onnx_model, nodes_to_quantize)
+        if not groups:
+            return parallel
+        merge_qdq_tensor_groups(groups, parallel)
+    return groups
+
+
+def merge_qdq_tensor_groups(
+    group_qdq_tensors: dict[str, set[str]],
+    new_groups: dict[str, set[str]],
+) -> None:
+    """Merge overlapping scale groups in place, visiting each group once per pass."""
+    # Each pass maps every member to its full group. Follow overlaps between passes
+    # until the whole connected component has been collected.
+    remaining = (group_qdq_tensors.copy(), new_groups.copy())
+    for start in new_groups:
+        if start not in remaining[1]:
+            continue
+        merged = {start}
+        pending = [start]
+        while pending:
+            name = pending.pop()
+            for groups in remaining:
+                if name not in groups:
+                    continue
+                for member in groups[name]:
+                    del groups[member]
+                    if member not in merged:
+                        merged.add(member)
+                        pending.append(member)
+        for name in merged:
+            group_qdq_tensors[name] = merged
+
+
+def get_parallel_conv_fusion_tensors(
+    onnx_model: onnx.ModelProto,
+    nodes_to_quantize: list[str],
+) -> dict[str, set[str]]:
+    """Group quantized outputs of parallel Conv or ConvTranspose branches for TensorRT.
+
+    Branches must share an activation input, convolution geometry and fusible tail.
+    Each output maps to all tensors that should use the same Q/DQ scale.
+    """
+    logger.info("Finding parallel conv fusion tensors")
+    quantized_nodes = set(nodes_to_quantize)
+    graph = gs.import_onnx(onnx_model)
+
+    CONV_ATTR_KEYS = (  # noqa: N806
+        "kernel_shape",
+        "strides",
+        "pads",
+        "dilations",
+        "group",
+        "auto_pad",
+        "output_padding",
+        "output_shape",
+    )
+
+    # Define fusible tail patterns (forward direction, starting from Conv)
+    # Order: longest first so we match the most specific pattern
+    fusible_tail_path_types: list[tuple[list[str], tuple[str, ...]]] = []
+    for conv_type in ("Conv", "ConvTranspose"):
+        fusible_tail_path_types += [
+            # (path_type for has_path_type,          tail signature for grouping)
+            ([conv_type, "BatchNormalization", "Relu"], ("BatchNormalization", "Relu")),
+            (
+                [conv_type, "BatchNormalization", "Sigmoid", "Mul"],
+                ("BatchNormalization", "Sigmoid", "Mul"),
+            ),
+            ([conv_type, "Relu"], ("Relu",)),
+            ([conv_type, "Sigmoid", "Mul"], ("Sigmoid", "Mul")),
+            ([conv_type, "BatchNormalization"], ("BatchNormalization",)),
+            ([conv_type], ()),
+        ]
+
+    def _extract_conv_signature(node: gs.Node) -> tuple:
+        attrs = []
+        for key in CONV_ATTR_KEYS:
+            val = node.attrs.get(key)
+            if key == "kernel_shape" and val is None and len(node.inputs) > 1:
+                weight_shape = node.inputs[1].shape
+                if weight_shape is not None:
+                    val = tuple(weight_shape[2:])
+            if isinstance(val, list):
+                val = tuple(val)
+            attrs.append((key, val))
+        return (node.op, tuple(attrs))
+
+    def _match_tail(conv_node: gs.Node) -> tuple[tuple[str, ...], str] | None:
+        """Match the tail pattern after a Conv and return (tail_signature, final_tensor_name).
+
+        The final_tensor_name is the output of the last op in the tail chain,
+        which should feed into a quantize node.
+        """
+        for path_type, tail_sig in fusible_tail_path_types:
+            if conv_node.op != path_type[0]:
+                continue
+            path_nodes = []
+            if not has_path_type(
+                conv_node,
+                graph,
+                path_type,
+                is_forward=True,
+                wild_card_types=[],
+                path_nodes=path_nodes,
+            ):
+                continue
+
+            is_silu = tail_sig[-2:] == ("Sigmoid", "Mul")
+            if is_silu:
+                mul_inputs = path_nodes[-1].inputs
+                if len(mul_inputs) != 2 or {tensor.name for tensor in mul_inputs} != {
+                    path_nodes[-3].outputs[0].name,
+                    path_nodes[-2].outputs[0].name,
+                }:
+                    continue
+
+            for current, following in pairwise(path_nodes):
+                expected_consumers = {following.name}
+                if is_silu and following.op == "Sigmoid":
+                    # SiLU reuses the pre-sigmoid tensor as the other Mul input.
+                    expected_consumers.add(path_nodes[-1].name)
+                if {node.name for node in current.outputs[0].outputs} != expected_consumers:
+                    break
+            else:
+                output = path_nodes[-1].outputs[0]
+                if any(consumer.name in quantized_nodes for consumer in output.outputs):
+                    return (tail_sig, output.name)
+
+        return None
+
+    # -------------------------------------------------------------------------
+    # Group conv nodes by (input_activation, conv_signature, tail_pattern)
+    # -------------------------------------------------------------------------
+    parallel_groups: dict[tuple, list[str]] = {}
+
+    for node in graph.nodes:
+        if node.op not in ("Conv", "ConvTranspose"):
+            continue
+
+        match_result = _match_tail(node)
+        if match_result is None:
+            continue
+
+        tail_sig, final_tensor_name = match_result
+        input_act_name = node.inputs[0].name
+        conv_sig = _extract_conv_signature(node)
+        group_key = (input_act_name, conv_sig, tail_sig)
+        parallel_groups.setdefault(group_key, []).append(final_tensor_name)
+
+    # Keep only groups with 2+ nodes
+    parallel_groups = {k: v for k, v in parallel_groups.items() if len(v) >= 2}
+
+    if not parallel_groups:
+        logger.info("No parallel conv groups found")
+        return {}
+
+    logger.info("Found %d parallel conv groups", len(parallel_groups))
+
+    result = {}
+    for names in parallel_groups.values():
+        group = set(names)
+        for tensor in names:
+            result[tensor] = group
+    return result
