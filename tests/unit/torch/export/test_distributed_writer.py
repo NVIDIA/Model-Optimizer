@@ -333,6 +333,13 @@ def _expert_numbers_job(rank, world_size, tmp_dir, count_known):
     model = _load(tmp_dir / "src")
     norms = []
     for i, layer in enumerate(model.model.layers):
+        # Per-expert fused biases shard with the experts and split into w1/w3/w2 per-expert biases.
+        layer.mlp.experts.gate_up_proj_bias = torch.nn.Parameter(
+            torch.arange(4 * 64, dtype=torch.bfloat16).reshape(4, 64) + 10.0 * i
+        )
+        layer.mlp.experts.down_proj_bias = torch.nn.Parameter(
+            torch.arange(4 * 32, dtype=torch.bfloat16).reshape(4, 32) + 20.0 * i
+        )
         # A post-expert norm (transformers 5.20+), replicated whole on every rank.
         layer.mlp.experts.post_expert_norm = MixtralRMSNorm(32)
         with torch.no_grad():
@@ -384,6 +391,15 @@ def _expert_numbers_job(rank, world_size, tmp_dir, count_known):
         ), sorted(norms)
         for i, key in layers.items():
             torch.testing.assert_close(norms[key], torch.arange(32.0) + 100.0 * int(i))
+        loaded = _load_checkpoint(export)
+        for e in range(model.config.num_local_experts):
+            base = f"model.layers.0.block_sparse_moe.experts.{e}"
+            want_gu = torch.arange(e * 64, (e + 1) * 64, dtype=torch.bfloat16)
+            torch.testing.assert_close(loaded[f"{base}.w1.bias"], want_gu[:32])
+            torch.testing.assert_close(loaded[f"{base}.w3.bias"], want_gu[32:])
+            torch.testing.assert_close(
+                loaded[f"{base}.w2.bias"], torch.arange(e * 32, (e + 1) * 32, dtype=torch.bfloat16)
+            )
     else:
         assert refused is not None and "would write experts" in refused, refused
         assert not list(export.glob("*.safetensors"))
@@ -404,8 +420,8 @@ def _sliced_bias_job(rank, world_size, tmp_dir, case):
     state.data_parallel_group = _coordinate(0, 1)
     for layer in model.model.layers:
         layer.mlp.experts._parallel_state = state
-        if case == "fused-bias":
-            layer.mlp.experts.register_buffer("gate_up_proj_bias", torch.full((2, 64), float(rank)))
+        if case == "unsplit-buffer":
+            layer.mlp.experts.register_buffer("expert_bias", torch.full((2, 64), float(rank)))
         elif case == "sliced-at-load":
             layer.mlp.experts.extra = _norm(torch.zeros(8))  # this rank's half
         else:
@@ -424,7 +440,7 @@ def _sliced_bias_job(rank, world_size, tmp_dir, case):
 
         with pytest.warns(UserWarning, match="does not build"):
             _record_ep_replicas(model, _replicated("extra"), unbuildable)
-    elif case != "fused-bias":
+    elif case != "unsplit-buffer":
         _record_ep_replicas(model, _replicated("extra"), build)
     if case == "sliced-since-load":
         for layer in model.model.layers:
@@ -437,7 +453,7 @@ def _sliced_bias_job(rank, world_size, tmp_dir, case):
             _write(model, tmp_dir / "export")
         except RuntimeError as e:
             refused = str(e)
-    name = "gate_up_proj_bias" if case == "fused-bias" else "extra.weight"
+    name = "expert_bias" if case == "unsplit-buffer" else "extra.weight"
     assert refused is not None and name in refused, refused
     assert not list((tmp_dir / "export").glob("*.safetensors"))
 
@@ -445,7 +461,7 @@ def _sliced_bias_job(rank, world_size, tmp_dir, case):
 @pytest.mark.parametrize(
     "case",
     [
-        "fused-bias",
+        "unsplit-buffer",
         "custom-root",
         "no-definition",
         "sliced-at-load",
@@ -456,12 +472,12 @@ def _sliced_bias_job(rank, world_size, tmp_dir, case):
 def test_an_expert_parallel_export_refuses_a_sliced_tensor_beside_the_experts(
     cpu_dist_workers, tmp_path, case
 ):
-    """A fused bias under expert parallelism is each rank's own slice, the same shape on every rank,
-    which the writer does not split by expert: refused on every rank rather than written from one
-    rank alone. So is a norm under the experts the expert-parallel load did not record as a whole
+    """An unsplit buffer under expert parallelism is each rank's own slice, the same shape on every
+    rank, which the writer does not split by expert: refused on every rank rather than written from
+    one rank alone. So is a norm under the experts the expert-parallel load did not record as a whole
     replica, even with the same bytes on every rank, and one it recorded that the ranks hold
-    different copies of. A recorded post-expert norm is written once
-    (:func:`test_the_ranks_write_every_expert_number_once`)."""
+    different copies of. A recorded post-expert norm and per-expert ``*_proj_bias`` tensors are
+    written properly (:func:`test_the_ranks_write_every_expert_number_once`)."""
     _save(_mixtral_config(num_local_experts=2), tmp_path / "src")
     cpu_dist_workers.run(_sliced_bias_job, tmp_dir=tmp_path, case=case)
 
