@@ -13,10 +13,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections import namedtuple
+
 import numpy as np
+import pytest
 import torch
 
-from modelopt.torch.utils import torch_to_numpy
+from modelopt.torch.utils import torch_detach, torch_to, torch_to_numpy
+
+Pair = namedtuple("Pair", ["x", "y"])
+
+
+class ListWithFields(list):
+    _fields = ("x", "y")
+
+
+@pytest.mark.parametrize("fn", [lambda d: torch_to(d, torch.float16), torch_detach])
+@pytest.mark.parametrize("container", [Pair, ListWithFields, tuple, list])
+def test_sequence_type_preserved(fn, container):
+    a, b = torch.ones(2), torch.zeros(2)
+    data = container(a, b) if container is Pair else container([a, b])
+    out = fn([data])[0]
+
+    assert type(out) is container
+    assert len(out) == 2
+    if container is Pair:
+        assert torch.equal(out.x.float(), a)
+        assert torch.equal(out.y.float(), b)
 
 
 def test_convert_input_to_numpy():

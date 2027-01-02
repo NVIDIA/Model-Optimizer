@@ -41,12 +41,19 @@ def same_device_as(inputs: torch.Tensor):
     return torch.cuda.device(inputs.device.index)
 
 
+def _rebuild_sequence(data, vals):
+    # namedtuples take their fields as positional args, not one iterable
+    if isinstance(data, tuple) and hasattr(data, "_fields"):
+        return type(data)(*vals)
+    return type(data)(vals)
+
+
 def torch_to(data, *args, **kwargs):
     """Try to recursively move the data to the specified args/kwargs."""
     if isinstance(data, torch.Tensor):
         return data.to(*args, **kwargs)
     elif isinstance(data, (tuple, list)):
-        return type(data)([torch_to(val, *args, **kwargs) for val in data])
+        return _rebuild_sequence(data, [torch_to(val, *args, **kwargs) for val in data])
     elif isinstance(data, abc.Mapping):
         return {k: torch_to(val, *args, **kwargs) for k, val in data.items()}
     return data
@@ -57,7 +64,7 @@ def torch_detach(data):
     if isinstance(data, torch.Tensor):
         return torch.detach(data)
     elif isinstance(data, (tuple, list)):
-        return type(data)([torch_detach(val) for val in data])
+        return _rebuild_sequence(data, [torch_detach(val) for val in data])
     elif isinstance(data, abc.Mapping):
         return {k: torch_detach(val) for k, val in data.items()}
     return data
