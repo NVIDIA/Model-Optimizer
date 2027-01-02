@@ -8,7 +8,7 @@ The studies behind the [tutorial](README.md)'s recipe. The key takeaways come fi
   - Within about 2 points on MMLU-Pro and GPQA Diamond, and level with the teacher on SciCode.
   - About 3 points behind on IFBench and AA-LCR (long context).
   - The largest relative gaps are on tau3-bench Banking (−23%) and AA-Omniscience (−20%).
-- **Why it matters:** 1.5–2.0× higher serving throughput on 80 GB GPUs, where the smaller model leaves 2.7× more memory for the KV cache and Mamba state. On a full GB300 the gain is up to 1.17× ([throughput](README.md#6-deploy-and-measure-throughput)).
+- **Why it matters:** 1.5–2.0× higher serving throughput with 80 GB of GPU memory, where the smaller model leaves 2.7× more memory for the KV cache and Mamba state. On a full GB300 the gain is up to 1.17× ([throughput](README.md#6-deploy-and-measure-throughput)).
 - **Cost:** pruning takes about 20 minutes on one node. Distillation takes about 2,700 GB300 GPU-hours, about 7 hours on 96 nodes.
 - **Recipe choices**, each from a controlled short run:
   - The calibration dataset barely matters once 1024 shuffled samples are used, so the default is kept.
@@ -35,9 +35,9 @@ Both phases use the final blend (C) and full-vocab KL, on 96 GB300 nodes.
 
 ### Learning curve
 
-The 80B and 100B checkpoints use the full datasets and repeat counts of [the README](README.md#5-evaluate): MMLU-Pro (all 12,032 questions) ×1 and GPQA ×16. The other checkpoints use a lighter profile: MMLU-Pro on a fixed random 2,000-question subset ×1, GPQA ×8 and τ³-bench ×8. SciCode ×8, AA-LCR ×16, IFBench ×8 and AA-Omniscience ×10 are the same at every checkpoint.
+The 80B and 100B checkpoints use the full datasets and repeat counts of [the README](README.md#5-evaluate): MMLU-Pro (all 12,032 questions) ×1 and GPQA ×16. The other checkpoints use a lighter profile: MMLU-Pro on a fixed random 2,000-question subset ×1, GPQA ×8 and tau3-bench ×8. SciCode ×8, AA-LCR ×16, IFBench ×8 and AA-Omniscience ×10 are the same at every checkpoint.
 
-| Tokens | Phase | MMLU-Pro | GPQA | SciCode | AA-LCR | IFBench | AA-Omniscience | τ³-bench | Val KD loss |
+| Tokens | Phase | MMLU-Pro | GPQA | SciCode | AA-LCR | IFBench | AA-Omniscience | tau3-bench | Val KD loss |
 |---|---|---|---|---|---|---|---|---|---|
 | 0 (pruned) | – | 45.85 | 21.59 | 4.65 | – | – | – | – | – |
 | 5B | 1 (8K) | 75.40 | 65.40 | 27.91 | 29.75 | 64.21 | 11.48 | 7.09 | – |
@@ -54,7 +54,7 @@ The 80B and 100B checkpoints use the full datasets and repeat counts of [the REA
 - **AA-LCR** is the only benchmark that needs the whole schedule.
   - At 8K it sits at 30–33 up to 20B tokens, then climbs to 46.6 by 80B tokens as the lr decays.
   - The 32K phase adds about 8 points, to 54.8 (the teacher is at 58.2). Nearly all of it comes in the first 10B tokens at 32K (54.3 at 90B).
-- **IFBench, AA-Omniscience and τ³-bench** are mostly in place early. IFBench is noisy (61–64 up to 20B tokens, 66.8–68.0 from 50B), AA-Omniscience reaches 13.8 by 50B, and τ³-bench stays at 7–8.4 from 5B tokens on, within noise.
+- **IFBench, AA-Omniscience and tau3-bench** are mostly in place early. IFBench is noisy (61–64 up to 20B tokens, 66.8–68.0 from 50B), AA-Omniscience reaches 13.8 by 50B, and tau3-bench stays at 7–8.4 from 5B tokens on, within noise.
 - **A cheaper schedule** looks possible: about 50B tokens at 8K plus about 10B at 32K. This was not tested end to end.
 
 ### Final model vs teacher
@@ -69,17 +69,17 @@ Both on the same eval setup:
 | AA-LCR ×16 | 58.19 | 54.75 | −3.4 |
 | IFBench ×8 (prompt-loose) | 70.42 | 67.38 | −3.0 |
 | AA-Omniscience ×10 (accuracy) | 17.88 | 14.25 | −3.6 |
-| τ³-bench Banking ×16 | 9.99 | 7.73 | −2.3 |
+| tau3-bench Banking ×16 | 9.99 | 7.73 | −2.3 |
 
-The two largest relative drops are on τ³-bench Banking (−23%) and AA-Omniscience (−20%).
-- **τ³-bench Banking:** 19 of 97 tasks ever solved, against the teacher's 22. More agentic data helped it only within noise at 100B ([blends A, B and C](#blends-a-b-and-c-at-100b-tokens)). On-policy distillation is the next thing to try.
+The two largest relative drops are on tau3-bench Banking (−23%) and AA-Omniscience (−20%).
+- **tau3-bench Banking:** 19 of 97 tasks ever solved, against the teacher's 22. More agentic data helped it only within noise at 100B ([blends A, B and C](#blends-a-b-and-c-at-100b-tokens)). On-policy distillation is the next thing to try.
 - **AA-Omniscience** tests knowledge recall, and the student has 30% fewer parameters. No blend change moved it; a less aggressive prune is the lever.
 
 ### Blends A, B and C at 100B tokens
 
-**Question:** does more agentic data close the τ³-bench gap?
+**Question:** does more agentic data close the tau3-bench gap?
 
-**Setup:** three full 100B-token runs with the recipe above, only the blend changed. Blend A is the first 100B blend, from the [data blend study](#data-blend). It left τ³-bench Banking as the weakest-recovered skill (−28% vs the teacher), with tool calling only 6% of the blend.
+**Setup:** three full 100B-token runs with the recipe above, only the blend changed. Blend A is the first 100B blend, from the [data blend study](#data-blend). It left tau3-bench Banking as the weakest-recovered skill (−28% vs the teacher), with tool calling only 6% of the blend.
 
 | Blend | Pretraining-style / post-training | Change from A |
 |---|---|---|
@@ -97,13 +97,13 @@ Final models (full datasets, README repeat counts):
 | AA-LCR ×16 | 53.19 | 53.81 | 54.75 | 58.19 |
 | IFBench ×8 | 68.71 | 67.79 | 67.38 | 70.42 |
 | AA-Omniscience ×10 | 14.68 | 14.53 | 14.25 | 17.88 |
-| τ³-bench Banking ×16 | 7.22 | 7.99 | 7.73 | 9.99 |
+| tau3-bench Banking ×16 | 7.22 | 7.99 | 7.73 | 9.99 |
 
-Standard errors are about 0.5 (GPQA), 0.6–0.9 (SciCode, IFBench), 0.8–1.3 (AA-LCR), 0.3 (AA-Omniscience) and 0.4–0.6 (τ³-bench). At the end of phase 1 (80B tokens), IFBench is 67.67 / 66.75 / 66.75, AA-Omniscience 14.13 / 14.53 / 13.78 and τ³-bench 6.70 / 8.12 / 7.35 for A / B / C.
+Standard errors are about 0.5 (GPQA), 0.6–0.9 (SciCode, IFBench), 0.8–1.3 (AA-LCR), 0.3 (AA-Omniscience) and 0.4–0.6 (tau3-bench). At the end of phase 1 (80B tokens), IFBench is 67.67 / 66.75 / 66.75, AA-Omniscience 14.13 / 14.53 / 13.78 and tau3-bench 6.70 / 8.12 / 7.35 for A / B / C.
 
 **Result:**
 - **Every gap between the three blends is within noise** (under about 2 SE) on all seven benchmarks.
-- **Blend B helps τ³-bench early, much less at 100B.** In a 5B-token probe from the pruned model, B scored 7.67 on τ³-bench against A's 5.41. The probe changes the whole blend, so it does not isolate the agentic sources. At 100B, B and C are only 0.8 and 0.5 above A (under 1.5 SE), and the number of tasks ever solved does not grow (19–20 of 97; teacher 22).
+- **Blend B helps tau3-bench early, much less at 100B.** In a 5B-token probe from the pruned model, B scored 7.67 on tau3-bench against A's 5.41. The probe changes the whole blend, so it does not isolate the agentic sources. At 100B, B and C are only 0.8 and 0.5 above A (under 1.5 SE), and the number of tasks ever solved does not grow (19–20 of 97; teacher 22).
 - **Fact-Seeking barely moved AA-Omniscience:** at most +0.6 (about 2 SE) with blend B in the 5B probe, and nothing in a 5B continuation of A's final model on the new sources alone or at 100B.
 - **Diluting instruction-following data costs a little IFBench:** B and C are 0.9–1.3 below A, within noise.
 
@@ -111,8 +111,8 @@ Standard errors are about 0.5 (GPQA), 0.6–0.9 (SciCode, IFBench), 0.8–1.3 (A
 
 ## Evaluation method
 
-- **Harness:** NeMo Evaluator (nemo-skills tasks; τ³-bench through NeMo Gym), vLLM, reasoning on, T=1.0, top_p=0.95 (AA-LCR top_p=1.0). The settings and launch commands are in [the README](README.md#5-evaluate), and the teacher's scores against the model card in [its results](README.md#results).
-- **Repeats** (from SE vs number of repeats on the teacher): MMLU-Pro 1, GPQA 16 (8 for ablations, 4 for screening), SciCode 8, AA-LCR 16, IFBench 8, AA-Omniscience 10, τ³-bench 16. At ×8, AA-LCR's SE is about 1.8, too coarse to separate final models. The teacher's MMLU-Pro uses 2 repeats.
+- **Harness:** NeMo Evaluator (nemo-skills tasks; tau3-bench through NeMo Gym), vLLM, reasoning on, T=1.0, top_p=0.95 (AA-LCR top_p=1.0). The settings and launch commands are in [the README](README.md#5-evaluate), and the teacher's scores against the model card in [its results](README.md#results).
+- **Repeats** (from SE vs number of repeats on the teacher): MMLU-Pro 1, GPQA 16 (8 for ablations, 4 for screening), SciCode 8, AA-LCR 16, IFBench 8, AA-Omniscience 10, tau3-bench 16. At ×8, AA-LCR's SE reaches about 1.8, too coarse to separate final models. The teacher's MMLU-Pro uses 2 repeats.
 - **Ablation runs** use the MMLU-Pro fixed 2000-question subset ×1, GPQA ×8, SciCode test ×4 and AA-LCR ×8 (×4 for early pre-KD screening). Their standard errors across repeats (binomial for MMLU-Pro ×1) are about 0.95 / 0.6–1.2 / 0.1–2.8 / 0.6–1.7 points; treat gaps under about 1.5 SE as ties.
 - **SciCode split:** the default nemo-skills split adds the 15 easier validation problems (80 problems in all) and gives 38.4 (34.9 on the test split of the same run). The card uses the 65-problem test split only.
 - **Pruned and short-KD students:** these need `--moe-backend triton` (the default flashinfer MoE kernel crashes on pruned expert shapes) and a 98,304-token output cap. Pruned models without KD loop on about a third of samples. The cap and backend do not move the teacher's scores (MMLU-Pro 2000-question subset 81.95, GPQA ×4 74.50).
@@ -138,7 +138,7 @@ Standard errors are about 0.5 (GPQA), 0.6–0.9 (SciCode, IFBench), 0.8–1.3 (A
 | mixdiverse_long 1024×4096 | 0.560 | 41.05 | 19.07 | 26 / 49 | 0.415 | – | – | – | – | – |
 | mixpretrain_heavy 1024×4096 | 0.578 | 42.15 | 18.81 | 27 / 53 | 0.408 | – | – | – | – | – |
 | mixblend_like 1024×4096 | 0.580 | 42.30 | 18.81 | 27 / 51 | **0.406** | **0.0589** | 75.80 | **67.99** | **28.82** | 32.00 |
-| ds2 1024×4096, current loader (today's default) | 0.581 | 45.85 | 21.59 (×8) | 24 / 46 | 0.443 | 0.0621 | 76.30 | 67.17 | 26.74 | 30.25 |
+| ds2 1024×4096, seeded shuffle (default dataset) | 0.581 | 45.85 | 21.59 (×8) | 24 / 46 | 0.443 | 0.0621 | 76.30 | 67.17 | 26.74 | 30.25 |
 | `nemotron-prune-calib-v1` (streamed combo) 1024×4096 | 0.565 | – | – | – | 0.411 | 0.0591 | **76.55** | 65.91 | 28.56 | 31.12 |
 
 Standard errors:
@@ -151,7 +151,7 @@ Standard errors:
 **Result:**
 - After short KD, every diverse mix beats the old 512-sample ds2 arm on AA-LCR (31–34 vs 26.6; that arm is about 2.7 SE behind `mixblend_like`). MMLU-Pro does not separate the arms (all within one SE). `mixblend_like` is best on GPQA and SciCode, but its leads over the other mixes are 1–3 SE (largest: GPQA over `mixdiverse_short`, 3.3 ± 1.2).
 - The streamed, shareable combo `nemotron-prune-calib-v1` is within noise of `mixblend_like` on every benchmark and on both KD losses (iteration 0: 0.411 vs 0.406; after 2B tokens: 0.0591 vs 0.0589). Gaps at ×8 are GPQA −2.1 ± 1.4 and AA-LCR −0.9 ± 2.2. It uses equal rows per dataset from Math-v4, Science-v2, OpenCode-v1, Post-Training-v2 and Agentic-v4, and no pretraining data.
-- The current default (`nemotron-post-training-dataset-v2`) at 1024×4096 with the current loader (seeded shuffle, 16K doc cap) is also tied with the mixes. Its gaps to `mixblend_like` are MMLU-Pro +0.5 ± 1.3, GPQA −0.8 ± 1.2, SciCode −2.1 ± 1.3 and AA-LCR −1.8 ± 1.8.
+- The current default (`nemotron-post-training-dataset-v2`) at 1024×4096 with a seeded shuffle (documents over 16K tokens skipped) is also tied with the mixes. Its gaps to `mixblend_like` are MMLU-Pro +0.5 ± 1.3, GPQA −0.8 ± 1.2, SciCode −2.1 ± 1.3 and AA-LCR −1.8 ± 1.8.
 - It is 3.6 points better on AA-LCR than the old 512-sample ds2 arm, which was unshuffled with no doc cap. Once calibration uses 1024 shuffled samples, the choice of dataset makes no significant difference after KD. The old arm's AA-LCR deficit comes from the sample count or the old loader; this study does not separate the two.
 
 **Decision:** keep the default calibration dataset, `nemotron-post-training-dataset-v2` with 1024×4096 samples, loaded with a seeded shuffle and a 16K-token doc cap (`get_dataset_dataloader` defaults). These runs skipped longer documents; the loader now truncates them to 16K tokens instead.
@@ -168,7 +168,7 @@ Standard errors:
 - Like the prune-log score, they prefer the 4096-token ds2 arms (MMLU-Pro 46–47 vs 41–43 for the mixes).
 - GPQA sits at or below chance for every arm, so it carries no signal.
 - About 20–50% of generations hit the 98K cap, so these scores mostly measure how often the model loops, not what it knows.
-- Each arm costs about 4–6 GPU-h, and SciCode and AA-LCR are too slow to run without KD.
+- Each arm costs about 4–6 GPU-h for these two. SciCode and AA-LCR, slower still, ran only on the final pruned model, and AA-LCR gave no score.
 
 **Iteration-0 KD loss (`distill.py --validate_only` on held-out data, about 0.5 GPU-h per arm): the most useful cheap proxy.**
 - Every mix (0.406–0.415) is clearly below every ds2 arm (0.443–0.477).
@@ -244,7 +244,7 @@ Do not select on the prune-log MMLU score or on pre-KD evals.
 
 **64K phase on the 100B-token models:** 5B extra tokens (lr 2e-5→1e-5, 32 nodes) from the final checkpoints of [blends A and B](#blends-a-b-and-c-at-100b-tokens), with a 32K control from blend A. About 26–29% of training tokens come from documents longer than 32K and 12–14% from documents longer than 64K, mostly math, code and science reasoning traces. So a 64K phase does train on long-range dependencies that 32K training splits.
 
-| Start | Extra 5B tokens | AA-LCR ×16 | IFBench ×8 | τ³-bench ×16 |
+| Start | Extra 5B tokens | AA-LCR ×16 | IFBench ×8 | tau3-bench ×16 |
 |---|---|---|---|---|
 | Blend A, 100B | – | 53.19 | 68.71 | 7.22 |
 | Blend A, 100B | 32K (control) | 53.25 | 67.58 | 6.77 |
@@ -253,7 +253,7 @@ Do not select on the prune-log MMLU score or on pre-KD evals.
 | Blend B, 100B | 64K (CP4) | 53.50 | 67.50 | 7.99 |
 
 - AA-LCR does not move, and neither do MMLU-Pro, GPQA, SciCode and AA-Omniscience (all gaps under about 1.5 SE).
-- 64K costs about 1.3× the time per token of 32K. With `distill.py`'s default dataloader workers it also ran out of host memory (each worker process grew to 80–97 GB), so the blend B run was resumed with no worker processes.
+- In these 32-node runs, 64K took about 1.3× the time per token of 32K (1.19× in the 8-node short runs above). With `distill.py`'s default dataloader workers it also ran out of host memory (each worker process grew to 80–97 GB), so the blend B run was resumed with no worker processes.
 
 **Decision:** 8K first, then a 32K phase; no 64K phase.
 

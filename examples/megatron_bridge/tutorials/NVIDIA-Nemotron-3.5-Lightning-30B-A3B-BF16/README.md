@@ -12,7 +12,7 @@ The studies behind the recipe are in [ABLATIONS.md](ABLATIONS.md). To quantize t
 ## Results
 
 - **Accuracy:** the distilled model is within about 2 points of the teacher on MMLU-Pro and GPQA Diamond, level on SciCode, and 2–4 points behind on the other four benchmarks. Relative to the teacher's score, the largest drops are on tau3-bench Banking (−23%) and AA-Omniscience (−20%).
-- **Speed:** 1.5–2.0× the teacher's output tokens/s on one 80 GB GPU, and up to 1.17× on a full GB300. The weights take 41.6 GiB, against 60.8 GiB for the teacher ([details](#6-deploy-and-measure-throughput)).
+- **Speed:** 1.5–2.0× the teacher's output tokens/s with 80 GB of GPU memory, and up to 1.17× on a full GB300. The weights take 41.6 GiB, against 60.8 GiB for the teacher ([details](#6-deploy-and-measure-throughput)).
 - **Cost:** pruning takes about 20 minutes on one 4× GB300 node. Distillation took about 2,700 GB300 GPU-hours, 7 hours on 96 nodes.
 
 | Benchmark (repeats) | Teacher, model card | Teacher, ours | Pruned, no distillation<sup>1</sup> | Distilled, 80B tokens @ 8K<sup>2</sup> | **Distilled, +20B @ 32K (final)** | Final − teacher |
@@ -27,7 +27,7 @@ The studies behind the recipe are in [ABLATIONS.md](ABLATIONS.md). To quantize t
 
 Values are `mean ± SE` across in-run repeats, with the evaluation setup in [Section 5](#5-evaluate). Both distilled columns use the full datasets and the repeat counts in the first column. The teacher differs only in MMLU-Pro ×2. Its MMLU-Pro and GPQA come from an earlier run with vLLM's default MoE kernel and no output cap; rescored at the cap, each moves by less than 0.1.
 
-<sup>1</sup> The exact checkpoint from Section 1 that phase 1 starts from. A lighter profile, for speed: MMLU-Pro on a fixed random 2,000-question subset, GPQA ×8; SciCode as above; the other benchmarks were not run. 24% (MMLU-Pro) and 46% (GPQA) of its generations loop until the 98,304-token cap, and GPQA is below chance. AA-LCR has no score: the model never ends its reasoning, so no answer reaches the judge.
+<sup>1</sup> The exact checkpoint from Section 1 that phase 1 starts from. A lighter profile, for speed: MMLU-Pro on a fixed random 2,000-question subset, GPQA ×8; SciCode as above; IFBench, AA-Omniscience and tau3-bench were not run. 24% (MMLU-Pro) and 46% (GPQA) of its generations loop until the 98,304-token cap, and GPQA is below chance. AA-LCR has no score: the model never ends its reasoning, so no answer reaches the judge.
 
 <sup>2</sup> See the [learning curve](ABLATIONS.md#learning-curve) for checkpoints every 5–30B tokens.
 
@@ -60,7 +60,8 @@ The commands use these placeholders:
 
 ```bash
 export WORKDIR=/path/to/shared/workdir   # visible from every node
-export TEACHER=nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+export TEACHER=${WORKDIR}/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+hf download nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 --local-dir ${TEACHER}
 ```
 
 ### 1. Prune
@@ -217,7 +218,7 @@ Both phases fit on one 4× GB300 node; more nodes add data parallelism. `gbs` mu
 
 ```bash
 export DATA_BLEND=<output_dir>/data_blend.txt   # from Section 2
-export CONTAINER_ARGS="--container-image=nvcr.io/nvidia/nemo:26.12 --container-mounts=<mounts>"
+export CONTAINER_ARGS="--container-image=nvcr.io/nvidia/nemo:26.12 --container-mounts=<mounts>"   # mounts must include ${WORKDIR}, the data output_dir and the repo at /opt/Model-Optimizer
 SUBMIT="sbatch --parsable --account=<your_account> --partition=<your_partition>"
 cd /path/to/Model-Optimizer/examples/megatron_bridge/tutorials/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
 
@@ -231,7 +232,7 @@ for i in 1 2; do J=$(PHASE=2 ${SUBMIT} --dependency=afterok:${J} distill.sh); do
 - **Phase 2** starts from phase 1's `hf_export` and writes to a new directory, so it does not resume phase 1's checkpoints. Its lr starts at 2e-5, near where phase 1 ends (1e-5), with a short warmup because the optimizer state restarts from zero. `--seed 5678` (default 1234) reshuffles the blend so phase 2 does not repeat phase 1's first samples. A phase 1 job that reaches its time limit also exits 0, so the script, not `afterok`, checks that the phase 1 export exists.
 
 > [!NOTE]
-> We did not add a 64K phase. 5B extra tokens at 64K on top of the 100B-token models of the two earlier blends (A and B) did not improve AA-LCR or any other benchmark, neither did 5B more at 32K, and 64K costs about 30% more time per token ([ABLATIONS.md](ABLATIONS.md#sequence-length)).
+> We did not add a 64K phase. 5B extra tokens at 64K on top of the 100B-token models of the two earlier blends (A and B) did not improve AA-LCR or any other benchmark, neither did 5B more at 32K, and 64K costs about 20–30% more time per token ([ABLATIONS.md](ABLATIONS.md#sequence-length)).
 
 ---
 
@@ -263,7 +264,7 @@ python3 /opt/Model-Optimizer/examples/megatron_bridge/generate_vllm.py \
 
 ### 5. Evaluate
 
-[nemo_evaluator.yaml](nemo_evaluator.yaml) is a Slurm config for the [NeMo Evaluator Launcher](https://github.com/NVIDIA-NeMo/evaluator): it serves a checkpoint with vLLM on one 4-GPU node and runs the benchmarks against it. The same file evaluates the teacher (a local copy of `${TEACHER}`), the pruned model and the distilled checkpoints.
+[nemo_evaluator.yaml](nemo_evaluator.yaml) is a Slurm config for the [NeMo Evaluator Launcher](https://github.com/NVIDIA-NeMo/evaluator): it serves a checkpoint with vLLM on one 4-GPU node and runs the benchmarks against it. The same file evaluates the teacher (`${TEACHER}`), the pruned model and the distilled checkpoints.
 
 | Benchmark | Task | Repeats | Metric |
 | --- | --- | --- | --- |
@@ -284,7 +285,7 @@ Settings that matter (set in the yaml unless noted; keep them the same for every
 - **Repeats:** response caching is off, so repeats are independent samples. Repeat counts come from the standard error versus the number of repeats on the teacher; with 4 repeats, AA-LCR swings of 3 to 5 points between models were noise ([ABLATIONS.md](ABLATIONS.md#evaluation-method)).
 - **Judges:** AA-LCR uses a Qwen3-235B-A22B-Instruct-2507 class model, AA-Omniscience uses Gemini 3 Flash (T=0), and the tau3-bench user simulator is GPT-5.4-mini.
 
-For a quick check of the pruned model before distillation, run GPQA with 4 repeats (`-o evaluation.tasks.1.nemo_evaluator_config.config.params.extra.num_repeats=4`) and skip SciCode and AA-LCR.
+To confirm the pruned model serves and answers before distillation, run GPQA with 4 repeats (`-o evaluation.tasks.1.nemo_evaluator_config.config.params.extra.num_repeats=4`) and skip SciCode and AA-LCR. Expect a score near or below chance: it checks the pipeline, not the pruning choice ([why](ABLATIONS.md#how-well-do-the-cheap-signals-predict-the-post-kd-result)).
 
 <details>
 <summary>Evaluation launch steps (click to expand)</summary>
@@ -304,7 +305,7 @@ export OMNI_JUDGE_MODEL_ID=<omniscience_judge_model>
 export TAU3_USER_URL=<user_simulator_endpoint_url>
 export TAU3_USER_MODEL_ID=<user_simulator_model>
 
-# Checkpoint to evaluate: a local copy of ${TEACHER} (teacher), ${WORKDIR}/Lightning-Pruned-22B-A3B (pruned),
+# Checkpoint to evaluate: ${TEACHER} (teacher), ${WORKDIR}/Lightning-Pruned-22B-A3B (pruned),
 # or ${WORKDIR}/distill_phase2_32k/hf_export (final student).
 export CKPT=${WORKDIR}/distill_phase2_32k/hf_export
 
@@ -346,7 +347,7 @@ Serve the distilled model with vLLM as you would the teacher, adding `--moe-back
 | Full GB300 (~250 GiB) | 1,024 / 1,024 | 512 (64) | 6,037 | 7,061 | 1.17× |
 | Full GB300 (~250 GiB) | 32,768 / 1,024 | 1,000 (1,024) | 3,537 | 3,615 | 1.02× |
 
-The gain comes from memory. With 80 GB, as on an H100, the teacher's weights leave 10 GiB for the KV cache and Mamba state, against 27 GiB for the distilled model, so the distilled model keeps more requests in flight and is 1.5–2.0× faster. These rows cap vLLM on a GB300 with `--gpu-memory-utilization 0.27` (74.7 GiB) and `--max-num-seqs 768`, the most the teacher's Mamba state allows at that size; the compute is still a GB300's. With a full GB300 the teacher has enough room for the KV cache, so only the 17% fewer active parameters remain: up to 1.17× at moderate concurrency and about even at 32K input. At 8 concurrent requests the two are about even, since width pruning keeps all 52 layers.
+The gain comes from memory. With 80 GB, the memory of an H100, the teacher's weights leave 10 GiB for the KV cache and Mamba state, against 27 GiB for the distilled model, so the distilled model keeps more requests in flight and is 1.5–2.0× faster. These rows cap vLLM on a GB300 with `--gpu-memory-utilization 0.27` (74.7 GiB) and `--max-num-seqs 768`, the most the teacher's Mamba state allows at that size; the compute is still a GB300's. The benchmark keeps the Mamba SSM cache in float32; [nemo_evaluator.yaml](nemo_evaluator.yaml) uses float16 with stochastic rounding, which halves the Mamba state. With a full GB300 the teacher has enough room for the KV cache, so only the 17% fewer active parameters remain: up to 1.17× at moderate concurrency and about even at 32K input. At 8 concurrent requests the two are about even, since width pruning keeps all 52 layers.
 
 **Output length.** The rows above fix the output length, but the distilled model writes somewhat longer answers on reasoning tasks. On the evaluation questions in [Results](#results), it generates 1.13× the teacher's tokens on MMLU-Pro, 1.11× on GPQA, 1.46× on SciCode, 1.14× on IFBench, 1.15× on tau3-bench, 1.01× on AA-Omniscience and 0.90× on AA-LCR. It hits the 98,304-token cap about as rarely as the teacher (about 3% of answers at most, on IFBench). Per task, divide the speedups above by about 1.1–1.5 on reasoning-heavy work: 1.96× becomes about 1.8× on GPQA-like prompts.
 
