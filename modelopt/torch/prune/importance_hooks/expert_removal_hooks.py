@@ -270,11 +270,14 @@ class RankedChoiceVotingHook(ForwardHook):
         expert_kept_per_iteration: list[list[int]] = []
         expert_counts_per_iteration: list[dict[int, int]] = []
 
+        remaining_experts = list(range(num_experts))
+
         for rank in range(num_experts):
             ids, counts = router_argsort[:, : self.top_k].unique(return_counts=True)
-            ids = ids.tolist()
-            counts = counts.tolist()
-            expert_counts = dict(zip(ids, counts))
+            voted_counts = dict(zip(ids.tolist(), counts.tolist()))
+            # Experts without any top-k vote must stay candidates for elimination.
+            expert_counts = {e: voted_counts.get(e, 0) for e in remaining_experts}
+            ids = list(expert_counts)
 
             expert_kept_per_iteration.append(ids)
             expert_counts_per_iteration.append(expert_counts)
@@ -283,6 +286,7 @@ class RankedChoiceVotingHook(ForwardHook):
 
             expert_ranks[least_popular_expert] = rank
             expert_counts_at_pruning_time[least_popular_expert] = min_count
+            remaining_experts.remove(least_popular_expert)
             router_argsort = router_argsort[router_argsort != least_popular_expert].view(
                 num_tokens, -1
             )
