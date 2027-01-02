@@ -23,7 +23,7 @@ import warnings
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 import torch
 import torch.nn as nn
@@ -35,7 +35,6 @@ from modelopt.torch.models import hf_model_type, is_moe
 from modelopt.torch.quantization.conversion import quantizer_state
 from modelopt.torch.quantization.model_calib import enable_stats_collection, finish_stats_collection
 from modelopt.torch.quantization.nn import (
-    AnyQuantizer,
     GroupedQuantizer,
     QuantModule,
     SequentialQuantizer,
@@ -151,19 +150,60 @@ def infer_quantizer_prefix_remap(
     }
 
 
+def _iter_leaf_tensor_quantizers(prefix: str, quantizer: Any):
+    if isinstance(quantizer, TensorQuantizer):
+        yield prefix, quantizer
+    elif isinstance(quantizer, (SequentialQuantizer, GroupedQuantizer, nn.ModuleList)):
+        for idx, sub in enumerate(quantizer):
+            yield from _iter_leaf_tensor_quantizers(f"{prefix}.{idx}", sub)
+
+
+def _iter_weight_quantizer_leaves(module: QuantModule):
+    """Yield ``(attr_path, TensorQuantizer)`` for singular and fused-MoE weight quantizers."""
+    for attr_name, child in module.named_children():
+        if attr_name.endswith("weight_quantizer") or (
+            attr_name.endswith("weight_quantizers") and isinstance(child, nn.ModuleList)
+        ):
+            yield from _iter_leaf_tensor_quantizers(attr_name, child)
+
+
+def _is_fakequant_weight_quantizer(
+    quantizer: Any,
+) -> TypeGuard[TensorQuantizer | SequentialQuantizer]:
+    """Return True for an enabled fake-quant ``TensorQuantizer`` or ``SequentialQuantizer``."""
+    if isinstance(quantizer, TensorQuantizer):
+        return bool(quantizer.is_enabled and quantizer.fake_quant)
+    if isinstance(quantizer, SequentialQuantizer):
+        enabled = [q for q in quantizer if isinstance(q, TensorQuantizer) and q.is_enabled]
+        return bool(enabled) and all(q.fake_quant for q in enabled)
+    return False
+
+
+def _apply_fakequant_weight_quantizer(
+    quantizer: TensorQuantizer | SequentialQuantizer,
+    weight: torch.Tensor,
+) -> torch.Tensor:
+    """Apply a single or sequential fake-quant weight quantizer in ``weight.dtype``."""
+    members = tuple(quantizer) if isinstance(quantizer, SequentialQuantizer) else (quantizer,)
+    folded = weight
+    for member in members:
+        if member.is_enabled:
+            folded = member(folded.float()).to(weight.dtype)
+    return folded
+
+
 def _check_all_weight_quantizers_disabled(model: nn.Module) -> None:
     """Export invariant before writing metadata: every weight quantizer must be off."""
     for _, module in model.named_modules():
         if not isinstance(module, QuantModule):
             continue
-        for attr_name, quantizer in module.named_children():
-            if attr_name.endswith("weight_quantizer") and isinstance(quantizer, AnyQuantizer):
-                if quantizer.is_enabled:
-                    raise RuntimeError(
-                        f"vLLM fakequant export: {attr_name!r} must be disabled before saving "
-                        f"quantizer_state (weights already folded). "
-                        f"See filter_modelopt_state_quantizer_state_for_model in vllm_reload_utils."
-                    )
+        for attr_name, quantizer in _iter_weight_quantizer_leaves(module):
+            if quantizer.is_enabled:
+                raise RuntimeError(
+                    f"vLLM fakequant export: {attr_name!r} must be disabled before saving "
+                    f"quantizer_state (weights already folded). "
+                    f"See filter_modelopt_state_quantizer_state_for_model in vllm_reload_utils."
+                )
 
 
 def _fakequant_fused_experts_weights(
@@ -176,22 +216,23 @@ def _fakequant_fused_experts_weights(
     """Apply per-expert fake-quant to a ``_QuantFusedExperts`` module's 3-D weights.
 
     The base loop in :func:`_fakequant_module_weights` only handles singular
-    ``*_weight_quantizer`` attrs (one TensorQuantizer per weight). Fused-experts
+    ``*_weight_quantizer`` attrs (one quantizer per weight). Fused-experts
     modules expose ``*_weight_quantizers`` (``nn.ModuleList`` with one entry per
     expert) that the base loop skips, leaving the fused 3-D weight unquantized
     in the export and breaking weight-fold round-trips.
     """
     first_proj_attr = getattr(module, "_first_proj_attr", "gate_up_proj")
+    first_proj_q_attr = getattr(
+        module, "_first_proj_weight_quantizers_attr", f"{first_proj_attr}_weight_quantizers"
+    )
     for w_attr, q_attr in (
-        (first_proj_attr, f"{first_proj_attr}_weight_quantizers"),
+        (first_proj_attr, first_proj_q_attr),
         ("down_proj", "down_proj_weight_quantizers"),
     ):
         quantizers = getattr(module, q_attr, None)
         if not isinstance(quantizers, nn.ModuleList):
             continue
-        if not any(
-            isinstance(q, TensorQuantizer) and q.fake_quant and q.is_enabled for q in quantizers
-        ):
+        if not any(_is_fakequant_weight_quantizer(q) for q in quantizers):
             continue
         sd_key = f"{module_name}.{w_attr}" if module_name else w_attr
         if sd_key in fakequant_weights:
@@ -200,19 +241,18 @@ def _fakequant_fused_experts_weights(
         if inplace:
             w = getattr(module, w_attr)
             for idx, q in enumerate(quantizers):
-                if not (isinstance(q, TensorQuantizer) and q.fake_quant and q.is_enabled):
+                if not _is_fakequant_weight_quantizer(q):
                     continue
                 slice_ = w.data[idx]
-                slice_.copy_(q(slice_.float()).to(w.dtype))
+                slice_.copy_(_apply_fakequant_weight_quantizer(q, slice_))
         else:
             if state_dict is None or sd_key not in state_dict:
                 continue
             w_3d = state_dict[sd_key].clone()
             for idx, q in enumerate(quantizers):
-                if not (isinstance(q, TensorQuantizer) and q.fake_quant and q.is_enabled):
+                if not _is_fakequant_weight_quantizer(q):
                     continue
-                slice_ = w_3d[idx]
-                w_3d[idx] = q(slice_.float()).to(slice_.dtype)
+                w_3d[idx] = _apply_fakequant_weight_quantizer(q, w_3d[idx])
             state_dict[sd_key] = w_3d.cpu()
         fakequant_weights.add(sd_key)
 
@@ -237,10 +277,7 @@ def _fakequant_module_weights(
     _fakequant_fused_experts_weights(module, module_name, state_dict, fakequant_weights, inplace)
     for attr_name, quantizer in module.named_children():
         if not (
-            attr_name.endswith("weight_quantizer")
-            and isinstance(quantizer, TensorQuantizer)
-            and quantizer.fake_quant
-            and quantizer.is_enabled
+            attr_name.endswith("weight_quantizer") and _is_fakequant_weight_quantizer(quantizer)
         ):
             continue
         weight_name = attr_name.removesuffix("_quantizer")
@@ -254,7 +291,7 @@ def _fakequant_module_weights(
             if sd_key in requant_weights:
                 w_quant = requant_weights_for_export(quantizer, w, copy_quantizer=False)
             else:
-                w_quant = quantizer(w.float()).to(w.dtype)
+                w_quant = _apply_fakequant_weight_quantizer(quantizer, w)
         else:
             if state_dict is None:
                 raise RuntimeError("state_dict is required when inplace=False for fakequant export")
@@ -264,7 +301,7 @@ def _fakequant_module_weights(
             if sd_key in requant_weights:
                 w_quant = requant_weights_for_export(quantizer, w)
             else:
-                w_quant = quantizer(w.float()).to(w.dtype)
+                w_quant = _apply_fakequant_weight_quantizer(quantizer, w)
 
         # Fold pre_quant_scale: (x*s)@fake_quant(W) = x@(fake_quant(W)*s)
         # Only valid when input_quantizer does NOT fake-quant activations. If it does
@@ -745,21 +782,12 @@ def export_hf_vllm_fq_checkpoint(
     try:
         for _, module in model.named_modules():
             if isinstance(module, QuantModule):
-                for attr_name, quantizer in module.named_children():
-                    if not (attr_name.endswith("weight_quantizer") and quantizer.is_enabled):
+                for _, wq in _iter_weight_quantizer_leaves(module):
+                    if not wq.is_enabled:
                         continue
-                    if isinstance(quantizer, (SequentialQuantizer, GroupedQuantizer)):
-                        # GroupedQuantizer (per-expert TEGroupedLinear) and SequentialQuantizer
-                        # both hold sub-quantizers; disable each so the widened
-                        # _check_all_weight_quantizers_disabled(AnyQuantizer) check passes.
-                        quantizer.disable()
-                        for sub in quantizer:
-                            wqs_to_restore.append((sub, sub._rotate))
-                            sub.disable_rotate()
-                    elif isinstance(quantizer, TensorQuantizer):
-                        quantizer.disable()
-                        wqs_to_restore.append((quantizer, quantizer._rotate))
-                        quantizer.disable_rotate()
+                    wq.disable()
+                    wqs_to_restore.append((wq, wq._rotate))
+                    wq.disable_rotate()
 
         quantizer_state_dict = get_quantizer_state_dict(model)
         for key in list(quantizer_state_dict):

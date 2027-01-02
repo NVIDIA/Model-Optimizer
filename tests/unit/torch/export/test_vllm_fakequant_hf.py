@@ -16,12 +16,14 @@
 """Tests for the vLLM fake-quant exporter's checkpoint-weight carry-over."""
 
 import json
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors import safe_open
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
+from transformers import AutoModelForCausalLM, LlamaConfig, Qwen3MoeConfig
 
 import modelopt.torch.quantization as mtq
 from modelopt.torch.export.layerwise_export import assert_layerwise_export_supported
@@ -33,6 +35,7 @@ from modelopt.torch.export.unified_export_hf import (
     _prepare_model_for_export,
 )
 from modelopt.torch.quantization.prq import pack_weight
+from modelopt.torch.utils import safe_load
 
 
 def test_carry_over_unplaced_weights_writes_extra_shard_and_reindexes(tmp_path, monkeypatch):
@@ -295,3 +298,79 @@ def test_resmooth_finds_awq_groups_behind_a_prq_layer():
 
     assert changed == {"left.weight", "right.weight"}
     assert torch.equal(overrides["left.input_quantizer"][0], torch.full((16,), 2.0))
+
+
+@pytest.mark.parametrize("is_moe_model", [False, True], ids=["dense", "fused_moe"])
+@pytest.mark.parametrize("inplace_mem_efficient", [False, True], ids=["copy", "inplace"])
+def test_export_hf_vllm_fq_checkpoint_sequential_weight_quantizers(
+    tmp_path, is_moe_model, inplace_mem_efficient
+):
+    def _seq_fq(seq_q, w):
+        for stage in seq_q:
+            w = stage(w.float()).to(w.dtype)
+        return w
+
+    torch.manual_seed(0)
+    kw = {
+        "vocab_size": 32,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+    }
+    cfg = (
+        Qwen3MoeConfig(**kw, moe_intermediate_size=32, num_experts=2, num_experts_per_tok=1)
+        if is_moe_model
+        else LlamaConfig(**kw)
+    )
+    model = AutoModelForCausalLM.from_config(cfg, dtype=torch.bfloat16).eval()
+    w4a8_cfg = deepcopy(mtq.W4A8_AWQ_BETA_CFG)
+    w4a8_cfg["algorithm"] = "max"
+    mtq.quantize(model, w4a8_cfg, lambda m: m(torch.ones(1, 4, dtype=torch.long)))
+
+    attn = model.model.layers[0].self_attn
+    for proj, scale in ((attn.q_proj, 1.0), (attn.k_proj, 3.0), (attn.v_proj, 2.0)):
+        proj.input_quantizer.pre_quant_scale = torch.full((32,), scale, dtype=torch.bfloat16)
+    raw_o = attn.o_proj.weight.detach().clone()
+    exp_o = _seq_fq(attn.o_proj.weight_quantizer, raw_o)
+    exp_q = vfq.requant_weights_for_export(
+        attn.q_proj.weight_quantizer, (attn.q_proj.weight.detach().float() * 0.5).bfloat16()
+    )
+    if is_moe_model:
+        experts = model.model.layers[0].mlp.experts
+        exp_gu0 = _seq_fq(
+            experts.gate_up_proj_weight_quantizers[0], experts.gate_up_proj[0].detach()
+        )
+
+    vfq.export_hf_vllm_fq_checkpoint(
+        model, export_dir=tmp_path, inplace_mem_efficient=inplace_mem_efficient
+    )
+    exported_sd = load_file(str(tmp_path / "model.safetensors"))
+    assert torch.equal(exported_sd["model.layers.0.self_attn.o_proj.weight"], exp_o)
+    assert torch.equal(exported_sd["model.layers.0.self_attn.q_proj.weight"], exp_q)
+
+    fq_weights = safe_load(tmp_path / "vllm_fq_modelopt_state.pth")["modelopt_state_weights"]
+    assert not any("weight_quantizer" in k for k in fq_weights)
+    assert torch.equal(
+        fq_weights["model.layers.0.self_attn.q_proj.input_quantizer"]["_pre_quant_scale"],
+        torch.full((32,), 2.0, dtype=torch.bfloat16),
+    )
+
+    wq_leaves = list(attn.o_proj.weight_quantizer)
+    if is_moe_model:
+        assert torch.equal(
+            exported_sd["model.layers.0.mlp.experts.0.gate_proj.weight"], exp_gu0[:32]
+        )
+        wq_leaves += [
+            sub
+            for qlist in (
+                experts.gate_up_proj_weight_quantizers,
+                experts.down_proj_weight_quantizers,
+            )
+            for seq_q in qlist
+            for sub in seq_q
+        ]
+    assert all((not q.is_enabled) if inplace_mem_efficient else q.is_enabled for q in wq_leaves)
+    if not inplace_mem_efficient:
+        assert torch.equal(attn.o_proj.weight, raw_o)

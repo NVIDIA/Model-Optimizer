@@ -155,6 +155,7 @@ Changelog
 - Hugging Face export now shares the global weight scale across compatible Q, K and V projections in skipped multi-token prediction (MTP) heads for NVFP4, W4A8 AWQ and PRQ. Re-export affected checkpoints for engines that fuse these projections.
 - HF PTQ automatic device placement now rejects disk offload before loading weights unless ``--offload_folder`` is set. Set ``--offload_folder`` (without ``--use_seq_device_map``), or free device memory before retrying.
 - ``export_hf_checkpoint`` now preserves the model's generation settings. Exporting a model with sampling disabled and ``top_k`` or ``top_p`` set no longer enables sampling.
+- ``export_hf_vllm_fq_checkpoint`` now folds ``SequentialQuantizer`` weight quantizers (such as ``W4A8_AWQ_BETA_CFG``) on dense and fused-MoE layers instead of writing unquantized weights, and leaves fused-MoE per-expert weight quantizers disabled after ``inplace_mem_efficient=True`` exports. Re-export affected vLLM fake-quant checkpoints.
 
 
 *ONNX*
