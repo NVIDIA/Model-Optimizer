@@ -1,0 +1,58 @@
+# Nemotron 3.5 Super text-only QAOPD. See README.md.
+# Model ID, revision and license: sources.lock.json.
+defaults: ../../qaopd.yaml
+
+policy:
+  quant_cfg: quantization.yaml
+  # Keep optimizer state on GPU to limit host-memory use between phases.
+  offload_optimizer_for_refit: false
+  offload_optimizer_for_logprob: false
+  tokenizer:
+    chat_template_kwargs:
+      enable_thinking: false
+  hf_config_overrides:
+    router_aux_loss_coef: 0
+  megatron_cfg:
+    tensor_model_parallel_size: 2
+    expert_model_parallel_size: 8
+    sequence_parallel: true
+    mtp_num_layers: 0
+    freeze_vision_model: true
+    freeze_vision_projection: true
+    freeze_sound_encoder: true
+    freeze_sound_projection: true
+    freeze_moe_router: true
+    moe_router_dtype: fp32
+    moe_router_load_balancing_type: none
+    moe_router_bias_update_rate: 0.0
+    moe_enable_deepep: false
+    moe_token_dispatcher_type: alltoall
+    moe_shared_expert_overlap: false
+    bias_activation_fusion: false
+  generation:
+    vllm_cfg:
+      tensor_parallel_size: 4
+      expert_parallel_size: 4
+      gpu_memory_utilization: 0.5
+    vllm_kwargs:
+      mamba_ssm_cache_dtype: float32
+      limit_mm_per_prompt:
+        image: 0
+        video: 0
+
+teacher:
+  megatron_cfg:
+    mtp_num_layers: 0
+    freeze_moe_router: true
+    moe_router_dtype: fp32
+    moe_router_load_balancing_type: none
+    moe_router_bias_update_rate: 0.0
+    moe_enable_deepep: false
+    moe_token_dispatcher_type: alltoall
+    moe_shared_expert_overlap: false
+    bias_activation_fusion: false
+
+# Example topology, not a measured hardware minimum.
+cluster:
+  num_nodes: 4
+  gpus_per_node: 4

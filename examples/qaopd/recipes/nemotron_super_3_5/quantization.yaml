@@ -1,0 +1,72 @@
+# Shared ModelOpt PTQ and QAOPD quantization recipe.
+metadata:
+  recipe_type: ptq
+  description: Nemotron 3.5 Super mixed NVFP4 and FP8 student
+imports:
+  nvfp4: configs/numerics/nvfp4
+  fp8: configs/numerics/fp8
+quantize:
+  algorithm:
+    method: max
+    layerwise:
+      enable: false
+  quant_cfg:
+    - quantizer_name: '*'
+      enable: false
+    - quantizer_name: '*.experts.*weight_quantizer'
+      cfg: {$import: nvfp4}
+    - quantizer_name: '*.experts.*input_quantizer'
+      cfg: {$import: nvfp4}
+    - quantizer_name: '*shared_experts*weight_quantizer'
+      cfg: {$import: nvfp4}
+    - quantizer_name: '*shared_experts*input_quantizer'
+      cfg: {$import: nvfp4}
+    - quantizer_name: '*[qkvo]_proj.weight_quantizer'
+      cfg: {$import: fp8}
+    - quantizer_name: '*[qkvo]_proj.input_quantizer'
+      cfg: {$import: fp8}
+    - quantizer_name: '*mixer.in_proj.weight_quantizer'
+      cfg: {$import: fp8}
+    - quantizer_name: '*mixer.in_proj.input_quantizer'
+      cfg: {$import: fp8}
+    - quantizer_name: '*mixer.out_proj.weight_quantizer'
+      cfg: {$import: fp8}
+    - quantizer_name: '*mixer.out_proj.input_quantizer'
+      cfg: {$import: fp8}
+    - quantizer_name: '*self_attention.linear_qkv.weight_quantizer'
+      cfg: {$import: fp8}
+    - quantizer_name: '*self_attention.linear_qkv.input_quantizer'
+      cfg: {$import: fp8}
+    - quantizer_name: '*self_attention.linear_proj.weight_quantizer'
+      cfg: {$import: fp8}
+    - quantizer_name: '*self_attention.linear_proj.input_quantizer'
+      cfg: {$import: fp8}
+    - quantizer_name: '*[qkv]_bmm_quantizer'
+      # Native real export cannot carry internal BMM quantizers into vLLM.
+      enable: false
+      # QDQ-only experiment variant: replace enable:false with
+      # cfg: {$import: fp8, use_constant_amax: true}, and set real_quant=false.
+    - quantizer_name: '*lm_head*weight_quantizer'
+      cfg: {$import: fp8}
+    - quantizer_name: '*lm_head*input_quantizer'
+      cfg: {$import: fp8}
+    - quantizer_name: '*output_layer.weight_quantizer'
+      cfg: {$import: fp8}
+    - quantizer_name: '*output_layer.input_quantizer'
+      cfg: {$import: fp8}
+    - quantizer_name: '*vision*'
+      enable: false
+    - quantizer_name: '*radio_model*'
+      enable: false
+    - quantizer_name: '*visual*'
+      enable: false
+    - quantizer_name: '*multi_modal_projector*'
+      enable: false
+    - quantizer_name: '*mlp1*'
+      enable: false
+    - quantizer_name: '*audio*'
+      enable: false
+    - quantizer_name: '*sound*'
+      enable: false
+    - quantizer_name: '*mtp*'
+      enable: false
