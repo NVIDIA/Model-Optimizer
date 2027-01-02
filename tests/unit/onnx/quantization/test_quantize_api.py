@@ -88,6 +88,34 @@ OPSET_SCENARIOS = [
 ]
 
 
+@pytest.mark.parametrize("external_data", [False, True])
+def test_quantize_keeps_output_when_path_matches_ir_intermediate(tmp_path, external_data):
+    model_path = tmp_path / "model.onnx"
+    output_path = tmp_path / f"model_ir{trt_utils.MAX_IR_VERSION}.onnx"
+    export_as_onnx(
+        SimpleMLP(fi=64, f1=64, f2=64, fo=64),
+        torch.randn(2, 16, 64),
+        onnx_filename=str(model_path),
+        opset=19,
+    )
+    model = onnx.load(model_path)
+    model.ir_version = trt_utils.MAX_IR_VERSION + 1
+    onnx.save(model, model_path)
+
+    moq.quantize(
+        str(model_path),
+        output_path=str(output_path),
+        quantize_mode="int8",
+        calibration_eps=["cpu"],
+        use_external_data_format=external_data,
+    )
+
+    onnx.checker.check_model(str(output_path))
+    assert any(node.op_type == "QuantizeLinear" for node in onnx.load(output_path).graph.node)
+    if external_data:
+        assert output_path.with_name(output_path.name + "_data").is_file()
+
+
 def test_quantize_rejects_trt_plugins_with_trt_rtx_abi():
     with pytest.raises(
         ValueError,
