@@ -179,6 +179,28 @@ def _sorted_names(names: list[str] | None) -> list[str] | None:
     return sorted(set(names)) if names else None
 
 
+def _map_to_float_tensor_names(qdq_model: onnx.ModelProto, quantized_tensors: set[str]) -> set[str]:
+    """Translate quantized tensor names from a QDQ baseline to the float tensors they quantize.
+
+    A baseline produced by a tool like ONNX Runtime gives each QuantizeLinear output its
+    own name (for example ``c_QuantizeLinear_Output`` for float tensor ``c``), so the names
+    returned by :func:`get_quantized_tensors` match nothing in the float model being tuned.
+    Follow each such tensor back to the input of the QuantizeLinear that produced it. Names
+    with no QuantizeLinear producer, such as weights dequantized in place or names already
+    shared with the float model, pass through unchanged.
+    """
+    producer = {output: node for node in qdq_model.graph.node for output in node.output}
+
+    float_names = set()
+    for name in quantized_tensors:
+        node = producer.get(name)
+        if node is not None and node.op_type == "QuantizeLinear" and node.input:
+            float_names.add(node.input[0])
+        else:
+            float_names.add(name)
+    return float_names
+
+
 def region_pattern_autotuning_workflow(
     model_or_path: str | onnx.ModelProto,
     output_dir: Path | None = None,
@@ -378,7 +400,9 @@ def region_pattern_autotuning_workflow(
         if qdq_baseline_path.exists():
             logger.info(f"Importing patterns from QDQ baseline: {qdq_baseline_model}")
             qdq_model = onnx.load(str(qdq_baseline_path))
-            quantized_tensors = get_quantized_tensors(qdq_model)
+            quantized_tensors = _map_to_float_tensor_names(
+                qdq_model, get_quantized_tensors(qdq_model)
+            )
             logger.debug(f"Found {len(quantized_tensors)} quantized tensors in baseline")
             autotuner.import_insertion_points(quantized_tensors)
             logger.info("Pattern import complete")
