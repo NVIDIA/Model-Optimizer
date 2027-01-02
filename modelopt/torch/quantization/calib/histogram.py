@@ -255,7 +255,8 @@ def _compute_amax_entropy(calib_hist, calib_bin_edges, num_bits, unsigned, strid
             if digitized != -1:
                 new_density[idx] = new_density_counts[digitized]
 
-        total_counts_new = np.sum(new_density) + np.sum(bins[i:])
+        retained_count = np.sum(new_density)
+        total_counts_new = retained_count + np.sum(bins[i:])
         _normalize_distr(new_density)
 
         reference_density = np.array(bins[: len(digitized_space)])
@@ -270,7 +271,8 @@ def _compute_amax_entropy(calib_hist, calib_bin_edges, num_bits, unsigned, strid
 
         _normalize_distr(reference_density)
 
-        ent = entropy(reference_density, new_density)
+        # An empty prefix has no distribution. A NaN would win the minimum search.
+        ent = entropy(reference_density, new_density) if retained_count > 0 else np.inf
         divergences.append(ent)
         arguments.append(i)
 
