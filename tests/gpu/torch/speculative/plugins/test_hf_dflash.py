@@ -18,13 +18,18 @@
 These tests require a CUDA GPU. CPU-only tests are in tests/unit/.
 """
 
+import importlib
+
 import pytest
 import torch
+import transformers
+from _test_utils.examples.run_command import MODELOPT_ROOT
 from _test_utils.torch.speculative.dflash import get_dflash_config
 from _test_utils.torch.transformers_models import get_tiny_llama
 
 import modelopt.torch.speculative as mtsp
 from modelopt.torch.speculative.plugins.dflash_flex_attention import is_block_mask
+from modelopt.torch.speculative.plugins.sharded_adamw import ShardedMasterWeightAdamW
 
 BLOCK_SIZE = 4
 NUM_DRAFT_LAYERS = 2
@@ -428,3 +433,62 @@ class TestDFlashFlexAttentionGPU:
         grads = [p.grad for p in compiled.dflash_module.parameters() if p.grad is not None]
         assert grads, "no draft gradients were produced"
         assert all(torch.isfinite(g).all() for g in grads)
+
+
+@pytest.mark.skipif(
+    torch.cuda.device_count() < 4 or torch.cuda.device_count() % 2 != 0,
+    reason="Two equal optimizer groups need an even number of GPUs >= 4",
+)
+def test_sharded_trainer_resume(dist_workers, tmp_path):
+    """Save from two groups, then take the next update with a single larger group."""
+    dist_workers.run(_resume_sharded_trainer, tmp_path)
+
+
+def _resume_sharded_trainer(rank, size, tmp_path):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(MODELOPT_ROOT / "examples" / "speculative_decoding"))
+        example = importlib.import_module("eagle_utils")
+
+    def train(shards, *, stop=False, resume=None):
+        transformers.set_seed(42)
+        model = get_tiny_llama(num_hidden_layers=4, dtype=torch.bfloat16)
+        config = get_dflash_config()
+        config.update(dflash_fp32_master_weights=True, dflash_num_anchors=4)
+        mtsp.convert(model, [("dflash", config)])
+        args = transformers.TrainingArguments(
+            output_dir=str(tmp_path / str(shards)),
+            max_steps=2,
+            per_device_train_batch_size=1,
+            learning_rate=0.001,
+            report_to=[],
+        )
+        args.master_weight_shard_size = shards
+        data = [{"input_ids": torch.randint(0, 32, (32,))} for _ in range(2 * size)]
+        trainer = example.EagleTrainerWithAccLog(model, args, train_dataset=data)
+        if stop:
+            trainer.add_callback(example.StopAtStepCallback(1))
+        trainer.train(resume_from_checkpoint=resume)
+        return trainer
+
+    dense = train(1)
+    split = train(size // 2, stop=True)
+    load = ShardedMasterWeightAdamW.load_state_dict
+
+    def check_device(self, state_dict):
+        assert all(s["master"].device.type == "cpu" for s in state_dict["state"].values())
+        load(self, state_dict)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ShardedMasterWeightAdamW, "load_state_dict", check_device)
+        resumed = train(size, resume=str(tmp_path / str(size // 2) / "checkpoint-1"))
+
+    assert resumed.lr_scheduler.state_dict() == dense.lr_scheduler.state_dict()
+    torch.testing.assert_close(resumed.model.state_dict(), dense.model.state_dict(), rtol=0, atol=0)
+    if rank == 0:
+        actual = resumed.optimizer.state_dict()
+        expected = dense.optimizer.state_dict()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0, check_device=False)
+    else:
+        # Even the second group's leader must not assemble a dense checkpoint.
+        with pytest.raises(RuntimeError):
+            split.optimizer.state_dict()

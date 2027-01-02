@@ -19,6 +19,8 @@ import torch
 import torch.distributed as dist
 from torch.distributed.optim import ZeroRedundancyOptimizer
 
+from modelopt.torch.utils.distributed import allgather
+
 from .master_weight_adamw import MasterWeightAdamW
 
 __all__ = ["ShardedMasterWeightAdamW"]
@@ -63,8 +65,7 @@ class ShardedMasterWeightAdamW(ZeroRedundancyOptimizer):
         # Only exchange the layout as Python objects. A late first gradient means
         # the set of initialized parameters can differ between shards.
         layout = {i: (s["step"].item(), [k for k in s if k != "step"]) for i, s in local.items()}
-        layouts: list[dict] = [{} for _ in range(self.world_size)]
-        dist.all_gather_object(layouts, layout, group=self.process_group)
+        layouts = allgather(layout, group=self.process_group)
         state = {}
         for owner, entries in enumerate(layouts):
             src = dist.get_global_rank(self.process_group, owner)

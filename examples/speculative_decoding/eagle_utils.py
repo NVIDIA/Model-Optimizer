@@ -28,6 +28,8 @@ import transformers
 from datasets import load_dataset
 from scripts.ar_validate import validate_ar
 from transformers import Trainer, TrainerCallback
+from transformers.trainer import OPTIMIZER_NAME, SCHEDULER_NAME
+from transformers.utils import check_torch_load_is_safe
 
 import modelopt
 from modelopt.torch.speculative.eagle.utils import (
@@ -374,6 +376,25 @@ class EagleTrainerWithAccLog(Trainer):
             if torch.distributed.get_global_rank(optimizer.process_group, 0) == 0:
                 optimizer.consolidate_state_dict()
         super()._save_optimizer_and_scheduler(output_dir)
+
+    def _load_optimizer_and_scheduler(self, checkpoint):
+        optimizer = getattr(self.optimizer, "optimizer", self.optimizer)
+        if not isinstance(optimizer, ShardedMasterWeightAdamW):
+            return super()._load_optimizer_and_scheduler(checkpoint)
+        if checkpoint is None:
+            return
+        state = Path(checkpoint) / OPTIMIZER_NAME
+        scheduler = Path(checkpoint) / SCHEDULER_NAME
+        if state.is_file() and scheduler.is_file():
+            check_torch_load_is_safe()
+            # Trainer maps the full DDP checkpoint to each GPU. Map it on CPU so
+            # each rank reads only the tensors selected by the local optimizer.
+            self.optimizer.load_state_dict(
+                torch.load(state, map_location="cpu", mmap=True, weights_only=True)
+            )
+            self.lr_scheduler.load_state_dict(
+                torch.load(scheduler, map_location="cpu", weights_only=True)
+            )
 
     def training_step(self, *args, **kwargs):
         """Average mean losses once and restore the shared accumulation count."""
