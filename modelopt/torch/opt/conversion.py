@@ -442,6 +442,27 @@ def get_mode(model: nn.Module) -> ModeDescriptor | None:
     return None
 
 
+def _copy_state_containers(value: Any, memo: dict[int, Any]) -> Any:
+    """Copy plain containers, preserving shared references without cloning tensor storage."""
+    if type(value) not in (dict, list, tuple):
+        return value
+
+    key = id(value)
+    if key in memo:
+        return memo[key]
+    if type(value) is dict:
+        memo[key] = {}
+        for k, v in value.items():
+            memo[key][k] = _copy_state_containers(v, memo)
+    elif type(value) is list:
+        memo[key] = []
+        memo[key].extend(_copy_state_containers(v, memo) for v in value)
+    else:
+        # A tuple may already have been copied through a mutable child.
+        memo.setdefault(key, tuple(_copy_state_containers(v, memo) for v in value))
+    return memo[key]
+
+
 def modelopt_state(model: nn.Module) -> dict[str, Any]:
     """Return the modelopt state dict describing the modifications to the model.
 
@@ -464,7 +485,8 @@ def modelopt_state(model: nn.Module) -> dict[str, Any]:
         model: the modelopt-modified model.
 
     Returns:
-        An modelopt state dictionary describing the modifications to the model.
+        A state dictionary with independent plain dictionaries, lists and tuples.
+        Leaf values such as tensors are shared. Clone tensors before modifying them in place.
     """
     # unwrap model
     model = unwrap_model(model, force_unwrap=True)
@@ -486,7 +508,7 @@ def modelopt_state(model: nn.Module) -> dict[str, Any]:
 
     # construct state dict and return it
     objs = {
-        "modelopt_state_dict": state_dict,  # empty state_dict is okay (saving regular models)
+        "modelopt_state_dict": _copy_state_containers(state_dict, {}),
         "modelopt_version": __version__,
     }
     return objs
