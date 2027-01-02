@@ -167,7 +167,7 @@ The blend in [data_blend.yaml](data_blend.yaml) is 30% pretraining-style text an
 | Dataset | Weight | Unique tokens (our run) | Epochs in 100B |
 | --- | --- | --- | --- |
 | Nemotron-Pretraining-SFT-v1 / General (10M docs) | 15 | 16B | 0.9 |
-| Nemotron-Pretraining-SFT-v1 / Code (10M docs) | 5 | 6.7B | 0.7 |
+| Nemotron-Pretraining-SFT-v1 / Code (10M docs) | 5 | 6.7B | 0.8 |
 | Nemotron-Pretraining-SFT-v1 / MATH (10M docs) | 10 | 12B | 0.8 |
 | Nemotron-SFT-Math-v4 | 18 | 6.7B | 2.7 |
 | Nemotron-SFT-Competitive-Programming-v2 / python_00 | 12 | 6.7B | 1.8 |
@@ -322,7 +322,7 @@ done
 
 **tau3-bench Banking** has no built-in launcher task. It runs the NeMo Gym recipe `nemotron_recipes/lightning-3.5/instruct/gym/tau3.sh` from the [NeMo Gym repository](https://github.com/NVIDIA-NeMo/Gym) as a `nemo_gym` task. Before launching it:
 
-1. Run [setup_gym_tau3.sh](setup_gym_tau3.sh) once in the `nvcr.io/nvidia/eval-factory/nemo-gym:26.05` container (the image the yaml runs this task in), with a shared directory `<gym_pin>` mounted at `/gym-pin`. It clones Gym at commit `e590c4f` into `/gym-pin/Gym`, installs it into `/gym-pin/Gym/.venv`, pins tau2 as the recipe does and prepares the benchmark data.
+1. Run [setup_gym_tau3.sh](setup_gym_tau3.sh) once in the `nvcr.io/nvidia/eval-factory/nemo-gym:26.05` container (the image the yaml runs this task in), with a shared directory `<gym_pin>` mounted at `/gym-pin`. It clones Gym at commit `e590c4f`, the commit the recipe pins, into `/gym-pin/Gym`, installs it into `/gym-pin/Gym/.venv`, pins tau2 as the recipe does and prepares the benchmark data.
 2. Uncomment the `/gym-pin` mount in the yaml and point it at `<gym_pin>`, the directory that contains `Gym/`, not at the checkout itself.
 3. Launch it. The launcher reads the `nemo_gym` task from the Gym container's own task list, so it needs no `NEMO_EVALUATOR_TRUST_UNLISTED_TASKS` opt-in: `nemo-evaluator-launcher run --config nemo_evaluator.yaml -t nemo_gym -o deployment.checkpoint_path=${CKPT} -o "deployment.extra_args='--moe-backend triton'"`
 

@@ -21,7 +21,7 @@
 set -ex
 export UV_CACHE_DIR=/gym-pin/uv-cache UV_PYTHON_INSTALL_DIR=/gym-pin/uv-python
 export PATH=/root/.local/bin:$PATH
-GYM_PIN=e590c4fadd36a89ab4b826497a7414b4a9de281c
+GYM_PIN=e590c4fadd36a89ab4b826497a7414b4a9de281c  # the Gym commit the recipe pins
 BENCH=tau2/configs/banking_bm25_grep_artificial_analysis
 
 # Pinned Gym checkout, installed into its own .venv (the yaml activates this environment).

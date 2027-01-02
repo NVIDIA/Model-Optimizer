@@ -640,6 +640,8 @@ torchrun --nproc_per_node 2 prune_minitron.py \
     --output_hf_path "${OUTPUT_ROOT:-/tmp}/Nemotron-3-Nano-30B-A3B-BF16-Pruned-3B-Active"
 ```
 
+For a full active-parameter prune followed by distillation, see the [Nemotron-3.5-Lightning-30B-A3B tutorial](tutorials/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/README.md).
+
 **Prune by memory footprint** — prune to fit a target GPU memory budget (weights + KV-cache at the given sequence length and batch size, assuming BF16):
 
 <!-- modelopt-snippet: bridge-prune-memory -->

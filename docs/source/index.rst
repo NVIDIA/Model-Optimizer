@@ -121,10 +121,10 @@ Release notes, technical updates, examples, and deployment stories from the Mode
        <p>DSpark and Domino share a DFlash backbone but make different correction-head tradeoffs: ModelOpt's <code>vanilla</code> Markov head versus a GRU.</p>
        <div class="announcement-card-tags"><span>speculative-decoding</span><span>dflash</span><span>dspark</span><span>domino</span><span>architecture</span></div>
      </article>
-     <article class="announcement-card" data-date="2026-06-16" data-title="Minitron Pruning + Distillation Results for Nemotron Nano 2 and Nemotron 3 Nano" data-summary="Results and findings of the retired Nemotron-Nano-9B-v2 and Nemotron-3-Nano-30B-A3B prune + distill tutorials. The Nemotron-3.5-Lightning tutorial now carries the recipe." data-tags="pruning distillation megatron-bridge">
+     <article class="announcement-card" data-date="2026-06-16" data-title="Minitron Pruning + Distillation Results for Nemotron Nano 2 and Nemotron 3 Nano" data-summary="Results and findings of the deprecated Nemotron-Nano-9B-v2 and Nemotron-3-Nano-30B-A3B prune + distill tutorials. The Nemotron-3.5-Lightning tutorial now carries the recipe." data-tags="pruning distillation megatron-bridge">
        <div class="announcement-card-meta">June 16, 2026 &middot; Model Optimizer Team</div>
        <h2><a href="announcements/20260616-minitron-nemotron-nano.html">Minitron Pruning + Distillation Results for Nemotron Nano 2 and Nemotron 3 Nano</a></h2>
-       <p>Results and findings of the retired Nemotron-Nano-9B-v2 and Nemotron-3-Nano-30B-A3B prune + distill tutorials. The Nemotron-3.5-Lightning tutorial now carries the recipe.</p>
+       <p>Results and findings of the deprecated Nemotron-Nano-9B-v2 and Nemotron-3-Nano-30B-A3B prune + distill tutorials. The Nemotron-3.5-Lightning tutorial now carries the recipe.</p>
        <div class="announcement-card-tags"><span>pruning</span><span>distillation</span><span>megatron-bridge</span></div>
      </article>
    </div>

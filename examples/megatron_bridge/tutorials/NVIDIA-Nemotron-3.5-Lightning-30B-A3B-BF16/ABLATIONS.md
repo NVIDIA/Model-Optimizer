@@ -85,7 +85,7 @@ The two largest relative drops are on τ³-bench Banking (−23%) and AA-Omnisci
 |---|---|---|
 | A | 36 / 64 | – |
 | B | 38 / 62 | Adds Agentic-v4 knowledge_agent (6), Agentic-v2 interactive_agent (5) and Pretraining-Specialized-v1.2 Fact-Seeking (10) on top of A's weights, so every source of A shrinks by 17% |
-| C (final) | 30 / 70 | Weights sum to 100. Adds knowledge_agent (5) and interactive_agent (4), no Fact-Seeking. Pretraining-style 36.7 → 30 (General 20 → 15, Code 6.67 → 5), Math-v4 20 → 18, competitive programming 20 → 18, Science so 7 → 6.5, instruction-following chat 4 → 5 |
+| C (final) | 30 / 70 | Weights sum to 100. Adds knowledge_agent (5) and interactive_agent (4), no Fact-Seeking. Pretraining-style 36.7 → 30 (General 20 → 15, Code 6.67 → 5), Math-v4 20 → 18, competitive programming 20 → 18, Science so 7 → 6.5, syn_mcq 0.4 → 0.5, instruction-following chat 4 → 5 |
 
 Final models (full datasets, README repeat counts):
 
@@ -113,7 +113,7 @@ Standard errors are about 0.5 (GPQA), 0.6–0.9 (SciCode, IFBench), 0.8–1.3 (A
 
 - **Harness:** NeMo Evaluator (nemo-skills tasks; τ³-bench through NeMo Gym), vLLM, reasoning on, T=1.0, top_p=0.95 (AA-LCR top_p=1.0). The settings and launch commands are in [the README](README.md#5-evaluate), and the teacher's scores against the model card in [its results](README.md#results).
 - **Repeats** (from SE vs number of repeats on the teacher): MMLU-Pro 1, GPQA 16 (8 for ablations, 4 for screening), SciCode 8, AA-LCR 16, IFBench 8, AA-Omniscience 10, τ³-bench 16. At ×8, AA-LCR's SE is about 1.8, too coarse to separate final models. The teacher's MMLU-Pro uses 2 repeats.
-- **Ablation runs** use the MMLU-Pro fixed 2000-question subset ×1, GPQA ×8, SciCode test ×4 and AA-LCR ×8 (×4 for early pre-KD screening). Their standard errors are about 0.95 / 0.6–1.2 / 0.1–2.8 / 1.5–1.8 points; treat gaps under about 1.5 SE as ties.
+- **Ablation runs** use the MMLU-Pro fixed 2000-question subset ×1, GPQA ×8, SciCode test ×4 and AA-LCR ×8 (×4 for early pre-KD screening). Their standard errors across repeats (binomial for MMLU-Pro ×1) are about 0.95 / 0.6–1.2 / 0.1–2.8 / 0.6–1.7 points; treat gaps under about 1.5 SE as ties.
 - **SciCode split:** the default nemo-skills split adds the 15 easier validation problems (80 problems in all) and gives 38.4 (34.9 on the test split of the same run). The card uses the 65-problem test split only.
 - **Pruned and short-KD students:** these need `--moe-backend triton` (the default flashinfer MoE kernel crashes on pruned expert shapes) and a 98,304-token output cap. Pruned models without KD loop on about a third of samples. The cap and backend do not move the teacher's scores (MMLU-Pro 2000-question subset 81.95, GPQA ×4 74.50).
 

@@ -7,7 +7,7 @@
 | Token-budgeted data blends | Prepare weighted subsets for fast experiments | \[[Link](#prepare-token-budgeted-data-blends)\] |
 | Chat JSONL blends | Weighted chat data for assistant-only loss | \[[Link](#chat-jsonl-blends-for-assistant-only-loss)\] |
 | `reasoning_content` for Post-Training v3 | Control how chain-of-thought traces are handled | \[[Link](#reasoning_content-for-post-training-v3-datasets)\] |
-| Nemotron Pre/Post-Training Datasets | Ready-to-run commands for all Nemotron datasets | \[[Link](#ready-to-run-tokenization-commands)\] |
+| Nemotron Pre/Post-Training Datasets | Ready-to-run commands for the Nemotron 3 Nano tutorial datasets | \[[Link](#ready-to-run-tokenization-commands)\] |
 
 The distillation and pre-training scripts in Megatron-Bridge or Megatron-LM expect data pre-tokenized in Megatron's binary indexed format (`.bin` / `.idx`).
 Use the `megatron_preprocess_data` utility to tokenize any JSONL or Hugging Face dataset.
@@ -210,7 +210,7 @@ python -m modelopt.torch.utils.plugins.megatron_preprocess_data \
 
 ## Ready-to-run tokenization commands
 
-Tokenization commands for all Nemotron Pre-Training and Post-Training datasets used in Megatron-Bridge distillation experiments.
+Tokenization commands for the Nemotron Pre-Training and Post-Training datasets of the deprecated Nemotron 3 Nano distillation tutorials. For the current [Nemotron 3.5 Lightning blend](../megatron_bridge/tutorials/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/data_blend.yaml), use [token-budgeted data blends](#prepare-token-budgeted-data-blends) instead.
 
 Two parameters vary by model — set them before running the commands below:
 
