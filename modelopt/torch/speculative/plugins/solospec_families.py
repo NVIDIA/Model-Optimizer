@@ -28,11 +28,20 @@ from torch import nn
 
 from modelopt.torch.models import get_spec, get_specs, import_model_modules
 
-__all__ = ["RecurrentMixer", "SoloSpecFamily", "family_of", "overriding", "register_modeling"]
+from .solospec_draft import replay_advance
+
+__all__ = [
+    "FAMILY_FIELDS",
+    "RecurrentMixer",
+    "SoloSpecFamily",
+    "family_of",
+    "register_modeling",
+    "route_topk",
+]
 
 
 @contextmanager
-def overriding(objects: Iterable, name: str, value):
+def _overriding(objects: Iterable, name: str, value):
     """Set attribute ``name`` of every object to ``value``, and back to its own on exit."""
     objects = list(objects)
     saved = [getattr(o, name) for o in objects]
@@ -43,6 +52,23 @@ def overriding(objects: Iterable, name: str, value):
     finally:
         for o, v in zip(objects, saved):
             setattr(o, name, v)
+
+
+def route_topk(objects: Iterable, attr: str, k: int, what: str) -> AbstractContextManager:
+    """Context under which ``objects`` route each token to its top ``k`` experts: a ``draft_topk``.
+
+    ``objects`` are a ``what`` model's MoE routers, or the configs they read, whose ``attr`` is the
+    number of experts per token. Refuses a model without them, or a larger ``k``, changing nothing.
+    """
+    objects = list(objects)
+    if not objects:
+        raise NotImplementedError(f"This {what} has no MoE layers to route.")
+    native = min(getattr(o, attr) for o in objects)
+    if k > native:
+        raise ValueError(
+            f"solospec_draft_moe_topk {k} exceeds the model's {native} experts per token."
+        )
+    return _overriding(objects, attr, k)
 
 
 @dataclass(frozen=True)
@@ -68,7 +94,8 @@ class SoloSpecFamily:
     lora_target_modules: str
     # The mixer of the recurrent layers; None for a family without them.
     recurrent: RecurrentMixer | None = None
-    # Makes transformers' modules compute like the served verifier; run once when converting.
+    # Makes transformers' modules compute like the served verifier, or warns of numerics SoloSpec
+    # is not validated with; run once when converting.
     match_serving_numerics: Callable[[nn.Module], None] | None = None
     # (model) -> context under which transformers' module-level code computes like the served
     # verifier; every forward of the converted model runs in it.
@@ -105,11 +132,10 @@ def register_modeling(
 ):
     """Register the behaviour of ``model_type`` that SoloSpec's generic code lacks.
 
-    ``advance`` advances the states of the model's recurrent layers, which SoloSpec cannot draft
-    through without one; ``anchor_states`` lets the clean pass run in one forward (see
-    :class:`RecurrentMixer`); ``match_serving_numerics`` runs once when converting and
-    ``serving_context`` around every forward; ``draft_topk`` and ``draft_shared_topk`` route the
-    draft pass's MoE layers (see :class:`SoloSpecFamily`).
+    ``advance`` replaces :func:`replay_advance` for the model's recurrent layers; ``anchor_states``
+    lets the clean pass run in one forward (see :class:`RecurrentMixer`); ``match_serving_numerics``
+    runs once when converting and ``serving_context`` around every forward; ``draft_topk`` and
+    ``draft_shared_topk`` route the draft pass's MoE layers (see :class:`SoloSpecFamily`).
     """
     for registry, value in (
         (_ADVANCE, advance),
@@ -137,8 +163,8 @@ def family_of(config) -> SoloSpecFamily:
         )
     data = spec.solospec_spec
     recurrent = None
-    advance = _ADVANCE.get(model_type)
-    if data.recurrent_mixer is not None and advance is not None:
+    if data.recurrent_mixer is not None:
+        advance = _ADVANCE.get(model_type, replay_advance)
         recurrent = RecurrentMixer(
             attr=data.recurrent_mixer, advance=advance, anchor_states=_ANCHOR_STATES.get(model_type)
         )
@@ -152,6 +178,14 @@ def family_of(config) -> SoloSpecFamily:
         draft_shared_topk=_DRAFT_SHARED_TOPK.get(model_type),
     )
 
+
+# Config fields that some family reads alone; every other family refuses a value for them.
+FAMILY_FIELDS = frozenset(
+    name
+    for spec in get_specs()
+    if spec.solospec_spec is not None
+    for name, _ in spec.solospec_spec.config_defaults
+)
 
 # Model-specific behaviour registers itself on import, so it is imported once register_modeling
 # exists.
