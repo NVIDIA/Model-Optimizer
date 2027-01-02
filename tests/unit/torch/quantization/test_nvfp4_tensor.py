@@ -176,3 +176,15 @@ def test_cutlass_fp4_scale_to_modelopt_fp4_scale_undoes_the_swizzle(weight_shape
     assert restored.dtype == torch.float8_e4m3fn
     assert restored.is_contiguous()  # consumers index it flatly
     assert torch.equal(restored.view(torch.uint8), scale)
+
+
+def test_nvfp4_fallback_decodes_packed_pairs():
+    packed = torch.arange(256).byte().view(16, 16).t()
+    tensor = NVFP4QTensor(torch.Size((16, 32)), torch.bfloat16, packed)
+    scales = torch.tensor([0.5, 2.0]).repeat(16, 1).to(torch.float8_e4m3fn)
+    result = tensor.dequantize(scale=scales, double_scale=0.25, block_sizes={-1: 16})
+    codes = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(1)
+    expected = (
+        nvfp4_tensor.e2m1_values[codes.long()] * scales.float().repeat_interleave(16, 1) * 0.25
+    )
+    assert torch.equal(result.view(torch.int16), expected.bfloat16().view(torch.int16))

@@ -15,6 +15,8 @@
 
 """Implements NVFP4 quantization for efficient tensor storage and computation."""
 
+import functools
+
 import torch
 from torch.distributed.tensor import DTensor
 
@@ -399,24 +401,17 @@ class NVFP4QTensor(BaseQuantizedTensor):
             weights_scaling_factor_2,
         )
 
+    @staticmethod
+    @functools.cache
+    def _e2m1_pairs(device: torch.device) -> torch.Tensor:
+        # The low nibble holds the first value in each pair.
+        pairs = torch.stack((e2m1_values.repeat(16), e2m1_values.repeat_interleave(16)), dim=1)
+        return pairs.to(device)
+
     def dequantize(self, dtype: torch.dtype = None, fast=False, **kwarg):
         """Dequantze NVFP4 packed tensor to a target dtype."""
         if dtype is None:
             dtype = self.metadata["dtype"]
-
-        def _unpack_tensor(input: torch.Tensor):
-            # Initialize storage for unpacked tensor
-            unpacked_shape = list(input.shape)
-            unpacked_shape[-1] = unpacked_shape[-1] * 2
-            unpacked = torch.empty(unpacked_shape, dtype=dtype, device=input.device)
-
-            unpacked[..., 1::2] = input >> 4
-            unpacked[..., 0::2] = input & 0x0F
-
-            unpacked = unpacked.reshape(-1)
-            unpacked = self.get_e2m1_values(input.device)[unpacked.long()]
-
-            return unpacked.reshape(unpacked_shape)
 
         # Get scales from kwargs
         if kwarg["scale"].dtype == torch.uint8 and kwarg["scale"].ndim == 1:
@@ -448,9 +443,9 @@ class NVFP4QTensor(BaseQuantizedTensor):
             per_block_scale = q_per_block_scale * per_block_quant_scale
 
             # Unpack and unscale weights
-            deq_data = _unpack_tensor(self._quantized_data)
-
-            deq_data = deq_data.view(
-                (*tuple(deq_data.shape[:-1]), -1, block_size)
-            ) * per_block_scale.unsqueeze(-1)
+            packed = self._quantized_data
+            pairs = self._e2m1_pairs(packed.device)
+            values = pairs.index_select(0, packed.byte().reshape(-1).int())
+            blocks = values.view(*packed.shape[:-1], -1, block_size)
+            deq_data = blocks * per_block_scale.unsqueeze(-1)
             return deq_data.reshape(self.metadata["shape"]).to(dtype)
