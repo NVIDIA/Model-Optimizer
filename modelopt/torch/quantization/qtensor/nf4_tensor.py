@@ -52,13 +52,13 @@ def _dequantize_scalers(scales, double_scale, scale_zeros, dtype):
 
 
 def _quantize_to_nearest_lut(flatten_tensor: torch.Tensor, lut: torch.Tensor) -> torch.Tensor:
-    """Quantize a float16 tensor to nearest value and return the indices of the look-up table."""
-    assert flatten_tensor.dim() == 1, (
-        f"Expect flatten tensor but got input with {flatten_tensor.dim()} dimensions."
-    )
-    diff = (flatten_tensor[:, None] - lut).abs()  # Shape: (numel, 16)
-    indices = diff.argmin(dim=-1)
-    return indices
+    """Return the nearest NF4 code for each normalized value."""
+    # The NF4 levels originate in BF16. FP32 represents all their midpoints exactly.
+    levels = lut.float()
+    bounds = (levels[1:] + levels[:-1]) * 0.5
+    # The distance reduction selected the first code for nonfinite inputs (e.g. 0/0).
+    values = flatten_tensor.nan_to_num(nan=-1.0, posinf=-1.0, neginf=-1.0)
+    return torch.bucketize(values, bounds, right=False, out_int32=True)
 
 
 def _nf4_lookup(quantized_idx: torch.Tensor) -> torch.Tensor:
@@ -105,9 +105,6 @@ class NF4QTensor(BaseQuantizedTensor):
             scales = scales.view(block_input.shape[0], -1)  # shape: (block_input.shape[0], 1)
             scaled_blocks = block_input / scales
 
-            quantized_output = torch.empty(
-                block_input.numel(), dtype=torch.uint8, device=block_input.device
-            )
             flattened = scaled_blocks.flatten()
             quantized_output = _quantize_to_nearest_lut(
                 flattened, nf4_table.to(device=input.device, dtype=input.dtype)
