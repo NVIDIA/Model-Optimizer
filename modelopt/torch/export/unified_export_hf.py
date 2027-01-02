@@ -163,6 +163,7 @@ from .quant_utils import (
     _get_uncalibrated_static_input_module_names,
     _unify_weight_amax,
     assert_prq_exportable,
+    assert_prq_input_scales,
     fuse_prequant_layernorm,
     fuse_prequant_to_linear,
     get_activation_scaling_factor,
@@ -750,14 +751,18 @@ def _export_quantized_weight(
 
     if quantization_format in PRQ_FORMATS:
         # Encode the module's own weight on its fusion group's amax.
+        prq_input = getattr(sub_module, quantizer_attrs.input_quantizer, None)
         packed = prq.pack_weight(
-            weight,
-            getattr(sub_module, quantizer_attrs.weight_quantizer),
-            getattr(sub_module, quantizer_attrs.input_quantizer, None),
+            weight, getattr(sub_module, quantizer_attrs.weight_quantizer), prq_input
         )
         setattr(sub_module, weight_name, nn.Parameter(packed["weight"], requires_grad=False))
         sub_module.register_buffer(quantizer_attrs.weight_scale, packed["weight_scale"])
         sub_module.register_buffer(quantizer_attrs.weight_scale_2, packed["weight_scale_2"])
+        if prq_input is not None and prq_input.is_enabled:
+            sub_module.register_buffer(
+                quantizer_attrs.input_scale,
+                NVFP4QTensor.get_activation_scaling_factor(prq_input).squeeze(),
+            )
         maybe_clear_cuda_cache()
         return
 
@@ -1316,6 +1321,8 @@ def _prepare_model_for_export(model, dtype, is_modelopt_qlora, keep_fused_expert
     # Sourced from HF's name-based all_tied_weights_keys, so it is correct even under FSDP/offload.
     tied_map = TiedWeightMap(model)
     _prepare_moe_inputs(model, dtype, is_modelopt_qlora)
+    # After the fill above, which gives experts calibration routed no tokens an input amax.
+    assert_prq_input_scales(model)
 
     # Resmooth and requantize fused layers
     # TODO: Handle mixed precision

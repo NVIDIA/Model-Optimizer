@@ -47,6 +47,7 @@ from .quantize import prq_encode
 from .reference import _grid_scale, _pow2_shift, check_block_size, codebook_dmax
 
 __all__ = [
+    "check_input_scale",
     "check_weight_packable",
     "decode_weight",
     "encode_weight",
@@ -177,6 +178,37 @@ def iter_prq_weights(module: nn.Module) -> Iterator[tuple[str, list[TensorQuanti
             yield name, quantizers, per_expert
 
 
+def is_nvfp4_input(quantizer: TensorQuantizer) -> bool:
+    """Whether ``quantizer`` quantizes activations as the NVFP4 whose ``input_scale`` export writes.
+
+    Dynamic E2M1 with E4M3 scales per 16 values under its calibrated amax / (6 * 448).
+    ``four_over_six`` scales top out below 448, ``use_constant_amax`` quantizes under 448 rather
+    than the calibrated amax, ``fp8_upcast`` is a KV-cache mode, and a custom backend or bias is
+    not recorded.
+    """
+    block_sizes = quantizer.block_sizes or {}
+    return (
+        quantizer.is_nvfp4_dynamic
+        and block_sizes.get(-1) == 16
+        and not block_sizes.get("four_over_six", False)
+        and not quantizer._use_constant_amax
+        and not quantizer.is_nvfp4_fp8_upcast
+        and getattr(quantizer, "backend", None) is None
+        and quantizer.bias is None
+    )
+
+
+def check_input_scale(input_quantizer) -> None:
+    """Raise unless an enabled NVFP4 input quantizer has the positive, finite amax it exports."""
+    if not (isinstance(input_quantizer, TensorQuantizer) and input_quantizer.is_enabled):
+        return
+    amax = input_quantizer.amax
+    if amax is None or amax.numel() != 1 or not (torch.isfinite(amax) & (amax > 0)).all():
+        raise RuntimeError(
+            "The NVFP4 input quantizer needs a positive, finite per-tensor amax; calibrate it."
+        )
+
+
 def check_weight_packable(
     k: int, quantizer: TensorQuantizer, input_quantizer=None, output_quantizer=None
 ) -> None:
@@ -186,8 +218,11 @@ def check_weight_packable(
         for q in (input_quantizer, output_quantizer)
         for leaf in (q if isinstance(q, SequentialQuantizer) else [q])
     ]
-    if any(isinstance(q, TensorQuantizer) and q.is_enabled for q in activations):
-        raise NotImplementedError("PRQ export is weight-only.")
+    for q in activations:
+        if not (isinstance(q, TensorQuantizer) and q.is_enabled):
+            continue
+        if q is not input_quantizer or not is_nvfp4_input(q):
+            raise NotImplementedError("PRQ export supports NVFP4 inputs as its only activations.")
     # Even a disabled quantizer applies these, and the checkpoint does not record them.
     if any(
         getattr(q, "pre_quant_scale", None) is not None or getattr(q, "rotate_is_enabled", False)
@@ -207,6 +242,7 @@ def pack_weight(
     which export shares across the weights a serving engine fuses (q/k/v, gate/up).
     """
     check_weight_packable(weight.shape[-1], quantizer, input_quantizer)
+    check_input_scale(input_quantizer)
     amax = quantizer.amax
     if amax is None or amax.numel() != 1:
         raise RuntimeError(

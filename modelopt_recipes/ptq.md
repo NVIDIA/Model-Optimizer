@@ -28,7 +28,7 @@ supported combinations.
 ### The shipped recipes
 
 <details>
-<summary>All 40 <code>general/ptq/</code> recipes (click to expand)</summary>
+<summary>All 43 <code>general/ptq/</code> recipes (click to expand)</summary>
 
 | Recipe | Model body | KV cache | Calibration |
 |--------|-----------|----------|-------------|
@@ -72,6 +72,9 @@ supported combinations.
 | `prq1_experts_only` | PRQ1 W1A16 (1.06 bpw), MoE routed experts only | none | none (no calibration) |
 | `prq2_experts_only` | PRQ2 W2A16 (2.06 bpw), MoE routed experts only | none | none (no calibration) |
 | `prq3_experts_only` | PRQ3 W3A16 (3.06 bpw), MoE routed experts only | none | none (no calibration) |
+| `prq1_nvfp4_act` | PRQ1 weights (1.06 bpw), NVFP4 activations, eligible linears | none | max |
+| `prq2_nvfp4_act` | PRQ2 weights (2.06 bpw), NVFP4 activations, eligible linears | none | max |
+| `prq3_nvfp4_act` | PRQ3 weights (3.06 bpw), NVFP4 activations, eligible linears | none | max |
 
 </details>
 
@@ -180,8 +183,18 @@ activations and tensor-core math are what deliver the throughput.
   quantization on the MoE routed experts only (`*.experts.*`, `*block_sparse_moe*`); shared
   experts, dense layers and attention stay in BF16. Each vector of 16, 8 or 4 weights is a
   12- or 16-bit seed whose LCG expansion is a vector of E2M1 values, with a signed E4M3 scale
-  per 128-weight block. The seed search needs no calibration data. Use
-  `--vllm_fakequant_export` to evaluate in vLLM; packed checkpoint export is not supported yet.
+  per 128-weight block. The seed search needs no calibration data.
+- **`prq1_nvfp4_act` / `prq2_nvfp4_act` / `prq3_nvfp4_act`** — PRQ weights as above with NVFP4
+  inputs on every linear layer the default exclusions leave quantized. `max` calibrates the
+  activations' per-tensor amax; the per-16 block scales stay dynamic.
+
+  Writing a PRQ checkpoint is separate from serving it. On a model held in memory, the default
+  Hugging Face export writes packed PRQ weights: seeds, E4M3 block scales and `weight_scale_2`,
+  plus an NVFP4 `input_scale` per layer for the `_nvfp4_act` recipes. Serving them needs an engine
+  with a PRQ kernel, which stock vLLM does not have; the offloaded and FSDP2-streamed exporters
+  refuse PRQ. To evaluate in vLLM, export with `--vllm_fakequant_export` and serve with
+  `examples/vllm_serve/vllm_serve_fakequant.py`, which applies the activation quantizers saved
+  beside the checkpoint.
 
 ---
 
