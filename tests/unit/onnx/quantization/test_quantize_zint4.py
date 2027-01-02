@@ -548,6 +548,25 @@ def test_awq_reuses_adjacent_activations(
         assert not np.array_equal(weight_samples[0], weight_samples[3])
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"nodes_to_quantize": ["mm"]},
+        {"op_types_to_quantize": ["MatMul"]},
+        {"op_types_to_exclude": ["Gemm"]},
+    ],
+)
+def test_int4_node_selection(tmp_path, options):
+    x, h, y = (gs.Variable(name, dtype=np.float32, shape=(1, 8)) for name in "xhy")
+    w1, w2 = (gs.Constant(name, np.eye(8, dtype=np.float32)) for name in ("w1", "w2"))
+    nodes = [gs.Node("MatMul", "mm", {}, [x, w1], [h]), gs.Node("Gemm", "gemm", {}, [h, w2], [y])]
+    onnx_path, output_path = str(tmp_path / "model.onnx"), str(tmp_path / "out.onnx")
+    save_onnx(gs.export_onnx(gs.Graph(nodes, inputs=[x], outputs=[y], opset=21)), onnx_path)
+    moq.quantize(onnx_path, "int4", calibration_method="rtn_dq", output_path=output_path, **options)
+    names = [n.name for n in onnx.load(output_path).graph.node if n.op_type == "DequantizeLinear"]
+    assert names == ["w1_DequantizeLinear"]
+
+
 @pytest.mark.parametrize("calibration_method", ["rtn", "rtn_dq"])
 @pytest.mark.parametrize("opset", [20, 21])
 def test_int4_gather(tmp_path, calibration_method, opset):
