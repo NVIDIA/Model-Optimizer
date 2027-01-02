@@ -171,6 +171,7 @@ Changelog
 - Fix ONNX AutoTune benchmarking every candidate with one uniform Q/DQ scale, which enabled TensorRT fusions that the final quantized model (with real scales) cannot use, so it could run slower than measured. Candidates now get different activation scales, set so that their measured latency matches the final quantized model as closely as possible (``use_varied_activation_scales=False`` in the AutoTune ``Config`` restores the previous behavior); AutoTune CLI runs (``python -m modelopt.onnx.quantization.autotune``) resumed from an older state file keep the previous behavior.
 - Fix ONNX Runtime GenAI 0.20 compatibility on Windows ARM64: the ``onnx`` extra now installs ONNX Runtime 1.32.x (previously 1.26.x).
 - Fix TensorRT custom-layer discovery, which ONNX AutoCast's ``convert_to_f16`` runs on models with custom ops, failing with ``Failed to parse ONNX file`` on in-memory models of 2 GiB or more that have zero-size initializers. They now stay in the temporary model file instead of its external-data file, from which TensorRT cannot import them.
+- NVFP4 ONNX exports now declare IR version 11 or higher when they contain ``FLOAT4E2M1`` tensors. Re-export affected models before validating them with newer ONNX checkers.
 
 *Speculative Decoding*
 

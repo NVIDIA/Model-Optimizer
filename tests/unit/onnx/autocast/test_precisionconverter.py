@@ -19,6 +19,7 @@ import onnxruntime as ort
 import pytest
 from _test_utils.onnx.lib_test_models import build_if_outer_scope_model
 from onnx import TensorProto, helper, numpy_helper
+from onnx.reference import ReferenceEvaluator
 
 import modelopt.onnx.autocast.utils as utils
 import modelopt.onnx.utils as onnx_utils
@@ -34,6 +35,72 @@ LATEST_IR_VERSION_SUPPORTED_BY_ORT = 10
 
 def low_precision_onnx_type(low_precision_type_str):
     return TensorProto.FLOAT16 if low_precision_type_str == "fp16" else TensorProto.BFLOAT16
+
+
+@pytest.mark.parametrize("converter", [convert_to_f16, convert_to_mixed_precision])
+@pytest.mark.parametrize(
+    ("weight_dtype", "input_ir", "expected_ir"),
+    [(TensorProto.FLOAT4E2M1, 10, 11), (TensorProto.FLOAT, 9, 9)],
+)
+def test_autocast_tensor_type_ir(tmp_path, converter, weight_dtype, input_ir, expected_ir):
+    graph = helper.make_graph(
+        [
+            helper.make_node("Cast", ["w"], ["value"], to=TensorProto.FLOAT),
+            helper.make_node("Add", ["x", "value"], ["y"]),
+        ],
+        "weights",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2])],
+        [helper.make_tensor("w", weight_dtype, [2], [0, 1])],
+    )
+    opset = 23 if weight_dtype == TensorProto.FLOAT4E2M1 else 19
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=input_ir
+    )
+    if converter is convert_to_f16:
+        result = converter(model)
+    else:
+        path = str(tmp_path / "weights.onnx")
+        onnx.save(model, path)
+        result = converter(path, data_max=np.inf)
+    assert result.ir_version == expected_ir
+    if weight_dtype == TensorProto.FLOAT4E2M1:
+        assert any(weight.data_type == weight_dtype for weight in result.graph.initializer)
+    onnx.checker.check_model(result)
+
+
+def test_autocast_repairs_fp4_before_input_validation(monkeypatch):
+    graph = helper.make_graph(
+        [
+            helper.make_node("DequantizeLinear", ["w", "scale"], ["v"], name="decode"),
+            helper.make_node("Add", ["x", "v"], ["y"], name="sum"),
+        ],
+        "fp4",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [32])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [32])],
+        [
+            TensorProto(
+                name="w", dims=[32], data_type=TensorProto.FLOAT4E2M1, raw_data=b"\x21" * 16
+            ),
+            helper.make_tensor("scale", TensorProto.FLOAT, [], [1.0]),
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 23)], ir_version=10)
+    check_model = onnx_utils.check_model
+    checked_versions = []
+
+    def record_check(model):
+        checked_versions.append(model.ir_version)
+        check_model(model)
+
+    monkeypatch.setattr(onnx_utils, "check_model", record_check)
+    converted = convert_to_f16(model)
+    assert set(checked_versions) == {11}
+    assert converted.ir_version == 11
+    onnx.checker.check_model(converted)
+    x = np.arange(32, dtype=np.float32)
+    (y,) = ReferenceEvaluator(converted).run(None, {"x": x})
+    np.testing.assert_array_equal(y, x + np.tile([0.5, 1.0], 16))
 
 
 def setup_mappings(
