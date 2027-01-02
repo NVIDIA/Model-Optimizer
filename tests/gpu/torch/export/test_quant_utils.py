@@ -18,7 +18,8 @@ import torch
 from _test_utils.torch.transformers_models import get_tiny_llama, get_tiny_qwen3_moe
 
 import modelopt.torch.quantization as mtq
-from modelopt.torch.export.quant_utils import fuse_prequant_to_linear
+from modelopt.torch.export.quant_format import QUANTIZATION_INT4_AWQ, QUANTIZATION_W4A8_AWQ
+from modelopt.torch.export.quant_utils import fuse_prequant_to_linear, to_quantized_weight
 
 # Wider than the shared defaults (AWQ block sizes need larger weight dims) and fp32 rather than
 # the shared bf16 default, which the post-fusion allclose tolerances below are calibrated for.
@@ -183,3 +184,27 @@ def test_pattern_fuse_prequant_moe(quant_config):
     assert torch.allclose(
         output_before_fuse.logits, output_after_fuse.logits, rtol=1e-1, atol=5e-1
     ), "Output should be similar before and after Qwen3 MoE fusion"
+
+
+@pytest.mark.parametrize(
+    ("shape", "quantization"),
+    [((2048, 2048), QUANTIZATION_INT4_AWQ), ((4, 512, 2048), QUANTIZATION_W4A8_AWQ)],
+)
+def test_awq_pack_preserves_nibbles_with_bounded_workspace(shape, quantization):
+    block = 128
+    weight = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+    scales = torch.rand((*shape[:-1], shape[-1] // block), device="cuda") + 0.05
+
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    packed = to_quantized_weight(weight, scales, quantization, block_size=block)
+    torch.cuda.synchronize()
+    peak = torch.cuda.max_memory_allocated() - before
+
+    # Allow the fp32 quotient, int8 codes and allocator slack, but not two fp32 copies.
+    assert peak <= 6 * weight.numel()
+    assert packed.dtype == torch.uint8 and packed.is_contiguous()
+    nibbles = torch.stack((packed & 15, packed >> 4), dim=-2).flatten(-3, -2)
+    expected = (weight / scales.repeat_interleave(block, -1)).round().clamp(-8, 7).to(torch.int8)
+    assert torch.equal(nibbles.to(torch.int8), expected & 15)
