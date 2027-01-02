@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Build the pinned NeMo Gym environment for tau3-bench Banking (Section 6 of the README).
+# Build the pinned NeMo Gym environment for tau3-bench Banking (Section 5 of the README).
 # Run inside nvcr.io/nvidia/eval-factory/nemo-gym:26.05 with a shared directory mounted at /gym-pin.
 # The prefetch, tau2 pin and prepare steps are adapted from the NVIDIA NeMo Gym recipe (Apache-2.0):
 # https://github.com/NVIDIA-NeMo/Gym/blob/09f9a11994980b21a8d64125f72b827246cc4d97/nemotron_recipes/lightning-3.5/instruct/gym/tau3.sh

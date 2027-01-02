@@ -304,7 +304,7 @@ After pruning, distillation is required to recover model accuracy. Below are rec
 
 End-to-end distillation results with Megatron-Bridge after Minitron and Puzzletron pruning:
 
-- **[Minitron — Nemotron-3.5-Lightning-30B-A3B-BF16](../megatron_bridge/tutorials/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/README.md)**: Structured pruning of Nemotron-3.5-Lightning-30B-A3B (31.6B/A3.6B) to 22.3B/A3.0B followed by two-phase knowledge distillation (80B tokens @ 8K seq length + 20B tokens @ 32K = 100B tokens). Covers a MoE + Mamba-Transformer hybrid, calibration-data, data-blend, KD-loss, sequence-length and learning-rate ablations, and recovers to within about 1–3 points of the teacher on MMLU-Pro, GPQA, SciCode, AA-LCR and IFBench.
+- **[Minitron — Nemotron-3.5-Lightning-30B-A3B-BF16](../megatron_bridge/tutorials/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/README.md)**: Structured pruning of Nemotron-3.5-Lightning-30B-A3B (31.6B/A3.6B) to 22.3B/A3.0B followed by two-phase knowledge distillation (80B tokens @ 8K seq length + 20B tokens @ 32K = 100B tokens). Covers a MoE + Mamba-Transformer hybrid, calibration-data, data-blend, KD-loss, sequence-length and learning-rate ablations, and recovers to within about 2 points of the teacher on MMLU-Pro and GPQA, level on SciCode, and about 3 points behind on AA-LCR and IFBench.
 - **[Puzzletron — Qwen3-8B and Llama-3.1-8B-Instruct](puzzletron/Llama-3.1-8B-Instruct.md)**: MIP-based compression followed by short distillation runs on WikiText-103. Shows MMLU recovery and illustrates the importance of using larger datasets to avoid overfitting.
 
 ## Resources

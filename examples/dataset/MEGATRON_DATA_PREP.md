@@ -76,92 +76,21 @@ prepare a weighted blend with a shared token budget. The utility supports Huggin
 as well as specific JSONL files stored in a Hugging Face dataset repository.
 
 Define the tokenizer, output directory, and source weights in YAML. Set the optional `target_tokens` field to
-prepare a weighted subset, or omit it to prepare every source in full. This example scales the
-[Nemotron 3.5 Lightning distillation blend](../megatron_bridge/tutorials/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/README.md#3-data-preparation)
-down to one billion tokens while preserving its source weights:
-
-> [!IMPORTANT]
-> When `target_tokens` is set, JSONL records specified with `files` are consumed from the beginning
-> of each file rather than selected randomly. Pre-shuffle JSONL files to obtain a random subset.
-> Hugging Face dataset splits are shuffled deterministically; streaming datasets use an
-> approximate buffer shuffle.
+prepare a weighted subset, or omit it to prepare every source in full. A source is either a Hugging Face
+`config`/`split` or a list of JSONL `files` in the dataset repository:
 
 ```yaml
-# Nemotron 3 and 3.5 models share this tokenizer, so the tokenized blend can be reused across the family.
 tokenizer: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
-output_dir: /path/to/nemotron_distillation_blend_1b
+output_dir: /path/to/blend_1b
 # Optional; omit this field to prepare every source in full.
 target_tokens: 1_000_000_000
 sources:
-  # General / pretraining-style SFT text
   - hf_dataset: nvidia/Nemotron-Pretraining-SFT-v1
     config: Nemotron-SFT-General
     split: train
-    max_samples: 10_000_000
+    max_samples: 10_000_000  # Optional cap on documents read from the split.
     content_field: text
-    weight: 20
-  - hf_dataset: nvidia/Nemotron-Pretraining-SFT-v1
-    config: Nemotron-SFT-Code
-    split: train
-    max_samples: 10_000_000
-    content_field: text
-    weight: 6.67
-  - hf_dataset: nvidia/Nemotron-Pretraining-SFT-v1
-    config: Nemotron-SFT-MATH
-    split: train
-    max_samples: 10_000_000
-    content_field: text
-    weight: 10
-  # Math
-  - hf_dataset: nvidia/Nemotron-SFT-Math-v4
-    config: default
-    split: train
-    content_field: messages
-    weight: 20
-  # Competitive programming
-  - hf_dataset: nvidia/Nemotron-SFT-Competitive-Programming-v2
-    files:
-      - data/competitive_programming_python_00.jsonl
-    content_field: messages
-    weight: 13.4
-  - hf_dataset: nvidia/Nemotron-SFT-Competitive-Programming-v2
-    files:
-      - data/competitive_programming_cpp_00.jsonl
-    content_field: messages
-    weight: 6.66
-  # Science
-  - hf_dataset: nvidia/Nemotron-SFT-Science-v2
-    config: rqa
-    split: train
-    content_field: messages
-    weight: 3
-  - hf_dataset: nvidia/Nemotron-SFT-Science-v2
-    config: so
-    split: train
-    content_field: messages
-    weight: 7
-  - hf_dataset: nvidia/Nemotron-SFT-Science-v2
-    config: syn_mcq
-    split: train
-    content_field: messages
-    weight: 0.4
-  - hf_dataset: nvidia/Nemotron-SFT-Science-v2
-    config: vendor
-    split: train
-    content_field: messages
-    weight: 1
-  # Instruction following
-  - hf_dataset: nvidia/Nemotron-SFT-Instruction-Following-Chat-v4
-    files:
-      - data/chat.jsonl
-    content_field: messages
-    weight: 4
-  - hf_dataset: nvidia/Nemotron-SFT-Instruction-Following-Chat-v4
-    files:
-      - data/multi_turn_instruction_following.jsonl
-    content_field: messages
-    weight: 3
-  # Tool calling
+    weight: 15
   - hf_dataset: nvidia/Nemotron-SFT-Agentic-v4
     files:
       - data/tool_calling.jsonl
@@ -169,10 +98,20 @@ sources:
     weight: 6
 ```
 
+For a complete example, copy the
+[Nemotron 3.5 Lightning distillation blend](../megatron_bridge/tutorials/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/data_blend.yaml)
+and set `output_dir`, plus `target_tokens` to scale it down while keeping its source weights.
+
+> [!IMPORTANT]
+> When `target_tokens` is set, JSONL records specified with `files` are consumed from the beginning
+> of each file rather than selected randomly. Pre-shuffle JSONL files to obtain a random subset.
+> Hugging Face dataset splits are shuffled deterministically; streaming datasets use an
+> approximate buffer shuffle.
+
 With ModelOpt installed, run:
 
 ```bash
-python -m modelopt.torch.utils.plugins.prepare_megatron_data_blend --config blend.yaml
+python -m modelopt.torch.utils.plugins.prepare_megatron_data_blend --config data_blend.yaml
 ```
 
 The output contains tokenized Megatron `.bin`/`.idx` files, `data_blend.txt` with the weighted paths for training,

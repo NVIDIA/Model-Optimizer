@@ -4,7 +4,7 @@
 # `-o <key>=<value>`. Serving: vLLM v0.28.0 on one 4-GPU node (GB300), DP=4 x TP=1.
 # On 8-GPU nodes set `--data-parallel-size 8` and `gpus_per_node: 8`.
 #
-# Settings that matter (all models, including the teacher, use the same ones):
+# Settings that matter (use the same ones for every compared model):
 # - MoE kernel: vLLM's default (FlashInfer TRT-LLM) crashes on this tutorial's pruned expert shapes, so we
 #   ran every model with `-o "deployment.extra_args='--moe-backend triton'"`. It is an override, not part of
 #   the config, because other pruned shapes may work with the faster default kernel.
@@ -20,8 +20,7 @@
 # environment. Use https:// URLs. Keep the judges fixed across compared models.
 #
 # tau3-bench Banking has no built-in launcher task; it runs the NeMo Gym recipe as a `nemo_gym` task (see
-# the tutorial README). Uncomment the `/gym-pin` mount below and set NEMO_EVALUATOR_TRUST_UNLISTED_TASKS=1
-# for that launch.
+# the tutorial README). Uncomment the `/gym-pin` mount below for that launch.
 #
 # Usage:
 #   pip install "nemo-evaluator-launcher[all]==0.2.6"
