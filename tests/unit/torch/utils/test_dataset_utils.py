@@ -71,6 +71,18 @@ def test_prepare_messages_for_chat_template():
     )
 
 
+@pytest.mark.parametrize(("content", "expected"), [("answer", "answer"), (None, "")])
+def test_prepare_messages_inlines_reasoning_before_content(content, expected):
+    message = {
+        "role": "assistant",
+        "content": content,
+        "reasoning_content": "think",
+        "tool_calls": [{"function": {"name": "search", "arguments": {"q": "x"}}}],
+    }
+    prepared = prepare_messages_for_chat_template([message], reasoning_content="inline")
+    assert prepared[0]["content"] == f"<think>\nthink\n</think>\n{expected}"
+
+
 @pytest.mark.parametrize("include_labels", [False, True])
 def test_calibration_padding_avoids_masked_gradient_rows(monkeypatch, include_labels):
     tokenizer = get_tiny_tokenizer()
